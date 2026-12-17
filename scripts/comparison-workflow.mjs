@@ -12,10 +12,11 @@ import { fileURLToPath } from "node:url";
 import { electronThreadRowSelector } from "./comparison-electron-selectors.mjs";
 import { openSynaraRpcSession } from "./comparison-fixture.mjs";
 import { nativeNodesMatchingClasses } from "./comparison-measure.mjs";
+import { loadLynxDevtoolConnector, sendWithReadRetry } from "./lynx-devtool-connector.mjs";
+
+export { sendWithReadRetry };
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const defaultLynxDevtoolConnector =
-  "/Users/dev/.agents/skills/lynx-devtool/scripts/connector.mjs";
 const sleep = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
 
 export async function waitFor(
@@ -267,29 +268,10 @@ export async function openElectronDriver(cdpPort, pageUrlPrefix = "http://127.0.
   };
 }
 
-/**
- * The DevTool connector closes a request's stream without a reply when the machine is busy
- * ("No response found for clientId"). Reading the tree or a box again is harmless, so those
- * are asked again; input and evaluation may already have happened and are never resent.
- */
-export async function sendWithReadRetry(sendOnce, method, { attempts = 3, delayMs = 400 } = {}) {
-  const repeatable = method === "DOM.getDocument" || method === "DOM.getBoxModel";
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await sendOnce();
-    } catch (error) {
-      const lostReply = /No response found for clientId/.test(String(error?.message ?? error));
-      if (!repeatable || !lostReply || attempt >= attempts) throw error;
-      await sleep(delayMs);
-    }
-  }
-}
-
 export async function openNativeDriver(devtoolPort) {
-  const connectorPath = process.env.LYNX_DEVTOOL_CONNECTOR?.trim() || defaultLynxDevtoolConnector;
-  const { createDefaultConnector } = await import(connectorPath);
+  const { createDefaultConnector, clientIdForPort } = await loadLynxDevtoolConnector();
   const connector = createDefaultConnector();
-  const clientId = `localhost:${devtoolPort}`;
+  const clientId = clientIdForPort(devtoolPort);
   const session = async () =>
     waitFor(async () => (await connector.sendListSessionMessage(clientId)).at(-1), {
       label: "a Lynx DevTool session",

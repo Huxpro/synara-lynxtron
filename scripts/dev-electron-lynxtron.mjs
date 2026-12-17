@@ -49,11 +49,10 @@ import {
   writeNativeBuildStamp,
   writeRunManifest,
 } from "./comparison-run.mjs";
+import { loadLynxDevtoolConnector } from "./lynx-devtool-connector.mjs";
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(scriptDirectory, "..");
-const defaultLynxDevtoolConnector =
-  "/Users/dev/.agents/skills/lynx-devtool/scripts/connector.mjs";
 
 export const COMPARISON_RENDERER_STORAGE_KEYS = Object.freeze([
   "synara:theme",
@@ -1192,13 +1191,9 @@ async function verifyOwnedNativeThreadIdentity(
   requireSidebarIdentity = true,
   timeoutMs = 20_000,
 ) {
-  const connectorPath = process.env.LYNX_DEVTOOL_CONNECTOR?.trim() || defaultLynxDevtoolConnector;
-  if (!existsSync(connectorPath)) {
-    throw new Error(`Lynx DevTool connector is missing at ${connectorPath}.`);
-  }
-  const { createDefaultConnector } = await import(connectorPath);
+  const { createDefaultConnector, clientIdForPort } = await loadLynxDevtoolConnector();
   const connector = createDefaultConnector();
-  const clientId = `localhost:${port}`;
+  const clientId = clientIdForPort(port);
   const deadline = Date.now() + timeoutMs;
   let lastIdentity = null;
   let lastTextPreview = null;

@@ -149,7 +149,11 @@ function validateNativeState(errors, manifest, root, state) {
   }
   const clientId = capture.identity?.client?.id;
   const ownedPorts = capture.identity?.ownedPorts ?? [];
-  if (!ownedPorts.some((port) => clientId === `localhost:${port}`)) {
+  if (
+    !ownedPorts.some(
+      (port) => clientId === `localhost:${port}` || clientId === `desktop:localhost:${port}`,
+    )
+  ) {
     errors.push(`${state.id}: client is not PID-port owned`);
   }
   if (capture.consoleMessages?.length !== 0) {

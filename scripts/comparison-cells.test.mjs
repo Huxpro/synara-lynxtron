@@ -154,6 +154,23 @@ describe("DevTool console output", () => {
     ]);
   });
 
+  it("reads the agent-lynx format, which leads with a UTC time", () => {
+    const output = [
+      "[23:07:29.537Z] [log/background] [PC Preload] Node.js capabilities exported",
+      "[23:07:30.001Z] [error/main] TypeError: not a function",
+      "    at <anonymous> (file:///main-thread.js:1:2)",
+      "",
+    ].join("\n");
+    expect(parseDevtoolConsole(output)).toEqual([
+      { level: "log", thread: "background", text: "[PC Preload] Node.js capabilities exported" },
+      {
+        level: "error",
+        thread: "main",
+        text: "TypeError: not a function\n    at <anonymous> (file:///main-thread.js:1:2)",
+      },
+    ]);
+  });
+
   it("rejects output it does not understand instead of reporting a clean console", () => {
     expect(() => parseDevtoolConsole("No Lynx DevTool clients were found.")).toThrow();
   });

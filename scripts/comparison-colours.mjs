@@ -23,10 +23,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parseCssColor } from "./comparison-measure.mjs";
+import { loadLynxDevtoolConnector } from "./lynx-devtool-connector.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const defaultLynxDevtoolConnector =
-  "/Users/dev/.agents/skills/lynx-devtool/scripts/connector.mjs";
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 
 /** Largest per-channel difference (0–255) still counted as the same colour. */
@@ -710,13 +709,12 @@ export async function electronScreenshot(driver) {
 }
 
 export async function nativeScreenshot(devtoolPort) {
-  const connectorPath = process.env.LYNX_DEVTOOL_CONNECTOR?.trim() || defaultLynxDevtoolConnector;
-  const { createDefaultConnector } = await import(connectorPath);
+  const { createDefaultConnector, clientIdForPort } = await loadLynxDevtoolConnector();
   let lastError;
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
       const connector = createDefaultConnector();
-      const clientId = `localhost:${devtoolPort}`;
+      const clientId = clientIdForPort(devtoolPort);
       const session = (await connector.sendListSessionMessage(clientId)).at(-1);
       let frame = null;
       let gotFrame;

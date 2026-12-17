@@ -10,6 +10,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 import { nativeNodesMatchingClasses } from "./comparison-measure.mjs";
+import { lynxDesktopClientId, resolveLynxDevtoolCli } from "./lynx-devtool-connector.mjs";
 import {
   NAVIGATION_TARGETS,
   showAppSidebar,
@@ -604,7 +605,10 @@ async function electronErrors(driver) {
 export function parseDevtoolConsole(output) {
   const entries = [];
   for (const line of output.split("\n")) {
-    const header = /^- \[([a-z]+)\/([a-z-]+)\]: (.*)$/.exec(line);
+    // `agent-lynx` prefixes a UTC time; the retired skill script used a list dash.
+    const header =
+      /^\[[0-9:.]+Z\] \[([a-z]+)\/([a-z-]+)\] (.*)$/.exec(line) ??
+      /^- \[([a-z]+)\/([a-z-]+)\]: (.*)$/.exec(line);
     if (header) {
       entries.push({ level: header[1], thread: header[2], text: header[3] });
     } else if (entries.length > 0 && line.trim() !== "") {
@@ -633,10 +637,10 @@ function nativeConsoleErrors(devtoolPort) {
     const output = execFileSync(
       "node",
       [
-        "/Users/dev/.claude/skills/lynx-devtool/scripts/index.mjs",
+        resolveLynxDevtoolCli(),
         "get-console",
         "-c",
-        `localhost:${devtoolPort}`,
+        lynxDesktopClientId(devtoolPort),
         "--level",
         "error",
       ],

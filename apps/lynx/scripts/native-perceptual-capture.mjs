@@ -6,11 +6,11 @@ import path from "node:path";
 import { ReadableStream } from "node:stream/web";
 import { setTimeout as delay } from "node:timers/promises";
 
-const DEFAULT_CONNECTOR_PATH = "/Users/dev/.agents/skills/lynx-devtool/scripts/connector.mjs";
+import { loadLynxDevtoolConnector } from "../../../scripts/lynx-devtool-connector.mjs";
 
 function parseArguments(argv) {
   const options = {
-    connectorPath: process.env.LYNX_DEVTOOL_CONNECTOR ?? DEFAULT_CONNECTOR_PATH,
+    connectorPath: process.env.LYNX_DEVTOOL_CONNECTOR?.trim() || null,
     roles: [],
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -300,13 +300,12 @@ async function capturePng(connector, clientId, sessionId, outputPath) {
 
 async function main() {
   const options = parseArguments(process.argv.slice(2));
-  if (!fs.existsSync(options.connectorPath)) {
-    throw new Error(`Missing DevTool connector: ${options.connectorPath}`);
-  }
   process.kill(options.rootPid, 0);
   const descendants = collectDescendantPids(options.rootPid, childPids);
   const ownedPorts = new Set(descendants.flatMap((pid) => [...listeningPortsForPid(pid)]));
-  const { createDefaultConnector } = await import(options.connectorPath);
+  const { createDefaultConnector } = await loadLynxDevtoolConnector(
+    options.connectorPath ? { LYNX_DEVTOOL_CONNECTOR: options.connectorPath } : {},
+  );
   const connector = createDefaultConnector();
   const clients = await connector.listClients();
   const matches = clients.filter((client) => clientMatchesOwnedPorts(client, ownedPorts));

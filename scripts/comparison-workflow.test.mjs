@@ -57,11 +57,27 @@ describe("Native DevTool requests", () => {
     expect(await sendWithReadRetry(request.sendOnce, "DOM.getBoxModel", { delayMs: 0 })).toEqual({
       calls: 3,
     });
-    const exhausted = failing(3);
+    const exhausted = failing(5);
     await expect(
       sendWithReadRetry(exhausted.sendOnce, "DOM.getDocument", { delayMs: 0 }),
     ).rejects.toThrow("No response found");
-    expect(exhausted.calls()).toBe(3);
+    expect(exhausted.calls()).toBe(5);
+  });
+
+  it("treats a connection another DevTool client took over as a lost reply", async () => {
+    const takenOver = () =>
+      new Error(
+        "Transport DaemonTransport ended cleanly (EOF) while waiting for a response to method DOM.getDocument on clientId: desktop:localhost:8901.",
+      );
+    const request = failing(1, takenOver);
+    expect(await sendWithReadRetry(request.sendOnce, "DOM.getDocument", { delayMs: 0 })).toEqual({
+      calls: 2,
+    });
+    const input = failing(1, takenOver);
+    await expect(
+      sendWithReadRetry(input.sendOnce, "Input.insertText", { delayMs: 0 }),
+    ).rejects.toThrow("ended cleanly");
+    expect(input.calls()).toBe(1);
   });
 
   it("never resends input or evaluation, and never hides another error", async () => {
