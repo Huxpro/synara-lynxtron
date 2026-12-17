@@ -345,6 +345,8 @@ export function prepareOwnedLynxtronRuntime(paths, options = {}) {
   }
 }
 
+export const LYNXTRON_NO_STATE_RESTORE_ARGS = ["-ApplePersistenceIgnoreState", "YES"];
+
 export function ownedLynxtronPidsFromPs(output, executable) {
   return output
     .split("\n")
@@ -1014,7 +1016,11 @@ export function desktopComparisonCommands(options, paths, authToken, electronExe
     },
     lynx: {
       command: paths.ownedLynxtronExecutable,
-      args: [paths.lynxApp, comparisonLynxDeepLink(options)],
+      // The launcher ends this runtime with a signal, which macOS records as an
+      // unexpected quit and answers on the next launch with a "reopen its windows?"
+      // dialog in front of the person. The app restores its own window state, so
+      // AppKit's saved state is ignored for this process.
+      args: [paths.lynxApp, comparisonLynxDeepLink(options), ...LYNXTRON_NO_STATE_RESTORE_ARGS],
       cwd: paths.root,
       env: {
         NODE_ENV: "production",

@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, openSync, readdirSync, writeFileSync } from "nod
 import { createRequire } from "node:module";
 import { createConnection, createServer } from "node:net";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -167,7 +167,7 @@ export function parseDevRunnerPorts(output) {
  * fixture; no browser is opened and no project is created from the working directory;
  * an inherited auth token belongs to another instance and is dropped.
  */
-export function isolatedServerEnvironment(environment, { home, portOffset }) {
+export function isolatedServerEnvironment(environment, { home, portOffset, binDirectory }) {
   const {
     SYNARA_AUTH_TOKEN: _token,
     SYNARA_WS_URL: _wsUrl,
@@ -176,6 +176,12 @@ export function isolatedServerEnvironment(environment, { home, portOffset }) {
   } = environment;
   return {
     ...inherited,
+    // dev-runner spawns `turbo` by name. A package script gets the workspace's
+    // binaries on PATH from the package manager; this launcher starts dev-runner
+    // with node, so it adds them itself instead of relying on a global turbo.
+    ...(binDirectory
+      ? { PATH: [binDirectory, inherited.PATH].filter(Boolean).join(delimiter) }
+      : {}),
     SYNARA_HOME: home,
     SYNARA_PORT_OFFSET: String(portOffset),
     SYNARA_NO_BROWSER: "1",
@@ -495,6 +501,7 @@ export async function startWebComparison(options, configuration, log = console.l
   const environment = isolatedServerEnvironment(process.env, {
     home,
     portOffset: options.portOffset,
+    binDirectory: join(repositoryRoot, "node_modules", ".bin"),
   });
   const dryRun = spawnSync(process.execPath, ["scripts/dev-runner.ts", "dev:server", "--dry-run"], {
     cwd: repositoryRoot,

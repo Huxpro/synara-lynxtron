@@ -7,6 +7,7 @@ import {
   openDockWithPane,
   openKanbanSurface,
   pick,
+  settledBox,
   showAppSidebar,
 } from "./comparison-navigation.mjs";
 
@@ -82,5 +83,30 @@ describe("comparison navigation", () => {
     const populated = fakeDriver("native", new Set([JSON.stringify(DOCK_ADD_PANEL)]));
     await openDockWithPane(populated, "Open Files");
     expect(populated.taps).toEqual([]);
+  });
+
+  it("waits out a surface that holds still before its last move", async () => {
+    // A Lynx for Web dialog keeps its entering pose for ~380 ms, then jumps into place.
+    let clock = 0;
+    const looks = [];
+    const driver = {
+      kind: "native",
+      find: async () => {
+        clock += 150;
+        const box = clock <= 450 ? { x: 524.5, y: 593.8 } : { x: 522.2, y: 597.5 };
+        looks.push(box.x);
+        return box;
+      },
+    };
+    const twoLooks = await settledBox(driver, { label: "trigger" });
+    expect(twoLooks.x).toBe(524.5);
+
+    clock = 0;
+    const quiet = await settledBox(
+      driver,
+      { label: "trigger" },
+      { quietMs: 600, now: () => clock },
+    );
+    expect(quiet.x).toBe(522.2);
   });
 });

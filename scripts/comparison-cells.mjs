@@ -23,6 +23,7 @@ import {
   openPullRequestsSurface,
   openSettings,
   pick,
+  settledBox,
   settingsShown,
 } from "./comparison-navigation.mjs";
 import {
@@ -187,6 +188,9 @@ const MENU_PROBE = {
   electron: '[data-slot="menu-popup"]:not([data-closed])',
   native: ".LxMenuPopup",
 };
+/** Longer than the ~380 ms a Lynx for Web dialog holds its entering pose. */
+const DIALOG_ENTER_QUIET_MS = 600;
+
 const DIALOG_PROBE = {
   name: "dialog popup",
   electron: '[role="dialog"]:not([data-closed])',
@@ -281,15 +285,19 @@ export const INCREMENTS = Object.freeze({
     open: async (driver) => {
       await driver.tap(pick(driver, textTarget("button", "New automation")));
       await waitFor(() => probeBox(driver, DIALOG_PROBE), { label: "automation dialog" });
-      await driver.tap(
-        pick(driver, {
-          electron: {
-            selector: '[role="dialog"] button[data-slot="menu-trigger"]',
-            text: "GPT-5 Codex",
-          },
-          native: { label: "Change model and reasoning" },
-        }),
-      );
+      const trigger = pick(driver, {
+        electron: {
+          selector: '[role="dialog"] button[data-slot="menu-trigger"]',
+          text: "GPT-5 Codex",
+        },
+        native: { label: "Change model and reasoning" },
+      });
+      // Lynx anchors a menu where its trigger is when it is tapped. On Lynx for Web the
+      // dialog holds its entering pose (0.98 scale) for ~380 ms and then jumps to place,
+      // so a tap inside that window opens the menu 5 px off. Two looks 150 ms apart both
+      // land in the hold; wait until the trigger has been still for longer than it.
+      await settledBox(driver, trigger, { quietMs: DIALOG_ENTER_QUIET_MS });
+      await driver.tap(trigger);
     },
     probes: [MENU_PROBE],
     close: async (driver) => {

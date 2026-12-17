@@ -769,6 +769,9 @@ describe("Electron and Lynxtron comparison launcher", () => {
       args: [
         "/repo/apps/lynx/dist/desktop",
         "synara://thread/lynx-landing-thread-1787298664226-1b47e02983941",
+        // A runtime that is stopped by signal must not ask to reopen its windows.
+        "-ApplePersistenceIgnoreState",
+        "YES",
       ],
       env: {
         NODE_ENV: "production",

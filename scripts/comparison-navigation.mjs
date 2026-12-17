@@ -83,16 +83,24 @@ export const DOCK_ADD_PANEL = { label: "Add panel" };
 // than waitFor's 15 s default, later ones are immediate.
 export const DOCK_FIRST_OPEN_TIMEOUT_MS = 45_000;
 
-/** Resolves once `target` has kept its place across two looks ~150 ms apart. */
-async function settledBox(driver, target) {
+/**
+ * Resolves once `target` has kept its place across two looks ~150 ms apart, or for
+ * `quietMs` when a surface holds still before its last move.
+ */
+export async function settledBox(driver, target, { quietMs = 0, now = Date.now } = {}) {
   let previous = null;
+  let stillSince = null;
   return waitFor(
     async () => {
       const box = await driver.find(target);
-      const settled =
+      const same =
         box && previous && Math.abs(box.x - previous.x) < 1 && Math.abs(box.y - previous.y) < 1;
       previous = box;
-      return settled ? box : null;
+      if (!same) {
+        stillSince = box ? now() : null;
+        return null;
+      }
+      return now() - stillSince >= quietMs ? box : null;
     },
     { label: `${JSON.stringify(target)} to stop moving on ${driver.kind}` },
   );
