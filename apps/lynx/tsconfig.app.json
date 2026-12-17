@@ -20,6 +20,9 @@
       "@lynx-js/react/element-template": [
         "./node_modules/@lynx-js/react/runtime/lib/element-template/index.d.ts"
       ],
+      "@lynx-js/react/element-template/experimental/lazy/import": [
+        "./node_modules/@lynx-js/react/runtime/lazy/import.d.ts"
+      ],
       "@lynx-js/react/element-template/internal": [
         "./node_modules/@lynx-js/react/runtime/lib/element-template/internal.d.ts"
       ],
@@ -34,9 +37,6 @@
       ],
       "@lynx-js/react/hooks": ["./node_modules/@lynx-js/react/runtime/lib/core/hooks/react.d.ts"],
       "@lynx-js/react/internal": ["./node_modules/@lynx-js/react/runtime/lib/internal.d.ts"],
-      "@lynx-js/react/internal/document": [
-        "./node_modules/@lynx-js/react/runtime/lib/document.d.ts"
-      ],
       "@lynx-js/react/jsx-dev-runtime": [
         "./node_modules/@lynx-js/react/runtime/jsx-dev-runtime/index.d.ts"
       ],
@@ -51,7 +51,7 @@
         "./node_modules/@lynx-js/react/runtime/lib/core/hooks/react.d.ts"
       ],
       "@lynx-js/react/lepus/jsx-dev-runtime": [
-        "./node_modules/@lynx-js/react/runtime/jsx-runtime/index.d.ts"
+        "./node_modules/@lynx-js/react/runtime/jsx-dev-runtime/index.d.ts"
       ],
       "@lynx-js/react/lepus/jsx-runtime": [
         "./node_modules/@lynx-js/react/runtime/jsx-runtime/index.d.ts"
@@ -75,14 +75,11 @@
       "@lynx-js/react/testing-library/vitest-config": [
         "./node_modules/@lynx-js/react/testing-library/dist/vitest.config.d.ts"
       ],
-      "@lynx-js/react/worklet-dev-runtime": [
-        "./node_modules/@lynx-js/react/runtime/lib/worklet-runtime/index.d.ts"
-      ],
-      "@lynx-js/react/worklet-runtime": [
-        "./node_modules/@lynx-js/react/runtime/lib/worklet-runtime/index.d.ts"
-      ],
       "@lynx-js/react/worklet-runtime/bindings": [
         "./node_modules/@lynx-js/react/runtime/lib/worklet-runtime/bindings/index.d.ts"
+      ],
+      "@lynx-js/react/worklet-runtime/init": [
+        "./node_modules/@lynx-js/react/runtime/lib/worklet-runtime/index.d.ts"
       ],
       "@synara-central-icons": ["../web/public/central-icons-reversed"],
       "@synara-central-icons-fill": ["../web/public/central-icons-fill"],

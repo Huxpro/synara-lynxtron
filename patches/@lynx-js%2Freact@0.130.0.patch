@@ -19,10 +19,10 @@ index fc21952..d087a5d 100644
  //# sourceMappingURL=event.js.map
 \ No newline at end of file
 diff --git a/runtime/lib/snapshot/snapshot/spread.js b/runtime/lib/snapshot/snapshot/spread.js
-index 09ec73e..1dbfceb 100644
+index 206bf3c..fde7aa9 100644
 --- a/runtime/lib/snapshot/snapshot/spread.js
 +++ b/runtime/lib/snapshot/snapshot/spread.js
-@@ -84,8 +84,13 @@ function updateSpread(snapshot, index, oldValue, elementIndex, isListItem = fals
+@@ -85,8 +85,13 @@ function updateSpread(snapshot, index, oldValue, elementIndex, isListItem = fals
      }
      if ('__spread' in newValue) {
          // first screen
