@@ -4,9 +4,11 @@ import {
   comparableLabel,
   compareControls,
   errorsBetweenProbes,
+  messageNamespaces,
   modelTriggerSettled,
   namedOffsetExemption,
   parseDevtoolConsole,
+  rawMessageKeys,
   scrollbarGutterExemption,
 } from "./comparison-cells.mjs";
 
@@ -193,5 +195,30 @@ describe("Native console errors for one run", () => {
     expect(errorsBetweenProbes(null, "p")).toMatch(/^unavailable/);
     expect(errorsBetweenProbes([], "p")).toMatch(/^unavailable/);
     expect(errorsBetweenProbes([entry("p:start")], "p")).toMatch(/^unavailable/);
+  });
+});
+
+describe("untranslated message keys", () => {
+  it("reads the namespaces from upstream's English catalog", () => {
+    expect(messageNamespaces()).toEqual(expect.arrayContaining(["chat", "common", "settings"]));
+  });
+
+  it("reports a rendered key once and leaves messages and other colons alone", () => {
+    expect(
+      rawMessageKeys(
+        [
+          "settings:personal",
+          " settings:personal ",
+          "chat:approvalActions_approveOnce",
+          "Personal",
+          "Note: nothing to do",
+          "https://example.com",
+          "feat:scope",
+          "chat: hello",
+        ],
+        ["chat", "settings"],
+      ),
+    ).toEqual(["settings:personal", "chat:approvalActions_approveOnce"]);
+    expect(rawMessageKeys(["settings:personal"], [])).toEqual([]);
   });
 });

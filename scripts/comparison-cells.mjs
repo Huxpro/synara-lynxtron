@@ -6,8 +6,9 @@
 // matches when its box differs by at most 2px in x, y, width and height.
 // Page errors are collected in both renderers. Numbers only, no screenshots.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { nativeNodesMatchingClasses } from "./comparison-measure.mjs";
 import { lynxDesktopClientId, resolveLynxDevtoolCli } from "./lynx-devtool-connector.mjs";
@@ -599,6 +600,52 @@ export function compareControls(
   };
 }
 
+/** Namespaces of upstream's UI message catalog, e.g. "chat" for `chat:addToChat`. */
+export function messageNamespaces(
+  localeDirectory = join(
+    dirname(fileURLToPath(import.meta.url)),
+    "../packages/shared/src/locales/en",
+  ),
+) {
+  return readdirSync(localeDirectory)
+    .filter((name) => name.endsWith(".json"))
+    .map((name) => name.slice(0, -".json".length));
+}
+
+/**
+ * Rendered strings that are a message key instead of its message ("settings:personal").
+ * Upstream's data tables hold keys that callers translate at render time (since v1.1.0);
+ * a Lynx surface that renders one of them untranslated shows the key.
+ */
+export function rawMessageKeys(strings, namespaces) {
+  if (namespaces.length === 0) return [];
+  const key = new RegExp(`^(?:${namespaces.join("|")}):[A-Za-z0-9_]+$`);
+  return [...new Set(strings.map((value) => String(value).trim()).filter((v) => key.test(v)))];
+}
+
+const NATIVE_STRING_ATTRIBUTES = new Set([
+  "text",
+  "accessibility-label",
+  "aria-label",
+  "placeholder",
+  "title",
+]);
+
+/** Every string the Native tree shows or announces, on screen or not. */
+async function nativeRenderedStrings(driver) {
+  const strings = [];
+  const queue = [await driver.documentRoot()];
+  while (queue.length > 0) {
+    const node = queue.shift();
+    const attributes = node?.attributes ?? [];
+    for (let index = 0; index + 1 < attributes.length; index += 2) {
+      if (NATIVE_STRING_ATTRIBUTES.has(attributes[index])) strings.push(attributes[index + 1]);
+    }
+    queue.push(...(node?.children ?? []));
+  }
+  return strings;
+}
+
 async function electronErrors(driver) {
   return driver.evaluate(
     `(() => { const fatal = document.body.innerText.includes("Something went wrong.") ? ["error screen: " + document.body.innerText.slice(0, 160)] : []; return [...(window.__comparisonCellErrors ?? []), ...fatal]; })()`,
@@ -740,6 +787,7 @@ export async function measureCells({
   surfaceReadyTimeoutMs = 20_000,
 }) {
   const report = { cells: {}, increments: {} };
+  const namespaces = messageNamespaces();
   for (const name of surfaces) {
     const surface = SURFACES[name];
     const cell = { surface: name };
@@ -757,6 +805,7 @@ export async function measureCells({
         await labeledControls(native),
       );
       const errors = await electronErrors(electron);
+      cell.nativeRawMessageKeys = rawMessageKeys(await nativeRenderedStrings(native), namespaces);
       cell.comparison = {
         ...comparison,
         outside: comparison.outside.slice(0, 25),
@@ -767,7 +816,10 @@ export async function measureCells({
         })),
       };
       cell.pass =
-        comparison.outside.length === 0 && comparison.missing.length === 0 && errors.length === 0;
+        comparison.outside.length === 0 &&
+        comparison.missing.length === 0 &&
+        errors.length === 0 &&
+        cell.nativeRawMessageKeys.length === 0;
       cell.electronErrors = errors;
     } catch (error) {
       cell.pass = false;
@@ -778,6 +830,11 @@ export async function measureCells({
       ? `${cell.comparison.matched}/${cell.comparison.compared} controls ≤${CONTROL_TOLERANCE_PX}px, ${cell.comparison.exempt.length} named exemptions`
       : cell.error;
     console.log(`[cell] ${title} ${name}: ${cell.pass ? "PASS" : "FAIL"} (${summary})`);
+    if (cell.nativeRawMessageKeys?.length) {
+      console.log(
+        `[cell] ${title} ${name}: untranslated on Native: ${cell.nativeRawMessageKeys.join(", ")}`,
+      );
+    }
   }
   for (const name of increments) {
     const increment = INCREMENTS[name];
@@ -817,10 +874,12 @@ export async function measureCells({
         })),
       };
       cell.probes = probes;
+      cell.nativeRawMessageKeys = rawMessageKeys(await nativeRenderedStrings(native), namespaces);
       cell.pass =
         comparison.outside.length === 0 &&
         comparison.missing.length === 0 &&
-        probes.every((probe) => probe.match);
+        probes.every((probe) => probe.match) &&
+        cell.nativeRawMessageKeys.length === 0;
     } catch (error) {
       cell.pass = false;
       cell.error = String(error?.message ?? error);
