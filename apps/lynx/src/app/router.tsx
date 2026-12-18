@@ -172,6 +172,7 @@ import {
   storeEditorViewState,
 } from "./editorViewState.lynx";
 import { sleepOnHost } from "../platform/timer";
+import { EmptyChatBackdrop } from "./EmptyChatBackdrop.lynx";
 import { EmptyThreadContextTray } from "./EmptyThreadContextTray.lynx";
 import { ThreadTerminal } from "./ThreadTerminal.lynx";
 import { DockTerminalPane } from "./DockTerminalPane.lynx";
@@ -559,6 +560,11 @@ function ThreadsLandingPage(props: {
             centered in the space above it, so starting a chat keeps the composer where it
             lives for the rest of the conversation. */}
         <view className="ThreadsLandingBody">
+          <EmptyChatBackdrop
+            paneHeight={props.viewportHeight}
+            paneWidth={dockLayout.mainWidth}
+            resolvedTheme={props.resolvedTheme}
+          />
           <view className="ThreadsLandingHero">
             <SponsorLandingBanner />
             <CenteredEmptyLanding projectName={routePresentation.projectName} />

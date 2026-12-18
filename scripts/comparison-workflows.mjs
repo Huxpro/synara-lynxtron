@@ -1136,8 +1136,10 @@ export async function renderedTextIncludes(driver, needle, scope = null) {
     // File previews render inside a shadow root (<diffs-container>), which
     // innerText does not cross; read the rendered text of both (displayed
     // shadow children only: innerText of a hidden <style> is its source).
+    // Whitespace is compared collapsed: upstream's source editor separates words with
+    // non-breaking spaces, which a literal needle never contains.
     return driver.evaluate(
-      `(() => { const root = ${root}; if (!root) return false; const shadowText = Array.from(root.querySelectorAll("*")).flatMap((node) => Array.from(node.shadowRoot?.children ?? [])).filter((child) => getComputedStyle(child).display !== "none").map((child) => child.innerText ?? "").join("\\n"); return (root.innerText + "\\n" + shadowText).includes(${JSON.stringify(needle)}); })()`,
+      `(() => { const root = ${root}; if (!root) return false; const shadowText = Array.from(root.querySelectorAll("*")).flatMap((node) => Array.from(node.shadowRoot?.children ?? [])).filter((child) => getComputedStyle(child).display !== "none").map((child) => child.innerText ?? "").join("\\n"); const flat = (text) => text.replace(/\\s+/g, " "); return flat(root.innerText + "\\n" + shadowText).includes(flat(${JSON.stringify(needle)})); })()`,
     );
   }
   const documentNode = await driver.documentRoot();

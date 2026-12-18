@@ -514,6 +514,55 @@ Rules this produced:
 - **`apps/desktop/scripts/electron-launcher.test.mjs` is a `node:test` file.** A bare `vitest run` in `apps/desktop` reports it as "No test suite found" while its 19 tests pass.
 - **Fixture.** A worktree has no fixture; link `.synara-desktop-comparison/fixture` to the main checkout's. Each launch clones it, so the migrations of the merged server never touch the canonical copy.
 
+## Stage 2: first-look parity (2026-12-17)
+
+Priority set by the owner: port upstream's visible changes on the first screens before features. Measured at 1280×820 dark against the 2.4.1 Electron app, off-screen.
+
+| Surface                            | Controls within 2px, after the merge | Now                       |
+| ---------------------------------- | ------------------------------------ | ------------------------- |
+| Landing                            | 37 / 45                              | 45 / 47                   |
+| Thread                             | 35 / 47                              | 42 / 49                   |
+| Model menu (increment)             | 35 / 67                              | 61 / 68, popup within 2px |
+| Landing with diff dock (increment) | 45 / 53                              | 53 / 55                   |
+| Add-panel menu (increment)         | 53 / 62                              | 59 / 64                   |
+| Settings, Kanban, PR, Automations  | 18/21, 17/20, 27/28, 18/19           | unchanged                 |
+
+What was ported:
+
+- **Shell frame.** Upstream's rail layout draws a 0.5px hairline around the sidebar panel and around the content block below the 44px top strip (13px radii, 3px gap to the window edge). Lynx had the older content card (14.4px radii, inset shadow) and a divider under every route header. The card and the dividers are gone; the frame is `.AppMainInsetFrame`, a non-interactive view, because Lynx has no pseudo-elements. Lines now sit at the same pixels as Electron's (top y=44, left x=51, right x=1276.5, bottom y=816.5; the seam is at x=307 against 307.5).
+- **Composer.** The tray around the input (`composer-tray.css`), the status row below the surface on threads (access mode, model, context ring), the single-row pill for a short draft (`composerSingleRow.logic.ts`), the landing's project controls inside the tray, upstream's placeholder strings, the short model name (`composerModelDisplayName`), and the reasoning-effort bars after the model trigger (`ComposerEffortBars.lynx.tsx`; a tap on a bar sets the level, the hover ladder is not ported).
+- **Tabs.** "New thread in this workspace" after the open-thread tabs, with upstream's target rule (the shown thread's project, else the latest one used).
+- **Landing.** The dot backdrop, the checkout's current branch in the tray, a borderless Worktree toggle, the sponsor star in the primary colour.
+- **Header.** The hand-off trigger is borderless.
+
+The backdrop is the one piece that is not the same code. Upstream dithers `empty-chat-scene.jpg` on a canvas at runtime; Lynx has no canvas, so `scripts/generate-empty-chat-backdrop.mjs` runs the same levels, Bayer dither and stray-dot cleanup and writes one PNG per theme (32 KB dark, 103 KB light), shown bottom-centre at upstream's scene size. It reads the stored `showAsciiBackground`, `emptyChatBackdropStyle` and `emptyChatBackdropIntensity`. Calibrated against Electron's canvas (dot share on a 6×5 grid, light theme, 1130×853 pane): the lower two rows agree within 0.02 and the two above within 0.09; the top row, the sky, is thinner on Lynx (0.31 against 0.50 at the left). Two things came out of that calibration:
+
+- Upstream's "quiet zone" is larger than its code suggests. The box of the composer's control row includes a hidden 1px child at the window origin, so the zone runs from the pane's top-left to the row's right and bottom edges, and most of the pane is drawn at 60% density. The generator bakes that box.
+- The light theme's sky fade is an opacity mask on finished dots, not a density term.
+
+Not ported in the backdrop: click ripples, the "gradient" style (animated; nothing is shown when it is selected), accent colours other than the default (the dots are baked in `#0169cc`), and the Appearance settings rows for it.
+
+### What still differs on the first screens
+
+Every remaining difference on the landing and the thread comes from three unported features:
+
+| Difference                                                                                | Cause                                                                          | Size                                                                 |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| Rail: no Mates item (so "More" sits 42px higher), no account control at the bottom        | Mates (upstream v2.0.0)                                                        | Feature: its own routes, shell and account                           |
+| Landing tray: no "This computer" chip; Kanban and PR headers: no "Computer" control       | Remote hosts (`components/hosts/ComputerPicker.tsx`)                           | Feature: workspace sessions and connections                          |
+| Thread header: an "Add action" button upstream no longer has (it shifts hand-off by 36px) | Upstream moved it to the Environment panel's Actions section, which Lynx lacks | Small: port `EnvironmentActionsSection`, then drop the header button |
+
+Smaller, visible on a close look: the sponsor banner's dismiss button shows without hover; header and tab chips differ slightly in fill; the transcript's last line sits about 8px higher than Electron's.
+
+### Workflow audit
+
+| Workflow                                                    | Finding                                                                                                                                                                                                 | Action                                                                                             |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| J3, Electron, "recover from a real read failure with Retry" | Failed on every rung since v2.x. Electron's Retry works; upstream's new source editor separates words with non-breaking spaces (char 160), and the harness looked for a literal "Keep functions small". | `renderedTextIncludes` compares with whitespace collapsed. J3 passes on both renderers (12 steps). |
+| Colours, `thread-dock-explorer`, Electron                   | Times out waiting for the `math.ts` preview. Not the whitespace cause (the needle is one word, and J3's same check passes).                                                                             | Open. Needs a live probe of the dock state the colour tool reaches.                                |
+| Session helper                                              | A session started while sources were being edited is refused as a stale bundle, and its DevTool connector daemon outlives it.                                                                           | Do not edit sources while a launch is running; stop the daemon by its pid.                         |
+| J1, J2, J7                                                  | Not run in this stage.                                                                                                                                                                                  | Open.                                                                                              |
+
 ## Risks seen before starting
 
 - **Lockfile.** `bun.lock` conflicts, and this branch just moved the Lynx toolchain. Resolve from upstream's lock, then re-add the Lynx workspace with the pinned bun and confirm the Lynx versions did not drift.
