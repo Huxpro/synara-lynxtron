@@ -5,7 +5,7 @@ import {
   formatFileCommentRange,
   normalizeFileCommentText,
 } from "@synara-web/lib/fileComments";
-import { SynaraLogo } from "~/components/SynaraLogo";
+import { SynaraLogo } from "@synara/profile-ui/logo";
 import { Button } from "../components/ui/button";
 import { Textarea } from "../components/ui/textarea.lynx";
 

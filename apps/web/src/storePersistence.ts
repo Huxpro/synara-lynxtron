@@ -1,3 +1,4 @@
+import { executionStorage } from "./lib/hosts/executionStorage";
 // FILE: storePersistence.ts
 // Purpose: Persists project-only renderer preferences without depending on the Zustand facade.
 // Exports: Persistence I/O plus read-only remembered project UI state.
@@ -8,7 +9,6 @@ import { parseProjectAppearance, type ProjectAppearance } from "./lib/projectApp
 import type { AppState } from "./storeState";
 import type { Project } from "./types";
 import { isBrowser } from "~/platform/env";
-import { webStorage } from "~/platform/storage";
 
 export const PERSISTED_STATE_KEY = "synara:renderer-state:v8";
 const persistedExpandedProjectCwds = new Set<string>();
@@ -141,12 +141,12 @@ export function forgetProjectState(cwd: string): void {
 export function readPersistedState(initialState: AppState): AppState {
   if (!isBrowser()) return initialState;
   try {
-    const raw = webStorage.getItem(PERSISTED_STATE_KEY);
+    const raw = executionStorage.getItem(PERSISTED_STATE_KEY);
     if (!raw) {
       resetRememberedProjectState();
       return initialState;
     }
-    // SAFETY: localStorage is only writable by same-origin scripts. We validate the
+    // SAFETY: executionStorage is only writable by same-origin scripts. We validate the
     // persisted shape below, discarding any malformed entries and falling back to defaults.
     const parsed = JSON.parse(raw) as {
       expandedProjectCwds?: string[];
@@ -212,7 +212,7 @@ export function persistState(state: AppState): void {
         projectAppearanceByCwd[projectCwdKey(project.cwd)] = project.appearance;
       }
     }
-    webStorage.setItem(
+    executionStorage.setItem(
       PERSISTED_STATE_KEY,
       JSON.stringify({
         expandedProjectCwds: state.projects
@@ -241,7 +241,7 @@ export interface PersistedProjectExpansionState {
 
 function readPersistedProjectUiStateDocument(): PersistedProjectUiStateDocument | null {
   if (!isBrowser()) return null;
-  const raw = webStorage.getItem(PERSISTED_STATE_KEY);
+  const raw = executionStorage.getItem(PERSISTED_STATE_KEY);
   if (!raw) return null;
   const parsed = JSON.parse(raw) as unknown;
   return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
@@ -275,7 +275,7 @@ export function persistProjectExpansionState(
   if (!isBrowser()) return;
   try {
     const current = readPersistedProjectUiStateDocument() ?? {};
-    webStorage.setItem(
+    executionStorage.setItem(
       PERSISTED_STATE_KEY,
       JSON.stringify({
         ...current,

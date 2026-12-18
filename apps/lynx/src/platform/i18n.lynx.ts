@@ -1,45 +1,20 @@
 // FILE: platform/i18n.lynx.ts
 // Purpose: Lynx port of upstream's `apps/web/src/i18n/index.ts` (the UI message runtime).
-//   Upstream builds it on i18next and `Intl`; the Lynx main thread has no `Intl`, and every
-//   module here loads on both threads. This port reads the same English catalog with the
-//   two i18next features the catalog uses: `{{name}}` interpolation and `_one`/`_other`
-//   plurals. The language setting is not ported: the Native app is English only.
+//   Upstream builds it on i18next, which selects plural forms through `Intl.PluralRules`;
+//   the Lynx main thread has no `Intl`, and every module here loads on both threads. This
+//   port reads upstream's catalog with the two i18next features the catalog uses:
+//   `{{name}}` interpolation and `_one`/`_other` plurals. The interface is English only,
+//   as upstream's is.
 // Layer: Lynx platform port (replaces the upstream module, see `lynxResourceReplacements`)
 
-import automation from "../../../../packages/shared/src/locales/en/automation.json";
-import chat from "../../../../packages/shared/src/locales/en/chat.json";
-import common from "../../../../packages/shared/src/locales/en/common.json";
-import computer from "../../../../packages/shared/src/locales/en/computer.json";
-import git from "../../../../packages/shared/src/locales/en/git.json";
-import onboarding from "../../../../packages/shared/src/locales/en/onboarding.json";
-import settings from "../../../../packages/shared/src/locales/en/settings.json";
-import workspace from "../../../../packages/shared/src/locales/en/workspace.json";
-
-import type { LanguagePreference } from "./i18nLocale.lynx";
-
-/** The namespaces of upstream's `uiLocalizationResources.en`. */
-export const LYNX_UI_MESSAGES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  automation,
-  chat,
-  common,
-  computer,
-  git,
-  onboarding,
-  settings,
-  workspace,
-};
+import { isUiMessageKey } from "@synara/shared/uiLocale";
+import { uiLocalizationResources } from "@synara/shared/uiLocalizationResources";
 
 const LYNX_UI_LOCALE = "en";
 
-/**
- * `isUiMessageKey` of upstream's `@synara/shared/uiLocale` (that module builds `Intl.Locale`
- * values while it loads; `plan/upstream-parallel-copies.json` fails the build when upstream
- * changes the function).
- */
-function isUiMessageKey(message: string, namespaces: Readonly<Record<string, unknown>>): boolean {
-  const match = /^([a-z][A-Za-z0-9_-]*):[A-Za-z0-9_][A-Za-z0-9_.-]*$/.exec(message);
-  return match !== null && Object.hasOwn(namespaces, match[1]!);
-}
+/** Upstream's English catalog, by namespace. */
+export const LYNX_UI_MESSAGES: Readonly<Record<string, Readonly<Record<string, string>>>> =
+  uiLocalizationResources[LYNX_UI_LOCALE];
 
 /** English plural category, as `Intl.PluralRules("en")` selects it for cardinals. */
 function englishPluralSuffix(count: number): "_one" | "_other" {
@@ -94,10 +69,3 @@ export const i18n = {
   getFixedT: (_locale?: string) => t,
   changeLanguage: async (): Promise<void> => {},
 };
-
-/** The language setting is not ported; the stored preference stays as the user left it. */
-export function setLanguagePreference(_next: LanguagePreference): void {}
-
-export function initializeI18n(): () => void {
-  return () => {};
-}

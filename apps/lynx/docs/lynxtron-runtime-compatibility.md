@@ -163,6 +163,15 @@ main thread before the first element: `ReferenceError: Intl is not defined`,
 then "Snapshot not found" for every patch. Such a module needs a Lynx port in
 `lynxResourceReplacements`; `src/platform/i18n.lynx.ts` is the example.
 
+There are no browser globals. The loader binds the bare names `window`,
+`document`, `localStorage` and the others in `BROWSER_ENVIRONMENT_GLOBALS` to
+`src/platform/browserEnvironment.lynx.ts`; a read through `globalThis`
+(`globalThis.localStorage`) is not a bare name and yields `undefined`. Upstream's
+`lib/hosts/executionStorage.ts` (v1.5.0) reads storage that way and throws
+"Browser storage is unavailable", so the stores that persist through it read
+nothing saved: `persistedStoreHydration.lynx.test.ts` failed on the merge until
+`src/platform/executionStorage.lynx.ts` replaced the module.
+
 ## What 0.0.21 improved
 
 These are confirmed in the current workspace:

@@ -89,6 +89,7 @@
       "@synara-provider-icons/*": ["../web/public/central-icons-fill/*"],
       "@synara-web": ["../web/src"],
       "@synara-web/*": ["../web/src/*"],
+      "@synara/profile-ui/logo": ["./src/adapters/SynaraLogo.lynx.tsx"],
       "@synara/shared/githubRepository": ["../../packages/shared/src/githubRepository.ts"],
       "@synara/shared/model": ["../../packages/shared/src/model.ts"],
       "@tanstack/react-pacer": ["../web/node_modules/@tanstack/react-pacer"],
@@ -274,7 +275,6 @@
       "~/components/SidebarThreadTrailingClusterElements": [
         "./src/adapters/SidebarThreadTrailingClusterElements.lynx.tsx"
       ],
-      "~/components/SynaraLogo": ["./src/adapters/SynaraLogo.lynx.tsx"],
       "~/components/terminal/terminalRuntimeRegistry": [
         "./src/adapters/terminalRuntimeRegistry.lynx.ts"
       ],
@@ -302,7 +302,9 @@
       "~/hooks/useTheme": ["./src/adapters/useTheme.lynx.ts"],
       "~/hooks/useViewportLayout": ["./src/hooks/useViewportLayout.lynx.ts"],
       "~/i18n": ["./src/platform/i18n.lynx.ts"],
-      "~/i18n/locale": ["./src/platform/i18nLocale.lynx.ts"],
+      "~/lib/hosts/activeHost": ["./src/adapters/activeHost.lynx.ts"],
+      "~/lib/hosts/connectionClients": ["./src/adapters/connectionClients.lynx.ts"],
+      "~/lib/hosts/executionStorage": ["./src/platform/executionStorage.lynx.ts"],
       "~/lib/icons": ["./src/adapters/webIcons.lynx.ts"],
       "~/nativeApi": ["./src/adapters/nativeApi.lynx.ts"],
       "~/platform/env": ["./src/platform/env.lynx.ts"],

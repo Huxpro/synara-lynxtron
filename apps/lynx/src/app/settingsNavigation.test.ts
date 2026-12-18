@@ -73,9 +73,10 @@ describe("shared settings navigation projection", () => {
     const source = readFileSync(new URL("./SettingsPage.tsx", import.meta.url), "utf8");
     // Electron's Computer use drives the desktop through its own native driver; Lynx lists
     // the section as unavailable until that capability is ported.
-    // Connectors (MCP connectors, Beta-only upstream since v1.0.9) is not ported either.
+    // Connectors (MCP connectors, Beta-only upstream since v1.0.9) is not ported either, nor
+    // is Connections (remote access to and from other computers, upstream v1.5.0).
     const ownerMarkers: Record<
-      Exclude<(typeof SETTINGS_SECTION_IDS)[number], "computer" | "connectors">,
+      Exclude<(typeof SETTINGS_SECTION_IDS)[number], "computer" | "connectors" | "connections">,
       string
     > = {
       general: "<SettingsGeneralPanel",
@@ -96,7 +97,7 @@ describe("shared settings navigation projection", () => {
     };
 
     for (const section of SETTINGS_SECTION_IDS) {
-      if (section === "computer" || section === "connectors") continue;
+      if (section === "computer" || section === "connectors" || section === "connections") continue;
       expect(source).toContain(`section === "${section}"`);
       expect(source).toContain(ownerMarkers[section]);
     }

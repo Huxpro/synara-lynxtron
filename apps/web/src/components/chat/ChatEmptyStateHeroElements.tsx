@@ -3,7 +3,7 @@
 
 import type { ReactNode } from "react";
 
-import { SynaraLogo } from "~/components/SynaraLogo";
+import { SynaraLogo } from "@synara/profile-ui/logo";
 
 interface ChildrenProps {
   readonly children?: ReactNode | undefined;

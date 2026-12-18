@@ -238,12 +238,6 @@
       "sha256": "45c85b224b11c49d5bea095c89acbf0097f576ffa1aec540fef4e04f43bc2e09"
     },
     {
-      "upstream": "apps/web/src/i18n/locale.ts",
-      "symbols": ["readLanguagePreference"],
-      "copies": ["apps/lynx/src/platform/i18nLocale.lynx.ts"],
-      "sha256": "a8ec085a41d4ff1afab92d21614e991443416d0fff6abb4339d71967c0e3482d"
-    },
-    {
       "upstream": "apps/web/src/lib/codeFence.ts",
       "symbols": [
         "directoryFromPath",
@@ -330,13 +324,10 @@
       "sha256": "8c1a928da6354c17211b983267ffcece1015d328723d631ebfc9326323ed2a45"
     },
     {
-      "upstream": "packages/shared/src/uiLocale.ts",
-      "symbols": ["isUiMessageKey", "normalizeLanguagePreference"],
-      "copies": [
-        "apps/lynx/src/platform/i18n.lynx.ts",
-        "apps/lynx/src/platform/i18nLocale.lynx.ts"
-      ],
-      "sha256": "f338ade2a189cd6d34741e729c7a65685517056e1c74367c992d553bc96bd60d"
+      "upstream": "packages/profile-ui/src/logo.tsx",
+      "symbols": ["SYNARA_LOGO_PATHS"],
+      "copies": ["apps/lynx/src/adapters/SynaraLogo.lynx.tsx"],
+      "sha256": "ab4745c2fb8f7c0bec11830dfad23572671691f9ba995b9c30c8efb5d1758d5a"
     }
   ]
 }

@@ -60,11 +60,27 @@ export const lynxResourceReplacements: ReadonlyArray<{
     webSource: "contextMenuFallback.ts",
     lynxSource: "src/adapters/contextMenuFallback.lynx.ts",
   },
-  // Upstream's UI message runtime (since v1.1.0) is i18next over `Intl`, and its locale
-  // module builds `Intl.Locale` values while it loads. The Lynx main thread has no `Intl`
-  // and loads every module, so both are ported; the catalog itself is upstream's.
+  // Upstream's UI message runtime (since v1.1.0) is i18next, which selects plural forms
+  // through `Intl.PluralRules`. The Lynx main thread has no `Intl` and loads every module,
+  // so the runtime is ported; the catalog itself is upstream's.
   { webSource: "i18n/index.ts", lynxSource: "src/platform/i18n.lynx.ts" },
-  { webSource: "i18n/locale.ts", lynxSource: "src/platform/i18nLocale.lynx.ts" },
+  // Upstream's stores persist through a storage scoped to the controlled computer
+  // (v1.5.0), read from `globalThis.localStorage`, which Lynx does not have.
+  // Upstream's transports live in one module that can also connect to another computer
+  // (v1.5.0). Lynx controls only the local one, through the host-owned transport.
+  { webSource: "lib/hosts/activeHost.ts", lynxSource: "src/adapters/activeHost.lynx.ts" },
+  {
+    webSource: "lib/hosts/ExecutionFolderPicker.tsx",
+    lynxSource: "src/adapters/ExecutionFolderPicker.lynx.ts",
+  },
+  {
+    webSource: "lib/hosts/connectionClients.ts",
+    lynxSource: "src/adapters/connectionClients.lynx.ts",
+  },
+  {
+    webSource: "lib/hosts/executionStorage.ts",
+    lynxSource: "src/platform/executionStorage.lynx.ts",
+  },
 ];
 const webSourceRoot = path.resolve(__dirname, "../web/src");
 const resourceReplacementByWebPath = new Map(
@@ -352,7 +368,9 @@ export default defineConfig({
         __dirname,
         "src/adapters/terminalRuntimeRegistry.lynx.ts",
       ),
-      "~/components/SynaraLogo$": path.resolve(__dirname, "src/adapters/SynaraLogo.lynx.tsx"),
+      // Upstream moved its mark into `@synara/profile-ui` (v1.5.0); that module is an
+      // inline DOM `<svg>`, so Lynx keeps its own mark behind the same specifier.
+      "@synara/profile-ui/logo$": path.resolve(__dirname, "src/adapters/SynaraLogo.lynx.tsx"),
       "@assets": path.resolve(rootPath, "./src/assets"),
       // Phase 5 compiler-driven port: import the Web source tree by physical
       // identity. Platform suffixes still resolve Lynx-first.
@@ -510,7 +528,15 @@ export default defineConfig({
         "./src/adapters/contextMenuFallback.lynx.ts",
       ),
       "~/i18n$": path.resolve(rootPath, "./src/platform/i18n.lynx.ts"),
-      "~/i18n/locale$": path.resolve(rootPath, "./src/platform/i18nLocale.lynx.ts"),
+      "~/lib/hosts/activeHost$": path.resolve(rootPath, "./src/adapters/activeHost.lynx.ts"),
+      "~/lib/hosts/connectionClients$": path.resolve(
+        rootPath,
+        "./src/adapters/connectionClients.lynx.ts",
+      ),
+      "~/lib/hosts/executionStorage$": path.resolve(
+        rootPath,
+        "./src/platform/executionStorage.lynx.ts",
+      ),
       // Session sync (generated `EventRouter`, plan Step 2) reaches these two
       // through `~/…`. The draft store is the Lynx facade (the Web store cannot
       // enter the Lynx bundle, plan decision P6-C1).

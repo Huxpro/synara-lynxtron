@@ -1,3 +1,4 @@
+import { claimLegacyExecutionStorage } from "./lib/hosts/executionStorage";
 // FILE: appSettings.ts
 // Purpose: Normalizes persisted UI settings and maps them to server/provider options.
 // Layer: Web settings state
@@ -46,7 +47,6 @@ import type { SynaraDesktopFlavor } from "@synara/shared/desktopIdentity";
 import { codexAccountInstanceId } from "@synara/shared/providerInstances";
 import { useLocalStorage } from "./hooks/useLocalStorage";
 import { APP_SETTINGS_STORAGE_KEY } from "./appSettingsStorage";
-import { LANGUAGE_PREFERENCES, normalizeLanguagePreference } from "./i18n/locale";
 import { EnvMode } from "./components/BranchToolbar.logic";
 import { normalizeCursorModelVariantBaseId } from "./cursorModelVariants";
 import { formatProviderModelOptionName, type ProviderModelOption } from "./providerModelOptions";
@@ -372,16 +372,6 @@ const PersistedHiddenModels = Schema.Array(
 );
 
 export const AppSettingsSchema = Schema.Struct({
-  language: Schema.Unknown.pipe(
-    Schema.decodeTo(
-      Schema.Literals(LANGUAGE_PREFERENCES),
-      SchemaTransformation.transform({
-        decode: normalizeLanguagePreference,
-        encode: (value): unknown => value,
-      }),
-    ),
-    withDefaults(() => "system" as const),
-  ),
   claudeBinaryPath: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
   claudeEnableArtifacts: Schema.Boolean.pipe(withDefaults(() => false)),
   claudeConfirmColdCacheResume: Schema.Boolean.pipe(withDefaults(() => false)),
@@ -2762,7 +2752,12 @@ export function useAppSettings() {
   }, [setSettings]);
 
   useEffect(() => {
-    if (!serverSettingsQuery.data || serverSettingsMigrationInFlight) {
+    if (
+      !serverSettingsQuery.data ||
+      serverSettingsMigrationInFlight ||
+      !globalThis.localStorage ||
+      !claimLegacyExecutionStorage(globalThis.localStorage)
+    ) {
       return;
     }
     if (hasCompletedServerSettingsMigration()) {

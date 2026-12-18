@@ -8,6 +8,8 @@
 // Browser globals Lynx has no value for are bound to Lynx modules below
 // (EVENT_ROUTER_GLOBAL_PORTS): window.
 
+import { subscribeWorkspaceKeybindings } from "~/lib/hosts/workspaceKeybindings";
+import { onControllerStateChange } from "~/lib/hosts/connectionClients";
 import {
   ORCHESTRATION_STREAM_OVERFLOW_CODE,
   ThreadId,
@@ -24,8 +26,10 @@ import { useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Throttler } from "@tanstack/react-pacer";
+import { settingsChangedBeyondNewThreadDefaults } from "@synara/shared/serverSettings";
 import { toastManager } from "~/components/ui/toast";
 import { resolveAndPersistPreferredEditor } from "~/editorPreferences";
+import { invalidateAccountStatus } from "~/lib/accountReactQuery";
 import {
   invalidateProviderUsageQueries,
   reconcileServerProviderStatuses,
@@ -1848,6 +1852,10 @@ function EventRouter() {
     // onServerConfigUpdated replays the latest cached value synchronously
     // during subscribe. Skip the toast for that replay so effect re-runs
     // don't produce duplicate toasts.
+    const unsubWorkspaceKeybindings = subscribeWorkspaceKeybindings(
+      queryClient,
+      serverQueryKeys.config(),
+    );
     let subscribed = false;
     const unsubServerConfigUpdated = onServerConfigUpdated((payload) => {
       void queryClient.invalidateQueries({ queryKey: serverQueryKeys.config() });
@@ -1920,6 +1928,9 @@ function EventRouter() {
         });
       }
     });
+    const unsubControllerState = onControllerStateChange((state) => {
+      if (state === "open") void invalidateAccountStatus(queryClient).catch(() => undefined);
+    });
     const unsubWsTransportState = addWsTransportStateListener(
       (state) => {
         if (state !== "open") return;
@@ -1941,9 +1952,16 @@ function EventRouter() {
         // Another window toggled it; the local patch path already invalidates its own.
         void queryClient.invalidateQueries({ queryKey: providerDiscoveryQueryKeys.all });
       }
-      void queryClient.invalidateQueries({
-        queryKey: serverSettingsQueryOptions().queryKey,
-      });
+      // A composer pick only moves the shared new-chat defaults, which the push
+      // already carries whole; refetching on each one would only add load.
+      if (
+        previousSettings === undefined ||
+        settingsChangedBeyondNewThreadDefaults(previousSettings, payload.settings)
+      ) {
+        void queryClient.invalidateQueries({
+          queryKey: serverSettingsQueryOptions().queryKey,
+        });
+      }
     });
     subscribed = true;
     void ensureScopedSubscriptions();
@@ -2085,8 +2103,10 @@ function EventRouter() {
       unsubDevServerEvent();
       unsubWelcome();
       unsubServerConfigUpdated();
+      unsubWorkspaceKeybindings?.();
       unsubProviderStatusesUpdated();
       unsubWsTransportState();
+      unsubControllerState();
       unsubTransportOpenCount();
       unsubServerSettingsUpdated();
     };

@@ -150,7 +150,7 @@ function resolveLynxImport(specifier, importer) {
       lynxSourceExtensions,
     );
   }
-  if (specifier === "~/components/SynaraLogo") {
+  if (specifier === "@synara/profile-ui/logo") {
     return resolveSourceCandidate(
       path.join(lynxRoot, "src/adapters/SynaraLogo"),
       lynxSourceExtensions,

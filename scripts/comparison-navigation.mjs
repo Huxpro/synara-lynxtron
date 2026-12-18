@@ -1,7 +1,9 @@
 // How the comparison harness moves between the app's main surfaces in each
 // renderer. Both follow upstream's shell: an icon rail whose buttons carry only
 // an aria-label, Settings without a "Back to app" row (the rail stays), and pull
-// requests under "Code review". Electron reaches the Kanban board through Tasks
+// requests under "Code review". Since upstream v1.5.0 Electron's rail ends in an account
+// button whose menu holds Settings; Native still has a Settings rail button (the account
+// menu is not ported). Electron reaches the Kanban board through Tasks
 // and its view switch; Native's Tasks button opens the board directly (the Tasks
 // list is not ported). One table, so cells and workflows cannot drift apart.
 import { waitFor } from "./comparison-workflow.mjs";
@@ -9,7 +11,13 @@ import { waitFor } from "./comparison-workflow.mjs";
 export const pick = (driver, targets) => targets[driver.kind] ?? targets.both;
 
 export const NAVIGATION_TARGETS = Object.freeze({
-  settings: { both: { label: "Settings" } },
+  settings: {
+    // The account button of a signed-out app (the fixture never signs in).
+    electron: { label: "Sign in" },
+    native: { label: "Settings" },
+  },
+  // Electron only: the Settings item of the account button's menu.
+  settingsMenuItem: { electron: { selector: '[role="menuitem"]', text: "Settings" } },
   // Proof that the Settings sidebar is the one on screen.
   settingsShown: {
     electron: { selector: "button", text: "Keybindings" },
@@ -51,8 +59,10 @@ export async function showAppSidebar(driver) {
   );
 }
 
-export function openSettings(driver) {
-  return driver.tap(pick(driver, NAVIGATION_TARGETS.settings));
+export async function openSettings(driver) {
+  await driver.tap(pick(driver, NAVIGATION_TARGETS.settings));
+  const menuItem = pick(driver, NAVIGATION_TARGETS.settingsMenuItem);
+  if (menuItem) await driver.tap(menuItem);
 }
 
 /**

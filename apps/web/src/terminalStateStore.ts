@@ -1,3 +1,4 @@
+import { executionStorage } from "./lib/hosts/executionStorage";
 /**
  * Single Zustand store for terminal UI state keyed by threadId.
  *
@@ -19,7 +20,6 @@ import {
   type ThreadTerminalWorkspaceTab,
 } from "./types";
 
-import { webStorage } from "~/platform/storage";
 export interface ThreadTerminalState {
   entryPoint: ThreadPrimarySurface;
   terminalOpen: boolean;
@@ -876,7 +876,7 @@ const terminalPersistStorage = createDeferredPersistStorage<
   TerminalStateStoreState,
   Pick<TerminalStateStoreState, "terminalStateByThreadId">
 >({
-  getStorage: () => webStorage,
+  getStorage: () => executionStorage,
   partialize: (state) => ({
     terminalStateByThreadId: sanitizePersistedTerminalStateByThreadId(
       state.terminalStateByThreadId,

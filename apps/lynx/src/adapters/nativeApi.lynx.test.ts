@@ -86,6 +86,7 @@ describe("Lynx NativeApi facade", () => {
     const namespaces = Object.keys(api).toSorted();
     expect(namespaces).toEqual(
       [
+        "account",
         "automation",
         "browser",
         "computer",
@@ -96,6 +97,7 @@ describe("Lynx NativeApi facade", () => {
         "filesystem",
         "git",
         "githubInbox",
+        "hosts",
         "orchestration",
         "projectAgent",
         "projects",

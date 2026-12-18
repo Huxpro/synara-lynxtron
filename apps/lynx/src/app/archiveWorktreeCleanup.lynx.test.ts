@@ -130,8 +130,14 @@ describe("archive worktree cleanup", () => {
       expect(ownLine).toContain(message);
     }
 
+    // Upstream keeps the delay in `lib/threadUndoToast.ts` since v1.5.0 (written `8_000`)
+    // and the archive hook reads it under its old name.
+    const upstreamDelay = /export const THREAD_UNDO_TOAST_DURATION_MS = ([\d_]+);/.exec(
+      upstream("lib/threadUndoToast.ts"),
+    )?.[1];
+    expect(Number(upstreamDelay?.replaceAll("_", ""))).toBe(ARCHIVE_WORKTREE_CLEANUP_DELAY_MS);
     expect(upstream("hooks/useSidebarThreadActions.ts")).toContain(
-      `const ARCHIVE_UNDO_TOAST_DURATION_MS = ${ARCHIVE_WORKTREE_CLEANUP_DELAY_MS};`,
+      "THREAD_UNDO_TOAST_DURATION_MS as ARCHIVE_UNDO_TOAST_DURATION_MS,",
     );
   });
 

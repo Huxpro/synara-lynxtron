@@ -19,7 +19,7 @@ import { toastManager } from "../components/ui/toast.lynx";
 import { webStorage } from "../platform/storage";
 import { readArchiveDeletesOrphanedWorktree } from "./archiveWorktreeSetting.logic";
 
-/** Upstream's ARCHIVE_UNDO_TOAST_DURATION_MS (hooks/useSidebarThreadActions.ts, not exported). */
+/** Upstream's THREAD_UNDO_TOAST_DURATION_MS (lib/threadUndoToast.ts, a module that imports the DOM toast). */
 export const ARCHIVE_WORKTREE_CLEANUP_DELAY_MS = 8000;
 
 export type ArchiveWorktreeCleanupOutcome = "removed" | "kept" | "skipped";

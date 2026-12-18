@@ -833,6 +833,17 @@ export class WsTransport {
   }
 
   /** Fires when a per-thread stream dies with no retry left. */
+  /**
+   * Upstream pauses and resumes a transport that reaches another computer (remote
+   * connections, v1.5.0). This transport only ever reaches the local host, where upstream's
+   * own methods do nothing and report no recovery.
+   */
+  resumeRemoteConnection(_options?: { readonly automatic?: boolean }): void {}
+
+  async waitForRemoteConnectionRecovery(_error: unknown): Promise<boolean> {
+    return false;
+  }
+
   onThreadStreamFailure(listener: (failure: WsThreadStreamFailure) => void): () => void {
     this.threadStreamFailureListeners.add(listener);
     return () => {

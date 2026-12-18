@@ -606,6 +606,7 @@ describe("Electron and Lynxtron comparison launcher", () => {
       "synara:terminal-state:v1": '{"state":{"terminal":true}}',
       "synara:right-dock-state:v1": '{"state":{"browser":true}}',
       "synara:safari-access-onboarding:v1": '"later"',
+      "synara:remote-connections-announcement:v1": '{"acknowledged":true}',
     });
     expect(reloadCount).toBe(1);
 

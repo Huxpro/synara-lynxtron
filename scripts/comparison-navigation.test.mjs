@@ -6,6 +6,7 @@ import {
   NAVIGATION_TARGETS,
   openDockWithPane,
   openKanbanSurface,
+  openSettings,
   pick,
   settledBox,
   showAppSidebar,
@@ -30,7 +31,6 @@ describe("comparison navigation", () => {
   it("resolves one target per renderer, shared ones for both", () => {
     for (const kind of ["electron", "native"]) {
       expect(pick({ kind }, NAVIGATION_TARGETS.pullRequests)).toEqual({ label: "Code review" });
-      expect(pick({ kind }, NAVIGATION_TARGETS.settings)).toEqual({ label: "Settings" });
       expect(pick({ kind }, NAVIGATION_TARGETS.appSidebar)).toEqual({ label: "Home" });
     }
     expect(pick({ kind: "electron" }, NAVIGATION_TARGETS.settingsShown)).toEqual({
@@ -40,6 +40,19 @@ describe("comparison navigation", () => {
     expect(pick({ kind: "native" }, NAVIGATION_TARGETS.settingsShown)).toEqual({
       label: "Keybindings",
     });
+  });
+
+  it("opens Settings from Electron's account menu and from Native's rail", async () => {
+    const electron = fakeDriver("electron", new Set());
+    await openSettings(electron);
+    expect(electron.taps).toEqual([
+      { label: "Sign in" },
+      { selector: '[role="menuitem"]', text: "Settings" },
+    ]);
+
+    const native = fakeDriver("native", new Set());
+    await openSettings(native);
+    expect(native.taps).toEqual([{ label: "Settings" }]);
   });
 
   it("returns both renderers to the app sidebar through the rail's Home", async () => {
