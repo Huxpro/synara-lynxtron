@@ -66,10 +66,27 @@ describe("comparison navigation", () => {
       { label: "Tasks" },
       { selector: "button", text: "Kanban" },
     ]);
-    const native = fakeDriver("native", new Set([newThread("native")]));
+    const active = JSON.stringify(pick({ kind: "native" }, NAVIGATION_TARGETS.kanbanActive));
+    const native = fakeDriver("native", new Set([newThread("native")]), (target, visible) => {
+      if (target.label === "Tasks") visible.add(active);
+    });
     await openKanbanSurface(native);
     expect(native.taps).toEqual([{ label: "Home" }, { label: "Tasks" }]);
   });
+
+  it("repeats a Native rail tap the app did not react to, and stops once it did", async () => {
+    const newThread = JSON.stringify(pick({ kind: "native" }, NAVIGATION_TARGETS.newThread));
+    const active = JSON.stringify(pick({ kind: "native" }, NAVIGATION_TARGETS.kanbanActive));
+    let tasksTaps = 0;
+    // The first Tasks tap is dropped; the second one lands.
+    const native = fakeDriver("native", new Set([newThread]), (target, visible) => {
+      if (target.label !== "Tasks") return;
+      tasksTaps += 1;
+      if (tasksTaps === 2) visible.add(active);
+    });
+    await openKanbanSurface(native);
+    expect(native.taps).toEqual([{ label: "Home" }, { label: "Tasks" }, { label: "Tasks" }]);
+  }, 10_000);
 
   it("opens a pane from the empty dock's launcher and leaves a populated dock alone", async () => {
     const launcher = { label: "Open Files" };

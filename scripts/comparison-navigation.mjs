@@ -24,6 +24,8 @@ export const NAVIGATION_TARGETS = Object.freeze({
   pullRequests: { both: { label: "Code review" } },
   // Electron's Kanban is a view of Tasks; Native's Tasks button opens the board.
   kanban: { both: { label: "Tasks" } },
+  // Native's Tasks rail button while its route is the open one.
+  kanbanActive: { native: { label: "Tasks", className: "AppRailButton--active" } },
   kanbanView: { electron: { selector: "button", text: "Kanban" } },
 });
 
@@ -53,10 +55,36 @@ export function openSettings(driver) {
   return driver.tap(pick(driver, NAVIGATION_TARGETS.settings));
 }
 
+/**
+ * Taps `target` until `arrived` holds, at most `attempts` times, and warns about every
+ * repeat. Native has dropped rail taps sent right after a thread opened (measured on
+ * J6: the rail's handler never ran for either tap), which left the workflow waiting on
+ * the page it never left. A repeat is logged so the drop stays visible in the run.
+ */
+export async function tapUntil(driver, target, arrived, { attempts = 3, settleMs = 1_500 } = {}) {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    await driver.tap(target);
+    if (attempt === attempts) return;
+    try {
+      await waitFor(arrived, { timeoutMs: settleMs, label: "the tap to take effect" });
+      return;
+    } catch {
+      console.warn(
+        `[navigation] ${driver.kind} did not react to a tap on ${JSON.stringify(target)}; tapping again (${attempt}/${attempts - 1})`,
+      );
+    }
+  }
+}
+
 /** Opens the Kanban board; the caller waits for what it needs on it. */
 export async function openKanbanSurface(driver) {
   await showAppSidebar(driver);
-  await driver.tap(pick(driver, NAVIGATION_TARGETS.kanban));
+  const active = pick(driver, NAVIGATION_TARGETS.kanbanActive);
+  if (active) {
+    await tapUntil(driver, pick(driver, NAVIGATION_TARGETS.kanban), () => driver.find(active));
+  } else {
+    await driver.tap(pick(driver, NAVIGATION_TARGETS.kanban));
+  }
   const view = pick(driver, NAVIGATION_TARGETS.kanbanView);
   if (view) await driver.tap(view);
 }

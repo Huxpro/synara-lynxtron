@@ -1098,6 +1098,34 @@ export async function workflowJ2(context) {
  * text nodes). `scope` limits the search: "explorer" is the Explorer pane,
  * whose preview must not be confused with the same text in the transcript.
  */
+/**
+ * What a renderer shows right now, in one line: the open thread and the first texts on
+ * screen. The runner attaches it to a failed step, so a timeout says where the app
+ * was instead of only what it was waiting for.
+ */
+export async function describeScreen(driver, { maxTexts = 14 } = {}) {
+  const threadId = await activeThreadId(driver);
+  let texts;
+  if (driver.kind === "electron") {
+    texts = await driver.evaluate(
+      `(() => { const out = []; const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); while (out.length < ${maxTexts} && walker.nextNode()) { const node = walker.currentNode; const text = node.textContent.trim(); const box = node.parentElement?.getBoundingClientRect(); if (text.length > 1 && box && box.width > 0 && box.height > 0) out.push(text.slice(0, 40)); } return out; })()`,
+    );
+  } else {
+    texts = [];
+    const queue = [await driver.documentRoot()];
+    while (queue.length > 0 && texts.length < maxTexts) {
+      const node = queue.shift();
+      const attributes = node?.attributes ?? [];
+      for (let index = 0; index + 1 < attributes.length; index += 2) {
+        const text = String(attributes[index + 1]).trim();
+        if (attributes[index] === "text" && text.length > 1) texts.push(text.slice(0, 40));
+      }
+      queue.push(...(node?.children ?? []));
+    }
+  }
+  return { threadId: threadId ?? null, texts };
+}
+
 export async function renderedTextIncludes(driver, needle, scope = null) {
   if (driver.kind === "electron") {
     const root =
