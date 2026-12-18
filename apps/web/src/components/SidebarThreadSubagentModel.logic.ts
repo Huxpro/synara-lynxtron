@@ -52,7 +52,13 @@ function suppressWorkerTierRole(role: string | null): string | null {
 function isGenericSubagentTitle(title: string | null): boolean {
   if (!title) return true;
   const normalized = title.trim().toLowerCase();
-  return GENERIC_SUBAGENT_TITLES.has(normalized) || normalized.startsWith("subagent ");
+  // Placeholders the server persists before identity arrives: "Subagent",
+  // "Subagent <provider id>" (older builds), and "Subagent [role]".
+  return (
+    GENERIC_SUBAGENT_TITLES.has(normalized) ||
+    /^subagent \S+$/.test(normalized) ||
+    /^subagent\s*\[[^\]]*\]$/.test(normalized)
+  );
 }
 
 function parseBracketedSubagentLabel(label: string | null): {
@@ -69,7 +75,9 @@ function parseBracketedSubagentLabel(label: string | null): {
     : { nickname: null, role: null };
 }
 
-function fallbackSubagentLabel(value: string | null): string | null {
+// Seeds the accent color only. Provider ids (tool_use ids, conversation uuids,
+// the `subagent:<parent>:<id>` tail) are never shown as a label.
+function fallbackAccentSeed(value: string | null): string | null {
   const normalized = normalizeWhitespace(value);
   if (!normalized) return null;
   if (normalized.startsWith("subagent:")) {
@@ -114,12 +122,11 @@ export function resolveSidebarThreadSubagentModel(input: {
   const nickname = explicitNickname ?? parsedTitleNickname;
   const role = explicitRole ?? parsedTitleRole;
   const resolvedTitle = parsedTitleNickname ? null : titleLabel;
-  const fallbackLabel = fallbackSubagentLabel(normalizeWhitespace(input.fallbackId)) ?? "Subagent";
-  const primaryLabel =
-    nickname ??
-    resolvedTitle ??
-    (role ? role.charAt(0).toUpperCase() + role.slice(1) : null) ??
-    fallbackLabel;
+  const identityLabel =
+    nickname ?? resolvedTitle ?? (role ? role.charAt(0).toUpperCase() + role.slice(1) : null);
+  const primaryLabel = identityLabel ?? "Subagent";
+  const accentSeed =
+    identityLabel ?? fallbackAccentSeed(normalizeWhitespace(input.fallbackId)) ?? primaryLabel;
 
   return {
     primaryLabel,
@@ -127,6 +134,6 @@ export function resolveSidebarThreadSubagentModel(input: {
     role,
     title: resolvedTitle,
     fullLabel: role && nickname ? `${nickname} [${role}]` : primaryLabel,
-    accentColor: sidebarThreadSubagentAccentColor(nickname ?? primaryLabel),
+    accentColor: sidebarThreadSubagentAccentColor(accentSeed),
   };
 }

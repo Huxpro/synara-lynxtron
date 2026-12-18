@@ -228,7 +228,7 @@ export function transcriptRowVersion(row: ThreadTranscriptRow | undefined): stri
     ]
       .map((entry) => `${entry.id}:${entry.label}:${entry.detail ?? ""}:${entry.toolStatus ?? ""}`)
       .join("|");
-    return `${row.message.text}:${row.message.streaming}:${row.collapsedWorkElapsed ?? ""}:${workVersion}`;
+    return `${row.message.text}:${row.message.streaming}:${row.turnHeader?.elapsed ?? ""}:${workVersion}`;
   }
   if (row.kind === "work") {
     return row.groupedEntries

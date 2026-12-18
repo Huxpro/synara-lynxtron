@@ -20,10 +20,12 @@ export function collapsedWorkLabel(elapsed: string | null | undefined): string {
 export function CollapsedWorkComposition(props: {
   readonly children: ReactNode;
   readonly elapsed?: string | null | undefined;
+  /** The settled turn header's own wording ("Worked 20s", "Stopped by you after 16s"). */
+  readonly label?: string | undefined;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }) {
-  const label = collapsedWorkLabel(props.elapsed);
+  const label = props.label ?? collapsedWorkLabel(props.elapsed);
   return (
     <CollapsedWorkRootElement>
       <CollapsedWorkDisclosureElement open={props.open} onOpenChange={props.onOpenChange}>

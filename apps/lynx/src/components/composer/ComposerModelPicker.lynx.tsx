@@ -361,15 +361,6 @@ function ComposerModelPickerPanel(
   const selectRow = (row: PickerRow) => {
     "background only";
     if (props.disabled) return;
-    if (row.role) {
-      commitRow(
-        row,
-        row.role.model as ModelSlug,
-        row.role.thinkingLevel ? { thinkingLevel: row.role.thinkingLevel } : {},
-        false,
-      );
-      return;
-    }
     const model = row.selectableModel;
     if (model === null) return;
     const selection = traitSelectionFor(row.provider, model);
@@ -800,7 +791,7 @@ function ComposerModelPickerRowElement(props: {
       className={`ComposerModelPickerRowLynx${
         row.selected ? " ComposerModelPickerRowLynx--selected" : ""
       }`}
-      disabled={row.selectableModel === null && !row.role}
+      disabled={row.selectableModel === null}
       closeOnClick={false}
       onClick={() => props.onSelect(row)}
     >

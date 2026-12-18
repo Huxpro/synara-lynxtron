@@ -33,11 +33,11 @@
       "symbols": [],
       "fragments": [
         "const latestTurnSettled = latestTurnSettledByProvider && !hasLiveTurnTail;",
-        "const phase = derivePhase(activeThread?.session ?? null); const isConnecting = phase === \"connecting\";",
+        "const phase = derivePhase(activeThread?.session ?? null); const isConnecting = phase === \"connecting\" || threadDetailSyncState === \"cached\";",
         "const hasLiveTurn = phase === \"running\";",
         "const activeTurnIdForTranscript = latestTurnSettled ? null : (activeThread?.session?.activeTurnId ?? activeLatestTurnId);",
         "const isWorking = hasLiveTurn || isSendBusy || isConnecting || isRevertingCheckpoint || isAwaitingTurnStart;",
-        "const activeTurnLayoutLive = isWorking || !latestTurnSettled;",
+        "const activeTurnLayoutLive = threadDetailSyncState === \"cached\" ? !latestTurnSettled : isWorking || !latestTurnSettled;",
         "const activeWorkStartedAt = hasLiveTurnTail ? (activeLatestTurn?.startedAt ?? null) : hasLiveTurn ? deriveActiveWorkStartedAt(activeLatestTurn, activeThread?.session ?? null, null) : null;",
         "const activeTurnInProgress = activeTurnLayoutLive || keepSettledActiveTurnLayout;",
         "const providerHandoffPendingForSend = activeThread !== undefined && boundProvider !== null && selectedProvider !== boundProvider;",
@@ -283,7 +283,7 @@
         "SUBAGENT_ACCENT_PALETTE",
         "GENERIC_SUBAGENT_TITLES",
         "basename",
-        "fallbackSubagentLabel",
+        "fallbackAccentSeed",
         "suppressWorkerTierRole",
         "isGenericSubagentTitle",
         "parseBracketedSubagentLabel",
@@ -291,7 +291,7 @@
         "hashLabelSeed"
       ],
       "copies": ["apps/web/src/components/SidebarThreadSubagentModel.logic.ts"],
-      "sha256": "571c2bb32a0f707b925f775c8def25881878a812a83cc02ff7542d905e39fb4b"
+      "sha256": "79c1e819a85e27742272e189ebce9aec78edbdc78e159b79dea1e16e4cc5fc46"
     },
     {
       "upstream": "apps/web/src/lib/usagePace.ts",

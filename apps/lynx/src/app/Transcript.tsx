@@ -25,7 +25,10 @@ import {
   resolveAssistantMessageCopyState,
   resolveAssistantMessageDisplayText,
 } from "@synara-web/components/chat/MessagesTimeline.logic";
-import { chunkCollapsedTurnItems } from "@synara-web/components/chat/MessagesTimeline.logic";
+import {
+  chunkCollapsedTurnItems,
+  formatTurnHeaderLabel,
+} from "@synara-web/components/chat/MessagesTimeline.logic";
 import {
   classifyToolCallSummaryCategory,
   summarizeToolCallGroup,
@@ -80,6 +83,7 @@ import branchSvg from "@synara-central-icons/branch.svg?raw";
 import copySvg from "@synara-central-icons/square-behind-square-6.svg?raw";
 import pinSvg from "@synara-central-icons/pin.svg?raw";
 import { MessageActionButtonLynx } from "../components/ui/MessageActionButton.lynx";
+import { TranscriptHistoryControl } from "./TranscriptHistoryControl.lynx";
 import { ChatMarkdown, type MarkdownTextSelection } from "../components/markdown/ChatMarkdown";
 import { createAssistantSelectionAttachment } from "@synara-web/lib/assistantSelections";
 import type { TranscriptAssistantSelection } from "@synara-web/components/chat/chatSelectionActions";
@@ -125,6 +129,8 @@ import {
 
 const BOTTOM_EPSILON = 30;
 const SCROLL_EVENT_SOURCE = 2;
+const HISTORY_ANCHOR_FIRST_ROW = "\u0000first-row";
+
 // Web's MessagesTimeline ends with a 64px footer inside a list that carries
 // 16px bottom padding at this desktop breakpoint. Keep that breathing room as
 // explicit list chrome so the final message-to-composer geometry matches.
@@ -922,7 +928,9 @@ function TranscriptMessage({
     >
       {hasCollapsedWork ? (
         <CollapsedWorkComposition
-          elapsed={row.collapsedWorkElapsed}
+          // Upstream v1.0.2 moved the elapsed time into the turn header; its
+          // wording is the disclosure's label.
+          {...(row.turnHeader ? { label: formatTurnHeaderLabel(row.turnHeader) } : {})}
           open={collapsedWorkOpen}
           onOpenChange={setCollapsedWorkOpen}
         >
@@ -935,6 +943,18 @@ function TranscriptMessage({
                 markdownTreesByWorkEntryId={row.markdownTreesByWorkEntryId}
                 workspaceRoot={workspaceRoot}
               />
+            ) : chunk.kind === "background-group" ? (
+              // Upstream folds three or more background tasks under one
+              // expandable line; Lynx lists them until that row is ported.
+              chunk.entries.map((entry) => (
+                <TranscriptWorkEntry
+                  key={entry.id}
+                  chatFontSizePx={chatFontSizePx}
+                  entry={entry}
+                  markdownTree={row.markdownTreesByWorkEntryId?.[entry.id]}
+                  workspaceRoot={workspaceRoot}
+                />
+              ))
             ) : chunk.item.kind === "work" ? (
               <TranscriptWorkEntry
                 key={chunk.item.id}
@@ -1482,6 +1502,24 @@ export function Transcript({
     }),
   );
 
+  // Older pages are prepended. The list keeps its offset, which would leave the
+  // reader on the oldest loaded row; put the row they were on back at the top.
+  const historyAnchorRowIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const anchor = historyAnchorRowIdRef.current;
+    if (anchor === null) return;
+    const index =
+      anchor === HISTORY_ANCHOR_FIRST_ROW ? 0 : rows.findIndex((row) => row.id === anchor);
+    // The store update lands a render after the load resolves; wait for it.
+    if (index < 0 || (anchor !== HISTORY_ANCHOR_FIRST_ROW && index === 0)) return;
+    historyAnchorRowIdRef.current = null;
+    pinnedRef.current = false;
+    setPinned(false);
+    listRef.current
+      ?.invoke({ method: "scrollToPosition", params: { index, offset: 0, smooth: false } })
+      .exec();
+  }, [rows]);
+
   function scrollToMessage(messageId: string) {
     "background only";
     const index = rows.findIndex((row) => row.kind === "message" && row.message.id === messageId);
@@ -1678,13 +1716,25 @@ export function Transcript({
           lower-threshold={BOTTOM_EPSILON}
           bindscrolltolower={handleScrollToLower}
         >
-          {rows.map((row) => (
+          {rows.map((row, rowIndex) => (
             <list-item
               item-key={row.id}
               key={row.id}
               className="TranscriptListItem"
               estimated-main-axis-size-px={estimateTranscriptRowMainAxisSize(row, chatFontSizePx)}
             >
+              {/* Inside the first row's item, so row indexes used for scrolling stay the rows'. */}
+              {rowIndex === 0 ? (
+                <TranscriptHistoryControl
+                  threadId={threadId}
+                  onLoaded={() => {
+                    historyAnchorRowIdRef.current = row.id;
+                  }}
+                  onFirstMessage={() => {
+                    historyAnchorRowIdRef.current = HISTORY_ANCHOR_FIRST_ROW;
+                  }}
+                />
+              ) : null}
               <ComposerColumnFrameSurface className="TranscriptRowFrame">
                 <TranscriptRowContent
                   editDraft={editDraft}
