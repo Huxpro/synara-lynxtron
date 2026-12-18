@@ -1,0 +1,52 @@
+/* `flex flex-col gap-0.5 px-2 py-1.5`. */
+.AppRailAccountIntro {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+}
+
+.AppRailAccountTitle {
+  color: var(--color-text-foreground);
+  font-size: var(--app-font-size-ui, 13px);
+  line-height: var(--app-line-height-ui-19p5, 19.5px);
+  font-weight: 500;
+}
+
+.AppRailAccountDescription {
+  color: var(--muted-foreground);
+  font-size: var(--app-font-size-ui-sm, 12px);
+  line-height: var(--app-line-height-ui-sm-16p5, 16.5px);
+}
+
+/* `px-2 pt-1 pb-1.5`. */
+.AppRailAccountAction {
+  padding: 4px 8px 6px;
+}
+
+/* `w-full justify-center rounded-lg bg-primary text-primary-foreground`. */
+.AppRailAccountMenu .AppRailAccountSignIn {
+  min-height: 26px;
+  padding: 0 7px;
+  border-radius: 8px;
+  background-color: var(--primary);
+}
+
+/* `data-highlighted:bg-primary/90`. */
+.AppRailAccountMenu .AppRailAccountSignIn.ui-hover,
+.AppRailAccountMenu .AppRailAccountSignIn.ui-pressed,
+.AppRailAccountMenu .AppRailAccountSignIn.LxMenuItem--highlighted {
+  background-color: var(--primary);
+  opacity: 0.9;
+}
+
+.AppRailAccountSignIn .LxMenuItem__row {
+  justify-content: center;
+}
+
+.AppRailAccountSignInText {
+  color: var(--primary-foreground);
+  font-size: var(--app-font-size-ui, 13px);
+  line-height: var(--app-line-height-ui-19p5, 19.5px);
+  font-weight: 500;
+}

@@ -224,3 +224,19 @@ describe("J7 handoff targets", () => {
     }
   });
 });
+
+describe("nativeTargetMatches text", () => {
+  it("reads text from RAW-TEXT children and from a TEXT that carries it itself", () => {
+    const withChild = {
+      nodeName: "TEXT",
+      attributes: [],
+      children: [{ nodeName: "RAW-TEXT", attributes: ["text", "Settings"] }],
+    };
+    const literal = { nodeName: "TEXT", attributes: ["text", "Settings"], children: [] };
+    expect(nativeTargetMatches(withChild, { text: "Settings" })).toBe(true);
+    expect(nativeTargetMatches(literal, { text: "Settings" })).toBe(true);
+    expect(nativeTargetMatches(literal, { text: "Sign in" })).toBe(false);
+    const view = { nodeName: "VIEW", attributes: ["text", "Settings"], children: [] };
+    expect(nativeTargetMatches(view, { text: "Settings" })).toBe(false);
+  });
+});

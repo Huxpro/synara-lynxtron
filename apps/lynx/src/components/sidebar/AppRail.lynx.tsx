@@ -43,6 +43,7 @@ import {
   MenuTrigger,
 } from "../ui/menu.lynx";
 import { toastManager } from "../ui/toast.lynx";
+import { AppRailAccount } from "./AppRailAccount.lynx";
 import { AppRailHelp } from "./AppRailHelp.lynx";
 import { AppRailUsage } from "./AppRailUsage.lynx";
 import { useHiddenRailItems } from "./railItemVisibility.lynx";
@@ -331,11 +332,9 @@ function AppRail(props: { readonly onHome: () => void }) {
       <view className="AppRailBottom">
         <AppRailUsage onOpenUsageSettings={() => navigate("/settings?section=usage")} />
         <AppRailHelp />
-        <AppRailButton
-          id="settings"
-          label="Settings"
-          active={slotActive === "settings"}
-          onSelect={() => {
+        <AppRailAccount
+          onSignIn={() => announceUnavailable("Sign in")}
+          onOpenSettings={() => {
             selectRouteItem("settings");
             navigate("/settings");
           }}

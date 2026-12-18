@@ -60,17 +60,22 @@ export function nativeTargetMatches(node, target) {
     return target.label instanceof RegExp ? target.label.test(label) : label === target.label;
   }
   if (target.text !== undefined) {
-    // Visible text lives in zero-size RAW-TEXT children; match their TEXT element.
+    // Visible text lives in zero-size RAW-TEXT children; match their TEXT element. A TEXT
+    // whose only child is a string literal has no RAW-TEXT and carries `text` itself.
     if (node?.nodeName !== "TEXT") return false;
-    const text = (node.children ?? [])
-      .map((child) => {
-        const childAttributes = child?.attributes ?? [];
-        for (let index = 0; index + 1 < childAttributes.length; index += 2) {
-          if (childAttributes[index] === "text") return String(childAttributes[index + 1]);
-        }
-        return "";
-      })
-      .join("");
+    const children = node.children ?? [];
+    const text =
+      children.length === 0
+        ? (read("text") ?? "")
+        : children
+            .map((child) => {
+              const childAttributes = child?.attributes ?? [];
+              for (let index = 0; index + 1 < childAttributes.length; index += 2) {
+                if (childAttributes[index] === "text") return String(childAttributes[index + 1]);
+              }
+              return "";
+            })
+            .join("");
     return target.text instanceof RegExp ? target.text.test(text) : text === target.text;
   }
   if (target.attribute !== undefined) {

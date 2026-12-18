@@ -23,11 +23,13 @@ export const SETTINGS_SECTION_LABELS = Object.freeze({
 export const NAVIGATION_TARGETS = Object.freeze({
   settings: {
     // The account button of a signed-out app (the fixture never signs in).
-    electron: { label: "Sign in" },
-    native: { label: "Settings" },
+    both: { label: "Sign in" },
   },
-  // Electron only: the Settings item of the account button's menu.
-  settingsMenuItem: { electron: { selector: '[role="menuitem"]', text: "Settings" } },
+  // The Settings item of the account button's menu.
+  settingsMenuItem: {
+    electron: { selector: '[role="menuitem"]', text: "Settings" },
+    native: { text: "Settings", within: ".AppRailAccountMenu" },
+  },
   // Proof that the Settings sidebar is the one on screen: a section row both renderers
   // list (upstream's `settings:nav_keyboardShortcuts`; "Keybindings" before v1.5.4).
   settingsShown: {
@@ -72,8 +74,7 @@ export async function showAppSidebar(driver) {
 
 export async function openSettings(driver) {
   await driver.tap(pick(driver, NAVIGATION_TARGETS.settings));
-  const menuItem = pick(driver, NAVIGATION_TARGETS.settingsMenuItem);
-  if (menuItem) await driver.tap(menuItem);
+  await driver.tap(pick(driver, NAVIGATION_TARGETS.settingsMenuItem));
 }
 
 /**
