@@ -1169,7 +1169,11 @@ export async function openDockTab(driver, title) {
 function treeRow(driver, path, kind) {
   return pick(driver, {
     electron: { selector: `button[title=${JSON.stringify(path)}]` },
-    native: { label: kind === "directory" ? `Expand ${path}` : `Open ${path}` },
+    // Scoped to the tree: a transcript file card's button is also labelled "Open <path>".
+    native: {
+      label: kind === "directory" ? `Expand ${path}` : `Open ${path}`,
+      className: "ExplorerDockEntry",
+    },
   });
 }
 
@@ -1192,7 +1196,7 @@ export async function openTreeFile(driver, path) {
     // Expand only a collapsed directory; tapping an expanded one would close it.
     const collapsed = pick(driver, {
       electron: { selector: `button[title=${JSON.stringify(directory)}][aria-expanded="false"]` },
-      native: { label: `Expand ${directory}` },
+      native: { label: `Expand ${directory}`, className: "ExplorerDockEntry" },
     });
     if (await driver.find(collapsed)) await driver.tap(collapsed);
   }
@@ -1244,15 +1248,9 @@ export async function workflowJ3(context) {
   await step("search the workspace for a file", async () => {
     await driver.tap(DOCK_TARGETS.search);
     await driver.type("math");
-    const result = pick(driver, {
-      electron: { selector: 'button[title="src/math.ts"]' },
-      native: { label: "Open src/math.ts" },
-    });
+    const result = treeRow(driver, "src/math.ts", "file");
     await waitFor(() => driver.find(result), { label: "the src/math.ts result" });
-    const excluded = pick(driver, {
-      electron: { selector: 'button[title="src/greeting.ts"]' },
-      native: { label: "Open src/greeting.ts" },
-    });
+    const excluded = treeRow(driver, "src/greeting.ts", "file");
     if (await driver.find(excluded)) throw new Error("Search did not filter out greeting.ts.");
     // Clear the query. Electron: Escape in the field. The DevTool cannot send
     // keys to Native, whose query resets on a thread switch, so go away and back.

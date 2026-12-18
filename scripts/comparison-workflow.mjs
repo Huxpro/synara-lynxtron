@@ -33,7 +33,11 @@ export async function waitFor(
   throw new Error(`Timed out waiting for ${label}.`);
 }
 
-/** Accessible-label / text / attribute / class target → matching predicate for a Native DOM node. */
+/**
+ * Accessible-label / text / attribute / class target → matching predicate for a Native DOM node.
+ * A label target may add `className` to say which surface's control it means: two surfaces can
+ * carry the same label (an Explorer row and a transcript file card both say "Open <path>").
+ */
 export function nativeTargetMatches(node, target) {
   const attributes = node?.attributes ?? [];
   const read = (name) => {
@@ -42,9 +46,17 @@ export function nativeTargetMatches(node, target) {
     }
     return null;
   };
+  const hasClasses = (className) => {
+    const classes = (read("class") ?? "").split(/\s+/);
+    return className
+      .split(".")
+      .filter(Boolean)
+      .every((token) => classes.includes(token));
+  };
   if (target.label !== undefined) {
     const label = read("accessibility-label") ?? read("aria-label");
     if (label === null) return false;
+    if (target.className !== undefined && !hasClasses(target.className)) return false;
     return target.label instanceof RegExp ? target.label.test(label) : label === target.label;
   }
   if (target.text !== undefined) {
@@ -65,13 +77,7 @@ export function nativeTargetMatches(node, target) {
     const [name, value] = target.attribute;
     return read(name) === value;
   }
-  if (target.className !== undefined) {
-    const classes = (read("class") ?? "").split(/\s+/);
-    return target.className
-      .split(".")
-      .filter(Boolean)
-      .every((token) => classes.includes(token));
-  }
+  if (target.className !== undefined) return hasClasses(target.className);
   return false;
 }
 
@@ -311,7 +317,7 @@ export async function openNativeDriver(devtoolPort) {
     if (!root) return null;
     const windowBox = sliceRoot ? await boxOf(sliceRoot.nodeId) : null;
     const candidates =
-      target.className !== undefined
+      target.className !== undefined && target.label === undefined
         ? nativeNodesMatchingClasses(root, target.className)
         : allNodes(root).filter((node) => nativeTargetMatches(node, target));
     for (const node of candidates) {

@@ -29,6 +29,13 @@ describe("comparison workflow targets", () => {
     expect(nativeTargetMatches(node, { attribute: ["data-thread-id", "thread-1"] })).toBe(true);
     expect(nativeTargetMatches(node, { attribute: ["data-thread-id", "thread-2"] })).toBe(false);
     expect(nativeTargetMatches(node, { className: ".ComposerCommandRowLynx--active" })).toBe(true);
+    // The same label on two surfaces: the class says which one is meant.
+    expect(
+      nativeTargetMatches(node, { label: "math.ts", className: "ComposerCommandRowLynx" }),
+    ).toBe(true);
+    expect(nativeTargetMatches(node, { label: "math.ts", className: "ExplorerDockEntry" })).toBe(
+      false,
+    );
     expect(nativeTargetMatches({ attributes: [] }, { label: "math.ts" })).toBe(false);
     const text = {
       nodeName: "TEXT",
