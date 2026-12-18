@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "@rstest/core";
+import { t } from "~/i18n";
 
 import {
   CHAT_WIDTH_OPTIONS,
@@ -36,8 +37,12 @@ describe("Chat width setting", () => {
       new URL("../../../web/src/routes/_chat.settings.tsx", import.meta.url),
       "utf8",
     );
+    // Upstream labels them by message key (since v1.1.0); the English messages are ours.
+    const labelKeys = { standard: "chat:standard", wide: "settings:wide", full: "settings:full" };
     for (const option of CHAT_WIDTH_OPTIONS) {
-      expect(upstream).toContain(`value: "${option.value}",\n    label: "${option.label}",`);
+      const key = labelKeys[option.value];
+      expect(upstream).toContain(`value: "${option.value}",\n    label: "${key}",`);
+      expect(t(key)).toBe(option.label);
     }
     for (const file of [
       "../adapters/composer-column-frame-surface-elements.css",

@@ -7,6 +7,7 @@ import type { PendingFileUndo } from "@synara-web/components/ChatView.logic";
 import { readNativeApi } from "~/nativeApi";
 import { newCommandId } from "~/lib/utils";
 import { toastManager } from "~/components/ui/toast";
+import { t } from "~/i18n";
 export const MAX_VISIBLE_CHANGED_FILES = 5;
 export const EDITED_FILE_EDITOR_ORDER = [
   "file-manager",
@@ -48,8 +49,8 @@ export function createPlanCardActions(input: {
     if (!api || !workspaceRoot) {
       toastManager.add({
         type: "error",
-        title: "Workspace path is unavailable",
-        description: "This thread does not have a workspace path to download into.",
+        title: t("chat:proposedPlan_workspaceUnavailable"),
+        description: t("chat:proposedPlan_workspaceUnavailableDesc"),
       });
       return;
     }
@@ -64,15 +65,16 @@ export function createPlanCardActions(input: {
       .then((result) => {
         toastManager.add({
           type: "success",
-          title: "Plan downloaded",
+          title: t("chat:proposedPlan_downloadedToast"),
           description: result.relativePath,
         });
       })
       .catch((error) => {
         toastManager.add({
           type: "error",
-          title: "Could not download plan",
-          description: error instanceof Error ? error.message : "An error occurred.",
+          title: t("chat:proposedPlan_downloadFailedToast"),
+          description:
+            error instanceof Error ? error.message : t("common:proposedPlan_unknownError"),
         });
       })
       .finally(() => setIsDownloading(false));
@@ -84,8 +86,8 @@ export function createPlanCardActions(input: {
     if (!api.dialogs.saveFile) {
       toastManager.add({
         type: "error",
-        title: "Export is unavailable",
-        description: "Exporting plans requires the desktop app.",
+        title: t("chat:proposedPlan_exportUnavailable"),
+        description: t("chat:proposedPlan_exportUnavailableDesc"),
       });
       return;
     }
@@ -101,15 +103,16 @@ export function createPlanCardActions(input: {
         if (!filePath) return;
         toastManager.add({
           type: "success",
-          title: "Plan exported",
+          title: t("chat:proposedPlan_exportedToast"),
           description: filePath,
         });
       })
       .catch((error) => {
         toastManager.add({
           type: "error",
-          title: "Could not export plan",
-          description: error instanceof Error ? error.message : "An error occurred.",
+          title: t("chat:proposedPlan_exportFailedToast"),
+          description:
+            error instanceof Error ? error.message : t("common:proposedPlan_unknownError"),
         });
       })
       .finally(() => setIsExporting(false));

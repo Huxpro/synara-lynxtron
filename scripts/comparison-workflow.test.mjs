@@ -8,6 +8,14 @@ import { nativeTargetMatches, sendWithReadRetry } from "./comparison-workflow.mj
 import { WORKFLOWS } from "./comparison-workflows.mjs";
 
 const repositoryRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** The English message behind one of upstream's UI message keys. */
+function englishMessage(namespace, key) {
+  const messages = JSON.parse(
+    readFileSync(join(repositoryRoot, `packages/shared/src/locales/en/${namespace}.json`), "utf8"),
+  );
+  return messages[key];
+}
 const source = (path) => readFileSync(join(repositoryRoot, path), "utf8");
 
 const node = {
@@ -123,7 +131,9 @@ describe("J2 selection targets", () => {
   it("uses attributes both renderers' selection surfaces still carry", () => {
     const action = source("apps/web/src/components/chat/TranscriptSelectionAction.tsx");
     expect(action).toContain('data-transcript-selection-action="true"');
-    expect(action).toContain('label="Add to Chat"');
+    // Upstream labels it by message key (since v1.1.0); the workflow finds the English message.
+    expect(action).toContain('label={t("chat:addToChat")}');
+    expect(englishMessage("chat", "addToChat")).toBe("Add to Chat");
     expect(action).toContain("aria-label={label}");
     expect(source("apps/web/src/components/chat/AssistantSelectionsSummaryChip.tsx")).toContain(
       'removeLabel="Remove selections"',
@@ -180,7 +190,8 @@ describe("J7 handoff targets", () => {
     expect(header).toContain('ariaLabel="Hand off thread"');
     const divider = source("apps/lynx/src/app/ProviderHandoffDivider.lynx.tsx");
     expect(divider).toContain('<view className="ProviderHandoffDivider">');
-    expect(divider).toContain('"Context handoff"');
+    expect(divider).toContain('t("chat:contextHandoff")');
+    expect(englishMessage("chat", "contextHandoff")).toBe("Context handoff");
     expect(source("apps/lynx/src/components/composer/ComposerModelPicker.lynx.tsx")).toContain(
       "ComposerModelPickerRowLynx--selected",
     );

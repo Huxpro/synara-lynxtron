@@ -1,3 +1,5 @@
+import { t } from "~/i18n";
+
 const MIME_TYPE_LABEL_BY_TYPE: Readonly<Record<string, string>> = {
   "application/gzip": "GZ",
   "application/json": "JSON",
@@ -58,5 +60,5 @@ export function fileAttachmentTypeLabel(file: {
     if (fallback.length > 0 && fallback.length <= 12) return fallback;
   }
 
-  return "FILE";
+  return t("chat:fILE");
 }

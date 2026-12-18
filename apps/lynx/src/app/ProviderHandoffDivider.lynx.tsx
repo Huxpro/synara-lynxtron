@@ -9,6 +9,7 @@
 
 import { useState } from "@lynx-js/react";
 import type { ModelSelection } from "@synara/contracts";
+import { t, useTranslation } from "~/i18n";
 import { PROVIDER_DESCRIPTORS } from "@synara/shared/providerMetadata";
 import {
   formatThreadModelSummaryLabel,
@@ -34,16 +35,22 @@ import "./provider-handoff-divider.css";
  */
 export function providerModelLabel(
   selection: ModelSelection,
-  fastModeNotice?: FastModeNotice | null,
+  fastModeNotice: FastModeNotice | null | undefined,
+  translate: typeof t,
 ): string {
   const displayName =
     PROVIDER_DESCRIPTORS.find((descriptor) => descriptor.kind === selection.provider)
       ?.displayName ?? selection.provider;
-  const summary = resolveThreadModelSummary(selection);
+  const summary = resolveThreadModelSummary(selection, undefined, translate);
   const modelLabel = summary
-    ? `${formatThreadModelSummaryLabel(summary)}${summary.fastMode ? ` · ${fastModeNotice?.label ?? "Fast"}` : ""}`
+    ? translate("common:symbol6", {
+        value0: formatThreadModelSummaryLabel(summary),
+        value1: summary.fastMode
+          ? ` · ${fastModeNotice?.label ?? translate("chat:traitsPicker_fast")}`
+          : "",
+      })
     : selection.model;
-  return `${displayName} · ${modelLabel}`;
+  return translate("common:symbol9", { value0: displayName, value1: modelLabel });
 }
 
 /** What assistive tech reads for one side: upstream's button text, in its reading order. */
@@ -51,7 +58,7 @@ function endpointAccessibleText(
   selection: ModelSelection,
   fastModeNotice?: FastModeNotice | null,
 ): string {
-  const summary = resolveThreadModelSummary(selection);
+  const summary = resolveThreadModelSummary(selection, undefined, t);
   return [
     summary?.modelLabel ?? selection.model,
     // Upstream's `FastModeBadgeIcon`: a notice means fast mode was requested but is not serving.
@@ -64,7 +71,7 @@ function endpointAccessibleText(
 
 export function resolveProviderHandoffDividerLabel(info: ProviderHandoffInfo): string {
   return [
-    info.status === "failed" ? "Handoff failed" : "Context handoff",
+    info.status === "failed" ? t("chat:handoffFailed") : t("chat:contextHandoff"),
     endpointAccessibleText(info.sourceModelSelection, info.sourceFastModeNotice),
     endpointAccessibleText(info.targetModelSelection, info.targetFastModeNotice),
   ].join(" ");
@@ -79,7 +86,8 @@ function HandoffEndpoint(props: {
   readonly struck?: boolean;
 }) {
   const { semanticIconColor } = useTheme();
-  const summary = resolveThreadModelSummary(props.selection);
+  const { t } = useTranslation();
+  const summary = resolveThreadModelSummary(props.selection, undefined, t);
   return (
     <view
       className={`ProviderHandoffEndpoint ProviderHandoffEndpoint--${props.tone}${
@@ -109,13 +117,14 @@ function HandoffEndpoint(props: {
 }
 
 export function ProviderHandoffDetails(props: { readonly info: ProviderHandoffInfo }) {
+  const { t } = useTranslation();
   const { info } = props;
   const failed = info.status === "failed";
   const rows: ReadonlyArray<readonly [string, string]> = [
-    ["From", providerModelLabel(info.sourceModelSelection, info.sourceFastModeNotice)],
-    ["To", providerModelLabel(info.targetModelSelection, info.targetFastModeNotice)],
+    [t("chat:from"), providerModelLabel(info.sourceModelSelection, info.sourceFastModeNotice, t)],
+    [t("chat:to"), providerModelLabel(info.targetModelSelection, info.targetFastModeNotice, t)],
     failed
-      ? ["Error", info.failureDetail ?? "The session did not start."]
+      ? [t("chat:providerUsage_error"), info.failureDetail ?? t("chat:theSessionDidNotStart")]
       : [
           "Context",
           info.contextText ? `${info.contextText.length.toLocaleString()} characters` : "None",
@@ -179,7 +188,7 @@ export function ProviderHandoffDivider(props: { readonly info: ProviderHandoffIn
             />
           )}
           <text className="ProviderHandoffDividerTitle">
-            {failed ? "Handoff failed" : "Context handoff"}
+            {failed ? t("chat:handoffFailed") : t("chat:contextHandoff")}
           </text>
           <HandoffEndpoint
             selection={info.sourceModelSelection}

@@ -13,6 +13,7 @@
 import type { ServerProviderStatus } from "@synara/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { reconcileServerProviderStatuses } from "@synara-web/lib/serverReactQuery";
+import { t } from "~/i18n";
 import { readNativeApi } from "~/nativeApi";
 
 import { toastManager } from "../components/ui/toast.lynx";
@@ -42,9 +43,11 @@ export function useRefreshProviderStatusesNow(): RefreshProviderStatusesNow {
       if (!options?.silent) {
         toastManager.add({
           type: "error",
-          title: "Unable to refresh provider status",
+          title: t("common:unableToRefreshProviderStatus"),
           description:
-            error instanceof Error ? error.message : "Unknown error refreshing provider status.",
+            error instanceof Error
+              ? error.message
+              : t("common:unknownErrorRefreshingProviderStatus"),
         });
       }
       return null;

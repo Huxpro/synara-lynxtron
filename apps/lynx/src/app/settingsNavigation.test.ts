@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@rstest/core";
 import { readFileSync } from "node:fs";
 
+import { t } from "~/i18n";
 import { resolveSettingsNavigationCompositionGroups } from "@synara-web/components/SettingsNavigationComposition.logic";
 import { resolveSettingsPanelHeader } from "@synara-web/components/settings/SettingsPanelHeaderComposition.logic";
 import { resolveThemePackEditorModel } from "@synara-web/components/settings/ThemePackEditorComposition.logic";
@@ -219,9 +220,11 @@ describe("shared settings navigation projection", () => {
     for (const id of ["general", "appearance", "shortcuts"] as const) {
       const item = SETTINGS_NAV_ITEMS.find((candidate) => candidate.id === id);
       expect(resolveSettingsPanelHeader(id)).toEqual({
-        title: item?.label,
-        description: item?.description,
+        title: t(item!.label),
+        description: t(item!.description),
       });
+      // Upstream's taxonomy holds message keys; the header shows the messages.
+      expect(resolveSettingsPanelHeader(id).title).not.toBe(item!.label);
     }
   });
 

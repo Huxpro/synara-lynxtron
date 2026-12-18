@@ -1,6 +1,8 @@
 // FILE: SettingsNavigationComposition.logic.ts
 // Purpose: Host-neutral settings taxonomy grouping, active state, and availability.
 
+import { t } from "~/i18n";
+
 import type { SettingsSectionId } from "../settingsNavigation";
 import { SETTINGS_NAV_GROUPS, SETTINGS_NAV_ITEMS } from "../settingsNavigation";
 
@@ -22,10 +24,11 @@ export function resolveSettingsNavigationCompositionGroups(input: {
 }): readonly SettingsNavigationCompositionGroup[] {
   return SETTINGS_NAV_GROUPS.map((group) => ({
     id: group.id,
-    label: group.label,
+    // Upstream keeps message keys in the taxonomy; callers translate at render time.
+    label: t(group.label),
     items: SETTINGS_NAV_ITEMS.filter((item) => item.group === group.id).map((item) => ({
       id: item.id,
-      label: item.label,
+      label: t(item.label),
       icon: item.icon,
       active: item.id === input.activeSection,
       available: input.availableSections === undefined || input.availableSections.includes(item.id),

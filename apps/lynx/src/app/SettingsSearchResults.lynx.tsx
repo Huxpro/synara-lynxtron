@@ -1,4 +1,5 @@
 import type { SettingsSearchEntry } from "@synara-web/settingsSearchIndex";
+import { t } from "~/i18n";
 import { settingsSectionLabel } from "@synara-web/settingsSearchIndex";
 import { SettingsIconElement } from "../adapters/SettingsIcon.lynx";
 import { useLynxInteractiveState } from "../adapters/useLynxInteractiveState";
@@ -14,7 +15,7 @@ function SettingsSearchResult(props: {
   });
   const titleInteraction = useLynxInteractiveState({
     baseClassName: "SettingsSearchResultTitleRow",
-    accessibleLabel: `${settingsSectionLabel(props.entry.section)}: ${props.entry.title}`,
+    accessibleLabel: `${settingsSectionLabel(props.entry.section)}: ${t(props.entry.title)}`,
     onActivate: () => props.onSelect(props.entry),
   });
   return (
@@ -29,7 +30,7 @@ function SettingsSearchResult(props: {
         </text>
       </view>
       <view className={titleInteraction.className} {...titleInteraction.eventProps}>
-        <text className="SettingsSearchResultTitle">{props.entry.title}</text>
+        <text className="SettingsSearchResultTitle">{t(props.entry.title)}</text>
       </view>
     </view>
   );

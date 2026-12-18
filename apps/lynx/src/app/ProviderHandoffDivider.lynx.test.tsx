@@ -1,4 +1,5 @@
 import { fireEvent, render, waitFor } from "@lynx-js/react/testing-library";
+import { t } from "~/i18n";
 import { describe, expect, it } from "@rstest/core";
 import type { ModelSelection } from "@synara/contracts";
 import type { ProviderHandoffInfo } from "@synara-web/workLog";
@@ -58,8 +59,8 @@ describe("Lynx provider handoff boundary", () => {
     await waitFor(() => query(".ProviderHandoffDetails"));
     expect(texts(".ProviderHandoffDetailsTerm")).toEqual(["From", "To", "Context"]);
     expect(texts(".ProviderHandoffDetailsValue")).toEqual([
-      providerModelLabel(SOURCE),
-      providerModelLabel(TARGET),
+      providerModelLabel(SOURCE, null, t),
+      providerModelLabel(TARGET, null, t),
       "27 characters",
     ]);
     expect(query(".ProviderHandoffContextTitle").textContent).toBe("Transferred context");
@@ -92,7 +93,9 @@ describe("Lynx provider handoff boundary", () => {
 
   it("labels a side as provider · model, like upstream's details block", () => {
     // Codex's effort ladder comes from runtime discovery; a stored selection has none.
-    expect(providerModelLabel(SOURCE)).toBe("Codex · GPT-5.6 Luna");
-    expect(providerModelLabel({ provider: "codex", model: "" } as ModelSelection)).toBe("Codex · ");
+    expect(providerModelLabel(SOURCE, null, t)).toBe("Codex · GPT-5.6 Luna");
+    expect(providerModelLabel({ provider: "codex", model: "" } as ModelSelection, null, t)).toBe(
+      "Codex · ",
+    );
   });
 });

@@ -1,4 +1,5 @@
 import { getAppTypographyScale } from "@synara-web/lib/appTypography";
+import { getFormatLocale, t } from "~/i18n";
 import { useState } from "@lynx-js/react";
 import { formatPastedTextCountLabel, pastedTextTitle } from "@synara-web/lib/composerPastedText";
 import {
@@ -61,7 +62,7 @@ function PastedTextCard(props: {
   readonly fontSizePx: number;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const label = `${expanded ? "Hide" : "Show"} text · ${formatPastedTextCountLabel(props)}`;
+  const label = `${expanded ? "Hide" : "Show"} text · ${formatPastedTextCountLabel(props, t, getFormatLocale())}`;
   const action = useLynxInteractiveState({
     baseClassName: "ComposerReferenceCardActionLynx",
     accessibleLabel: label,

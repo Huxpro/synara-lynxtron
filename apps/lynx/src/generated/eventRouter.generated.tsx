@@ -142,6 +142,7 @@ import {
   shouldInvalidateProviderQueriesForEvent,
 } from "~/routes/-rootEventInvalidation";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
+import { useTranslation } from "~/i18n";
 import { lynxWindowTimers as window } from "../platform/windowTimers";
 
 const SHELL_SNAPSHOT_BOOTSTRAP_FALLBACK_DELAY_MS = 1_500;
@@ -377,6 +378,8 @@ function releaseOrphanedThreadDetail(input: {
 }
 
 function EventRouter() {
+  const { t } = useTranslation();
+
   useDeviceEventBridge();
   useComputerEventBridge();
   const syncServerShellSnapshot = useStore((store) => store.syncServerShellSnapshot);
@@ -822,8 +825,8 @@ function EventRouter() {
           toastManager.add({
             id: `stream-overflow:retry-failed:${threadId}`,
             type: "error",
-            title: "Unable to resume thread updates",
-            description: "Try again when the server responds.",
+            title: t("common:unableToResumeThreadUpdates"),
+            description: t("common:tryAgainWhenTheServerResponds"),
             data: { threadId },
           });
         }
@@ -1659,9 +1662,8 @@ function EventRouter() {
       toastManager.add({
         id: toastId,
         type: "error",
-        title: "Workspace updates paused",
-        description:
-          "The update stream could not keep up after repeated retries. Retry to resume workspace updates.",
+        title: t("common:workspaceUpdatesPaused"),
+        description: t("common:theUpdateStreamCouldNotKeepUpAfterRepeated"),
         timeout: 0,
         actionProps: {
           children: "Retry updates",
@@ -1678,8 +1680,8 @@ function EventRouter() {
               toastManager.add({
                 id: "stream-overflow:shell:retry-failed",
                 type: "error",
-                title: "Unable to resume workspace updates",
-                description: "Try again when the server responds.",
+                title: t("common:unableToResumeWorkspaceUpdates"),
+                description: t("common:tryAgainWhenTheServerResponds"),
               });
             });
           },
@@ -1703,12 +1705,14 @@ function EventRouter() {
       if (failure.code === ORCHESTRATION_STREAM_OVERFLOW_CODE) {
         const toastId = threadOverflowToastId(threadId);
         const threadTitle = getThreadFromState(useStore.getState(), threadId)?.title;
-        const threadLabel = threadTitle ? `“${threadTitle}”` : "this thread";
+        const threadLabel = threadTitle
+          ? t("common:symbol4", { value0: threadTitle })
+          : t("common:thisThread");
         toastManager.add({
           id: toastId,
           type: "error",
-          title: "Thread updates paused",
-          description: `The update stream for ${threadLabel} could not keep up after repeated retries. Retry to resume updates.`,
+          title: t("common:threadUpdatesPaused"),
+          description: t("common:theUpdateStreamForCouldNotKeepUpAfter", { value0: threadLabel }),
           timeout: 0,
           data: { threadId },
           actionProps: {
@@ -1755,7 +1759,9 @@ function EventRouter() {
         if (event.cliKind || currentCliKind !== null) {
           terminalStore.setTerminalMetadata(terminalThreadId, event.terminalId, {
             cliKind: event.cliKind,
-            label: event.cliKind ? defaultTerminalTitleForCliKind(event.cliKind) : "Terminal",
+            label: event.cliKind
+              ? defaultTerminalTitleForCliKind(event.cliKind)
+              : t("workspace:viewportPane_terminal"),
           });
         }
       }
@@ -1853,7 +1859,7 @@ function EventRouter() {
 
       toastManager.add({
         type: "warning",
-        title: "Invalid keybindings configuration",
+        title: t("common:common_invalidKeybindingsConfig"),
         description: issue.message,
         actionProps: {
           children: "Open keybindings.json",
@@ -1870,9 +1876,11 @@ function EventRouter() {
               .catch((error) => {
                 toastManager.add({
                   type: "error",
-                  title: "Unable to open keybindings file",
+                  title: t("common:advanced_unableToOpenKeybindings"),
                   description:
-                    error instanceof Error ? error.message : "Unknown error opening file.",
+                    error instanceof Error
+                      ? error.message
+                      : t("common:common_unknownErrorOpeningFile"),
                 });
               });
           },

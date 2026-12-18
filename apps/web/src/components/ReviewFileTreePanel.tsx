@@ -30,6 +30,7 @@ import { DisclosureChevron } from "./ui/DisclosureChevron";
 import { IconButton } from "./ui/icon-button";
 import { SearchInput } from "./ui/search-input";
 import { Skeleton } from "./ui/skeleton";
+import { useTranslation } from "~/i18n";
 
 export function ReviewFileTreeSearchHeader(props: {
   query: string;
@@ -38,6 +39,7 @@ export function ReviewFileTreeSearchHeader(props: {
   onQueryChange: (query: string) => void;
   onClose?: (() => void) | undefined;
 }) {
+  const { t } = useTranslation();
   const handleSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape" && props.query.length > 0) {
       event.stopPropagation();
@@ -54,8 +56,8 @@ export function ReviewFileTreeSearchHeader(props: {
         spellCheck={false}
         autoCorrect="off"
         autoCapitalize="off"
-        placeholder="Filter files..."
-        aria-label="Filter files"
+        placeholder={t("common:filterFiles")}
+        aria-label={t("common:diff_filterFiles")}
         onChange={(event) => props.onQueryChange(event.target.value)}
         onKeyDown={handleSearchKeyDown}
       />
@@ -64,8 +66,8 @@ export function ReviewFileTreeSearchHeader(props: {
           variant="ghost"
           size="icon-xs"
           className="shrink-0 text-muted-foreground hover:text-foreground"
-          label="Hide file tree"
-          title="Hide file tree"
+          label={t("common:diff_hideFileTree")}
+          title={t("common:diff_hideFileTree")}
           onClick={props.onClose}
         >
           <XIcon className="size-3.5" />
@@ -179,8 +181,14 @@ const ReviewFileTreeNodes = memo(function ReviewFileTreeNodes(props: {
 const REVIEW_TREE_SKELETON_ROW_WIDTHS = ["w-9/12", "w-6/12", "w-8/12", "w-5/12", "w-7/12"];
 
 function ReviewFileTreeLoadingRows() {
+  const { t } = useTranslation();
+
   return (
-    <div className="space-y-1.5 px-1 py-1.5" role="status" aria-label="Loading changed files...">
+    <div
+      className="space-y-1.5 px-1 py-1.5"
+      role="status"
+      aria-label={t("workspace:diff_loadingChangedFiles")}
+    >
       {REVIEW_TREE_SKELETON_ROW_WIDTHS.map((width, index) => (
         <div
           key={width}
@@ -204,6 +212,8 @@ export const ReviewFileTreePanel = function ReviewFileTreePanel(props: {
   onSelectFile: (filePath: string) => void;
   onClose?: () => void;
 }) {
+  const { t } = useTranslation();
+
   const [query, setQuery] = useState("");
   // Default fully expanded (the diff file set is known upfront and usually
   // small), so we track which directories the user has *collapsed* rather than
@@ -241,7 +251,7 @@ export const ReviewFileTreePanel = function ReviewFileTreePanel(props: {
         "flex h-full w-full min-h-0 min-w-0 flex-col border-l border-border bg-[var(--color-background-surface)]",
         props.className,
       )}
-      aria-label="Review files"
+      aria-label={t("common:reviewFiles")}
     >
       <ReviewFileTreeSearchHeader query={query} onQueryChange={setQuery} onClose={props.onClose} />
       <div
@@ -254,11 +264,11 @@ export const ReviewFileTreePanel = function ReviewFileTreePanel(props: {
           <ReviewFileTreeLoadingRows />
         ) : !hasFiles ? (
           <PanelStateMessage density="compact" fill="flex">
-            <p>No files in this diff.</p>
+            <p>{t("common:editor_noFilesInDiff")}</p>
           </PanelStateMessage>
         ) : tree.length === 0 ? (
           <PanelStateMessage density="compact" fill="flex">
-            <p>No matching files.</p>
+            <p>{t("common:workspaceExplorer_noMatchingFiles")}</p>
           </PanelStateMessage>
         ) : (
           <ReviewFileTreeNodes

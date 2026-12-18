@@ -1,5 +1,7 @@
 import type { RightDockPaneKind } from "@synara/shared/rightDock";
 
+import { t } from "~/i18n";
+
 export interface RightDockLauncherEntry {
   readonly kind: RightDockPaneKind;
   readonly label: string;
@@ -9,14 +11,16 @@ export interface RightDockLauncherEntry {
 // appears when the selected diff scope contains changes, Git is gated by
 // repository discovery, and Explorer needs a concrete workspace. Context-only
 // file and pull-request panes continue to open from their owning surfaces.
-const RIGHT_DOCK_LAUNCHER_ENTRIES: readonly RightDockLauncherEntry[] = [
-  { kind: "diff", label: "Review" },
-  { kind: "terminal", label: "Terminal" },
-  { kind: "browser", label: "Browser" },
-  { kind: "explorer", label: "Files" },
-  { kind: "sidechat", label: "Side chats" },
-  { kind: "device", label: "iOS Simulator" },
-  { kind: "git", label: "Source control" },
+// Label keys as upstream's `rightDockPaneMeta.tsx` resolves them: the launcher's own
+// key where it has one, the pane's otherwise.
+const RIGHT_DOCK_LAUNCHER_ENTRIES: readonly { kind: RightDockPaneKind; labelKey: string }[] = [
+  { kind: "diff", labelKey: "chat:review" },
+  { kind: "terminal", labelKey: "workspace:viewportPane_terminal" },
+  { kind: "browser", labelKey: "computer:browser" },
+  { kind: "explorer", labelKey: "workspace:toolCallDetails_filesSection" },
+  { kind: "sidechat", labelKey: "chat:sideChats" },
+  { kind: "device", labelKey: "computer:iOSSimulator" },
+  { kind: "git", labelKey: "git:gitPanel_title" },
 ];
 
 /** The empty right dock's launcher entries, in order, for what this host can open. */
@@ -40,5 +44,5 @@ export function resolveRightDockLauncherEntries(input: {
     if (kind === "explorer") return input.hasWorkspace;
     if (kind === "device") return input.hasDeviceSupport === true;
     return true;
-  });
+  }).map(({ kind, labelKey }) => ({ kind, label: t(labelKey) }));
 }

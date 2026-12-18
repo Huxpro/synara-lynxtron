@@ -19,6 +19,7 @@ import {
   keybindingValueForCommand,
 } from "@synara-web/lib/projectScriptKeybindings";
 import { newCommandId } from "@synara-web/lib/utils";
+import { t } from "~/i18n";
 import {
   commandForProjectScript,
   nextProjectScriptId,
@@ -152,13 +153,13 @@ export function ThreadHeaderActions(props: {
       const title =
         destination === "this-thread"
           ? "Could not hand off this thread"
-          : "Could not create handoff thread";
+          : t("chat:toast_couldNotCreateHandoffThread");
       const description =
         cause instanceof Error
           ? cause.message
           : destination === "this-thread"
             ? "An error occurred while handing off the thread."
-            : "An error occurred while creating the handoff thread.";
+            : t("chat:toast_couldNotCreateHandoffThreadDescription");
       toastManager.add({ type: "error", title, description });
       // Lynx has no toast surface yet; the header's inline error line shows it.
       setError(`${title}: ${description}`);
@@ -313,7 +314,7 @@ export function ThreadHeaderActions(props: {
             {continueHandoffTargets.length > 0 ? (
               <>
                 <MenuGroup className="ThreadHeaderHandoffGroup--this-thread">
-                  <MenuGroupLabel>Continue in this thread</MenuGroupLabel>
+                  <MenuGroupLabel>{t("chat:continueInThisThread")}</MenuGroupLabel>
                   {continueHandoffTargets.map((target) => (
                     <MenuItem
                       key={target.instanceId}
@@ -328,7 +329,7 @@ export function ThreadHeaderActions(props: {
               </>
             ) : null}
             <MenuGroup className="ThreadHeaderHandoffGroup--new-thread">
-              <MenuGroupLabel>Continue in a new thread</MenuGroupLabel>
+              <MenuGroupLabel>{t("chat:continueInANewThread")}</MenuGroupLabel>
               {handoffTargets.map((target) => (
                 <MenuItem
                   key={target.instanceId}

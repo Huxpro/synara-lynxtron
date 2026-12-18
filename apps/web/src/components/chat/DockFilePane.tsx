@@ -9,6 +9,7 @@ import type { ChatFileReference } from "~/lib/chatReferences";
 import type { FileCommentSelection } from "~/lib/fileComments";
 import { WorkspaceFilePreview } from "../WorkspaceFilePreview";
 import { PanelStateMessage } from "./PanelStateMessage";
+import { useTranslation } from "~/i18n";
 
 export function DockFilePane(props: {
   workspaceRoot: string | null;
@@ -19,6 +20,8 @@ export function DockFilePane(props: {
   onCommentInChat?: ((comment: FileCommentSelection) => void) | undefined;
   onClosePreview?: (() => void) | undefined;
 }) {
+  const { t } = useTranslation();
+
   return (
     <WorkspaceFilePreview
       workspaceRoot={props.workspaceRoot}
@@ -27,7 +30,7 @@ export function DockFilePane(props: {
       markdownPreviewDefault
       emptyState={
         <PanelStateMessage density="compact" fill="flex">
-          <p>Click a file in the chat to preview it here.</p>
+          <p>{t("chat:clickAFileInTheChatToPreviewIt")}</p>
         </PanelStateMessage>
       }
       onReferenceInChat={props.onReferenceInChat}

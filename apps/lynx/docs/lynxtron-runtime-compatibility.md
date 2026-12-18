@@ -156,6 +156,13 @@ background thread. `DOM.setAttributeValue` is not implemented by the DevTool;
 to change a style in a probe, evaluate on the main thread
 (`lynx.querySelector(sel).setStyleProperties({...})`).
 
+`Intl` exists on the background thread only. The main thread loads every module
+of the bundle, so a module that touches `Intl` while it loads (upstream's
+`@synara/shared/uiLocale` builds `Intl.Locale` values at the top level) stops the
+main thread before the first element: `ReferenceError: Intl is not defined`,
+then "Snapshot not found" for every patch. Such a module needs a Lynx port in
+`lynxResourceReplacements`; `src/platform/i18n.lynx.ts` is the example.
+
 ## What 0.0.21 improved
 
 These are confirmed in the current workspace:

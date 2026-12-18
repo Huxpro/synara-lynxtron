@@ -45,7 +45,7 @@
         "await continueThreadHandoff( threadForSend, selectionForSend.provider, selectionForSend.instanceId, selectionForSend, );",
         "allowProviderHandoff: isServerThread && !isCoordinatorConversation,",
         "title: \"Could not hand off this thread\",",
-        "title: \"Could not create handoff thread\",",
+        "title: t(\"chat:toast_couldNotCreateHandoffThread\"),",
         "setComposerDraftModelSelectionAndSticky(activeThread.id, nextModelSelection);"
       ],
       "copies": [
@@ -67,10 +67,10 @@
       "upstream": "apps/web/src/components/Sidebar.tsx",
       "symbols": [],
       "fragments": [
-        "id: `handoff-here:${target.instanceId}`, label: `${target.label} in this thread`, standaloneLabel: `Handoff to ${target.label} in this thread`,",
-        "id: `handoff:${target.instanceId}`, label: continueHandoffTargets.length > 0 ? `${target.label} in a new thread` : target.label, standaloneLabel: `Handoff to ${target.label}`,",
+        "id: `handoff-here:${target.instanceId}`, label: t(\"workspace:inThisThread\", { value0: target.label }), standaloneLabel: t(\"workspace:handoffToInThisThread\", { value0: target.label }),",
+        "id: `handoff:${target.instanceId}`, label: continueHandoffTargets.length > 0 ? t(\"workspace:inANewThread\", { value0: target.label }) : target.label, standaloneLabel: t(\"workspace:handoffTo\", { value0: target.label }),",
         "...(index === 0 && continueHandoffTargets.length > 0 ? { separatorBefore: true } : {}),",
-        "{ id: \"handoff\", label: \"Handoff\", icon: THREAD_CONTEXT_MENU_ICONS.handoff },"
+        "{ id: \"handoff\", label: t(\"workspace:handoff\"), icon: THREAD_CONTEXT_MENU_ICONS.handoff },"
       ],
       "copies": ["apps/lynx/src/app/threadHandoff.lynx.ts"],
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -100,8 +100,8 @@
       "upstream": "apps/web/src/components/chat/ChatHeader.tsx",
       "symbols": [],
       "fragments": [
-        "<MenuGroupLabel>Continue in this thread</MenuGroupLabel>",
-        "<MenuGroupLabel>Continue in a new thread</MenuGroupLabel>",
+        "<MenuGroupLabel>{t(\"chat:continueInThisThread\")}</MenuGroupLabel>",
+        "<MenuGroupLabel>{t(\"chat:continueInANewThread\")}</MenuGroupLabel>",
         "disabled={handoffDisabled || handoffActionTargets.length === 0}",
         "<ComposerPickerMenuPopup align=\"end\" side=\"bottom\" className=\"w-56 min-w-56\">"
       ],
@@ -112,7 +112,7 @@
       "upstream": "apps/web/src/components/chat/FileAttachmentChip.tsx",
       "symbols": ["MIME_TYPE_LABEL_BY_TYPE", "fileAttachmentTypeLabel"],
       "copies": ["apps/lynx/src/logic/fileAttachmentPresentation.ts"],
-      "sha256": "e2512e7bda41efe83f67d078db6aa3d4e292bba9a657f48e5aef53db6733808c"
+      "sha256": "14e85ddf19bf17e0a52e18e41922f370c8cfcd830cba39700d1ec905ef9e8a0e"
     },
     {
       "upstream": "apps/web/src/components/chat/FileEntryIcon.tsx",
@@ -124,22 +124,26 @@
       "upstream": "apps/web/src/components/chat/ProviderHandoffDivider.tsx",
       "symbols": ["HandoffEndpoint"],
       "fragments": [
-        "<span className=\"shrink-0\">{failed ? \"Handoff failed\" : \"Context handoff\"}</span>"
+        "<span className=\"shrink-0\"> {failed ? t(\"chat:handoffFailed\") : t(\"chat:contextHandoff\")} </span>"
       ],
       "copies": ["apps/lynx/src/app/ProviderHandoffDivider.lynx.tsx"],
-      "sha256": "3bab584c3b99b32755f3147148ab4fb5c2cf8b8381923fa0f4801220c4f80205"
+      "sha256": "3ec963d673df50766ccc808934288f1f80a40e5f283a2d795b609ddc616f3775"
     },
     {
       "upstream": "apps/web/src/components/chat/TimelineWorkEntryRow.tsx",
       "symbols": ["providerModelLabel"],
       "copies": ["apps/lynx/src/app/ProviderHandoffDivider.lynx.tsx"],
-      "sha256": "58628ab0f3e72a1d8cdc4d5bff823f66121548c3342919c79dd3a44406515daa"
+      "sha256": "f05051e22f91b7bb6531de6d5304e542b0adb84e57c4fc6051d7a8d70f54b382"
     },
     {
       "upstream": "apps/web/src/components/chat/rightDockPaneMeta.tsx",
-      "symbols": ["RIGHT_DOCK_LAUNCHER_ORDER", "RIGHT_DOCK_LAUNCHER_LABELS"],
+      "symbols": [
+        "RIGHT_DOCK_LAUNCHER_ORDER",
+        "RIGHT_DOCK_LAUNCHER_LABEL_KEYS",
+        "RIGHT_DOCK_PANE_LABEL_KEYS"
+      ],
       "copies": ["apps/web/src/components/chat/rightDockLauncher.logic.ts"],
-      "sha256": "6e97f265709e9c5d34823ce022e845dd07a09c9cd46dee3cc8d5361aa488b831"
+      "sha256": "eacb782a79d6751a4c77ec76ac6601e1fafe8f126529acbddc4233799ee9d187"
     },
     {
       "upstream": "apps/web/src/components/chat/useChatProviderModels.ts",
@@ -219,7 +223,7 @@
         "useRefreshProviderStatusesNow"
       ],
       "copies": ["apps/lynx/src/adapters/useProviderStatusRefresh.lynx.ts"],
-      "sha256": "d31adb63f359829599230dcafec2cbb3ed0adcf91e177d7664d7b9e5ebe79bf9"
+      "sha256": "6e0d7df002db250e6e1ec45073345099a19f843b009d30c0cca6ea36868820c1"
     },
     {
       "upstream": "apps/web/src/hooks/useSidebarProjectRunController.ts",
@@ -232,6 +236,12 @@
       "symbols": ["STORAGE_KEY"],
       "copies": ["apps/web/src/appSettingsStorageProjection.logic.ts"],
       "sha256": "45c85b224b11c49d5bea095c89acbf0097f576ffa1aec540fef4e04f43bc2e09"
+    },
+    {
+      "upstream": "apps/web/src/i18n/locale.ts",
+      "symbols": ["readLanguagePreference"],
+      "copies": ["apps/lynx/src/platform/i18nLocale.lynx.ts"],
+      "sha256": "a8ec085a41d4ff1afab92d21614e991443416d0fff6abb4339d71967c0e3482d"
     },
     {
       "upstream": "apps/web/src/lib/codeFence.ts",
@@ -270,7 +280,7 @@
       "upstream": "apps/web/src/lib/pin.tsx",
       "symbols": ["pinActionLabel"],
       "copies": ["apps/web/src/lib/pin.logic.ts"],
-      "sha256": "fd81bc5d1149a0099858cf1948fbdb35682e10d4a1deb4010c323f999a1c0101"
+      "sha256": "3ebc616e4d22336329559fad3eb5b632ecc4c3ed52f3850930aaed6a18ef9029"
     },
     {
       "upstream": "apps/web/src/lib/subagentPresentation.ts",
@@ -287,21 +297,6 @@
       ],
       "copies": ["apps/web/src/components/SidebarThreadSubagentModel.logic.ts"],
       "sha256": "79c1e819a85e27742272e189ebce9aec78edbdc78e159b79dea1e16e4cc5fc46"
-    },
-    {
-      "upstream": "apps/web/src/lib/usagePace.ts",
-      "symbols": [
-        "UsagePaceStatus",
-        "UsagePaceSummary",
-        "MIN_PROJECTION_ELAPSED_FRACTION",
-        "clampPercent",
-        "compactDuration",
-        "paceStatus",
-        "reserveOrDeficitText",
-        "deriveUsagePace"
-      ],
-      "copies": ["apps/lynx/src/logic/providerUsageDisplay.ts"],
-      "sha256": "21fbd27fea810bc23b420b3e53eeefaf88f094886a099b44b43393276a484645"
     },
     {
       "upstream": "apps/web/src/persistedRecord.ts",
@@ -333,6 +328,15 @@
         "apps/web/src/sessionActivity.logic.ts"
       ],
       "sha256": "8c1a928da6354c17211b983267ffcece1015d328723d631ebfc9326323ed2a45"
+    },
+    {
+      "upstream": "packages/shared/src/uiLocale.ts",
+      "symbols": ["isUiMessageKey", "normalizeLanguagePreference"],
+      "copies": [
+        "apps/lynx/src/platform/i18n.lynx.ts",
+        "apps/lynx/src/platform/i18nLocale.lynx.ts"
+      ],
+      "sha256": "f338ade2a189cd6d34741e729c7a65685517056e1c74367c992d553bc96bd60d"
     }
   ]
 }

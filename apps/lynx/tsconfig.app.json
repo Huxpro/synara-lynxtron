@@ -301,6 +301,8 @@
       "~/hooks/useProviderStatusRefresh": ["./src/adapters/useProviderStatusRefresh.lynx.ts"],
       "~/hooks/useTheme": ["./src/adapters/useTheme.lynx.ts"],
       "~/hooks/useViewportLayout": ["./src/hooks/useViewportLayout.lynx.ts"],
+      "~/i18n": ["./src/platform/i18n.lynx.ts"],
+      "~/i18n/locale": ["./src/platform/i18nLocale.lynx.ts"],
       "~/lib/icons": ["./src/adapters/webIcons.lynx.ts"],
       "~/nativeApi": ["./src/adapters/nativeApi.lynx.ts"],
       "~/platform/env": ["./src/platform/env.lynx.ts"],

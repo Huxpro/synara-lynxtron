@@ -60,6 +60,11 @@ export const lynxResourceReplacements: ReadonlyArray<{
     webSource: "contextMenuFallback.ts",
     lynxSource: "src/adapters/contextMenuFallback.lynx.ts",
   },
+  // Upstream's UI message runtime (since v1.1.0) is i18next over `Intl`, and its locale
+  // module builds `Intl.Locale` values while it loads. The Lynx main thread has no `Intl`
+  // and loads every module, so both are ported; the catalog itself is upstream's.
+  { webSource: "i18n/index.ts", lynxSource: "src/platform/i18n.lynx.ts" },
+  { webSource: "i18n/locale.ts", lynxSource: "src/platform/i18nLocale.lynx.ts" },
 ];
 const webSourceRoot = path.resolve(__dirname, "../web/src");
 const resourceReplacementByWebPath = new Map(
@@ -69,11 +74,16 @@ const resourceReplacementByWebPath = new Map(
   ]),
 );
 // Matches the resolved upstream file (`…/nativeApi.ts`) and the specifiers
-// that can name it (`../nativeApi`, `./platform/events`).
+// that can name it (`../nativeApi`, `./platform/events`; `../i18n` and `.` for
+// `i18n/index.ts`).
 const resourceReplacementPattern = new RegExp(
   `(${lynxResourceReplacements
-    .map((entry) => entry.webSource.replace(/\.ts$/, "").replace(/[.*+?^${}()|[\]\\/]/g, "\\$&"))
-    .join("|")})(\\.ts)?$`,
+    .flatMap((entry) => {
+      const name = entry.webSource.replace(/\.ts$/, "");
+      return name.endsWith("/index") ? [name, name.slice(0, -"/index".length)] : [name];
+    })
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&"))
+    .join("|")})(\\.ts)?$|^\\.\\.?$`,
 );
 // Lynx injects `window` into every background bundle as a wrapper parameter
 // with no value, so a member read on it throws. `wsNativeApi.ts` runs here
@@ -114,7 +124,8 @@ export function createLynxResourceReplacementPlugin(rspack: {
       const target = path.resolve(context, request);
       const replacement =
         resourceReplacementByWebPath.get(target) ??
-        resourceReplacementByWebPath.get(`${target}.ts`);
+        resourceReplacementByWebPath.get(`${target}.ts`) ??
+        resourceReplacementByWebPath.get(path.join(target, "index.ts"));
       if (replacement) data.request = replacement;
       return;
     }
@@ -498,6 +509,8 @@ export default defineConfig({
         rootPath,
         "./src/adapters/contextMenuFallback.lynx.ts",
       ),
+      "~/i18n$": path.resolve(rootPath, "./src/platform/i18n.lynx.ts"),
+      "~/i18n/locale$": path.resolve(rootPath, "./src/platform/i18nLocale.lynx.ts"),
       // Session sync (generated `EventRouter`, plan Step 2) reaches these two
       // through `~/…`. The draft store is the Lynx facade (the Web store cannot
       // enter the Lynx bundle, plan decision P6-C1).

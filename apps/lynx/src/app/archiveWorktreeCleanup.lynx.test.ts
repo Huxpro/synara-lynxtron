@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { t } from "~/i18n";
 
 import { beforeEach, describe, expect, it, rs } from "@rstest/core";
 
@@ -97,14 +98,38 @@ describe("archive worktree cleanup", () => {
       "force: false,",
       "reclaimTemporaryBranch: false,",
       "archiveCleanup: { threadId: input.threadId, archiveSequence: input.archiveSequence },",
-      'title: "Worktree kept",',
-      "description: `${displayName} could not be removed safely. Check its task, Git status, or connection.`,",
-      'title: "Worktree removed",',
-      "description: `${displayName} was deleted. Its branch remains available for recovery.`,",
     ]) {
       expect(helper).toContain(line);
       expect(own).toContain(line);
     }
+    // Upstream names the copy by message key (since v1.1.0); the English messages are ours.
+    for (const [upstreamLine, ownLine, message] of [
+      [
+        'title: t("workspace:archiveWorktreeKept"),',
+        'title: "Worktree kept",',
+        t("workspace:archiveWorktreeKept"),
+      ],
+      [
+        'description: t("workspace:archiveWorktreeKeptDescription", { name: displayName }),',
+        "description: `${displayName} could not be removed safely. Check its task, Git status, or connection.`,",
+        t("workspace:archiveWorktreeKeptDescription", { name: "${displayName}" }),
+      ],
+      [
+        'title: t("workspace:archiveWorktreeRemoved"),',
+        'title: "Worktree removed",',
+        t("workspace:archiveWorktreeRemoved"),
+      ],
+      [
+        'description: t("workspace:archiveWorktreeRemovedDescription", { name: displayName }),',
+        "description: `${displayName} was deleted. Its branch remains available for recovery.`,",
+        t("workspace:archiveWorktreeRemovedDescription", { name: "${displayName}" }),
+      ],
+    ] as const) {
+      expect(helper).toContain(upstreamLine);
+      expect(own).toContain(ownLine);
+      expect(ownLine).toContain(message);
+    }
+
     expect(upstream("hooks/useSidebarThreadActions.ts")).toContain(
       `const ARCHIVE_UNDO_TOAST_DURATION_MS = ${ARCHIVE_WORKTREE_CLEANUP_DELAY_MS};`,
     );

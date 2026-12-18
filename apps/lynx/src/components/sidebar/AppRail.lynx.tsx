@@ -17,7 +17,6 @@ import { useEffect, type ReactNode } from "@lynx-js/react";
 import {
   DEFAULT_HIDDEN_RAIL_ITEMS,
   RAIL_ORDERABLE_ITEM_IDS,
-  RAIL_PANEL_ITEM_LABELS,
   buildRailItemOrder,
   railItemForPathname,
   railItemShowsPanel,
@@ -38,6 +37,9 @@ import { toastManager } from "../ui/toast.lynx";
 import { AppRailHelp } from "./AppRailHelp.lynx";
 import { AppRailUsage } from "./AppRailUsage.lynx";
 import "./app-rail.css";
+
+/** Upstream's `APP_RAIL_LABEL_KEYS` (`AppRail.tsx`) for the two panel items, in English. */
+const RAIL_PANEL_ITEM_LABELS = { home: "Home", spaces: "Spaces" } as const;
 
 /** Upstream's `sidebarNavDescriptors` labels for the rail's route items. */
 const RAIL_ROUTE_ITEM_LABELS = {

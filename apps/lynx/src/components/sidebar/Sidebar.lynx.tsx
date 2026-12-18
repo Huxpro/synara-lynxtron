@@ -127,6 +127,7 @@ import { readThreadHeaderSummaryOnce } from "../../app/threadDetailRead.lynx";
 import { withLeasedThreadDetail } from "../../app/threadDetailLease.lynx";
 import { useThreadHandoff } from "../../generated/threadHandoff.generated";
 import { toastManager } from "../ui/toast.lynx";
+import { t } from "~/i18n";
 import { useSidebarSnapshot } from "../../app/sidebarSnapshot.lynx";
 import { ArchiveIcon, ClockIcon, ChevronDownIcon, GitBranchIcon, PlusIcon } from "../../lib/icons";
 import { colorizeLynxSvg } from "../../lib/themedSvg.lynx";
@@ -709,13 +710,13 @@ export function Sidebar({
         const title =
           destination === "this-thread"
             ? "Could not hand off this thread"
-            : "Could not create handoff thread";
+            : t("chat:toast_couldNotCreateHandoffThread");
         const description =
           cause instanceof Error
             ? cause.message
             : destination === "this-thread"
               ? "An error occurred while handing off the thread."
-              : "An error occurred while creating the handoff thread.";
+              : t("chat:toast_couldNotCreateHandoffThreadDescription");
         toastManager.add({ type: "error", title, description });
         setSpaceActionError(`${title}: ${description}`);
       }

@@ -29,7 +29,7 @@ const desktopFlavor = resolveSynaraDesktopFlavor({
 const desktopIdentity = synaraDesktopIdentity(desktopFlavor);
 const APP_DISPLAY_NAME = desktopIdentity.displayName;
 const APP_BUNDLE_ID = desktopIdentity.bundleId;
-const LAUNCHER_VERSION = 7;
+const LAUNCHER_VERSION = 8;
 // Kept in sync with BRAND_ASSET_PATHS.productionMacIconComposer and the macOS
 // icon constants in scripts/lib/desktop-platform-build-config.ts. The packaged
 // build compiles the same asset; this launcher does it for dev and Canary,
@@ -187,7 +187,14 @@ function setPlistBoolean(plistPath, key, value, runCommand) {
   }
 }
 
-function patchMainBundleInfoPlist(appBundlePath, iconPath, bundleId, background, runCommand) {
+function patchMainBundleInfoPlist(
+  appBundlePath,
+  iconPath,
+  bundleId,
+  background,
+  localizedInfoPlists,
+  runCommand,
+) {
   const infoPlistPath = join(appBundlePath, "Contents", "Info.plist");
   setPlistString(infoPlistPath, "CFBundleDisplayName", APP_DISPLAY_NAME, runCommand);
   setPlistString(infoPlistPath, "CFBundleName", APP_DISPLAY_NAME, runCommand);
@@ -210,10 +217,33 @@ function patchMainBundleInfoPlist(appBundlePath, iconPath, bundleId, background,
     AUDIO_CAPTURE_USAGE_DESCRIPTION,
     runCommand,
   );
+  setPlistString(
+    infoPlistPath,
+    "NSScreenCaptureUsageDescription",
+    "Synara captures the windows you authorize for Computer use.",
+    runCommand,
+  );
+  setPlistString(
+    infoPlistPath,
+    "NSAccessibilityUsageDescription",
+    "Synara controls the windows you authorize for Computer use.",
+    runCommand,
+  );
+  setPlistString(
+    infoPlistPath,
+    "NSLocalNetworkUsageDescription",
+    "Synara connects to the browsers it drives on this Mac so agents can browse in the background.",
+    runCommand,
+  );
 
   const resourcesDir = join(appBundlePath, "Contents", "Resources");
   copyFileSync(iconPath, join(resourcesDir, "icon.icns"));
   copyFileSync(iconPath, join(resourcesDir, "electron.icns"));
+  for (const { locale, contents } of localizedInfoPlists) {
+    const localeDir = join(resourcesDir, locale);
+    mkdirSync(localeDir, { recursive: true });
+    writeFileSync(join(localeDir, "InfoPlist.strings"), contents);
+  }
 }
 
 // Chromium derives helper IPC names from the main bundle id, so helper ids must
@@ -350,6 +380,14 @@ export function buildMacLauncher(
   const hasIconComposerSource = existsSync(iconComposerPath);
   const metadataPath = join(runtimeDir, background ? "metadata-background.json" : "metadata.json");
   const desktopPackage = JSON.parse(readFileSync(join(desktopDirectory, "package.json"), "utf8"));
+  const localizationsDir = join(desktopDirectory, "resources", "localizations");
+  const localizedInfoPlists = readdirSync(localizationsDir)
+    .filter((entry) => entry.endsWith(".lproj"))
+    .sort()
+    .map((locale) => ({
+      locale,
+      contents: readFileSync(join(localizationsDir, locale, "InfoPlist.strings"), "utf8"),
+    }));
 
   mkdirSync(runtimeDir, { recursive: true });
 
@@ -359,6 +397,9 @@ export function buildMacLauncher(
     sourceAppMtimeMs: statSync(sourceAppBundlePath).mtimeMs,
     iconMtimeMs: statSync(iconPath).mtimeMs,
     bootstrapHash: createHash("sha256").update(readFileSync(bootstrapPath)).digest("hex"),
+    localizedInfoPlistsHash: createHash("sha256")
+      .update(JSON.stringify(localizedInfoPlists))
+      .digest("hex"),
     appVersion: desktopPackage.version,
     // Layered artwork lives in several files, so track the newest of them.
     iconComposerMtimeMs: hasIconComposerSource ? latestMtimeMs(iconComposerPath) : null,
@@ -380,7 +421,14 @@ export function buildMacLauncher(
   rmSync(metadataPath, { force: true });
   rmSync(targetAppBundlePath, { recursive: true, force: true });
   copyMacAppBundle(sourceAppBundlePath, targetAppBundlePath, runCommand);
-  patchMainBundleInfoPlist(targetAppBundlePath, iconPath, bundleId, background, runCommand);
+  patchMainBundleInfoPlist(
+    targetAppBundlePath,
+    iconPath,
+    bundleId,
+    background,
+    localizedInfoPlists,
+    runCommand,
+  );
   if (hasIconComposerSource) {
     compileGlassAppIcon(targetAppBundlePath, iconComposerPath, runtimeDir, runCommand);
   }

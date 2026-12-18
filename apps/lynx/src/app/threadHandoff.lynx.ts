@@ -13,6 +13,7 @@ import {
 
 import { PROVIDER_DISPLAY_NAMES } from "@synara/contracts";
 import { isProviderKind } from "@synara-web/providerOrdering";
+import { t } from "~/i18n";
 import type { ContextMenuItem, ServerProviderStatus, ServerSettingsView } from "@synara/contracts";
 import { contextMenuGroup } from "@synara-web/lib/contextMenuGroup";
 import {
@@ -134,19 +135,25 @@ export function buildNativeThreadHandoffMenuItems(
   handoffTargets: readonly ThreadHandoffTarget[],
   continueHandoffTargets: readonly ThreadHandoffTarget[],
 ): ContextMenuItem<string>[] {
-  return contextMenuGroup<string>({ id: "handoff", label: "Handoff", separatorBefore: true }, [
-    ...continueHandoffTargets.map((target) => ({
-      id: `handoff-here:${target.instanceId}`,
-      label: `${target.label} in this thread`,
-      standaloneLabel: `Handoff to ${target.label} in this thread`,
-    })),
-    ...handoffTargets.map((target, index) => ({
-      id: `handoff:${target.instanceId}`,
-      label: continueHandoffTargets.length > 0 ? `${target.label} in a new thread` : target.label,
-      standaloneLabel: `Handoff to ${target.label}`,
-      ...(index === 0 && continueHandoffTargets.length > 0 ? { separatorBefore: true } : {}),
-    })),
-  ]).map(({ children, ...item }) => (children ? { ...item, submenu: children } : item));
+  return contextMenuGroup<string>(
+    { id: "handoff", label: t("workspace:handoff"), separatorBefore: true },
+    [
+      ...continueHandoffTargets.map((target) => ({
+        id: `handoff-here:${target.instanceId}`,
+        label: t("workspace:inThisThread", { value0: target.label }),
+        standaloneLabel: t("workspace:handoffToInThisThread", { value0: target.label }),
+      })),
+      ...handoffTargets.map((target, index) => ({
+        id: `handoff:${target.instanceId}`,
+        label:
+          continueHandoffTargets.length > 0
+            ? t("workspace:inANewThread", { value0: target.label })
+            : target.label,
+        standaloneLabel: t("workspace:handoffTo", { value0: target.label }),
+        ...(index === 0 && continueHandoffTargets.length > 0 ? { separatorBefore: true } : {}),
+      })),
+    ],
+  ).map(({ children, ...item }) => (children ? { ...item, submenu: children } : item));
 }
 
 /** The handoff a thread-menu action id names, or `null` for any other action. */

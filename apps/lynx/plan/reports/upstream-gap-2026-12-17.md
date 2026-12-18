@@ -68,11 +68,12 @@ Stage 1 runs one upstream release at a time, not as one merge. A dry run against
 
 ## Stage 1 log
 
-| Step            | Commits | Conflicts | What Lynx had to change                                                                                                                                                                 | Gate                                                            |
-| --------------- | ------: | --------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| v1.0.2          |     232 |         0 | EventRouter patch accepts the snapshot's third argument; subagent labels never show a provider id; transcript reads `turnHeader` and real turn timing; model picker drops OMP role rows | typecheck, tests; **does not start on a fork database** (below) |
-| v1.0.3 → v1.0.4 |      41 |         1 | Context-window meter is a ring again; the Hub rail item has one glyph; live header reads "Working 12s"; retired-migration repair                                                        | certified launch on the pre-merge fixture; results below        |
-| v1.0.4 → v1.0.9 |      91 |  3 + lock | Activity leads with upstream's Priority section and bell rule; send-time handoff uses upstream's exported helpers; route selector keeps subagent children; theme option renamed         | certified launch; results below                                 |
+| Step            | Commits | Conflicts | What Lynx had to change                                                                                                                                                                  | Gate                                                            |
+| --------------- | ------: | --------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| v1.0.2          |     232 |         0 | EventRouter patch accepts the snapshot's third argument; subagent labels never show a provider id; transcript reads `turnHeader` and real turn timing; model picker drops OMP role rows  | typecheck, tests; **does not start on a fork database** (below) |
+| v1.0.3 → v1.0.4 |      41 |         1 | Context-window meter is a ring again; the Hub rail item has one glyph; live header reads "Working 12s"; retired-migration repair                                                         | certified launch on the pre-merge fixture; results below        |
+| v1.0.4 → v1.0.9 |      91 |  3 + lock | Activity leads with upstream's Priority section and bell rule; send-time handoff uses upstream's exported helpers; route selector keeps subagent children; theme option renamed          | certified launch; results below                                 |
+| v1.0.9 → v1.1.0 |      39 | 13 + lock | Upstream's UI is localized (i18next, 3 locales). Lynx gets a port of the message runtime, calls upstream's keys in its mirrors, and translates the settings taxonomy where it renders it | certified launch; results below                                 |
 
 Result at v1.0.4 (Native, dark, 1280×820; the other three configurations not run):
 
@@ -133,6 +134,30 @@ Deltas at v1.0.9, all upstream redesigns to settle at the last rung:
 - **Activity**: Lynx has Priority and "Clear read from Priority"; not ported: the next-chat-needing-attention shortcut, worktree-preparing rows, a hidden child selecting its root row.
 - **Settings**: a Beta-only Connectors section exists upstream; Lynx lists it as not ported.
 
+Result at v1.1.0 (Native, dark, 1280×820):
+
+| Check                                             | Result                                                                      |
+| ------------------------------------------------- | --------------------------------------------------------------------------- |
+| Workspace typecheck; lint; `i18n:check`           | 8/8 tasks; 0 errors; 0 errors                                               |
+| Lynx rstest; Lynx script tests; harness tests     | 1818 pass, 0 fail; 219 pass; 143 pass                                       |
+| Server tests (persistence, local image route)     | pass, except 4 that depend on where the checkout is (below)                 |
+| Web tests of the hand-resolved files              | 18 files pass                                                               |
+| `compare:desktop` launch                          | certified after the i18n port; **failed before it** (below)                 |
+| Native error console; untranslated keys on Native | empty; none on 13 cells and increments                                      |
+| J3, J4, J5, J6 on Native                          | pass                                                                        |
+| J3 on Electron                                    | same Retry failure as v1.0.9                                                |
+| Cells; increments                                 | same counts as v1.0.9. Settings adds one Electron-only control: Language    |
+| `main.lynx.bundle`                                | 7.51 MB → 8.37 MB (the English catalog is 344 KB and loads on both threads) |
+
+What v1.1.0 changed for Lynx:
+
+- **The message runtime is ported, not shared.** Upstream's `i18n/index.ts` is i18next over `Intl`, and `@synara/shared/uiLocale` builds `Intl.Locale` values while it loads. The Lynx main thread has no `Intl` and loads every module: the first build died there with `ReferenceError: Intl is not defined`, then "Snapshot not found" for every element, and the launch was not certified. `src/platform/i18n.lynx.ts` and `i18nLocale.lynx.ts` replace the two upstream modules through `lynxResourceReplacements`. They read upstream's English catalog with the two i18next features it uses (`{{name}}` and `_one`/`_other`). Typecheck, lint and 1,800 tests passed on the broken build; only the launch showed it.
+- **The Native app is English only.** The Language setting (System, English, Español, 简体中文 on Beta) is not ported. The stored preference keeps upstream's shape, so a value written by Electron survives.
+- **Upstream tables now hold keys, and callers translate.** `settingsNavigation.ts` and `settingsSearchIndex.ts` carry `"settings:personal"` where they carried `"Personal"`. Both are strings, so the compiler says nothing and Lynx would print the key. Fixed where Lynx renders them (the fork's settings projections, the search results). Most other upstream functions take a `translate` argument that defaults to `t` and return messages.
+- **Mirrors call upstream's keys** where upstream's statement does (handoff menu and divider, approval actions, provider refresh toast, dock launcher labels, file type label). Mirrors of copy that only tests pin stayed English; their tests now pin upstream's key and that its English message equals the Lynx string.
+- **One copy is gone.** `providerUsageDisplay.ts` imports upstream's `deriveUsagePace` instead of mirroring it.
+- **Fork hooks kept in upstream files**, each with upstream's translated strings: `ReviewFileTreeSearchHeader`, `TerminalSearch` initial query props, the file preview error and empty states, the preview header's "Partial" label and `actionMenuDefaultOpen`, and the `Intl` guard in `automationForm.ts`. The Components Lab and the dock file pane need them.
+
 Rules this produced:
 
 - **Port what survives.** v1.0.2 windowed thread history to 100 messages and v1.0.4 removed it again; the Lynx control written for it lived for one step. Before porting an upstream change, check that it is still in `upstream/main` (`git grep <symbol> upstream/main -- <file>`). Compile fixes follow each step; ports follow the final shape.
@@ -141,6 +166,10 @@ Rules this produced:
 - **Native drops rail taps sent right after a thread opens.** This was the J6 flake ("open the task and return to the board", 4 of 5 failing before any merge). Route logging showed the rail's handler never ran for the Home and Tasks taps that followed the task thread's push; a tap sent later lands. Cause in the app not found (the rail is not animated; no overlay is mounted). `openKanbanSurface` now repeats a Native Tasks tap the rail did not react to and logs each repeat, so the drop stays visible: 6 of 6 since, 1 repeat. Open question: whether a real pointer can lose a tap the same way.
 - **Failed steps say where the app was.** The runner attaches the open thread and the first texts on screen to a failed step (`screen:` in the log and the report).
 - **A failed J4 leaves "Stream assistant messages" off**, and every later J4 in that session fails on "Streaming should start enabled". Relaunch after a J4 failure.
+- **Launch every rung.** A module that throws while the main thread loads it passes typecheck, lint and every unit test. v1.1.0 is the proof.
+- **A string that becomes a key is invisible to the compiler.** `comparison-cells` now reads every string the Native tree shows or announces and fails a cell that contains a bare catalog key (`nativeRawMessageKeys` in the report, "untranslated on Native" in the log). It covers the surfaces the cells open, not the whole app.
+- **Server tests and the checkout's location.** Two `localImageRoute` tests need a checkout outside `/tmp` (macOS allowlists it for temporary images), and two `DatabaseLifecycleLock` tests need a temp path with no symlink: run them with `TMPDIR="$(cd "$TMPDIR" && pwd -P)"`. All four pass that way or in the main checkout; upstream's files are unchanged.
+- **`apps/desktop/scripts/electron-launcher.test.mjs` is a `node:test` file.** A bare `vitest run` in `apps/desktop` reports it as "No test suite found" while its 19 tests pass.
 - **Fixture.** A worktree has no fixture; link `.synara-desktop-comparison/fixture` to the main checkout's. Each launch clones it, so the migrations of the merged server never touch the canonical copy.
 
 ## Risks seen before starting

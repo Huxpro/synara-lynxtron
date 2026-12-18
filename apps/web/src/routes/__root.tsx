@@ -215,6 +215,7 @@ import {
 } from "./-rootEventInvalidation";
 import { createDesktopProjectRecoveryAttemptGate } from "./-desktopProjectRecoveryAttempt";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
+import { t, useTranslation } from "~/i18n";
 
 const SHELL_SNAPSHOT_BOOTSTRAP_FALLBACK_DELAY_MS = 1_500;
 const THREAD_DETAIL_CATCHUP_INTERVAL_MS = 1_500;
@@ -314,6 +315,8 @@ function GlobalComponentsLabMenuNavigation() {
 }
 
 function RootRouteView() {
+  const { t } = useTranslation();
+
   useAppTypography();
   useAppDensity();
   useChatWidth();
@@ -371,7 +374,7 @@ function RootRouteView() {
         <div className="flex h-screen flex-col bg-background text-foreground">
           <div className="flex flex-1 items-center justify-center">
             <p className="text-ui leading-snug text-muted-foreground">
-              Connecting to {APP_DISPLAY_NAME} server...
+              {t("common:connectingTo")} {APP_DISPLAY_NAME} {t("common:server2")}
             </p>
           </div>
         </div>
@@ -417,12 +420,14 @@ function RootRouteView() {
 }
 
 function TransportCompatibilityView({ issue }: { issue: WsCompatibilityError }) {
+  const { t } = useTranslation();
+
   const title =
     issue.action === "update-client"
-      ? "This Synara client needs an update."
+      ? t("common:thisSynaraClientNeedsAnUpdate")
       : issue.action === "update-server"
-        ? "The Synara server needs an update."
-        : "Synara needs to reconnect with a matching build.";
+        ? t("common:theSynaraServerNeedsAnUpdate")
+        : t("common:synaraNeedsToReconnectWithAMatchingBuild");
   const guidance =
     issue.action === "update-client"
       ? "Update or reload this client, then reconnect."
@@ -442,7 +447,7 @@ function TransportCompatibilityView({ issue }: { issue: WsCompatibilityError }) 
         <p className="mt-2 text-ui leading-relaxed text-muted-foreground">{issue.message}</p>
         <p className="mt-2 text-ui leading-relaxed text-muted-foreground">{guidance}</p>
         <p className="mt-4 text-ui leading-snug text-muted-foreground/80">
-          Client {APP_VERSION} · Server {issue.serverBuild}
+          {t("common:client")} {APP_VERSION} {t("common:server")} {issue.serverBuild}
         </p>
         <div className="mt-5">
           <Button
@@ -450,7 +455,7 @@ function TransportCompatibilityView({ issue }: { issue: WsCompatibilityError }) 
             className={dialogActionButtonClassName}
             onClick={() => window.location.reload()}
           >
-            Reload app
+            {t("common:common_reloadApp")}
           </Button>
         </div>
       </section>
@@ -584,11 +589,11 @@ async function runProviderUpdateAll(params: {
     trackedToast?.toastId ??
     toastManager.add({
       type: "loading",
-      title: "Updating providers...",
+      title: t("common:common_updatingProviders"),
       description:
         providers.length === 1
-          ? `Updating ${providerStatusDisplayName(providers[0]!)}.`
-          : `Updating ${providers.length} providers.`,
+          ? t("common:updating", { value0: providerStatusDisplayName(providers[0]!) })
+          : t("common:updatingProviders", { value0: providers.length }),
       timeout: 0,
     });
   activeToastRef.current = { kind: "update", key: activeNotificationKey, toastId };
@@ -602,11 +607,11 @@ async function runProviderUpdateAll(params: {
 
   toastManager.update(toastId, {
     type: "loading",
-    title: "Updating providers...",
+    title: t("common:common_updatingProviders"),
     description:
       providers.length === 1
-        ? `Updating ${providerStatusDisplayName(providers[0]!)}.`
-        : `Updating ${providers.length} providers.`,
+        ? t("common:updating", { value0: providerStatusDisplayName(providers[0]!) })
+        : t("common:updatingProviders", { value0: providers.length }),
     actionProps: undefined,
     data: { onClose: dismissProgressToast },
     timeout: 0,
@@ -700,11 +705,13 @@ async function runProviderUpdateAll(params: {
       type: "error",
       title:
         failures.length === providers.length
-          ? "Provider updates failed"
-          : "Some provider updates failed",
+          ? t("common:common_providerUpdatesFailed")
+          : t("common:common_someProviderUpdatesFailed"),
       description:
         manualCommands.length > 0
-          ? `${failureLines}\n\nCopy the command${manualCommands.length === 1 ? "" : "s"} below to update manually in a terminal.`
+          ? t("common:copyTheCommandsBelowToUpdateManuallyInA", {
+              failures: failureLines,
+            })
           : failureLines,
       data: {
         onClose: dismissProgressToast,
@@ -720,9 +727,9 @@ async function runProviderUpdateAll(params: {
     type: "success",
     title:
       providers.length === 1
-        ? `${providerStatusDisplayName(providers[0]!)} updated`
-        : `${providers.length} providers updated`,
-    description: "New sessions will use the refreshed provider tools.",
+        ? t("common:updated2", { value0: providerStatusDisplayName(providers[0]!) })
+        : t("common:providersUpdated", { value0: providers.length }),
+    description: t("common:common_refreshedProviderTools"),
     data: { onClose: dismissProgressToast },
     timeout: 6000,
   });
@@ -733,6 +740,8 @@ function ProviderUpdateNotifications({
 }: {
   readonly liveVersionCheckCompleted: boolean;
 }) {
+  const { t } = useTranslation();
+
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { settings } = useAppSettings();
@@ -796,12 +805,15 @@ function ProviderUpdateNotifications({
     const providerName = providerStatusDisplayName(firstProvider);
     const title =
       outdatedProviders.length === 1
-        ? `${providerName} update available`
-        : `${outdatedProviders.length} provider updates available`;
+        ? t("common:updateAvailable", { value0: providerName })
+        : t("common:providerUpdatesAvailable", { value0: outdatedProviders.length });
     const description =
       outdatedProviders.length === 1
-        ? `${providerName} has a newer version available.`
-        : `${providerName} and ${additionalCount} more provider${additionalCount === 1 ? "" : "s"} have newer versions available.`;
+        ? t("common:hasANewerVersionAvailable", { value0: providerName })
+        : t("common:updatesAvailableForAndMoreProviders", {
+            provider: providerName,
+            count: additionalCount,
+          });
 
     let toastId!: ProviderUpdateToastId;
     const closeTrackedPrompt = () => {
@@ -816,7 +828,7 @@ function ProviderUpdateNotifications({
       description,
       timeout: 0,
       actionProps: {
-        children: "Review updates",
+        children: t("common:providerReviewUpdates"),
         onClick: () => {
           if (activeToastRef.current?.toastId === toastId) {
             toastManager.close(toastId);
@@ -831,7 +843,7 @@ function ProviderUpdateNotifications({
       data: {
         onClose: closeTrackedPrompt,
         secondaryActionProps: {
-          children: "Update all",
+          children: t("common:providerUpdateAll"),
           onClick: () => {
             void updateAll(oneClickProviders);
           },
@@ -839,7 +851,15 @@ function ProviderUpdateNotifications({
       },
     });
     activeToastRef.current = { kind: "prompt", key: notificationKey, toastId };
-  }, [isUpdatingAll, navigate, notificationKey, oneClickProviders, outdatedProviders, updateAll]);
+  }, [
+    isUpdatingAll,
+    navigate,
+    notificationKey,
+    oneClickProviders,
+    outdatedProviders,
+    updateAll,
+    t,
+  ]);
 
   return null;
 }
@@ -1014,6 +1034,8 @@ function GlobalWhatsNewSurface() {
 }
 
 function RootRouteErrorView({ error, reset }: ErrorComponentProps) {
+  const { t } = useTranslation();
+
   const message = errorMessage(error);
   const details = errorDetails(error);
 
@@ -1026,12 +1048,14 @@ function RootRouteErrorView({ error, reset }: ErrorComponentProps) {
 
       <section className="relative w-full max-w-xl rounded-2xl border border-border/80 bg-card/90 p-6 shadow-2xl shadow-black/20 backdrop-blur-md sm:p-8">
         <p className="text-ui-sm font-semibold text-muted-foreground">{APP_DISPLAY_NAME}</p>
-        <h1 className="mt-3 text-2xl font-semibold sm:text-3xl">Something went wrong.</h1>
+        <h1 className="mt-3 text-2xl font-semibold sm:text-3xl">
+          {t("common:somethingWentWrong")}
+        </h1>
         <p className="mt-2 text-ui leading-relaxed text-muted-foreground">{message}</p>
 
         <div className="mt-5 flex flex-wrap gap-2">
           <Button size="sm" className={dialogActionButtonClassName} onClick={() => reset()}>
-            Try again
+            {t("chat:profile_tryAgain")}
           </Button>
           <Button
             size="sm"
@@ -1039,14 +1063,14 @@ function RootRouteErrorView({ error, reset }: ErrorComponentProps) {
             className={dialogActionButtonClassName}
             onClick={() => window.location.reload()}
           >
-            Reload app
+            {t("common:common_reloadApp")}
           </Button>
         </div>
 
         <details className="group mt-5 overflow-hidden rounded-lg border border-border/70 bg-background/55">
           <summary className="cursor-pointer list-none px-3 py-2 text-ui leading-snug font-medium text-muted-foreground">
-            <span className="group-open:hidden">Show error details</span>
-            <span className="hidden group-open:inline">Hide error details</span>
+            <span className="group-open:hidden">{t("common:common_showErrorDetails")}</span>
+            <span className="hidden group-open:inline">{t("common:common_hideErrorDetails")}</span>
           </summary>
           <pre className="max-h-56 overflow-auto border-t border-border/70 bg-background/80 px-3 py-2 text-xs text-foreground/85">
             {details}
@@ -1066,7 +1090,7 @@ function errorMessage(error: unknown): string {
     return error;
   }
 
-  return "An unexpected router error occurred.";
+  return t("common:common_unexpectedRouterError");
 }
 
 function errorDetails(error: unknown): string {
@@ -1260,6 +1284,8 @@ function releaseOrphanedThreadDetail(input: {
 }
 
 function EventRouter() {
+  const { t } = useTranslation();
+
   useDeviceEventBridge();
   useComputerEventBridge();
   const syncServerShellSnapshot = useStore((store) => store.syncServerShellSnapshot);
@@ -1705,8 +1731,8 @@ function EventRouter() {
           toastManager.add({
             id: `stream-overflow:retry-failed:${threadId}`,
             type: "error",
-            title: "Unable to resume thread updates",
-            description: "Try again when the server responds.",
+            title: t("common:unableToResumeThreadUpdates"),
+            description: t("common:tryAgainWhenTheServerResponds"),
             data: { threadId },
           });
         }
@@ -2526,9 +2552,8 @@ function EventRouter() {
       toastManager.add({
         id: toastId,
         type: "error",
-        title: "Workspace updates paused",
-        description:
-          "The update stream could not keep up after repeated retries. Retry to resume workspace updates.",
+        title: t("common:workspaceUpdatesPaused"),
+        description: t("common:theUpdateStreamCouldNotKeepUpAfterRepeated"),
         timeout: 0,
         actionProps: {
           children: "Retry updates",
@@ -2545,8 +2570,8 @@ function EventRouter() {
               toastManager.add({
                 id: "stream-overflow:shell:retry-failed",
                 type: "error",
-                title: "Unable to resume workspace updates",
-                description: "Try again when the server responds.",
+                title: t("common:unableToResumeWorkspaceUpdates"),
+                description: t("common:tryAgainWhenTheServerResponds"),
               });
             });
           },
@@ -2570,12 +2595,14 @@ function EventRouter() {
       if (failure.code === ORCHESTRATION_STREAM_OVERFLOW_CODE) {
         const toastId = threadOverflowToastId(threadId);
         const threadTitle = getThreadFromState(useStore.getState(), threadId)?.title;
-        const threadLabel = threadTitle ? `“${threadTitle}”` : "this thread";
+        const threadLabel = threadTitle
+          ? t("common:symbol4", { value0: threadTitle })
+          : t("common:thisThread");
         toastManager.add({
           id: toastId,
           type: "error",
-          title: "Thread updates paused",
-          description: `The update stream for ${threadLabel} could not keep up after repeated retries. Retry to resume updates.`,
+          title: t("common:threadUpdatesPaused"),
+          description: t("common:theUpdateStreamForCouldNotKeepUpAfter", { value0: threadLabel }),
           timeout: 0,
           data: { threadId },
           actionProps: {
@@ -2622,7 +2649,9 @@ function EventRouter() {
         if (event.cliKind || currentCliKind !== null) {
           terminalStore.setTerminalMetadata(terminalThreadId, event.terminalId, {
             cliKind: event.cliKind,
-            label: event.cliKind ? defaultTerminalTitleForCliKind(event.cliKind) : "Terminal",
+            label: event.cliKind
+              ? defaultTerminalTitleForCliKind(event.cliKind)
+              : t("workspace:viewportPane_terminal"),
           });
         }
       }
@@ -2720,7 +2749,7 @@ function EventRouter() {
 
       toastManager.add({
         type: "warning",
-        title: "Invalid keybindings configuration",
+        title: t("common:common_invalidKeybindingsConfig"),
         description: issue.message,
         actionProps: {
           children: "Open keybindings.json",
@@ -2737,9 +2766,11 @@ function EventRouter() {
               .catch((error) => {
                 toastManager.add({
                   type: "error",
-                  title: "Unable to open keybindings file",
+                  title: t("common:advanced_unableToOpenKeybindings"),
                   description:
-                    error instanceof Error ? error.message : "Unknown error opening file.",
+                    error instanceof Error
+                      ? error.message
+                      : t("common:common_unknownErrorOpeningFile"),
                 });
               });
           },

@@ -74,7 +74,10 @@
     "browser:cleanup": "scripts/cleanup-agent-browser.sh",
     "browser:gate": "bun run browser:cleanup && bun run browser:run -- agent-browser session list --json",
     "browser:run": "scripts/run-with-agent-browser-cleanup.sh",
-    "lynx:css-report": "node scripts/lynx-css-report.ts"
+    "lynx:css-report": "node scripts/lynx-css-report.ts",
+    "i18n:check": "bun scripts/i18n.ts check",
+    "i18n:extract": "bun scripts/i18n.ts extract",
+    "i18n:coverage": "bun scripts/i18n.ts coverage"
   },
   "devDependencies": {
     "@effect/tsgo": "0.41.0",

@@ -82,6 +82,7 @@ import type { PendingFileUndo } from "@synara-web/components/ChatView.logic";
 import { readNativeApi } from "~/nativeApi";
 import { newCommandId } from "~/lib/utils";
 import { toastManager } from "~/components/ui/toast";
+import { t } from "~/i18n";
 ${changedFileRules}
 export function createPlanCardActions(input: {
   filename: string; markdown: string; workspaceRoot: string | undefined;
