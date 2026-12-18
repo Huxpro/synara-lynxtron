@@ -63,7 +63,7 @@ export const COMPARISON_RENDERER_STORAGE_KEYS = Object.freeze([
   "synara:recent-views:v1",
   "synara:safari-access-onboarding:v1",
   "synara:project-import-announcement:v1",
-  "synara:feature-tour:since-0.9.2:v1",
+  "synara:app-tour:v1",
 ]);
 
 // A key no app version knows, seeded into app settings so a workflow can prove
@@ -704,7 +704,9 @@ export function electronComparisonUrlMatches(candidateUrl, expectedUrl) {
 // is answered "later", the Remote Connections announcement (upstream v1.5.0, a modal
 // that opens over whatever page is up) is acknowledged, and the import announcement is
 // marked seen for this installation (the server's worktrees directory), exactly as a
-// user would.
+// user would. The app tour's seen-list is upstream's `FEATURE_TOUR_STORAGE_KEY`; upstream
+// renames it whenever it wants everyone to see a new tour once ("feature-tour:since-0.9.2"
+// before v1.5.4), and `dev-electron-lynxtron.test.mjs` pins it against upstream's source.
 export function comparisonRendererResetExpression(
   theme,
   appSnap = "acknowledged",
@@ -714,7 +716,7 @@ export function comparisonRendererResetExpression(
 ) {
   return `(() => { const state = Object.fromEntries(${JSON.stringify(
     COMPARISON_RENDERER_STORAGE_KEYS,
-  )}.flatMap((key) => { const value = localStorage.getItem(key); return value === null ? [] : [[key, value]]; })); const appSettings = JSON.parse(state['synara:app-settings:v1'] ?? '{}'); appSettings.enableProviderUpdateChecks = false; appSettings.enableTaskCompletionToasts = false; appSettings[${JSON.stringify(COMPARISON_UNKNOWN_SETTING.key)}] = ${JSON.stringify(COMPARISON_UNKNOWN_SETTING.value)}; if (${JSON.stringify(chatFontSize)} !== null) appSettings.chatFontSizePx = ${JSON.stringify(chatFontSize)}; state['synara:app-settings:v1'] = JSON.stringify(appSettings); if (${JSON.stringify(threadId)} !== null) state['synara:recent-views:v1'] = JSON.stringify({ state: { recentViews: [{ kind: 'thread', threadId: ${JSON.stringify(threadId)} }, { kind: 'settings', section: 'general' }] }, version: 0 }); localStorage.clear(); for (const [key, value] of Object.entries(state)) localStorage.setItem(key, value); localStorage.setItem('synara:theme', ${JSON.stringify(theme)}); localStorage.setItem('synara:safari-access-onboarding:v1', '"later"'); localStorage.setItem('synara:remote-connections-announcement:v1', '{"acknowledged":true}'); if (${JSON.stringify(installationKey)} !== null) for (const seenKey of ['synara:project-import-announcement:v1', 'synara:feature-tour:since-0.9.2:v1']) localStorage.setItem(seenKey, JSON.stringify([${JSON.stringify(installationKey)}])); if (${JSON.stringify(appSnap)} === 'welcome') localStorage.removeItem('synara:appsnap-welcome:v1'); else localStorage.setItem('synara:appsnap-welcome:v1', '{"acknowledged":true}'); location.reload(); })(); undefined`;
+  )}.flatMap((key) => { const value = localStorage.getItem(key); return value === null ? [] : [[key, value]]; })); const appSettings = JSON.parse(state['synara:app-settings:v1'] ?? '{}'); appSettings.enableProviderUpdateChecks = false; appSettings.enableTaskCompletionToasts = false; appSettings[${JSON.stringify(COMPARISON_UNKNOWN_SETTING.key)}] = ${JSON.stringify(COMPARISON_UNKNOWN_SETTING.value)}; if (${JSON.stringify(chatFontSize)} !== null) appSettings.chatFontSizePx = ${JSON.stringify(chatFontSize)}; state['synara:app-settings:v1'] = JSON.stringify(appSettings); if (${JSON.stringify(threadId)} !== null) state['synara:recent-views:v1'] = JSON.stringify({ state: { recentViews: [{ kind: 'thread', threadId: ${JSON.stringify(threadId)} }, { kind: 'settings', section: 'general' }] }, version: 0 }); localStorage.clear(); for (const [key, value] of Object.entries(state)) localStorage.setItem(key, value); localStorage.setItem('synara:theme', ${JSON.stringify(theme)}); localStorage.setItem('synara:safari-access-onboarding:v1', '"later"'); localStorage.setItem('synara:remote-connections-announcement:v1', '{"acknowledged":true}'); if (${JSON.stringify(installationKey)} !== null) for (const seenKey of ['synara:project-import-announcement:v1', 'synara:app-tour:v1']) localStorage.setItem(seenKey, JSON.stringify([${JSON.stringify(installationKey)}])); if (${JSON.stringify(appSnap)} === 'welcome') localStorage.removeItem('synara:appsnap-welcome:v1'); else localStorage.setItem('synara:appsnap-welcome:v1', '{"acknowledged":true}'); location.reload(); })(); undefined`;
 }
 
 /** Opens one singleton right-dock pane through the canonical Electron store. */

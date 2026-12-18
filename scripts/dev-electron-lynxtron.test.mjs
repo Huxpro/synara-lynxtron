@@ -618,7 +618,7 @@ describe("Electron and Lynxtron comparison launcher", () => {
     )(localStorage, location);
     expect(values.get("synara:project-import-announcement:v1")).toBe('["/fixture/worktrees"]');
     // Upstream's feature tour sheet records seen installations the same way.
-    expect(values.get("synara:feature-tour:since-0.9.2:v1")).toBe('["/fixture/worktrees"]');
+    expect(values.get("synara:app-tour:v1")).toBe('["/fixture/worktrees"]');
   });
 
   it("can explicitly retain the AppSnap welcome state for dialog comparison", () => {
@@ -1083,6 +1083,18 @@ describe("Electron and Lynxtron comparison launcher", () => {
     );
   });
 
+  it("marks the tour upstream currently shows as seen", () => {
+    const store = readFileSync(
+      new URL("../apps/web/src/featureTour/store.ts", import.meta.url),
+      "utf8",
+    );
+    const key = /FEATURE_TOUR_STORAGE_KEY = "([^"]+)"/.exec(store)?.[1];
+    expect(COMPARISON_RENDERER_STORAGE_KEYS).toContain(key);
+    expect(comparisonRendererResetExpression("dark", "acknowledged", null, null, "/w")).toContain(
+      `'${key}'`,
+    );
+  });
+
   it("copies only canonical visual/settings state into the owned Lynx KV", () => {
     const root = mkdtempSync(join(tmpdir(), "synara-renderer-state-"));
     const paths = resolveDesktopComparisonPaths(root);
@@ -1096,7 +1108,7 @@ describe("Electron and Lynxtron comparison launcher", () => {
       "synara:recent-views:v1",
       "synara:safari-access-onboarding:v1",
       "synara:project-import-announcement:v1",
-      "synara:feature-tour:since-0.9.2:v1",
+      "synara:app-tour:v1",
     ]);
     writeComparisonRendererState(paths, {
       "synara:theme": "dark",

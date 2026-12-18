@@ -18,6 +18,7 @@ import {
   openPullRequestsSurface,
   openSettings,
   pick,
+  SETTINGS_SECTION_LABELS,
   settingsShown,
 } from "./comparison-navigation.mjs";
 import { waitFor } from "./comparison-workflow.mjs";
@@ -1408,7 +1409,7 @@ const SETTINGS_TARGETS = {
 const AUTOMATION_ROW_SELECTOR = '[role="button"]';
 
 /** Settings nav label of the section that owns the streaming switch (`settingsNavigation.ts`). */
-const BEHAVIOR_SECTION = "Chat behavior";
+const BEHAVIOR_SECTION = SETTINGS_SECTION_LABELS.behavior;
 
 /** Scrolls the page content until `target` is on screen. */
 async function scrollIntoView(driver, target, point, maxSteps = 10) {

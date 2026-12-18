@@ -143,7 +143,7 @@
         "RIGHT_DOCK_PANE_LABEL_KEYS"
       ],
       "copies": ["apps/web/src/components/chat/rightDockLauncher.logic.ts"],
-      "sha256": "eacb782a79d6751a4c77ec76ac6601e1fafe8f126529acbddc4233799ee9d187"
+      "sha256": "368cf559c0b206fd0a0eecf6867eb05e7d86ee4b1c6921c9a30b327ca7288ce2"
     },
     {
       "upstream": "apps/web/src/components/chat/useChatProviderModels.ts",

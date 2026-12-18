@@ -10,6 +10,16 @@ import { waitFor } from "./comparison-workflow.mjs";
 
 export const pick = (driver, targets) => targets[driver.kind] ?? targets.both;
 
+/**
+ * Settings section names as upstream's navigation shows them, on both renderers (Lynx
+ * renders the same taxonomy). `comparison-navigation.test.mjs` pins each against
+ * upstream's message catalog, so a rename fails a unit test before a run times out.
+ */
+export const SETTINGS_SECTION_LABELS = Object.freeze({
+  shortcuts: "Keyboard shortcuts",
+  behavior: "Chats",
+});
+
 export const NAVIGATION_TARGETS = Object.freeze({
   settings: {
     // The account button of a signed-out app (the fixture never signs in).
@@ -18,10 +28,11 @@ export const NAVIGATION_TARGETS = Object.freeze({
   },
   // Electron only: the Settings item of the account button's menu.
   settingsMenuItem: { electron: { selector: '[role="menuitem"]', text: "Settings" } },
-  // Proof that the Settings sidebar is the one on screen.
+  // Proof that the Settings sidebar is the one on screen: a section row both renderers
+  // list (upstream's `settings:nav_keyboardShortcuts`; "Keybindings" before v1.5.4).
   settingsShown: {
-    electron: { selector: "button", text: "Keybindings" },
-    native: { label: "Keybindings" },
+    electron: { selector: "button", text: SETTINGS_SECTION_LABELS.shortcuts },
+    native: { label: SETTINGS_SECTION_LABELS.shortcuts },
   },
   appSidebar: { both: { label: "Home" } },
   newThread: {

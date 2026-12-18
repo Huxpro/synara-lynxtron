@@ -940,18 +940,6 @@ function TranscriptMessage({
                 markdownTreesByWorkEntryId={row.markdownTreesByWorkEntryId}
                 workspaceRoot={workspaceRoot}
               />
-            ) : chunk.kind === "background-group" ? (
-              // Upstream folds three or more background tasks under one
-              // expandable line; Lynx lists them until that row is ported.
-              chunk.entries.map((entry) => (
-                <TranscriptWorkEntry
-                  key={entry.id}
-                  chatFontSizePx={chatFontSizePx}
-                  entry={entry}
-                  markdownTree={row.markdownTreesByWorkEntryId?.[entry.id]}
-                  workspaceRoot={workspaceRoot}
-                />
-              ))
             ) : chunk.item.kind === "work" ? (
               <TranscriptWorkEntry
                 key={chunk.item.id}

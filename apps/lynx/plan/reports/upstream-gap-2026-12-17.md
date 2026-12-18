@@ -75,6 +75,7 @@ Stage 1 runs one upstream release at a time, not as one merge. A dry run against
 | v1.0.4 → v1.0.9 |      91 |  3 + lock | Activity leads with upstream's Priority section and bell rule; send-time handoff uses upstream's exported helpers; route selector keeps subagent children; theme option renamed                                                   | certified launch; results below                                 |
 | v1.0.9 → v1.1.0 |      39 | 13 + lock | Upstream's UI is localized (i18next, 3 locales). Lynx gets a port of the message runtime, calls upstream's keys in its mirrors, and translates the settings taxonomy where it renders it                                          | certified launch; results below                                 |
 | v1.1.0 → v1.5.0 |     623 | 12 + lock | Upstream adds accounts and remote connections (control another computer). Lynx stays local: ports of the connection clients, the active host and the execution-scoped storage; the logo and the i18n port follow upstream's moves | certified launch; results below                                 |
+| v1.5.0 → v1.5.4 |      59 |         2 | Upstream redesigns Settings navigation and moves background tasks out of the transcript. Lynx drops its background-task rows and lists four new settings sections as not ported                                                   | certified launch; results below                                 |
 
 Result at v1.0.4 (Native, dark, 1280×820; the other three configurations not run):
 
@@ -191,6 +192,33 @@ Harness changes at v1.5.0 (both survive in `upstream/main`):
 - **Settings on Electron is in the account button's menu**, not on the rail. `openSettings` taps "Sign in" and then the menu's Settings item on Electron, and the rail button on Native.
 - **A new first-run modal**, "Introducing Remote Connections", opened over the settings cell and blocked every later tap. The renderer reset acknowledges it like the other first-run surfaces.
 - **The toolchain is Bun 1.4.4** (`.mise.toml`, `packageManager`). Bun 1.4.2 applied `patches/betterwright@2.7.3.patch` wrongly: the patched `package.json` was not valid JSON and `apps/desktop` did not type-check. Install with 1.4.4, and delete the cached `betterwright@2.7.3@@@1_patch_hash=…` entry a 1.4.2 install left behind.
+
+Result at v1.5.4 (Native, dark, 1280×820):
+
+| Check                                             | Result                                                                                                                                                                                                                                                           |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Workspace typecheck; lint; `i18n:check`           | 13/13 tasks; 0 errors; 0 errors                                                                                                                                                                                                                                  |
+| Lynx rstest; Lynx script tests; harness tests     | 1817 pass, 0 fail; 224 pass; 153 pass                                                                                                                                                                                                                            |
+| `compare:desktop` launch                          | certified                                                                                                                                                                                                                                                        |
+| Native error console; untranslated keys on Native | empty; none on 13 cells and increments                                                                                                                                                                                                                           |
+| J3 on Native; J4, J5, J6 on both                  | pass                                                                                                                                                                                                                                                             |
+| J3 on Electron                                    | same Retry failure                                                                                                                                                                                                                                               |
+| Cells                                             | same Electron-only controls as v1.5.0. landing 40/42, thread 33/44, settings 17/18, kanban 16/18, pr 26/26, automations 17/17. Settings adds Electron-only rows ("Agent and account", "Keep computer awake", "Stay awake for remote access", "Timestamp format") |
+| Increments                                        | 1/7, unchanged                                                                                                                                                                                                                                                   |
+| Not run                                           | J1, J2, J7; light theme and 1440×900; the browser pair; the full web and server suites; packaging; `migrations:check`                                                                                                                                            |
+
+What v1.5.4 changed for Lynx:
+
+- **Settings navigation is regrouped and renamed** (You, Synara, Agents, Connections, Workspace, System; "Keybindings" is "Keyboard shortcuts", "Chat behavior" is "Chats", "Agent providers" is "Providers"). Lynx renders upstream's taxonomy, so its sidebar changed with it and nothing was ported by hand. The fork's navigation projection now carries upstream's `hideLabel`, so the first group has no heading on Lynx either. Accounts, Layout, Privacy and About are new sections and are listed as not ported, like Connections.
+- **Background tasks left the transcript.** Upstream shows them in a dock pane instead (`BackgroundTasksDockPane`, still there in `upstream/main`). Lynx's transcript loses its background-task rows with the shared logic and has no pane for them yet: on Lynx a background task is not visible anywhere until that pane is ported. This is the first item of the port queue.
+- **Upstream split the settings route** into one view per section (`components/settings/views/`). The Lynx pins that read option lists from `routes/_chat.settings.tsx` read the views now.
+- **Not ported, visible on Electron only:** child threads nested under their parent in the sidebar, several pull requests per thread, the spotlight app tour.
+
+Harness changes at v1.5.4:
+
+- **Settings section names come from one table** (`SETTINGS_SECTION_LABELS`), pinned by a unit test to upstream's message catalog. Both renderers timed out on "Keybindings" before this.
+- **The app tour's seen-key was renamed** (`synara:app-tour:v1`), so the tour opened over the landing cell on some runs. The reset writes the new key, and a unit test reads the key from upstream's `featureTour/store.ts`.
+- **Selector pins allow for the child-thread stems** upstream put between a row's hover anchor and its button. The selectors themselves did not change.
 
 Rules this produced:
 

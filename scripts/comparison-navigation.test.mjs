@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -8,6 +10,7 @@ import {
   openKanbanSurface,
   openSettings,
   pick,
+  SETTINGS_SECTION_LABELS,
   settledBox,
   showAppSidebar,
 } from "./comparison-navigation.mjs";
@@ -35,11 +38,31 @@ describe("comparison navigation", () => {
     }
     expect(pick({ kind: "electron" }, NAVIGATION_TARGETS.settingsShown)).toEqual({
       selector: "button",
-      text: "Keybindings",
+      text: "Keyboard shortcuts",
     });
     expect(pick({ kind: "native" }, NAVIGATION_TARGETS.settingsShown)).toEqual({
-      label: "Keybindings",
+      label: "Keyboard shortcuts",
     });
+  });
+
+  it("names settings sections as upstream's catalog does", () => {
+    const navigation = readFileSync(
+      new URL("../apps/web/src/settingsNavigation.ts", import.meta.url),
+      "utf8",
+    );
+    const messages = JSON.parse(
+      readFileSync(
+        new URL("../packages/shared/src/locales/en/settings.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    for (const [section, label] of Object.entries(SETTINGS_SECTION_LABELS)) {
+      const key = new RegExp(
+        `id: "${section}",\\s+group: "[a-z]+",\\s+label: "settings:([A-Za-z_]+)"`,
+      ).exec(navigation)?.[1];
+      expect(key, section).toBeTruthy();
+      expect(messages[key], section).toBe(label);
+    }
   });
 
   it("opens Settings from Electron's account menu and from Native's rail", async () => {

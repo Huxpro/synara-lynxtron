@@ -68,14 +68,15 @@ describe("Electron sidebar selectors", () => {
     for (const scope of ELECTRON_THREAD_ROW_SCOPES) {
       expect(sidebarLogic).toMatch(new RegExp(`SidebarThreadHoverAnchorScope =[^;]*"${scope}"`));
     }
-    // Pinned rows: anchor wrapper, then the row button.
+    // Pinned rows: anchor wrapper, then the row button (since v1.5.4 the child-thread
+    // stems and chip sit between them).
     expect(sidebar).toMatch(
-      /data-thread-hover-anchor=\{hoverAnchorId\}[\s\S]{0,400}role="button"\s+tabIndex=\{0\}\s+data-thread-item/,
+      /data-thread-hover-anchor=\{hoverAnchorId\}[\s\S]{0,1000}role="button"\s+tabIndex=\{0\}\s+data-thread-item/,
     );
     expect(sidebar).toContain('scope: "pinned"');
     // Project and chat rows: the anchor is the list item, the row is the sub button.
     expect(sidebar).toMatch(
-      /<SidebarMenuSubItem[\s\S]{0,200}data-thread-hover-anchor=\{hoverAnchorId\}[\s\S]{0,400}<SidebarMenuSubButton/,
+      /<SidebarMenuSubItem[\s\S]{0,200}data-thread-hover-anchor=\{hoverAnchorId\}[\s\S]{0,1000}<SidebarMenuSubButton/,
     );
     expect(sidebar).toContain('scope: topLevel ? "chat" : "project"');
     expect(sidebarPrimitives).toContain('"data-sidebar": "menu-sub-button"');

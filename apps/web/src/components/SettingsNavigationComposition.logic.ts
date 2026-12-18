@@ -9,6 +9,8 @@ import { SETTINGS_NAV_GROUPS, SETTINGS_NAV_ITEMS } from "../settingsNavigation";
 export type SettingsNavigationCompositionGroup = {
   readonly id: (typeof SETTINGS_NAV_GROUPS)[number]["id"];
   readonly label: string;
+  /** Upstream's pinned group (Profile, Accounts) tops the list without a visible heading. */
+  readonly hideLabel: boolean;
   readonly items: ReadonlyArray<{
     readonly id: SettingsSectionId;
     readonly label: string;
@@ -26,6 +28,7 @@ export function resolveSettingsNavigationCompositionGroups(input: {
     id: group.id,
     // Upstream keeps message keys in the taxonomy; callers translate at render time.
     label: t(group.label),
+    hideLabel: group.hideLabel === true,
     items: SETTINGS_NAV_ITEMS.filter((item) => item.group === group.id).map((item) => ({
       id: item.id,
       label: t(item.label),
