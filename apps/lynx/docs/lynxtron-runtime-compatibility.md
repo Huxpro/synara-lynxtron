@@ -166,6 +166,17 @@ that only keeps a formatter in a constant (upstream's `lib/automationForm.ts`,
 v1.8.1) needs no port: list it in `LOAD_TIME_INTL_WEB_SOURCES` (lynx.config.ts),
 which binds its `Intl` to `src/platform/loadTimeIntl.lynx.ts`.
 
+Regular expressions have no Unicode property escapes (`\p{Zs}`, `\p{L}`). The
+encoder refuses a main-thread script that holds such a literal ("invalid escape
+sequence in regular expression", at build time), and a `new RegExp` with one
+throws when it runs. A use inside a function the main thread never reaches is
+dropped from its script and costs nothing. A module that builds the expressions
+while it loads (upstream's `@synara/shared/diagnosticsRedaction`, v2.3.0) stops
+the build: list it in `UNICODE_PROPERTY_CLASS_SOURCES` (lynx.config.ts), which
+compiles each property inside a character class as the code points it holds.
+`@lynx-js/tasm`'s `lepusCheck` accepts these expressions and is not a test for
+them; encode a script to check one.
+
 There are no browser globals. The loader binds the bare names `window`,
 `document`, `localStorage` and the others in `BROWSER_ENVIRONMENT_GLOBALS` to
 `src/platform/browserEnvironment.lynx.ts`; a read through `globalThis`

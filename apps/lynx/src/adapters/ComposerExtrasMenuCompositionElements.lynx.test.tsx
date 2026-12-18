@@ -9,6 +9,7 @@ import {
   ComposerExtrasPlanLabelElement,
 } from "./ComposerExtrasMenuCompositionElements.lynx";
 import { ComposerRuntimeModeTriggerElement } from "./ComposerRuntimeModeControlCompositionElements.lynx";
+import { DEFAULT_LIGHT_ICON_SECONDARY } from "./defaultThemePaint.testUtils";
 
 describe("native composer attachment menu item", () => {
   it("opens the host picker only when the capability is available", () => {
@@ -42,11 +43,13 @@ describe("native composer attachment menu item", () => {
     );
 
     const triggerIcon = elementTree.root?.querySelector(".ComposerExtrasTriggerIconLynx");
-    expect(triggerIcon?.getAttribute("content")).toContain('stroke="rgba(13, 13, 13, 0.598)"');
+    expect(triggerIcon?.getAttribute("content")).toContain(
+      `stroke="${DEFAULT_LIGHT_ICON_SECONDARY}"`,
+    );
     const itemIcons = elementTree.root?.querySelectorAll(".ComposerExtrasItemIconLynx");
     expect(itemIcons).toHaveLength(3);
     for (const icon of Array.from(itemIcons ?? [])) {
-      expect(icon.getAttribute("content")).toContain('stroke="rgba(13, 13, 13, 0.598)"');
+      expect(icon.getAttribute("content")).toContain(`stroke="${DEFAULT_LIGHT_ICON_SECONDARY}"`);
     }
     expect(elementTree.root?.textContent).not.toContain("+");
   });

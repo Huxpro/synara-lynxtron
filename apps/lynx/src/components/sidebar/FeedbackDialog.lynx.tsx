@@ -1,51 +1,11 @@
-import { createElement, useEffect, useState } from "@lynx-js/react";
-import type { ThreadId } from "@synara/contracts";
-import { ensureNativeApi } from "~/nativeApi";
-import {
-  buildFeedbackSubmission,
-  FEEDBACK_CATEGORIES,
-  type FeedbackCategory,
-  type FeedbackThreadContext,
-} from "@synara-web/feedback";
+import { createElement, useState } from "@lynx-js/react";
+import { FEEDBACK_CATEGORIES, type FeedbackCategory } from "@synara-web/feedback";
+import { t } from "~/i18n";
 
-import type { ProjectSummary, ThreadSummary } from "../../app/queries";
 import { Button } from "../ui/button.lynx";
 import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "../ui/dialog.lynx";
 import { useLynxInteractiveState } from "../ui/interactive-state.lynx";
 import "./feedback-dialog.css";
-
-/** Feedback context from the sidebar snapshot's view of the active thread and project. */
-export function resolveNativeFeedbackContext(
-  thread:
-    | Pick<
-        ThreadSummary,
-        | "provider"
-        | "sessionStatus"
-        | "latestTurnState"
-        | "messageCount"
-        | "hasPendingApprovals"
-        | "hasPendingUserInput"
-      >
-    | null
-    | undefined,
-  projectKind: ProjectSummary["kind"] | null | undefined,
-): FeedbackThreadContext {
-  return {
-    provider: thread?.provider ?? null,
-    model: null,
-    projectKind: projectKind ?? null,
-    environmentMode: null,
-    runtimeMode: null,
-    interactionMode: null,
-    sessionStatus: thread?.sessionStatus ?? null,
-    latestTurnState: thread?.latestTurnState ?? null,
-    messageCount: thread?.messageCount ?? 0,
-    activityCount: 0,
-    hasPendingApproval: thread?.hasPendingApprovals === true,
-    hasPendingUserInput: thread?.hasPendingUserInput === true,
-    hasThreadError: false,
-  };
-}
 
 interface NativeFeedbackInputEvent {
   readonly detail: { readonly value: string };
@@ -78,8 +38,6 @@ function FeedbackCategoryChip(props: {
 }
 
 export function FeedbackDialogLynx(props: {
-  readonly activeThreadId?: string | null;
-  readonly fallbackContext: FeedbackThreadContext;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }) {
@@ -87,42 +45,7 @@ export function FeedbackDialogLynx(props: {
   const [details, setDetails] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
-  const [context, setContext] = useState(props.fallbackContext);
   const canSubmit = details.trim().length > 0 && !isSending;
-
-  useEffect(() => {
-    "background only";
-    setContext(props.fallbackContext);
-    if (!props.open || !props.activeThreadId) return;
-    let cancelled = false;
-    void ensureNativeApi()
-      .orchestration.getThreadDetailSnapshot({ threadId: props.activeThreadId as ThreadId })
-      .then((snapshot) => {
-        if (cancelled || !snapshot?.thread) return;
-        const thread = snapshot.thread;
-        setContext({
-          provider: thread.modelSelection.provider,
-          model: thread.modelSelection.model,
-          projectKind: props.fallbackContext.projectKind,
-          environmentMode: thread.envMode ?? null,
-          runtimeMode: thread.runtimeMode,
-          interactionMode: thread.interactionMode,
-          sessionStatus: thread.session?.status ?? null,
-          latestTurnState: thread.latestTurn?.state ?? null,
-          messageCount: thread.messages.length,
-          activityCount: thread.activities.length,
-          hasPendingApproval: thread.hasPendingApprovals === true,
-          hasPendingUserInput: thread.hasPendingUserInput === true,
-          hasThreadError: Boolean(thread.session?.lastError),
-        });
-      })
-      .catch(() => {
-        // The summary-derived fallback remains privacy-safe and useful offline.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [props.activeThreadId, props.fallbackContext, props.open]);
 
   const handleOpenChange = (open: boolean) => {
     "background only";
@@ -142,18 +65,8 @@ export function FeedbackDialogLynx(props: {
     setError(null);
     try {
       const { bridgeCall } = await import(/* webpackMode: "eager" */ "../../platform/bridge");
-      const viewport = await bridgeCall<{
-        readonly width: number;
-        readonly height: number;
-      }>("windowGetViewport");
-      await bridgeCall("feedbackSubmit", {
-        submission: buildFeedbackSubmission({
-          category,
-          details,
-          context,
-          viewport,
-        }),
-      });
+      // The host redacts the details and sends them with the category, as upstream does.
+      await bridgeCall("feedbackSubmit", { submission: { category, details } });
       setIsSending(false);
       setCategory(null);
       setDetails("");
@@ -209,10 +122,7 @@ export function FeedbackDialogLynx(props: {
               setError(null);
             },
           })}
-          <text className="FeedbackPrivacyNote">
-            Diagnostics include app version, OS, provider/model, modes, and session state — never
-            prompts, messages, paths, or logs.
-          </text>
+          <text className="FeedbackPrivacyNote">{t("common:feedbackSendsCategoryAndDetails")}</text>
           {error ? (
             <text className="FeedbackDialogError" accessibility-element accessibility-role="alert">
               {error}

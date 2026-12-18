@@ -439,13 +439,12 @@ const shellEnvironmentSync = shouldSyncShellEnvironment(
 
 const IPC = DESKTOP_IPC_CHANNELS;
 const MAX_CLIPBOARD_IMAGE_DATA_URL_LENGTH = 16 * 1024 * 1024;
-const packagedDesktopFlavor = app.isPackaged
-  ? (
-      JSON.parse(FS.readFileSync(Path.join(app.getAppPath(), "package.json"), "utf8")) as {
-        synaraDesktopFlavor?: unknown;
-      }
-    ).synaraDesktopFlavor
-  : undefined;
+const { synaraDesktopFlavor: packagedDesktopFlavor, synaraCommitHash } = app.isPackaged
+  ? (JSON.parse(FS.readFileSync(Path.join(app.getAppPath(), "package.json"), "utf8")) as {
+      synaraDesktopFlavor?: unknown;
+      synaraCommitHash?: unknown;
+    })
+  : {};
 const isSourceDesktopBuild =
   requestedSourceBuildMarker === SYNARA_SOURCE_DESKTOP_BUILD_MARKER &&
   packagedDesktopFlavor === undefined;
@@ -659,6 +658,7 @@ let backendAuthToken = "";
 let backendHttpUrl = "";
 let backendWsUrl = "";
 let backendReadinessAbortController: AbortController | null = null;
+let desktopWindowIpcReady = false;
 let backendInitialWindowOpenInFlight: Promise<void> | null = null;
 // Guards every blocking backend-lifecycle dialog (startup block, give-up) so a
 // crash loop can never stack modal windows on top of each other.
@@ -683,7 +683,6 @@ let desktopStartupBlockedForDatabaseRestore = false;
 const migrationConsentHandoff = new MigrationConsentHandoff();
 let desktopShutdownComplete = false;
 let desktopProtocolRegistered = false;
-let aboutCommitHashCache: string | null | undefined;
 let appUpdateYmlCache: Record<string, string> | null | undefined;
 let desktopLogSink: RotatingFileSink | null = null;
 let backendLogSink: RotatingFileSink | null = null;
@@ -1154,6 +1153,7 @@ async function waitForBackendWindowReady(baseUrl: string): Promise<"listening" |
 }
 
 function ensureInitialBackendWindowOpen(baseUrl: string): void {
+  if (!desktopWindowIpcReady || isQuitting || desktopStartupBlockedForDatabaseRestore) return;
   openInitialBackendWindow({
     isDevelopment,
     baseUrl,
@@ -1405,6 +1405,9 @@ function recoverDesktopAfterUpdaterInstallFailure(): void {
   if (windowToRestore?.isDestroyed()) {
     ensureInitialBackendWindowOpen(backendHttpUrl);
   } else {
+    if (windowToRestore === mainWindow) {
+      cancelPendingMainWindowHide?.();
+    }
     windowToRestore?.showInactive();
   }
   scheduleUpdatePoll();
@@ -1593,21 +1596,6 @@ function normalizeCommitHash(value: unknown): string | null {
   return trimmed.slice(0, COMMIT_HASH_DISPLAY_LENGTH).toLowerCase();
 }
 
-function resolveEmbeddedCommitHash(): string | null {
-  const packageJsonPath = Path.join(resolveAppRoot(), "package.json");
-  if (!FS.existsSync(packageJsonPath)) {
-    return null;
-  }
-
-  try {
-    const raw = FS.readFileSync(packageJsonPath, "utf8");
-    const parsed = JSON.parse(raw) as { synaraCommitHash?: unknown };
-    return normalizeCommitHash(parsed.synaraCommitHash);
-  } catch {
-    return null;
-  }
-}
-
 declare const __SYNARA_WINDOWS_UPDATER_PUBLISHER__: string;
 
 function resolveEmbeddedWindowsPublisherSubjects(): string[] {
@@ -1617,28 +1605,6 @@ function resolveEmbeddedWindowsPublisherSubjects(): string[] {
 
   const subject = __SYNARA_WINDOWS_UPDATER_PUBLISHER__.trim();
   return subject ? [subject] : [];
-}
-
-function resolveAboutCommitHash(): string | null {
-  if (aboutCommitHashCache !== undefined) {
-    return aboutCommitHashCache;
-  }
-
-  const envCommitHash = normalizeCommitHash(process.env.SYNARA_COMMIT_HASH);
-  if (envCommitHash) {
-    aboutCommitHashCache = envCommitHash;
-    return aboutCommitHashCache;
-  }
-
-  // Only packaged builds are required to expose commit metadata.
-  if (!app.isPackaged) {
-    aboutCommitHashCache = null;
-    return aboutCommitHashCache;
-  }
-
-  aboutCommitHashCache = resolveEmbeddedCommitHash();
-
-  return aboutCommitHashCache;
 }
 
 function resolveBackendEntry(): string {
@@ -1659,8 +1625,11 @@ async function requireCurrentDesktopMigrationBundle(): Promise<boolean> {
       isPackaged: app.isPackaged,
       embeddedDigest: embeddedDesktopMigrationRuntimeSourceDigest(),
     });
-    return mismatch ? rejectDesktopMigrationBundleMismatch(mismatch) : true;
+    if (!mismatch) return true;
+    startDesktopShellSetup();
+    return rejectDesktopMigrationBundleMismatch(mismatch);
   } catch (error) {
+    startDesktopShellSetup();
     return rejectUnverifiableDesktopMigrationBundle(error);
   }
 }
@@ -1746,6 +1715,7 @@ async function handleDesktopMigrationRecovery(): Promise<DesktopMigrationRecover
     requiresRecovery: () => requiresDesktopMigrationRecovery(paths),
     markerRemains: () => hasPendingDesktopMigrationRecovery(paths),
     choose: async ({ previousFailure }) => {
+      startDesktopShellSetup();
       await ensureAutoUpdaterConfigured();
       productAnalytics.trackReliability({
         code: previousFailure === null ? "migration.startup_blocked" : "migration.recovery_failed",
@@ -2035,7 +2005,7 @@ function registerDesktopProtocol(): void {
 }
 
 function dispatchMenuAction(action: string): void {
-  if (isMacUpdateShuttingDown()) return;
+  if (isQuitting || isMacUpdateShuttingDown()) return;
   const existingWindow =
     BrowserWindow.getFocusedWindow() ?? mainWindow ?? BrowserWindow.getAllWindows()[0];
   const targetWindow = existingWindow ?? createWindow();
@@ -2044,7 +2014,7 @@ function dispatchMenuAction(action: string): void {
   }
 
   const send = () => {
-    if (targetWindow.isDestroyed() || isMacUpdateShuttingDown()) return;
+    if (targetWindow.isDestroyed() || isQuitting || isMacUpdateShuttingDown()) return;
     targetWindow.webContents.send(IPC.menuAction, action);
     if (targetWindow === mainWindow) {
       // A hide armed for a fullscreen Space would otherwise order this window out.
@@ -2473,7 +2443,7 @@ function ensureMainWindowForAppSnap(): BrowserWindow | null {
   if (mainWindow?.isDestroyed()) {
     mainWindow = null;
   }
-  if (!mainWindow && backendPort > 0 && !isQuitting) {
+  if (!mainWindow && desktopWindowIpcReady && backendPort > 0 && !isQuitting) {
     mainWindow = createWindow();
   }
   if (!mainWindow || mainWindow.isDestroyed()) return null;
@@ -2594,7 +2564,7 @@ function clearUnreadNotificationBadge(): void {
 // Reuse the existing desktop window when the app is launched again so users
 // don't end up with multiple packaged instances racing the same local state.
 function focusMainWindow(options: { stealAppFocus?: boolean } = {}): void {
-  if (isMacUpdateShuttingDown()) return;
+  if (isQuitting || isMacUpdateShuttingDown()) return;
   if (!mainWindow || mainWindow.isDestroyed()) {
     mainWindow = null;
     return;
@@ -2651,6 +2621,7 @@ function showDesktopNotification(input: {
   }
 
   notification.on("click", () => {
+    if (isQuitting || isMacUpdateShuttingDown()) return;
     clearUnreadNotificationBadge();
     focusMainWindow();
     if (!mainWindow) {
@@ -2705,17 +2676,20 @@ function repairBrowserProfileBeforeElectronReady(userDataPath: string): void {
 
 function configureAppIdentity(): void {
   app.setName(APP_DISPLAY_NAME);
-  const commitHash = resolveAboutCommitHash();
+  if (process.platform === "win32") {
+    app.setAppUserModelId(APP_USER_MODEL_ID);
+  }
+}
+
+function configureAboutPanel(): void {
+  const commitHash =
+    normalizeCommitHash(process.env.SYNARA_COMMIT_HASH) ?? normalizeCommitHash(synaraCommitHash);
   app.setAboutPanelOptions({
     applicationName: APP_DISPLAY_NAME,
     applicationVersion: app.getVersion(),
     version: commitHash ?? "unknown",
     copyright: `© ${new Date().getFullYear()} Emanuele Di Pietro`,
   });
-
-  if (process.platform === "win32") {
-    app.setAppUserModelId(APP_USER_MODEL_ID);
-  }
 }
 
 // Older macOS needs pre-rounded artwork as a runtime Dock override. macOS 26+
@@ -5568,21 +5542,40 @@ async function disposeBrowserHostPipeServerForShutdown(reason: string): Promise<
   audioLevelSubscribers.clear();
   linuxEscapeKillSwitchMonitor?.dispose();
   linuxEscapeKillSwitchMonitor = undefined;
-  await cuaDriverHost?.dispose();
+  // After the backend shutdown stage, revoke browser
+  // clients immediately while the independent driver releases its helpers.
+  const driver = cuaDriverHost;
   cuaDriverHost = undefined;
   computerFrameTap = undefined;
   cuaHostEndpoint = undefined;
   const pipeServer = browserHostPipeServer;
   browserHostPipeServer = null;
-  if (!pipeServer) return;
-
-  try {
-    await pipeServer.dispose();
-  } catch (error: unknown) {
+  const pipeClosed = pipeServer?.dispose().catch((error: unknown) => {
     const message = formatErrorMessage(error);
     writeDesktopLogHeader(`${reason} browser host pipe dispose failed message=${message}`);
     console.warn(`[desktop] Failed to dispose browser host pipe during ${reason}: ${message}`);
+  });
+  try {
+    await driver?.dispose();
+  } finally {
+    await pipeClosed;
   }
+}
+
+// macOS fades the last frame for about 270 ms after hide() returns.
+function hideDesktopWindow(window: BrowserWindow): void {
+  if (process.platform === "darwin") {
+    window.setOpacity(0);
+    // A reopen during the fade can cancel the hide without emitting "show".
+    const restore = () => {
+      window.removeListener("show", restore);
+      if (cancelPendingMainWindowHide === restore) cancelPendingMainWindowHide = null;
+      if (!window.isDestroyed()) window.setOpacity(1);
+    };
+    cancelPendingMainWindowHide = restore;
+    window.once("show", restore);
+  }
+  window.hide();
 }
 
 function hideDesktopWindowForImmediateQuit(): void {
@@ -5604,7 +5597,8 @@ function hideDesktopWindowForImmediateQuit(): void {
         );
       }
     }
-    window.hide();
+    cancelPendingMainWindowHide?.();
+    hideDesktopWindow(window);
   } catch (error: unknown) {
     writeDesktopLogHeader(`hide window for quit failed message=${formatErrorMessage(error)}`);
   }
@@ -5701,7 +5695,7 @@ function isMainRendererIpc(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
 function hideMainWindow(window: BrowserWindow): void {
   cancelPendingMainWindowHide?.();
   if (!window.isFullScreen()) {
-    window.hide();
+    hideDesktopWindow(window);
     return;
   }
   let hidden = false;
@@ -5711,7 +5705,7 @@ function hideMainWindow(window: BrowserWindow): void {
     clearTimeout(fallbackTimer);
     window.removeListener("leave-full-screen", hide);
     cancelPendingMainWindowHide = null;
-    if (!window.isDestroyed()) window.hide();
+    if (!window.isDestroyed()) hideDesktopWindow(window);
   };
   const fallbackTimer = setTimeout(hide, 1000).unref();
   window.once("leave-full-screen", hide);
@@ -5909,7 +5903,8 @@ function registerIpcHandlers(waitForBrowserSessionReady?: () => Promise<void>): 
     const accelerators = resolveReportedMenuAccelerators(rawShortcuts, process.platform);
     if (!accelerators || sameDesktopMenuAccelerators(accelerators, desktopMenuAccelerators)) return;
     desktopMenuAccelerators = accelerators;
-    if (app.isReady()) configureApplicationMenu();
+    // Shell setup installs the latest bindings once the window paints.
+    if (desktopShellSetupStarted) configureApplicationMenu();
   });
 
   // Beta: SynMate's mates that need the user join the Dock badge. Stable ignores the report.
@@ -7038,17 +7033,22 @@ async function runBrowserSessionOperation(
 
 let deferredStartupWorkStarted = false;
 
-// Schedules non-critical desktop setup after the renderer has received its initial
-// static assets so Menu.setApplicationMenu (~33 ms) and Undici (~40 ms) do not
-// contend with synara://app protocol responses during first paint.
+// ready-to-show follows the renderer's first paint. Let the existing show
+// handler run first, then install shortcuts without guessing how long paint takes.
 function scheduleDeferredDesktopStartupWork(): void {
-  if (deferredStartupWorkStarted || isQuitting) {
+  if (deferredStartupWorkStarted || isQuitting) return;
+  const window = mainWindow;
+  if (!window || window.isDestroyed() || window.isVisible()) {
+    setImmediate(startDeferredDesktopStartupWork);
     return;
   }
-  const timer = setTimeout(() => {
-    startDeferredDesktopStartupWork();
-  }, 250);
-  timer.unref();
+  // Keep the menu and updater available even if the first renderer stalls.
+  const fallback = setTimeout(startDeferredDesktopStartupWork, 1500);
+  fallback.unref();
+  window.once("ready-to-show", () => {
+    clearTimeout(fallback);
+    setImmediate(startDeferredDesktopStartupWork);
+  });
 }
 
 function startDeferredDesktopStartupWork(): void {
@@ -7083,7 +7083,8 @@ function startDesktopShellSetup(): void {
   }
   desktopShellSetupStarted = true;
 
-  configureAppIdentity();
+  configureApplicationMenu();
+  configureAboutPanel();
   if (process.platform === "win32") {
     try {
       ensureWindowsShellAppUserModelHelper(Path.join(STATE_DIR, "taskbar-icons"));
@@ -7097,7 +7098,6 @@ function startDesktopShellSetup(): void {
   applyInitialMacDockIcon();
   registerMacAppearanceIconSync();
   refreshMacIconCacheOnVersionChange();
-  configureApplicationMenu();
   startBundleSwapWatcher();
 
   // Install the maintained Undici dispatcher before starting services that may fetch.
@@ -7194,10 +7194,8 @@ async function bootstrap(browserNetworkGuardReady: Promise<void>): Promise<void>
   const earlyBackendStart = earlyBackendPreparedPromise;
 
   if (earlyBackendStart === null) {
-    // This branch runs on Linux and whenever the migration gate may block. Set up the
-    // shell first, as before the gate existed: a blocked launch returns below and must
-    // still have its menu, bundle-swap watcher, analytics and updater.
-    startDesktopShellSetup();
+    // The gate starts the menu and updater before any recovery dialog. On a
+    // clean launch Linux can defer this work just like macOS and Windows.
     if (!(await requireCurrentDesktopMigrationBundle())) {
       return;
     }
@@ -7257,6 +7255,14 @@ async function bootstrap(browserNetworkGuardReady: Promise<void>): Promise<void>
     ]);
   }
 
+  if (isQuitting || desktopStartupBlockedForDatabaseRestore) return;
+  // Start the child as soon as its endpoints are ready so it can load modules
+  // while main registers IPC. No renderer is opened until registration finishes.
+  if (!backendProcess) {
+    startBackend();
+    writeDesktopLogHeader("bootstrap backend start requested");
+  }
+
   if (shouldConfigureMediaPermissions(process.env.SYNARA_SKIP_MEDIA_PERMISSION_SETUP)) {
     configureMediaPermissions();
   }
@@ -7273,39 +7279,9 @@ async function bootstrap(browserNetworkGuardReady: Promise<void>): Promise<void>
   app.once("will-quit", disposeRemoteResources);
   writeDesktopLogHeader("bootstrap ipc handlers registered");
 
-  if (!backendProcess) {
-    startBackend();
-    writeDesktopLogHeader("bootstrap backend start requested");
-  }
-
-  if (isDevelopment) {
-    scheduleDeferredDesktopStartupWork();
-    void waitForBackendWindowReady(backendHttpUrl)
-      .then((source) => {
-        writeDesktopLogHeader(`bootstrap backend ready source=${source}`);
-        if (!mainWindow) {
-          mainWindow = createWindow();
-          writeDesktopLogHeader("bootstrap main window created");
-        }
-      })
-      .catch((error) => {
-        if (isBackendReadinessAborted(error)) {
-          return;
-        }
-        writeDesktopLogHeader(
-          `bootstrap backend readiness warning message=${formatErrorMessage(error)}`,
-        );
-        console.warn("[desktop] backend readiness check timed out during dev bootstrap", error);
-        if (!mainWindow) {
-          mainWindow = createWindow();
-          writeDesktopLogHeader("bootstrap main window created after readiness warning");
-        }
-      });
-    return;
-  }
-
-  // Open the packaged app-shell window immediately so Chromium parses the renderer
-  // while the backend boots. Browser-partition webviews remain gated on browserToolsReady.
+  desktopWindowIpcReady = true;
+  // Vite and the packaged protocol both serve the shell independently of
+  // the backend. The renderer awaits IPC.backendReady before connecting.
   ensureInitialBackendWindowOpen(backendHttpUrl);
   scheduleDeferredDesktopStartupWork();
 }
@@ -7441,25 +7417,7 @@ if (hasSingleInstanceLock) {
         }
         handleDesktopAppForegrounded();
         if (BrowserWindow.getAllWindows().length === 0) {
-          if (!isDevelopment) {
-            ensureInitialBackendWindowOpen(backendHttpUrl);
-            return;
-          }
-          void waitForBackendWindowReady(backendHttpUrl)
-            .catch((error) => {
-              if (isBackendReadinessAborted(error)) {
-                return;
-              }
-              console.warn(
-                "[desktop] backend readiness check timed out during dev activate",
-                error,
-              );
-            })
-            .finally(() => {
-              if (!mainWindow) {
-                mainWindow = createWindow();
-              }
-            });
+          ensureInitialBackendWindowOpen(backendHttpUrl);
           return;
         }
         focusMainWindow();

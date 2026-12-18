@@ -215,6 +215,20 @@ export const lynxLoadTimeIntlRule = {
     modulePath: path.resolve(rootPath, "src/platform/loadTimeIntl.lynx.ts"),
   },
 };
+// The Lynx engine has no Unicode property escapes (`\p{Zs}`): the encoder refuses
+// a main-thread script that holds one, and a `new RegExp` with one throws. An
+// upstream module that builds such expressions while it loads is listed here, and
+// its properties inside character classes are compiled as the code points they
+// hold. Paths are relative to the repository root.
+export const UNICODE_PROPERTY_CLASS_SOURCES: readonly string[] = [
+  "packages/shared/src/diagnosticsRedaction.ts",
+];
+export const lynxUnicodePropertyClassRule = {
+  test: /\.[cm]?[jt]sx?$/,
+  include: UNICODE_PROPERTY_CLASS_SOURCES.map((source) => path.resolve(__dirname, "../..", source)),
+  enforce: "pre" as const,
+  loader: path.resolve(__dirname, "scripts/unicode-property-class-loader.mjs"),
+};
 // Resolve the URL parser's npm punycode implementation, rather than the
 // unsupported Node builtin stub supplied by the Native bundler.
 export const lynxAnnotationPunycodeRule = {
@@ -615,6 +629,7 @@ export default defineConfig({
       config.module.rules.push(lynxBrowserEnvironmentRule);
       config.module.rules.push(lynxAnnotationUrlRule);
       config.module.rules.push(lynxLoadTimeIntlRule);
+      config.module.rules.push(lynxUnicodePropertyClassRule);
       config.module.rules.push(lynxAnnotationPunycodeRule);
       // Lynx has no `localStorage` (the wrapper injects the name with no
       // value). Upstream stores that persist through the bare global, and are

@@ -72,6 +72,7 @@ export const PULL_REQUEST_ACTION_SUCCESS_LABELS: Readonly<Record<PullRequestActi
   draft: "Converted to draft",
   close: "Pull request closed",
   reopen: "Pull request reopened",
+  approve: "Pull request approved",
 };
 
 /** The safe, reversible action exposed directly by compact PR surfaces. Merge and close stay

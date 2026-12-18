@@ -27,7 +27,7 @@
   /* color-mix(in oklab, var(--color-border) 70%, transparent) */
   --color-mix-4f10777fa8: rgba(13, 13, 13, 0.049412);
   /* color-mix(in oklab, var(--muted-foreground) 70%, transparent) */
-  --color-mix-0cfb9e8794: rgba(13, 13, 13, 0.455686);
+  --color-mix-0cfb9e8794: rgba(9, 13, 20, 0.455686);
   /* color-mix(in srgb, color-mix(in srgb, var(--card) 80%, var(--color-black)) 72%, transparent) */
   --color-mix-b7e14e6f97: rgba(204, 204, 204, 0.72);
   /* color-mix(in srgb, var(--app-user-message-background) 40%, transparent) */
@@ -173,23 +173,23 @@
   /* color-mix(in srgb, var(--info) 72%, transparent) */
   --color-mix-bded4788b8: rgba(199, 70, 20, 0.72);
   /* color-mix(in srgb, var(--muted-foreground) 40%, transparent) */
-  --color-mix-38a0b4d2a0: rgba(13, 13, 13, 0.260392);
+  --color-mix-38a0b4d2a0: rgba(9, 13, 20, 0.260392);
   /* color-mix(in srgb, var(--muted-foreground) 42%, transparent) */
-  --color-mix-50b6d0fb44: rgba(13, 13, 13, 0.273412);
+  --color-mix-50b6d0fb44: rgba(9, 13, 20, 0.273412);
   /* color-mix(in srgb, var(--muted-foreground) 45%, transparent) */
-  --color-mix-bdc597c37e: rgba(13, 13, 13, 0.292941);
+  --color-mix-bdc597c37e: rgba(9, 13, 20, 0.292941);
   /* color-mix(in srgb, var(--muted-foreground) 50%, transparent) */
-  --color-mix-d650e99644: rgba(13, 13, 13, 0.32549);
+  --color-mix-d650e99644: rgba(9, 13, 20, 0.32549);
   /* color-mix(in srgb, var(--muted-foreground) 55%, transparent) */
-  --color-mix-2ef91307e1: rgba(13, 13, 13, 0.358039);
+  --color-mix-2ef91307e1: rgba(9, 13, 20, 0.358039);
   /* color-mix(in srgb, var(--muted-foreground) 60%, transparent) */
-  --color-mix-96f90b6e83: rgba(13, 13, 13, 0.390588);
+  --color-mix-96f90b6e83: rgba(9, 13, 20, 0.390588);
   /* color-mix(in srgb, var(--muted-foreground) 65%, transparent) */
-  --color-mix-38394f2053: rgba(13, 13, 13, 0.423137);
+  --color-mix-38394f2053: rgba(9, 13, 20, 0.423137);
   /* color-mix(in srgb, var(--muted-foreground) 70%, transparent) */
-  --color-mix-47f5126ce5: rgba(13, 13, 13, 0.455686);
+  --color-mix-47f5126ce5: rgba(9, 13, 20, 0.455686);
   /* color-mix(in srgb, var(--muted-foreground) 80%, transparent) */
-  --color-mix-27f972e4dc: rgba(13, 13, 13, 0.520784);
+  --color-mix-27f972e4dc: rgba(9, 13, 20, 0.520784);
   /* color-mix(in srgb, var(--popover-foreground) 72%, transparent) */
   --color-mix-aeb0e604f5: rgba(13, 13, 13, 0.72);
   /* color-mix(in srgb, var(--popover) 55%, transparent) */
@@ -246,7 +246,7 @@
   /* color-mix(in oklab, var(--color-border) 70%, transparent) */
   --color-mix-4f10777fa8: rgba(252, 252, 252, 0.049412);
   /* color-mix(in oklab, var(--muted-foreground) 70%, transparent) */
-  --color-mix-0cfb9e8794: rgba(252, 252, 252, 0.455686);
+  --color-mix-0cfb9e8794: rgba(237, 244, 255, 0.455686);
   /* color-mix(in srgb, color-mix(in srgb, var(--card) 80%, var(--color-black)) 72%, transparent) */
   --color-mix-b7e14e6f97: rgba(15, 15, 15, 0.72);
   /* color-mix(in srgb, var(--app-user-message-background) 40%, transparent) */
@@ -392,23 +392,23 @@
   /* color-mix(in srgb, var(--info) 72%, transparent) */
   --color-mix-bded4788b8: rgba(242, 97, 45, 0.72);
   /* color-mix(in srgb, var(--muted-foreground) 40%, transparent) */
-  --color-mix-38a0b4d2a0: rgba(252, 252, 252, 0.260392);
+  --color-mix-38a0b4d2a0: rgba(237, 244, 255, 0.260392);
   /* color-mix(in srgb, var(--muted-foreground) 42%, transparent) */
-  --color-mix-50b6d0fb44: rgba(252, 252, 252, 0.273412);
+  --color-mix-50b6d0fb44: rgba(237, 244, 255, 0.273412);
   /* color-mix(in srgb, var(--muted-foreground) 45%, transparent) */
-  --color-mix-bdc597c37e: rgba(252, 252, 252, 0.292941);
+  --color-mix-bdc597c37e: rgba(237, 244, 255, 0.292941);
   /* color-mix(in srgb, var(--muted-foreground) 50%, transparent) */
-  --color-mix-d650e99644: rgba(252, 252, 252, 0.32549);
+  --color-mix-d650e99644: rgba(237, 244, 255, 0.32549);
   /* color-mix(in srgb, var(--muted-foreground) 55%, transparent) */
-  --color-mix-2ef91307e1: rgba(252, 252, 252, 0.358039);
+  --color-mix-2ef91307e1: rgba(237, 244, 255, 0.358039);
   /* color-mix(in srgb, var(--muted-foreground) 60%, transparent) */
-  --color-mix-96f90b6e83: rgba(252, 252, 252, 0.390588);
+  --color-mix-96f90b6e83: rgba(237, 244, 255, 0.390588);
   /* color-mix(in srgb, var(--muted-foreground) 65%, transparent) */
-  --color-mix-38394f2053: rgba(252, 252, 252, 0.423137);
+  --color-mix-38394f2053: rgba(237, 244, 255, 0.423137);
   /* color-mix(in srgb, var(--muted-foreground) 70%, transparent) */
-  --color-mix-47f5126ce5: rgba(252, 252, 252, 0.455686);
+  --color-mix-47f5126ce5: rgba(237, 244, 255, 0.455686);
   /* color-mix(in srgb, var(--muted-foreground) 80%, transparent) */
-  --color-mix-27f972e4dc: rgba(252, 252, 252, 0.520784);
+  --color-mix-27f972e4dc: rgba(237, 244, 255, 0.520784);
   /* color-mix(in srgb, var(--popover-foreground) 72%, transparent) */
   --color-mix-aeb0e604f5: rgba(252, 252, 252, 0.72);
   /* color-mix(in srgb, var(--popover) 55%, transparent) */

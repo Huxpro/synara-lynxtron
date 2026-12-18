@@ -607,7 +607,7 @@ describe("Electron and Lynxtron comparison launcher", () => {
     expect(Object.fromEntries(values)).toEqual({
       "synara:theme": "dark",
       "synara:app-settings:v1":
-        '{"density":"compact","enableProviderUpdateChecks":false,"enableTaskCompletionToasts":false,"comparisonForwardCompatSentinel":"kept"}',
+        '{"density":"compact","enableProviderUpdateChecks":false,"enableTaskCompletionToasts":false,"hiddenRailItems":[],"comparisonForwardCompatSentinel":"kept"}',
       "synara:terminal-state:v1": '{"state":{"terminal":true}}',
       "synara:right-dock-state:v1": '{"state":{"browser":true}}',
       "synara:product-analytics-announcement:v1": '{"acknowledged":true}',
@@ -665,6 +665,7 @@ describe("Electron and Lynxtron comparison launcher", () => {
       chatFontSizePx: 18,
       enableProviderUpdateChecks: false,
       enableTaskCompletionToasts: false,
+      hiddenRailItems: [],
       comparisonForwardCompatSentinel: "kept",
     });
   });
