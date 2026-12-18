@@ -43,13 +43,17 @@ export function createSourceDesktopEnvironment({
     requestedFlavor: environment.SYNARA_DESKTOP_FLAVOR,
   });
   const identity = synaraDesktopIdentity(flavor);
-  const configuredHome = configuredSourceDesktopHome(environment, platform, readWindowsEnvironment);
+  const configuredHome =
+    flavor === "remote"
+      ? environment.SYNARA_REMOTE_HOME?.trim()
+      : configuredSourceDesktopHome(environment, platform, readWindowsEnvironment);
   const childEnvironment = {
     ...environment,
     SYNARA_DESKTOP_FLAVOR: flavor,
     SYNARA_HOME: configuredHome || join(homeDirectory, identity.defaultHomeDirectoryName),
     SYNARA_SOURCE_DESKTOP_BUILD_MARKER,
   };
+  if (flavor === "remote") childEnvironment.SYNARA_REMOTE_HOME = childEnvironment.SYNARA_HOME;
   delete childEnvironment.ELECTRON_RUN_AS_NODE;
   return childEnvironment;
 }

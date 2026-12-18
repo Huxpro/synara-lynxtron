@@ -1,13 +1,10 @@
-// FILE: TerminalSearch.tsx
-// Purpose: Provides the in-terminal find bar and navigation controls.
-// Layer: Terminal presentation component
-// Exports: TerminalSearch
-
 import type { SearchAddon, ISearchOptions } from "@xterm/addon-search";
 import { useEffect, useRef, useState } from "react";
 import { IconButton } from "~/components/ui/icon-button";
 import { ChevronDownIcon, ChevronUpIcon, XIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
+import { useTranslation } from "~/i18n";
+import { isImeComposingKeyEvent } from "~/lib/keyboardEvents";
 
 interface TerminalSearchProps {
   searchAddon: SearchAddon | null;
@@ -27,6 +24,20 @@ const SEARCH_DECORATIONS = {
 } satisfies NonNullable<ISearchOptions["decorations"]>;
 const SEARCH_DEBOUNCE_MS = 90;
 
+function buildSearchOptions(caseSensitive: boolean): ISearchOptions {
+  return {
+    caseSensitive,
+    regex: false,
+    decorations: SEARCH_DECORATIONS as NonNullable<ISearchOptions["decorations"]>,
+  };
+}
+
+function clearSearchTimer(timerRef: { current: ReturnType<typeof setTimeout> | null }): void {
+  if (timerRef.current === null) return;
+  clearTimeout(timerRef.current);
+  timerRef.current = null;
+}
+
 export function TerminalSearch({
   searchAddon,
   isOpen,
@@ -34,17 +45,15 @@ export function TerminalSearch({
   initialQuery = "",
   initialCaseSensitive = false,
 }: TerminalSearchProps) {
+  const { t } = useTranslation();
+
   const inputRef = useRef<HTMLInputElement>(null);
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [query, setQuery] = useState(initialQuery);
   const [hasResults, setHasResults] = useState<boolean | null>(initialQuery ? false : null);
   const [caseSensitive, setCaseSensitive] = useState(initialCaseSensitive);
 
-  const searchOptions: ISearchOptions = {
-    caseSensitive,
-    regex: false,
-    decorations: SEARCH_DECORATIONS as NonNullable<ISearchOptions["decorations"]>,
-  };
+  const searchOptions = buildSearchOptions(caseSensitive);
 
   useEffect(() => {
     if (isOpen && inputRef.current) {
@@ -72,14 +81,8 @@ export function TerminalSearch({
     setHasResults(found);
   };
 
-  const clearSearchTimer = () => {
-    if (searchTimerRef.current === null) return;
-    clearTimeout(searchTimerRef.current);
-    searchTimerRef.current = null;
-  };
-
   const scheduleSearch = (nextQuery: string) => {
-    clearSearchTimer();
+    clearSearchTimer(searchTimerRef);
     if (!searchAddon || !nextQuery) {
       setHasResults(null);
       searchAddon?.clearDecorations();
@@ -98,8 +101,6 @@ export function TerminalSearch({
     scheduleSearch(newQuery);
   };
 
-  // Re-run search when case sensitivity or search addon changes
-  // (but not on query change — handleInputChange handles that).
   const prevCaseSensitiveRef = useRef(caseSensitive);
   const prevSearchAddonRef = useRef<SearchAddon | null>(searchAddon);
   useEffect(() => {
@@ -110,19 +111,20 @@ export function TerminalSearch({
     prevCaseSensitiveRef.current = caseSensitive;
     prevSearchAddonRef.current = searchAddon;
     if (searchAddon && query) {
-      // Inline debounce (rather than scheduleSearch) so every state write in
-      // this effect happens inside the timer, keeping it compiler-eligible.
-      clearSearchTimer();
+      // Inline debounce so every state write happens inside the timer, keeping this effect compiler-eligible.
+      clearSearchTimer(searchTimerRef);
+      const options = buildSearchOptions(caseSensitive);
       searchTimerRef.current = setTimeout(() => {
         searchTimerRef.current = null;
-        setHasResults(searchAddon.findNext(query, searchOptions));
+        setHasResults(searchAddon.findNext(query, options));
       }, SEARCH_DEBOUNCE_MS);
     }
-  }, [searchAddon, query, clearSearchTimer, caseSensitive, searchOptions]);
+  }, [searchAddon, query, caseSensitive]);
 
-  useEffect(() => () => clearSearchTimer(), [clearSearchTimer]);
+  useEffect(() => () => clearSearchTimer(searchTimerRef), []);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (isImeComposingKeyEvent(e.nativeEvent)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       onClose();
@@ -141,53 +143,49 @@ export function TerminalSearch({
   if (!isOpen) return null;
 
   return (
-    <div className="absolute right-1 top-1 z-10 flex max-w-[calc(100%-0.5rem)] items-center rounded bg-popover/95 pl-2 pr-0.5 shadow-lg ring-1 ring-border/40 backdrop-blur">
+    <div className="absolute right-1 top-1 z-10 flex max-w-[calc(100%-0.5rem)] items-center rounded-lg border border-[color:var(--color-border)] bg-[var(--color-background-elevated-primary-opaque)] pl-2 pr-0.5">
       <input
         ref={inputRef}
         type="text"
         value={query}
         onChange={handleInputChange}
         onKeyDown={handleKeyDown}
-        placeholder="Find"
+        placeholder={t("common:find")}
         className="h-6 w-28 min-w-0 flex-shrink bg-transparent text-ui leading-snug text-foreground placeholder:text-muted-foreground focus:outline-none"
       />
       {hasResults === false && query && (
         <span className="whitespace-nowrap px-1 text-ui leading-snug text-muted-foreground">
-          No results
+          {t("common:noResults")}
         </span>
       )}
       <div className="flex shrink-0 items-center">
         <IconButton
           onClick={() => setCaseSensitive((v) => !v)}
-          label="Match case"
+          label={t("common:terminal_toggleCaseSensitive")}
+          variant="chrome"
+          aria-pressed={caseSensitive}
           className={cn(
-            "size-6 rounded-sm border-transparent bg-transparent shadow-none sm:size-6",
-            caseSensitive
-              ? "bg-primary/20 text-foreground"
-              : "text-muted-foreground hover:bg-muted-foreground/20 hover:text-foreground",
+            caseSensitive &&
+              "bg-[var(--color-background-button-secondary)] text-[var(--color-text-foreground)]",
           )}
         >
-          <span className="text-ui-xs font-bold leading-none">Aa</span>
+          <span className="text-ui-xs font-bold leading-none">{t("workspace:aa")}</span>
         </IconButton>
         <IconButton
           onClick={() => handleSearch("previous")}
-          className="size-6 rounded-sm border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-muted-foreground/20 hover:text-foreground sm:size-6"
-          label="Previous match (Shift+Enter)"
+          variant="chrome"
+          label={t("common:previousMatchShiftEnter")}
         >
           <ChevronUpIcon className="size-3.5" />
         </IconButton>
         <IconButton
           onClick={() => handleSearch("next")}
-          className="size-6 rounded-sm border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-muted-foreground/20 hover:text-foreground sm:size-6"
-          label="Next match (Enter)"
+          variant="chrome"
+          label={t("common:nextMatchEnter")}
         >
           <ChevronDownIcon className="size-3.5" />
         </IconButton>
-        <IconButton
-          onClick={handleClose}
-          className="size-6 rounded-sm border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-muted-foreground/20 hover:text-foreground sm:size-6"
-          label="Close search (Esc)"
-        >
+        <IconButton onClick={handleClose} variant="chrome" label={t("common:closeSearchEsc")}>
           <XIcon className="size-3.5" />
         </IconButton>
       </div>

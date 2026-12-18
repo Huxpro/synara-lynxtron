@@ -3,6 +3,7 @@ import type {
   PullRequestActionResult,
   PullRequestCommentInput,
   PullRequestDetail,
+  PullRequestEditTitleInput,
   PullRequestDetailInput,
   PullRequestDiffResult,
   PullRequestSetPinnedInput,
@@ -11,7 +12,6 @@ import type {
 import { ServiceMap } from "effect";
 import type { Effect } from "effect";
 
-/** Pull request detail, diff, actions, comments, and pins. Listing lives in the GitHub inbox. */
 export interface PullRequestServiceShape {
   readonly detail: (input: PullRequestDetailInput) => Effect.Effect<PullRequestDetail, unknown>;
   readonly diff: (input: PullRequestDetailInput) => Effect.Effect<PullRequestDiffResult, unknown>;
@@ -21,7 +21,10 @@ export interface PullRequestServiceShape {
   readonly comment: (
     input: PullRequestCommentInput,
   ) => Effect.Effect<PullRequestActionResult, unknown>;
-  /** Pins pull requests and issues alike; see the note in `githubInbox.ts`. */
+  readonly editTitle: (
+    input: PullRequestEditTitleInput,
+  ) => Effect.Effect<PullRequestActionResult, unknown>;
+  readonly updateBranch: (input: PullRequestDetailInput) => Effect.Effect<void, unknown>;
   readonly setPinned: (
     input: PullRequestSetPinnedInput,
   ) => Effect.Effect<PullRequestSetPinnedResult, unknown>;

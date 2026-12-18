@@ -50,6 +50,8 @@ describe("Lynx fork from message", () => {
     expect(command.envMode).toBe("local");
     expect(command.branch).toBe("main");
     expect(command.worktreePath).toBeNull();
+    // Forking from a turn sends the transcript itself; "source-thread" is the side-chat copy.
+    if (command.importedMessages === "source-thread") throw new Error("expected a transcript");
     expect(command.importedMessages.map((imported) => imported.text)).toEqual([
       "First question",
       "First answer",

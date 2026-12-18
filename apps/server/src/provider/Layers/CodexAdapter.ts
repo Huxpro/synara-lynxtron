@@ -1,11 +1,3 @@
-/**
- * CodexAdapterLive - Scoped live implementation for the Codex provider adapter.
- *
- * Wraps `CodexAppServerManager` behind the `CodexAdapter` service contract and
- * maps manager failures into the shared `ProviderAdapterError` algebra.
- *
- * @module CodexAdapterLive
- */
 import {
   AsyncUserInputQuestions,
   type ChatAttachment,
@@ -34,6 +26,13 @@ import {
   TurnId,
 } from "@synara/contracts";
 import { Cause, Effect, Layer, Option, Queue, Schema, ServiceMap, Stream } from "effect";
+import { sanitizeUserFacingErrorMessage } from "@synara/shared/errorMessages";
+import {
+  isCodexMultiAgentDeprecationWarning,
+  isCodexUnstableFeaturesWarning,
+  isCodexUserMcpOAuthStartupError,
+  readCodexMcpSubscriptionError,
+} from "@synara/shared/codexStderr";
 
 import {
   ProviderAdapterProcessError,
@@ -47,14 +46,18 @@ import { CodexAdapter, type CodexAdapterShape } from "../Services/CodexAdapter.t
 import { PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY } from "../Services/ProviderAdapter.ts";
 import {
   CodexAppServerManager,
+  CodexSteerRejectedError,
   CodexSessionAuthInvalidatedError,
   parseCodexUserInputQuestions,
+  readResumeCursorThreadId,
   type CodexAppServerSendTurnInput,
   type CodexAppServerStartSessionInput,
   type CodexSessionInspection,
 } from "../../codexAppServerManager.ts";
 import {
   evaluateAcpTurnIdleTick,
+  type TurnIdlePolicy,
+  turnIdleBudgetMs,
   resolveAcpTurnIdleTimeoutMs,
 } from "../acp/AcpTurnIdleWatchdog.ts";
 import { AgentGatewayCredentials } from "../../agentGateway/Services/AgentGatewayCredentials.ts";
@@ -81,7 +84,16 @@ import {
 import { ServerConfig } from "../../config.ts";
 import { resolveCodexServiceTier } from "../../codexServiceTier.ts";
 import { makeRuntimeTaskListItem } from "../runtimeTaskList.ts";
+import {
+  codexErrorCode,
+  codexErrorHttpStatus,
+  codexUsageLimitWindows,
+  isCodexUsageLimitError,
+  usageLimitResetAt,
+  type UsageLimitWindows,
+} from "../usageLimit.ts";
 import { extractProposedPlanMarkdown } from "../planMode.ts";
+import { isProviderEdgeBlockedText, PROVIDER_EDGE_BLOCKED_ERROR_CODE } from "../edgeBlock.ts";
 import { appendFileAttachmentsPromptBlock } from "../attachmentProjection.ts";
 import { synaraSkillsDir } from "../skillsCatalog.ts";
 import { makeBoundedCallbackIngress } from "../boundedCallbackIngress.ts";
@@ -103,12 +115,9 @@ import {
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
 const PROVIDER = "codex" as const;
+const CODEX_RUNTIME_WARNING_METHODS = new Set(["guardianWarning", "warning"]);
 
-// Backstop for an alive-but-silent codex app-server: if a turn produces no
-// activity at all for this long, abort it instead of showing "Working" forever.
-// Every turn-scoped event (reasoning, tool output, deltas) resets the clock and
-// a pending question/approval pauses it, so only a wedged child trips this.
-// Generous by design; override with SYNARA_CODEX_TURN_IDLE_TIMEOUT_MS.
+// Silent codex app-server backstop: no activity this long aborts the turn; approvals pause it. Env SYNARA_CODEX_TURN_IDLE_TIMEOUT_MS.
 const CODEX_TURN_IDLE_TIMEOUT_MS = resolveAcpTurnIdleTimeoutMs({
   envVar: "SYNARA_CODEX_TURN_IDLE_TIMEOUT_MS",
   defaultMs: 900_000,
@@ -116,6 +125,7 @@ const CODEX_TURN_IDLE_TIMEOUT_MS = resolveAcpTurnIdleTimeoutMs({
 const CODEX_TURN_WATCHDOG_INTERVAL_MS = 15_000;
 
 interface CodexTurnWatchdogEntry {
+  readonly idleTimeoutMs: number;
   readonly turnId: TurnId;
   lastActivityAt: number;
 }
@@ -166,11 +176,18 @@ function compactCodexNativeEventForIngress(event: ProviderEvent): {
   return { event: compactedEvent, bytes: compactedBytes };
 }
 
-export interface CodexAdapterLiveOptions {
+export interface CodexAdapterLiveOptions extends TurnIdlePolicy {
   readonly manager?: CodexAppServerManager;
   readonly makeManager?: (services?: ServiceMap.ServiceMap<never>) => CodexAppServerManager;
   readonly nativeEventLogPath?: string;
   readonly nativeEventLogger?: EventNdjsonLogger;
+}
+
+// Codex reports a Cloudflare 403 page as a generic HTTP failure; name it an edge block so it is not read as a login problem.
+function codexTurnErrorCode(error: unknown, message: string | undefined): string | undefined {
+  return message !== undefined && isProviderEdgeBlockedText(message)
+    ? PROVIDER_EDGE_BLOCKED_ERROR_CODE
+    : codexErrorCode(error);
 }
 
 function toMessage(cause: unknown, fallback: string): string {
@@ -178,17 +195,6 @@ function toMessage(cause: unknown, fallback: string): string {
     return sanitizeUserFacingErrorMessage(cause.message, fallback);
   }
   return fallback;
-}
-
-function sanitizeUserFacingErrorMessage(message: string, fallback: string): string {
-  const normalized = message.trim();
-  if (normalized.length === 0) {
-    return fallback;
-  }
-
-  const firstLine = normalized.split("\n")[0]?.trim() ?? "";
-  const withoutInlineStack = firstLine.replace(/\s+at file:\/\/.*$/s, "").trim();
-  return withoutInlineStack.length > 0 ? withoutInlineStack : fallback;
 }
 
 function composeCodexInputWithFileAttachments(input: {
@@ -234,9 +240,7 @@ function toSessionError(
       cause,
     });
   }
-  // A closed stdin is the transport-level signature of a dead app-server
-  // process; treat it as a closed session so callers recover via resume
-  // instead of surfacing a raw request failure.
+  // A closed stdin is the signature of a dead app-server, so treat it as a closed session and recover via resume.
   if (normalized.includes("session is closed") || normalized.includes("stdin closed")) {
     return new ProviderAdapterSessionClosedError({
       provider: PROVIDER,
@@ -276,12 +280,6 @@ function asTrimmedString(value: unknown): string | undefined {
   return stringValue ? stringValue : undefined;
 }
 
-function codexErrorCode(value: unknown): string | undefined {
-  const error = asObject(value);
-  const code = asTrimmedString(error?.codexErrorInfo) ?? asTrimmedString(error?.codex_error_info);
-  return code === "serverOverloaded" ? "server_overloaded" : code;
-}
-
 function asArray(value: unknown): unknown[] | undefined {
   return Array.isArray(value) ? value : undefined;
 }
@@ -290,7 +288,6 @@ function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-// Keep manager-emitted stderr lines visible without escalating them into a fatal thread error.
 function providerErrorMapsToWarning(event: ProviderEvent): boolean {
   return (
     event.kind === "error" &&
@@ -925,6 +922,45 @@ function withMinimalRawPayload(
   };
 }
 
+// Codex multi-agent v2 announces children via subAgentActivity with an encrypted prompt; present it as a collab call for the child thread.
+function codexSubAgentActivityCollabItem(
+  source: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (source.type !== "subAgentActivity") {
+    return undefined;
+  }
+  const agentThreadId = asString(source.agentThreadId);
+  if (!agentThreadId) {
+    return undefined;
+  }
+  const kind = asString(source.kind);
+  const agentPath = asString(source.agentPath);
+  const taskName = agentPath
+    ?.split("/")
+    .map((segment) => segment.trim())
+    .findLast((segment) => segment.length > 0);
+  const model = asString(source.model);
+  const effort = asString(source.reasoningEffort);
+  const settled = kind !== undefined && kind !== "started";
+  return {
+    type: "collabAgentToolCall",
+    ...(asString(source.id) ? { id: asString(source.id) } : {}),
+    tool: settled ? "subAgentSettled" : "spawnAgent",
+    status: "completed",
+    receiverThreadIds: [agentThreadId],
+    receiverAgents: [
+      {
+        threadId: agentThreadId,
+        ...(taskName ? { agentNickname: taskName } : {}),
+        ...(model ? { model } : {}),
+        ...(effort ? { reasoningEffort: effort } : {}),
+      },
+    ],
+    ...(settled ? { agentsStates: { [agentThreadId]: { status: kind } } } : {}),
+    ...(agentPath ? { agentPath } : {}),
+  };
+}
+
 function mapItemLifecycle(
   event: ProviderEvent,
   canonicalThreadId: ThreadId,
@@ -936,6 +972,20 @@ function mapItemLifecycle(
   const source = item ?? payload;
   if (!source) {
     return undefined;
+  }
+
+  const subAgentCollabItem = codexSubAgentActivityCollabItem(source);
+  if (subAgentCollabItem) {
+    return {
+      ...runtimeEventBase(event, canonicalThreadId),
+      type: lifecycle,
+      payload: {
+        itemType: "collab_agent_tool_call",
+        status: lifecycle === "item.started" ? "inProgress" : "completed",
+        title: "Subagent",
+        data: { ...payload, item: subAgentCollabItem },
+      },
+    };
   }
 
   const itemType = toCanonicalItemType(source.type ?? source.kind);
@@ -961,8 +1011,6 @@ function mapItemLifecycle(
   const canonicalItemType =
     lifecycle === "item.completed" && itemType === "review_exited" ? "assistant_message" : itemType;
 
-  // Only the provider-authored summary is user-visible reasoning. Raw content
-  // may contain model trace data and must not leak into transcript activities.
   const detail =
     itemType === "reasoning" ? reasoningSummaryDetail(source) : itemDetail(source, payload ?? {});
   const status = itemStatus(lifecycle, source.status);
@@ -1110,8 +1158,9 @@ function mapCodexHookEvent(
   };
 }
 
-// Configuration/lifecycle bookkeeping belongs in native diagnostics, not the transcript.
 const DIAGNOSTIC_ONLY_CODEX_METHODS = new Set([
+  "turn/moderationMetadata",
+  "item/autoApprovalReview/started",
   "remoteControl/status/changed",
   "skills/changed",
   "session/threadOpenRequested",
@@ -1149,10 +1198,22 @@ function mapUnmappedCodexEvent(
   };
 }
 
+interface CodexUsageLimitContext {
+  activeTurnId?: string;
+  windows?: UsageLimitWindows;
+  terminalError?: {
+    readonly turnId: string;
+    readonly code: string;
+    readonly usageLimit: boolean;
+    readonly httpStatus?: number;
+  };
+}
+
 function mapToRuntimeEvents(
   event: ProviderEvent,
   canonicalThreadId: ThreadId,
   codexHome?: CodexGeneratedImageHomeContext,
+  usageLimitContext?: CodexUsageLimitContext,
 ): ReadonlyArray<ProviderRuntimeEvent> {
   const payload = asObject(event.payload);
   const turn = asObject(payload?.turn);
@@ -1185,8 +1246,6 @@ function mapToRuntimeEvents(
 
   if (event.kind === "request") {
     if (event.method === "item/tool/requestUserInput") {
-      // The manager refuses (and answers) unrenderable requests, so reaching
-      // this branch with no questions means nothing is parked on the reply.
       const questions = parseCodexUserInputQuestions(payload);
       if (!questions) {
         return [];
@@ -1403,6 +1462,13 @@ function mapToRuntimeEvents(
   }
 
   if (event.method === "turn/started") {
+    const observedTurnId = event.turnId ?? asString(turn?.id);
+    if (usageLimitContext && usageLimitContext.activeTurnId !== observedTurnId) {
+      if (observedTurnId === undefined) delete usageLimitContext.activeTurnId;
+      else usageLimitContext.activeTurnId = observedTurnId;
+      delete usageLimitContext.windows;
+      delete usageLimitContext.terminalError;
+    }
     const turnId = event.turnId;
     if (!turnId) {
       return [];
@@ -1422,7 +1488,29 @@ function mapToRuntimeEvents(
 
   if (event.method === "turn/completed") {
     const errorMessage = asString(asObject(turn?.error)?.message);
-    const errorCode = codexErrorCode(turn?.error);
+    const currentTurn =
+      event.turnId !== undefined && usageLimitContext?.activeTurnId === event.turnId;
+    const priorError = currentTurn ? usageLimitContext?.terminalError : undefined;
+    const errorCode = codexTurnErrorCode(turn?.error, errorMessage) ?? priorError?.code;
+    const httpStatus = codexErrorHttpStatus(turn?.error) ?? priorError?.httpStatus;
+    const isUsageLimit =
+      codexErrorCode(turn?.error) !== undefined
+        ? isCodexUsageLimitError(errorCode, turn?.error)
+        : priorError?.usageLimit === true;
+    const usageLimit =
+      toTurnStatus(turn?.status) === "failed" && isUsageLimit
+        ? {
+            resetAt: usageLimitResetAt(
+              currentTurn ? usageLimitContext?.windows : undefined,
+              Date.parse(event.createdAt),
+            ),
+          }
+        : undefined;
+    if (usageLimitContext && currentTurn) {
+      delete usageLimitContext.activeTurnId;
+      delete usageLimitContext.windows;
+      delete usageLimitContext.terminalError;
+    }
     return [
       {
         ...runtimeEventBase(event, canonicalThreadId),
@@ -1437,6 +1525,8 @@ function mapToRuntimeEvents(
             : {}),
           ...(errorMessage ? { errorMessage } : {}),
           ...(errorCode ? { errorCode } : {}),
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(usageLimit ? { usageLimit } : {}),
         },
       },
     ];
@@ -1481,16 +1571,18 @@ function mapToRuntimeEvents(
   }
 
   if (event.method === "turn/diff/updated") {
+    const unifiedDiff =
+      asString(payload?.unifiedDiff) ?? asString(payload?.diff) ?? asString(payload?.patch) ?? "";
+    const base = runtimeDeltaEventBase(event, canonicalThreadId);
     return [
       {
-        ...runtimeEventBase(event, canonicalThreadId),
+        ...base,
         type: "turn.diff.updated",
-        payload: {
-          unifiedDiff:
-            asString(payload?.unifiedDiff) ??
-            asString(payload?.diff) ??
-            asString(payload?.patch) ??
-            "",
+        payload: { unifiedDiff },
+        raw: {
+          source: base.raw?.source ?? eventRawSource(event),
+          method: event.method,
+          payload: { unifiedDiffBytes: Buffer.byteLength(unifiedDiff, "utf8") },
         },
       },
     ];
@@ -1775,6 +1867,58 @@ function mapToRuntimeEvents(
     ];
   }
 
+  const isMultiAgentConfigWarning =
+    event.method === "configWarning" &&
+    isCodexMultiAgentDeprecationWarning(asTrimmedString(payload?.summary) ?? "");
+  if (CODEX_RUNTIME_WARNING_METHODS.has(event.method) || isMultiAgentConfigWarning) {
+    const message = asTrimmedString(
+      isMultiAgentConfigWarning ? payload?.summary : payload?.message,
+    );
+    if (event.method === "warning" && message && isCodexUnstableFeaturesWarning(message)) {
+      return [];
+    }
+    if (
+      event.method === "guardianWarning" &&
+      message?.startsWith("Automatic approval review approved (")
+    ) {
+      return [];
+    }
+    return [
+      {
+        type: "runtime.warning",
+        ...withMinimalRawPayload(runtimeEventBase(event, canonicalThreadId), event),
+        payload: {
+          message: sanitizeUnmappedProviderDetail(message, 2_000) ?? "Codex runtime warning",
+          ...(event.payload !== undefined
+            ? { detail: sanitizeUnmappedProviderData(event.payload) }
+            : {}),
+        },
+      },
+    ];
+  }
+
+  if (event.method === "mcpServer/startupStatus/updated") {
+    const name = asTrimmedString(payload?.name);
+    const error = asTrimmedString(payload?.error);
+    if (payload?.status === "failed" && name && error) {
+      if (isCodexUserMcpOAuthStartupError(name, error)) return [];
+      const subscriptionError = readCodexMcpSubscriptionError(error);
+      return [
+        {
+          type: "runtime.warning",
+          ...withMinimalRawPayload(runtimeEventBase(event, canonicalThreadId), event),
+          payload: {
+            message: sanitizeUnmappedProviderDetail(
+              `MCP server "${name}" failed to start${subscriptionError ? " (HTTP 403)" : ""}: ${subscriptionError ?? error}`,
+              2_000,
+            )!,
+            detail: sanitizeUnmappedProviderData(event.payload),
+          },
+        },
+      ];
+    }
+  }
+
   if (event.method === "configWarning") {
     const details = asTrimmedString(payload?.details);
     const path = asTrimmedString(payload?.path);
@@ -1805,6 +1949,16 @@ function mapToRuntimeEvents(
   }
 
   if (event.method === "account/rateLimits/updated") {
+    if (usageLimitContext?.activeTurnId) {
+      // Same-origin notifications are patches: ignore other quota buckets and keep omitted windows, including a still-exhausted weekly one.
+      const windows = codexUsageLimitWindows(
+        event.payload,
+        Date.parse(event.createdAt),
+        usageLimitContext.windows,
+      );
+      if (windows === undefined) delete usageLimitContext.windows;
+      else usageLimitContext.windows = windows;
+    }
     return [
       {
         type: "account.rate-limits.updated",
@@ -1896,8 +2050,28 @@ function mapToRuntimeEvents(
     const message =
       asString(asObject(payload?.error)?.message) ?? event.message ?? "Provider runtime error";
     const willRetry = payload?.willRetry === true;
-    const errorCode = codexErrorCode(payload?.error);
-    const treatAsWarning = willRetry || isNonFatalCodexErrorMessage(message);
+    const errorCode = codexTurnErrorCode(payload?.error, message);
+    const httpStatus = codexErrorHttpStatus(payload?.error);
+    const nonFatal = isNonFatalCodexErrorMessage(message);
+    const quotaFailure = isCodexUsageLimitError(errorCode, payload?.error);
+    const treatAsWarning = willRetry || nonFatal || quotaFailure;
+    if (
+      usageLimitContext &&
+      !willRetry &&
+      !nonFatal &&
+      errorCode &&
+      event.turnId &&
+      (usageLimitContext.activeTurnId === undefined ||
+        usageLimitContext.activeTurnId === event.turnId)
+    ) {
+      usageLimitContext.activeTurnId = event.turnId;
+      usageLimitContext.terminalError = {
+        turnId: event.turnId,
+        code: errorCode,
+        usageLimit: quotaFailure,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+      };
+    }
     return [
       {
         type: treatAsWarning ? "runtime.warning" : "runtime.error",
@@ -1957,18 +2131,12 @@ function mapToRuntimeEvents(
     ];
   }
 
-  // No explicit mapping matched: keep the event visible instead of dropping
-  // it. The raw native method becomes the row title and the raw payload the
-  // preview, so a provider protocol addition degrades to a readable row rather
-  // than silence.
   return [mapUnmappedCodexEvent(event, canonicalThreadId)];
 }
 
 const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
   Effect.gen(function* () {
     const serverConfig = yield* Effect.service(ServerConfig);
-    // Optional so adapter tests can run without the gateway layer; when
-    // present, every session gets the synara_* MCP tools.
     const agentGatewayCredentials = Option.getOrUndefined(
       yield* Effect.serviceOption(AgentGatewayCredentials),
     );
@@ -1994,9 +2162,7 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
               ? {
                   agentGatewayMcp: {
                     endpointUrl: () => agentGatewayCredentials.mcpEndpointUrl,
-                    // Codex leases inside the app-server manager, which owns
-                    // session restarts. The manager carries the start input's
-                    // capability facts; review runtimes request none.
+                    // Codex leases inside the app-server manager, which owns session restarts; review runtimes request no capabilities.
                     acquireSessionLease: (threadId, capabilityInput) =>
                       acquireAgentGatewaySessionLease(
                         agentGatewayCredentials,
@@ -2018,14 +2184,35 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
     );
     const shouldSurfaceUnmappedEvent = makeUnmappedProviderEventGate();
 
-    // Idle-progress backstop for codex turns. Same semantics as
-    // AcpTurnIdleWatchdog (any inbound activity resets it, a pending human
-    // decision pauses it), driven by one shared ticker because codex activity
-    // arrives on a single manager event stream instead of per-session fibers.
+    // One shared ticker drives the idle backstop because codex activity arrives on a single manager event stream, not per-session fibers.
     const turnWatchdogs = new Map<ThreadId, CodexTurnWatchdogEntry>();
+    let watchdogTicker: ReturnType<typeof setInterval> | undefined;
+    let watchdogTickerDisposed = false;
+
+    const stopWatchdogTicker = (): void => {
+      if (watchdogTicker === undefined) return;
+      clearInterval(watchdogTicker);
+      watchdogTicker = undefined;
+    };
+
+    const ensureWatchdogTicker = (): void => {
+      if (watchdogTickerDisposed || watchdogTicker !== undefined || turnWatchdogs.size === 0) {
+        return;
+      }
+      watchdogTicker = setInterval(() => {
+        evaluateTurnWatchdogs();
+      }, CODEX_TURN_WATCHDOG_INTERVAL_MS);
+      watchdogTicker.unref();
+    };
 
     const armTurnWatchdog = (threadId: ThreadId, turnId: TurnId): void => {
-      turnWatchdogs.set(threadId, { turnId, lastActivityAt: Date.now() });
+      const previous = turnWatchdogs.get(threadId);
+      const idleTimeoutMs =
+        previous?.turnId === turnId
+          ? previous.idleTimeoutMs
+          : turnIdleBudgetMs(options, CODEX_TURN_IDLE_TIMEOUT_MS);
+      turnWatchdogs.set(threadId, { turnId, idleTimeoutMs, lastActivityAt: Date.now() });
+      ensureWatchdogTicker();
     };
 
     const trackTurnWatchdogActivity = (
@@ -2037,7 +2224,11 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
         entry.lastActivityAt = Date.now();
       }
       for (const runtimeEvent of runtimeEvents) {
-        if (runtimeEvent.type === "turn.started" && runtimeEvent.turnId) {
+        if (
+          runtimeEvent.type === "turn.started" &&
+          runtimeEvent.turnId &&
+          runtimeEvent.providerRefs?.providerParentThreadId === undefined
+        ) {
           armTurnWatchdog(threadId, runtimeEvent.turnId);
         }
       }
@@ -2071,23 +2262,22 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
           isTurnActive: manager.isTurnActive(threadId, entry.turnId),
           isAwaitingHuman: manager.isAwaitingHumanResponse(threadId),
           idleMs,
-          idleTimeoutMs: CODEX_TURN_IDLE_TIMEOUT_MS,
+          idleTimeoutMs: entry.idleTimeoutMs,
         });
         if (decision === "continue") {
           continue;
         }
         if (decision === "touch") {
-          // Blocked on a human, not hung: keep the clock fresh so the turn
-          // cannot trip the watchdog the instant it resumes.
           entry.lastActivityAt = now;
           continue;
         }
-        // Both "stop" (the turn already settled) and "timeout" disarm; a timeout
-        // disarms first so a slow interrupt cannot let the next tick re-fire.
         turnWatchdogs.delete(threadId);
         if (decision === "timeout") {
           abandonStalledTurn(threadId, entry.turnId, idleMs);
         }
+      }
+      if (turnWatchdogs.size === 0) {
+        stopWatchdogTicker();
       }
     };
 
@@ -2149,6 +2339,7 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
       }
 
       const managerInput: CodexAppServerStartSessionInput = {
+        ...(input.backgroundCompactionEnabled ? { backgroundCompactionEnabled: true } : {}),
         threadId: input.threadId,
         provider: "codex",
         ...(input.providerInstanceId ? { providerInstanceId: input.providerInstanceId } : {}),
@@ -2157,6 +2348,7 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
           : {}),
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         ...(input.resumeCursor !== undefined ? { resumeCursor: input.resumeCursor } : {}),
+        ...(input.codexImportHome ? { codexImportHome: input.codexImportHome } : {}),
         ...(input.expectedCodexContinuationGeneration
           ? { expectedCodexContinuationGeneration: input.expectedCodexContinuationGeneration }
           : {}),
@@ -2198,8 +2390,6 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
           try: () => manager.sendTurn(managerInput),
           catch: (cause) => toRequestError(input.threadId, "turn/start", cause),
         }).pipe(
-          // Armed here as well as on `turn.started`, so a child that goes silent
-          // before its first notification is still covered.
           Effect.tap((result) => Effect.sync(() => armTurnWatchdog(input.threadId, result.turnId))),
           Effect.map((result) => ({
             ...result,
@@ -2208,18 +2398,23 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
         );
       });
 
-    const steerTurn: CodexAdapterShape["steerTurn"] = (input) =>
+    const steerTurn: CodexAdapterShape["steerTurn"] = (input, options) =>
       Effect.gen(function* () {
         const managerInput = yield* prepareCodexManagerTurnInput(input, "turn/steer");
 
         return yield* Effect.tryPromise({
-          try: () => manager.steerTurn(managerInput),
-          catch: (cause) => toRequestError(input.threadId, "turn/steer", cause),
+          try: () => manager.steerTurn(managerInput, options?.expectedTurnId),
+          catch: (cause) =>
+            cause instanceof CodexSteerRejectedError && options?.expectedTurnId !== undefined
+              ? new ProviderAdapterValidationError({
+                  provider: PROVIDER,
+                  operation: "turn/steer.stale",
+                  issue: cause.message,
+                })
+              : toRequestError(input.threadId, "turn/steer", cause),
         }).pipe(
           Effect.tap((result) => Effect.sync(() => armTurnWatchdog(input.threadId, result.turnId))),
-          // The `turn/steer` response carries no runtime event and the model
-          // only consumes injected input at its next turn boundary, so without
-          // this a landed steer is indistinguishable from a dropped one.
+          // The `turn/steer` response emits no runtime event and the model reads injected input only at its next turn boundary.
           Effect.tap((result) => {
             const message = input.input?.trim();
             if (!message) {
@@ -2308,7 +2503,13 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
             externalThreadId: input.externalThreadId,
             ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
             ...(input.cwd ? { cwd: input.cwd } : {}),
-            ...(input.providerOptions?.codex ? { codexOptions: input.providerOptions.codex } : {}),
+            codexOptions: {
+              ...input.providerOptions?.codex,
+              ...(input.codexImportHome ? { codexImportHome: input.codexImportHome } : {}),
+              ...(input.expectedCodexContinuationGeneration
+                ? { expectedCodexContinuationGeneration: input.expectedCodexContinuationGeneration }
+                : {}),
+            },
           }),
         catch: (cause) =>
           toRequestError(ThreadId.makeUnsafe(input.externalThreadId), "thread/turns/list", cause),
@@ -2640,12 +2841,27 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
             sizeOf: (item) => item.bytes,
           },
         );
+        const usageLimitContexts = new WeakMap<object, CodexUsageLimitContext>();
         let nextDroppedWarning = 1;
         const listener = (event: ProviderEvent) => {
           const origin = manager.getSessionEventOrigin(event.threadId, event.lifecycleGeneration);
           const stampedEvent = stampEvent(event, origin.providerInstanceId);
+          const usageLimitOwner =
+            stampedEvent.providerParentThreadId === undefined ? origin.validationKey : undefined;
+          let usageLimitContext = usageLimitOwner
+            ? usageLimitContexts.get(usageLimitOwner)
+            : undefined;
+          if (usageLimitOwner && !usageLimitContext) {
+            usageLimitContext = {};
+            usageLimitContexts.set(usageLimitOwner, usageLimitContext);
+          }
           const mappedRuntimeEvents = assignDerivedProviderRuntimeEventIds(
-            mapToRuntimeEvents(stampedEvent, stampedEvent.threadId, origin.codexOptions),
+            mapToRuntimeEvents(
+              stampedEvent,
+              stampedEvent.threadId,
+              origin.codexOptions,
+              usageLimitContext,
+            ),
           );
           const hasUnmappedEvent = mappedRuntimeEvents.some(
             (runtimeEvent) => runtimeEvent.type === "event.unmapped",
@@ -2656,7 +2872,12 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
           const runtimeEvents = sizedRuntimeEvents.map((item) => item.event);
           trackTurnWatchdogActivity(stampedEvent.threadId, runtimeEvents);
           const nativeEvent = compactCodexNativeEventForIngress(
-            hasUnmappedEvent ? sanitizeUnmappedProviderEvent(stampedEvent) : stampedEvent,
+            hasUnmappedEvent ||
+              mappedRuntimeEvents.some((runtimeEvent) => runtimeEvent.type === "runtime.warning") ||
+              stampedEvent.method === "mcpServer/startupStatus/updated" ||
+              CODEX_RUNTIME_WARNING_METHODS.has(stampedEvent.method)
+              ? sanitizeUnmappedProviderEvent(stampedEvent)
+              : stampedEvent,
           );
           const result = ingress.offer({
             nativeEvent: nativeEvent.event,
@@ -2664,8 +2885,7 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
             isAuthRejected: origin.isAuthRejected,
             validationKey: origin.validationKey,
             rejectInspection: origin.rejectInspection,
-            // This notice is authored by the manager, not by provider stdout.
-            // Stale auth must suppress provider output but still durably close its session.
+            // This notice is authored by the manager, not provider stdout; stale auth must suppress provider output but still close its session durably.
             trustedClose: event.kind === "session" && event.method === "session/closed",
             runtimeEvents,
             bytes:
@@ -2673,7 +2893,6 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
           });
           if (result === "dropped" || result === "evicted-for-terminal") {
             const status = ingress.status();
-            // Report the first loss and exponentially spaced totals, not one warning per delta.
             if (status.dropped >= nextDroppedWarning) {
               while (nextDroppedWarning <= status.dropped) nextDroppedWarning *= 2;
               void Effect.runPromise(
@@ -2686,8 +2905,6 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
             }
           }
           if (result === "terminal-overflow") {
-            // This means the reserved terminal budget itself was exhausted.
-            // The runtime reconciler remains the final recovery fence.
             void Effect.runPromise(
               Effect.logError("Codex callback ingress exhausted terminal reserve", {
                 threadId: stampedEvent.threadId,
@@ -2698,14 +2915,14 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
           }
         };
         manager.on("event", listener);
-        const watchdogTicker = setInterval(evaluateTurnWatchdogs, CODEX_TURN_WATCHDOG_INTERVAL_MS);
-        watchdogTicker.unref();
-        return { ingress, listener, watchdogTicker };
+        ensureWatchdogTicker();
+        return { ingress, listener };
       }),
-      ({ ingress, listener, watchdogTicker }) =>
+      ({ ingress, listener }) =>
         Effect.gen(function* () {
           yield* Effect.sync(() => {
-            clearInterval(watchdogTicker);
+            watchdogTickerDisposed = true;
+            stopWatchdogTicker();
             turnWatchdogs.clear();
             manager.off("event", listener);
           });
@@ -2728,6 +2945,13 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
         supportsLiveTurnDiffPatch: true,
       },
       startSession,
+      didResumeSession: (input, session) => {
+        const requestedThreadId = readResumeCursorThreadId(input.resumeCursor);
+        return (
+          requestedThreadId !== undefined &&
+          readResumeCursorThreadId(session.resumeCursor) === requestedThreadId
+        );
+      },
       sendTurn,
       steerTurn,
       startReview,
@@ -2746,6 +2970,8 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
           try: () => manager.renewAgentGatewayCredential(threadId),
           catch: (cause) => toRequestError(threadId, "thread/resume", cause),
         }),
+      agentGatewayCredentialRetired: (threadId) =>
+        Effect.sync(() => manager.isAgentGatewayCredentialRetired(threadId)),
       listSessions,
       listGeneratedImageHomePaths,
       hasSession,
@@ -2758,6 +2984,7 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
       prewarmVoice,
       transcribeVoice,
       streamEvents: Stream.fromQueue(runtimeEventQueue),
+      runtimeEventDelivery: "fresh-ids-once",
     } satisfies CodexAdapterShape;
   });
 

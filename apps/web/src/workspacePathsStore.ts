@@ -1,7 +1,4 @@
-// FILE: workspacePathsStore.ts
-// Purpose: Cache server-reported filesystem roots needed before the welcome payload arrives.
-// Layer: Server configuration state
-// Exports: useWorkspacePathsStore
+import { executionStorage } from "./lib/hosts/executionStorage";
 
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
@@ -29,14 +26,15 @@ const LEGACY_WORKSPACE_PAGES_STORAGE_KEY = "synara:workspace-pages:v2";
 function createWorkspacePathsStorage(): StateStorage {
   return {
     getItem: (name) =>
-      localStorage.getItem(name) ?? localStorage.getItem(LEGACY_WORKSPACE_PAGES_STORAGE_KEY),
+      executionStorage.getItem(name) ??
+      executionStorage.getItem(LEGACY_WORKSPACE_PAGES_STORAGE_KEY),
     setItem: (name, value) => {
-      localStorage.setItem(name, value);
-      localStorage.removeItem(LEGACY_WORKSPACE_PAGES_STORAGE_KEY);
+      executionStorage.setItem(name, value);
+      executionStorage.removeItem(LEGACY_WORKSPACE_PAGES_STORAGE_KEY);
     },
     removeItem: (name) => {
-      localStorage.removeItem(name);
-      localStorage.removeItem(LEGACY_WORKSPACE_PAGES_STORAGE_KEY);
+      executionStorage.removeItem(name);
+      executionStorage.removeItem(LEGACY_WORKSPACE_PAGES_STORAGE_KEY);
     },
   };
 }
@@ -50,7 +48,6 @@ export const useWorkspacePathsStore = create<WorkspacePathsStoreState>()(
       groupsWorkspaceRoot: null,
       setHomeDir: (homeDir) =>
         set((state) => {
-          // `undefined` means server config has not arrived yet; keep the last known value.
           if (homeDir === undefined) {
             return state;
           }
@@ -59,7 +56,6 @@ export const useWorkspacePathsStore = create<WorkspacePathsStoreState>()(
         }),
       setChatWorkspaceRoot: (chatWorkspaceRoot) =>
         set((state) => {
-          // `undefined` means server config has not arrived yet; keep the last known value.
           if (chatWorkspaceRoot === undefined) {
             return state;
           }
@@ -70,7 +66,6 @@ export const useWorkspacePathsStore = create<WorkspacePathsStoreState>()(
         }),
       setStudioWorkspaceRoot: (studioWorkspaceRoot) =>
         set((state) => {
-          // `undefined` means server config has not arrived yet; keep the last known value.
           if (studioWorkspaceRoot === undefined) {
             return state;
           }
@@ -81,7 +76,6 @@ export const useWorkspacePathsStore = create<WorkspacePathsStoreState>()(
         }),
       setGroupsWorkspaceRoot: (groupsWorkspaceRoot) =>
         set((state) => {
-          // `undefined` means server config has not arrived yet; keep the last known value.
           if (groupsWorkspaceRoot === undefined) {
             return state;
           }

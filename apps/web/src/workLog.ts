@@ -1,8 +1,24 @@
 import {
+  classifyCodexStderr,
+  CODEX_STDERR_NATIVE_EVENT_TYPE,
+  normalizeCodexUserVisibleErrorMessage,
+} from "@synara/shared/codexStderr";
+import {
+  CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
+  PROVIDER_CONTEXT_LIFECYCLE_ACTIVITY_KIND,
+  PROVIDER_HANDOFF_ACTIVITY_KIND,
+  PROVIDER_HANDOFF_FAILED_ACTIVITY_KIND,
+  PROVIDER_HANDOFF_BACKGROUND_TASKS_REASON,
   type ComputerPermission,
   type ComputerBuildSignature,
   COMPUTER_CONTROL_DENIED_ACTIVITY_KIND,
   COMPUTER_SETUP_REQUIRED_ACTIVITY_KIND,
+  INLINE_VISUAL_ACTIVITY_KIND,
+  CANVAS_TURN_ACTIVITY_KIND,
+  InlineVisualActivityPayload,
+  SECRET_REQUESTED_ACTIVITY_KIND,
+  SECRET_RESOLVED_ACTIVITY_KIND,
+  type SecretRequestStatus,
   isToolLifecycleItemType,
   type ModelSelection,
   STUDIO_OUTPUTS_ACTIVITY_KIND,
@@ -13,6 +29,7 @@ import {
   type TurnId,
   type UserInputQuestion,
 } from "@synara/contracts";
+import { Option, Schema } from "effect";
 import {
   decodeSubagentAgentStates,
   extractSubagentIdentityHints,
@@ -29,14 +46,25 @@ import {
   summarizeToolRawOutput,
 } from "@synara/shared/toolOutputSummary";
 import { pluralize, stripTerminalControlSequences } from "@synara/shared/text";
+import { i18n, t } from "~/i18n";
 import { suppressCoordinatorCheckinMessages } from "@synara/shared/coordinatorCheckin";
+import {
+  MATE_REPORT_ACTIVITY_KIND,
+  MATE_REPORT_MESSAGE_PREFIX,
+  MATE_RULE_ALLOWED_ACTIVITY_KIND,
+  MateCardOutcome,
+} from "@synara/contracts";
 import { PROVIDER_DESCRIPTORS } from "@synara/shared/providerMetadata";
 import {
   deriveReadableToolTitle,
   deriveSynaraMcpToolTitle,
+  extractMcpServerName,
+  humanizeMcpToolPair,
+  isCodeModeToolName,
   isGenericToolTitle,
   normalizeCompactToolLabel,
   normalizeToolTextForComparison,
+  parseMcpToolPair,
   type SynaraMcpToolStatus,
 } from "./lib/toolCallLabel";
 import { toolArgumentSummaryToolName } from "./lib/toolArgumentSummary";
@@ -52,20 +80,15 @@ import {
   type FastModeNotice,
 } from "./lib/fastModeState";
 import { stripProposedPlanBlocksFromText } from "./proposedPlan";
+import { INLINE_VISUALS_ON } from "./betaFeatures";
 
 import type { ChatMessage, ProposedPlan } from "./types";
 
+const isMatesReportMessageId = (id: string) => id.startsWith(MATE_REPORT_MESSAGE_PREFIX);
 export type WorkLogRequestKind = ApprovalRequestKind;
 
-// Mirrors CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND in
-// apps/server/src/orchestration/commandInvariants.ts, which the web app cannot
-// import.
-const CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND = "checkpoint.revert.failed";
-export const PROVIDER_CONTEXT_LIFECYCLE_ACTIVITY_KIND = "provider.context.changed";
 const SESSION_CONTEXT_RECAP_PREVIEW_MAX_CHARS = 600;
-// Mirror the same-thread Hand off activities in ProviderCommandReactor.ts.
-export const PROVIDER_HANDOFF_ACTIVITY_KIND = "provider.handoff";
-export const PROVIDER_HANDOFF_FAILED_ACTIVITY_KIND = "provider.handoff.failed";
+const sourceTranslate: typeof t = (message, values) => t(message, { ...values, lng: "en" });
 
 export interface ProviderHandoffInfo {
   status: "completed" | "failed";
@@ -73,14 +96,11 @@ export interface ProviderHandoffInfo {
   sourceModel: string;
   targetProvider: ProviderKind;
   targetModel: string;
-  /** Full selections (effort, fast mode); rebuilt from provider + model when absent. */
   sourceModelSelection: ModelSelection;
   targetModelSelection: ModelSelection;
-  /** Prior-transcript context the target receives with its first turn. */
   contextText: string | null;
-  /** Why the target could not start; only set on failure. */
   failureDetail: string | null;
-  /** Set when that side requested fast mode but its session was not serving it. */
+  blockedByBackgroundTasks?: boolean;
   sourceFastModeNotice?: FastModeNotice | null;
   targetFastModeNotice?: FastModeNotice | null;
 }
@@ -105,34 +125,32 @@ export interface ProviderContextLifecycleInfo {
 }
 
 export interface WorkLogComputerSetupRequired {
-  /**
-   * The grants the OS is withholding, so the card can name them. Empty when the
-   * backend refused without naming one — the card then says what it can.
-   */
   missing: readonly ComputerPermission[];
-  /**
-   * How the running build is signed, when the backend could say. Only an
-   * `adhoc` build gets the stale-grant explanation, because only there can
-   * System Settings show the switch on while the grant does not apply.
-   */
+  /** Only an adhoc build gets the stale-grant explanation: System Settings can show the switch on while the grant does not apply. */
   buildSignature?: ComputerBuildSignature;
-  /**
-   * The app macOS files this Synara's grants against, when a desktop shell told
-   * the server which flavor it is. The card's `tccutil` advice names it, and
-   * absent means that advice is withheld rather than guessed — a guessed
-   * identifier resets a different Synara's grants.
-   */
+  /** Absent means the tccutil advice is withheld: a guessed identifier resets a different Synara's grants. */
   bundleId?: string;
+}
+
+export interface WorkLogSecretRequest {
+  requestId: string;
+  label: string;
+  reason: string;
+  url?: string;
+  placeholder?: string;
+  status?: SecretRequestStatus;
+}
+
+export interface WorkLogNestedToolCall {
+  tool: string;
+  status?: string;
+  input?: Record<string, unknown>;
 }
 
 export interface WorkLogEntry {
   id: string;
   createdAt: string;
-  /**
-   * Activity order key from two unrelated counters: provider rows carry the
-   * provider runtime journal sequence, rows the server writes itself carry the
-   * orchestration event sequence. The timeline compares it only to break ties.
-   */
+  /** Server-created rows have no provider sequence; their orchestration sequence is another counter, so they order by createdAt. */
   sequence?: number;
   turnId?: TurnId | null;
   label: string;
@@ -143,42 +161,56 @@ export interface WorkLogEntry {
   changedFiles?: ReadonlyArray<string>;
   tone: "thinking" | "tool" | "info" | "error";
   toolTitle?: string;
+  displayToolTitle?: string;
   toolName?: string;
+  mcpServer?: string;
+  /** OpenCode reports only the outer execute call; the real MCP tools live in its provider metadata. */
+  nestedToolCalls?: ReadonlyArray<WorkLogNestedToolCall>;
   toolCallId?: string;
   toolStatus?: SynaraMcpToolStatus;
+  toolDeclined?: true;
   liveActivity?: WorkLogLiveActivity;
   toolDetails?: WorkLogToolDetails;
   itemType?: ToolLifecycleItemType;
   requestKind?: WorkLogRequestKind;
+  grantedCommandApproval?: true;
   subagents?: ReadonlyArray<WorkLogSubagent>;
   subagentAction?: WorkLogSubagentAction;
+  subagentRun?: WorkLogSubagentRun;
   automation?: WorkLogAutomation;
+  connectorProposalId?: string;
+  secretRequest?: WorkLogSecretRequest;
   synaraThreadCreation?: WorkLogSynaraThreadCreation;
-  // Deterministic coordinator-monitor rows (worker settled / stuck /
-  // batch roll-up) render as compact centered pills in the coordinator
-  // conversation, each carrying a link into the reported thread.
+  canvasTurn?: WorkLogCanvasTurn;
   synaraWorkerNotice?: WorkLogSynaraWorkerNotice;
-  // A task the agent moved to the background finished. Its completion wakes the
-  // agent into a new turn, so the row also marks where that new response starts.
+  matesNotice?: WorkLogMatesNotice;
+  ruleAllowedCommand?: string;
+  taskList?: ReadonlyArray<TaskListTaskSnapshot>;
+  monitorNotification?: {
+    taskId: string;
+    name: string;
+    output: string;
+    outcome: "updated" | "completed" | "failed" | "stopped";
+    midTurn?: true;
+  };
   backgroundTaskCompletion?: WorkLogBackgroundTaskCompletion;
-  // Computer-control denial rows render as an actionable card (enable control
-  // and retry) instead of a plain error line; carry just what that card needs.
+  backgroundTask?: WorkLogBackgroundTask;
+  subagentProgress?: WorkLogSubagentProgress;
   computerControlDenied?: WorkLogComputerControlDenied;
   computerSetupRequired?: WorkLogComputerSetupRequired;
   providerContextLifecycle?: ProviderContextLifecycleInfo;
   providerHandoff?: ProviderHandoffInfo;
-  /** Durable terminal feedback; session readiness never clears a failed turn. */
-  turnFailure?: { cause: string; message: string; errorCode?: string };
-  // An answered agent question, paired with the answers the user submitted. It
-  // renders as a question/answer exchange that stays visible outside the
-  // collapsed turn instead of as two bare "User input" log lines.
+  turnFailure?: {
+    cause: string;
+    message: string;
+    errorCode?: string;
+    provider?: string;
+    usageLimit?: boolean;
+  };
   userInputExchange?: ReadonlyArray<WorkLogUserInputExchangeItem>;
-  // Source activity kind, kept so the timeline can pick a kind-specific icon
-  // (e.g. user-input.requested -> question glyph) instead of the generic
-  // tone fallback. Same rationale as `toolName` below.
+  inlineVisual?: InlineVisualActivityPayload;
   activityKind?: OrchestrationThreadActivity["kind"];
-  // Provider-native event type carried through the activity payload (e.g.
-  // "background_tasks_changed") so the timeline can pick a specific icon.
+  codexReasoning?: true;
   nativeEventType?: string;
 }
 
@@ -202,6 +234,7 @@ export type WorkLogLiveActivityState =
 
 export interface WorkLogLiveActivity {
   state: WorkLogLiveActivityState;
+  inspection?: { kind: "read" } | { kind: "search"; pattern: string | null };
   label: string;
   startedAt?: string;
   lastActivityAt: string;
@@ -210,8 +243,6 @@ export interface WorkLogLiveActivity {
   elapsedSeconds?: number;
 }
 
-// Created-automation rows render as a dedicated card (icon + name + cadence + Open)
-// instead of a plain tool-call line, so carry just the fields that card needs.
 export interface WorkLogAutomation {
   id: string;
   name: string;
@@ -232,11 +263,20 @@ export interface WorkLogSynaraCreatedThread {
   status: string;
 }
 
+export interface WorkLogCanvasTurn {
+  workId: string;
+  workTitle: string;
+  pageId: string;
+  turnId: string | null;
+}
+
 export interface WorkLogSynaraThreadCreation {
   operationId: string;
   requestedCount: number;
   createdCount: number;
   threads: ReadonlyArray<WorkLogSynaraCreatedThread>;
+  environmentId?: string;
+  hostName?: string;
 }
 
 export interface WorkLogSynaraWorkerNoticeThread {
@@ -245,7 +285,6 @@ export interface WorkLogSynaraWorkerNoticeThread {
   outcome: string | null;
   result: string | null;
   pr: string | null;
-  /** Owning group project — the needs-you actions resolve against it. */
   projectId: string | null;
 }
 
@@ -253,6 +292,74 @@ export interface WorkLogBackgroundTaskCompletion {
   taskId: string;
   taskType: string | null;
   description: string | null;
+  outcome?: WorkLogBackgroundTaskOutcome;
+}
+
+export type WorkLogBackgroundTaskOutcome = "finished" | "failed" | "stopped";
+
+export interface WorkLogBackgroundTask {
+  taskId: string;
+  taskType: string | null;
+  description: string | null;
+  command: string | null;
+  status: "running" | WorkLogBackgroundTaskOutcome;
+  startedAt: string;
+  completedAt: string | null;
+  completionActivityId?: string;
+  exitCode: number | null;
+}
+
+export interface WorkLogSubagentProgress {
+  toolUseId: string;
+  invocationId?: string;
+  title: string | null;
+  outcome?: "completed" | "failed" | "stopped";
+}
+
+export interface WorkLogMatesNotice {
+  readonly kind: string;
+  readonly payload: unknown;
+  readonly resolution?: MatesCardAnswer;
+}
+
+export interface MatesCardAnswer {
+  readonly optionId: string;
+  readonly label: string;
+  readonly outcome?: MateCardOutcome;
+}
+
+const decodeCardOutcome = Schema.decodeUnknownOption(MateCardOutcome);
+
+function foldMatesCardResolutions<T extends { matesNotice?: WorkLogMatesNotice }>(
+  entries: T[],
+): T[] {
+  const resolutions = new Map<string, MatesCardAnswer>();
+  for (const entry of entries) {
+    const notice = entry.matesNotice;
+    if (notice?.kind !== "mates.card.resolved") continue;
+    const payload = asRecord(notice.payload);
+    const cardId = asTrimmedString(payload?.cardId);
+    const optionId = asTrimmedString(payload?.optionId);
+    if (cardId && optionId) {
+      const outcome = Option.getOrUndefined(decodeCardOutcome(payload?.outcome));
+      resolutions.set(cardId, {
+        optionId,
+        label: asTrimmedString(payload?.label) ?? optionId,
+        ...(outcome ? { outcome } : {}),
+      });
+    }
+  }
+  if (resolutions.size === 0) {
+    return entries.filter((entry) => entry.matesNotice?.kind !== "mates.card.resolved");
+  }
+  return entries.flatMap((entry) => {
+    const notice = entry.matesNotice;
+    if (notice?.kind === "mates.card.resolved") return [];
+    if (notice?.kind !== "mates.card") return [entry];
+    const cardId = asTrimmedString(asRecord(notice.payload)?.id);
+    const resolution = cardId ? resolutions.get(cardId) : undefined;
+    return [resolution ? { ...entry, matesNotice: { ...notice, resolution } } : entry];
+  });
 }
 
 export interface WorkLogSynaraWorkerNotice {
@@ -260,7 +367,6 @@ export interface WorkLogSynaraWorkerNotice {
   marker: string | null;
   phrase: string | null;
   threads: ReadonlyArray<WorkLogSynaraWorkerNoticeThread>;
-  /** Synara-native action ids on a needs-you card (retry / stop / open). */
   actions?: ReadonlyArray<"retry" | "stop" | "open">;
 }
 
@@ -282,6 +388,21 @@ export interface WorkLogSubagent {
   isActive?: boolean | undefined;
 }
 
+export interface WorkLogSubagentRunMember {
+  key: string;
+  launchedAt: string;
+  latestStep: string | null;
+  outcome: "completed" | "failed" | "stopped" | null;
+  failure: string | null;
+  settledAt: string | null;
+  nextLaunchedAt?: string;
+}
+
+export interface WorkLogSubagentRun {
+  entryIds?: ReadonlyArray<string>;
+  members: ReadonlyArray<WorkLogSubagentRunMember>;
+}
+
 export interface WorkLogSubagentAction {
   tool: string;
   status: string;
@@ -299,6 +420,10 @@ interface DerivedWorkLogEntry extends WorkLogEntry {
   runtimeWarningMessage?: string;
   suppressStandaloneCommandStart?: boolean;
   taskListHasTasks?: boolean;
+  labelTranslation?: { message: string; values?: Record<string, unknown> } | undefined;
+  taskListProgress?: { completed: number; total: number };
+  subagentActionCount?: number;
+  toolTitlePresentation?: ((translate: typeof t) => string) | undefined;
 }
 
 export function isFileChangeWorkLogEntry(
@@ -307,7 +432,6 @@ export function isFileChangeWorkLogEntry(
   return workEntry.requestKind === "file-change" || workEntry.itemType === "file_change";
 }
 
-// Composer live chrome should count actual edit work, not bare file-change approvals.
 export function isProviderFileEditWorkLogEntry(
   workEntry: Pick<WorkLogEntry, "changedFiles" | "itemType" | "requestKind">,
 ): boolean {
@@ -325,9 +449,6 @@ export type TimelineEntry =
       message: ChatMessage;
     }
   | {
-      // One slice of a streamed assistant message that had tool calls inside
-      // its text span; positioned at the slice's own start time so reasoning
-      // interleaves with the tool rows instead of one block above them.
       id: string;
       kind: "message-segment";
       createdAt: string;
@@ -363,8 +484,7 @@ function isActivityOrderStable(activities: ReadonlyArray<OrchestrationThreadActi
   return true;
 }
 
-// Thread activity arrays are immutable store values and most call sites need the
-// same order; cache it so chat startup does not sort the same array repeatedly.
+// Activity arrays are immutable store values; cache the order so chat startup does not sort the same array repeatedly.
 export function orderedActivities(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
 ): ReadonlyArray<OrchestrationThreadActivity> {
@@ -380,23 +500,85 @@ export function orderedActivities(
   return ordered;
 }
 
-// Routed subagent work (Claude's agent fan-out) belongs to the composer subagent
-// strip and to the child threads themselves — the transcript never renders a
-// subagent roster. The check runs on derived entries rather than raw activities
-// because providers stream the tool call first and attach receiver metadata on a
-// later lifecycle update that merges into the same entry. Generic OpenCode task
-// calls carry no receiver metadata and keep their ordinary chat row.
-export function isRoutedSubagentWorkEntry(entry: Pick<WorkLogEntry, "itemType" | "subagents">) {
-  return entry.itemType === "collab_agent_tool_call" && (entry.subagents?.length ?? 0) > 0;
+// Check derived entries, not raw activities: providers attach receiver metadata on a later update that merges into the entry.
+export function isRoutedSubagentWorkEntry(
+  entry: Pick<WorkLogEntry, "itemType" | "subagents" | "subagentAction">,
+) {
+  if (entry.itemType !== "collab_agent_tool_call") {
+    return false;
+  }
+  if ((entry.subagents?.length ?? 0) > 0) {
+    return true;
+  }
+  // Codex sends wait and close calls without receiver ids, so without this they read as bare Wait rows.
+  return isSubagentStateOnlyWorkEntry(entry);
 }
 
-// Returns the same array when nothing is routed so memoized consumers keep their
-// reference identity on the common (no subagents) path.
+export function isSubagentStateOnlyWorkEntry(entry: Pick<WorkLogEntry, "subagentAction">): boolean {
+  const tool = normalizeCollabIdentifier(entry.subagentAction?.tool ?? null);
+  return tool !== null && SUBAGENT_STATE_ONLY_COLLAB_TOOLS.has(tool);
+}
+
+const SUBAGENT_STATE_ONLY_COLLAB_TOOLS: ReadonlySet<string> = new Set([
+  "wait",
+  "waitagent",
+  "close",
+  "closeagent",
+  "subagentsettled",
+]);
+
 export function omitRoutedSubagentWorkEntries<Entry extends WorkLogEntry>(
   entries: ReadonlyArray<Entry>,
 ): ReadonlyArray<Entry> {
   const kept = entries.filter((entry) => !isRoutedSubagentWorkEntry(entry));
   return kept.length === entries.length ? entries : kept;
+}
+
+export function isMissingCheckpointBaselineActivity(
+  activity: OrchestrationThreadActivity,
+): boolean {
+  if (activity.kind !== "checkpoint.baseline.skipped") return false;
+  const checkpoint = asRecord(activity.payload)?.checkpointBaseline;
+  return checkpoint !== "captured" && checkpoint !== "not-applicable";
+}
+
+const PI_UNSUPPORTED_UI_WARNING = /^Pi extension UI API '[^']+' is not supported in Synara yet\.$/;
+function isLogOnlyPiWarning(activity: OrchestrationThreadActivity): boolean {
+  if (activity.kind !== "runtime.warning") return false;
+  return PI_UNSUPPORTED_UI_WARNING.test(asTrimmedString(asRecord(activity.payload)?.message) ?? "");
+}
+
+interface CachedWorkLogDerivation {
+  readonly latestTurnId: TurnId | undefined;
+  readonly visibleTurnIds: ReadonlySet<TurnId | string> | undefined;
+  readonly activeTurnId: TurnId | null | undefined;
+  readonly activeTurnStartedAt: string | null | undefined;
+  readonly latestTurnState: OrchestrationLatestTurnState | null | undefined;
+  readonly latestTurnCompletedAt: string | null | undefined;
+  readonly translate: typeof t;
+  readonly keepMissingCheckpointNotices: boolean | undefined;
+  readonly result: WorkLogEntry[];
+}
+
+const workLogDerivationCache = new WeakMap<
+  ReadonlyArray<OrchestrationThreadActivity>,
+  CachedWorkLogDerivation
+>();
+
+function stringSetsEqual(
+  left: ReadonlySet<string> | undefined,
+  right: ReadonlySet<string> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.size !== right.size) return false;
+  for (const item of left) {
+    if (!right.has(item)) return false;
+  }
+  return true;
+}
+
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 export function deriveWorkLogEntries(
@@ -408,11 +590,56 @@ export function deriveWorkLogEntries(
     activeTurnStartedAt?: string | null;
     latestTurnState?: OrchestrationLatestTurnState | null;
     latestTurnCompletedAt?: string | null;
+    translate?: typeof t;
+    keepMissingCheckpointNotices?: boolean;
   } = {},
 ): WorkLogEntry[] {
+  const translate = options.translate ?? t;
   const visibleTurnIds = options.visibleTurnIds;
+  const cached = workLogDerivationCache.get(activities);
+  if (
+    cached &&
+    cached.latestTurnId === latestTurnId &&
+    cached.activeTurnId === options.activeTurnId &&
+    cached.activeTurnStartedAt === options.activeTurnStartedAt &&
+    cached.latestTurnState === options.latestTurnState &&
+    cached.latestTurnCompletedAt === options.latestTurnCompletedAt &&
+    cached.translate === translate &&
+    cached.keepMissingCheckpointNotices === options.keepMissingCheckpointNotices &&
+    stringSetsEqual(cached.visibleTurnIds, visibleTurnIds)
+  ) {
+    return cached.result;
+  }
   const ordered = orderedActivities(activities);
-  const entries = ordered
+  const mappedEntries = ordered
+    .filter((activity) => !isLogOnlyPiWarning(activity))
+    .filter((activity) => {
+      if (activity.kind !== "runtime.warning") return true;
+      const payload = asRecord(activity.payload);
+      const message = asTrimmedString(payload?.message);
+      if (payload?.nativeEventType === CODEX_STDERR_NATIVE_EVENT_TYPE) return false;
+      const startup = asRecord(payload?.data);
+      const server = asTrimmedString(startup?.name);
+      if (
+        startup?.status === "failed" &&
+        server &&
+        message?.startsWith(`MCP server "${server}" failed to start`)
+      ) {
+        return false;
+      }
+      if (
+        activity.tone === "error" ||
+        payload?.willRetry === true ||
+        asRecord(payload?.data)?.willRetry === true ||
+        payload?.nativeEventType === "monitor_event" ||
+        payload?.nativeEventType === "background_tasks_changed"
+      )
+        return true;
+      if (!message) return true;
+      const diagnostic = classifyCodexStderr(message);
+      return diagnostic?.kind === "notice" && !diagnostic.mcpSubscriptionError;
+    })
+    .filter((activity) => !isLogOnlyClaudeWarning(activity))
     .filter((activity) => !isTurnFailureActivity(activity))
     .filter((activity) => shouldKeepActivityForWorkLog(activity, latestTurnId, visibleTurnIds))
     .filter(
@@ -426,22 +653,30 @@ export function deriveWorkLogEntries(
     .filter((activity) => activity.kind !== "account.rate-limits.updated")
     .filter(
       (activity) =>
+        (options.keepMissingCheckpointNotices || !isMissingCheckpointBaselineActivity(activity)) &&
+        !(
+          activity.kind === "account.rate-limited" &&
+          asRecord(activity.payload)?.status === "allowed_warning"
+        ),
+    )
+    .filter(
+      (activity) =>
         activity.kind !== "context-window.updated" && activity.kind !== "context-window.configured",
     )
     .filter((activity) => activity.kind !== FAST_MODE_STATE_ACTIVITY_KIND)
+    .filter((activity) => activity.kind !== SECRET_RESOLVED_ACTIVITY_KIND)
     .filter((activity) => activity.summary !== "Checkpoint captured")
-    // Server-side Studio output attribution is environment-panel data, not transcript work.
     .filter((activity) => activity.kind !== STUDIO_OUTPUTS_ACTIVITY_KIND)
     .filter((activity) => !isPlanBoundaryToolActivity(activity))
     .map(toDerivedWorkLogEntry);
+  const entries = foldMatesCardResolutions(mappedEntries).filter(
+    (entry) =>
+      entry.activityKind !== INLINE_VISUAL_ACTIVITY_KIND || entry.inlineVisual !== undefined,
+  );
   const userInputExchangeEntries = withUserInputExchanges(entries, ordered);
-  // Strip the derivation-only helpers that exist solely on DerivedWorkLogEntry.
-  // `toolName` and `activityKind` are intentionally kept: they are public
-  // WorkLogEntry fields that the timeline relies on to pick the right icon (e.g.
-  // file-read tools like Claude's `Read` -> search icon, GitHub MCP rows ->
-  // GitHub icon, user-input rows -> question / submit glyphs). Stripping
-  // `toolName` here previously made those icon checks dead code, leaving the
-  // generic wrench.
+  // toolName and activityKind stay because the timeline picks icons from them; stripping toolName made those checks dead code.
+  const grantedApprovals = grantedCommandApprovalActivityIds(ordered, options.activeTurnId);
+  const declinedToolCalls = declinedApprovalToolCallKeys(ordered);
   const derived = reconcileSettledLiveActivities(
     collapseDerivedWorkLogEntries(userInputExchangeEntries),
     ordered,
@@ -449,34 +684,523 @@ export function deriveWorkLogEntries(
     options,
   )
     .filter((entry) => !isUninformativeCommandStartEntry(entry))
-    .map(
-      ({
-        collapseCommand: _collapseCommand,
-        collapseKey: _collapseKey,
-        runtimeWarningMessage: _runtimeWarningMessage,
-        runtimeWarningRepeatCount: _runtimeWarningRepeatCount,
-        suppressStandaloneCommandStart: _suppressStandaloneCommandStart,
-        taskListHasTasks: _taskListHasTasks,
-        ...entry
-      }) => entry,
-    );
-  const handoffFastModeNotices = deriveHandoffFastModeNotices(ordered);
+    .map((entry) => {
+      const workEntry = toPublicWorkLogEntry(entry, translate);
+      const linkedEntry = grantedApprovals?.has(entry.id)
+        ? { ...workEntry, grantedCommandApproval: true as const }
+        : workEntry;
+      return declinedToolCalls
+        ? withDeclinedApprovalOutcome(linkedEntry, declinedToolCalls)
+        : linkedEntry;
+    });
+  const handoffFastModeNotices = deriveHandoffFastModeNotices(ordered, translate);
   if (handoffFastModeNotices.size > 0) {
     for (const [index, entry] of derived.entries()) {
       const notices = handoffFastModeNotices.get(entry.id);
       if (!entry.providerHandoff || !notices) continue;
-      // Copy rather than mutate: the handoff info is shared with the per-activity cache.
       derived[index] = { ...entry, providerHandoff: { ...entry.providerHandoff, ...notices } };
     }
   }
-  const completions = deriveBackgroundTaskCompletionEntries(ordered, latestTurnId, visibleTurnIds);
-  return [...derived, ...completions, ...deriveTurnFailureEntries(ordered)];
+  const secretStatuses = deriveSecretRequestStatuses(ordered);
+  if (secretStatuses.size > 0) {
+    for (const [index, entry] of derived.entries()) {
+      const status = entry.secretRequest && secretStatuses.get(entry.secretRequest.requestId);
+      if (!status) continue;
+      derived[index] = { ...entry, secretRequest: { ...entry.secretRequest!, status } };
+    }
+  }
+  const midTurnNotificationIds = deriveMidTurnNotificationIds(ordered);
+  if (midTurnNotificationIds.size > 0) {
+    for (const [index, entry] of derived.entries()) {
+      if (!entry.monitorNotification || !midTurnNotificationIds.has(entry.id)) continue;
+      derived[index] = {
+        ...entry,
+        monitorNotification: { ...entry.monitorNotification, midTurn: true },
+      };
+    }
+  }
+  const completions = deriveBackgroundTaskCompletionEntries(
+    ordered,
+    latestTurnId,
+    visibleTurnIds,
+    midTurnNotificationIds,
+    translate,
+  );
+  const result = [
+    ...withBackgroundTaskRows(withSubagentProgressOutcomes(derived, ordered), ordered, translate),
+    ...completions,
+    ...deriveTurnFailureEntries(ordered, translate),
+  ];
+  workLogDerivationCache.set(activities, {
+    latestTurnId,
+    visibleTurnIds,
+    activeTurnId: options.activeTurnId,
+    activeTurnStartedAt: options.activeTurnStartedAt,
+    latestTurnState: options.latestTurnState,
+    latestTurnCompletedAt: options.latestTurnCompletedAt,
+    translate,
+    keepMissingCheckpointNotices: options.keepMissingCheckpointNotices,
+    result,
+  });
+  return result;
 }
 
-// A handoff row summarizes two sessions. Each side reads the fast-mode state its own
-// session reported: the source up to the handoff, the target from there to the next one.
+const SECRET_REQUEST_STATUSES: ReadonlySet<string> = new Set<SecretRequestStatus>([
+  "saved",
+  "declined",
+  "cancelled",
+  "timed_out",
+]);
+
+function deriveSecretRequestStatuses(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+): Map<string, SecretRequestStatus> {
+  const statuses = new Map<string, SecretRequestStatus>();
+  for (const activity of activities) {
+    if (activity.kind !== SECRET_RESOLVED_ACTIVITY_KIND) continue;
+    const payload = asRecord(activity.payload);
+    const requestId = asTrimmedString(payload?.requestId);
+    const status = payload?.status;
+    if (requestId && typeof status === "string" && SECRET_REQUEST_STATUSES.has(status)) {
+      statuses.set(requestId, status as SecretRequestStatus);
+    }
+  }
+  return statuses;
+}
+
+interface BackgroundTaskState extends WorkLogBackgroundTask {
+  toolUseId: string | null;
+  noticeActivityId: string | null;
+}
+
+function backgroundTaskOutcome(status: unknown): WorkLogBackgroundTaskOutcome | null {
+  switch (typeof status === "string" ? status.trim().toLowerCase() : null) {
+    case "completed":
+      return "finished";
+    case "failed":
+    case "error":
+      return "failed";
+    case "stopped":
+    case "killed":
+    case "cancelled":
+    case "interrupted":
+      return "stopped";
+    default:
+      return null;
+  }
+}
+
+function parseBackgroundTaskExitCode(detail: string | null): number | null {
+  const match = detail ? /exit code (\d+)/i.exec(detail) : null;
+  return match ? Number.parseInt(match[1]!, 10) : null;
+}
+
+function deriveBackgroundTaskStates(ordered: ReadonlyArray<OrchestrationThreadActivity>): {
+  tasks: Map<string, BackgroundTaskState>;
+  noticesAnnouncingSubagents: Set<string>;
+} {
+  const tasks = new Map<string, BackgroundTaskState>();
+  const noticesAnnouncingSubagents = new Set<string>();
+  const seenTaskIds = new Set<string>();
+  const started = new Map<
+    string,
+    {
+      toolUseId: string | null;
+      taskType: string | null;
+      description: string | null;
+      startedAt: string;
+    }
+  >();
+  const admit = (
+    taskId: string,
+    activity: OrchestrationThreadActivity,
+    info: { taskType: string | null; description: string | null; noticeActivityId: string | null },
+  ) => {
+    const launch = started.get(taskId);
+    const taskType = info.taskType ?? launch?.taskType ?? null;
+    if (taskType === "monitor") return;
+    if (taskType === "local_agent") {
+      const provisional = tasks.get(taskId);
+      if (provisional) {
+        tasks.delete(taskId);
+        seenTaskIds.delete(taskId);
+      }
+      const noticeActivityId = provisional?.noticeActivityId ?? info.noticeActivityId;
+      if (noticeActivityId && !seenTaskIds.has(taskId)) {
+        noticesAnnouncingSubagents.add(noticeActivityId);
+        seenTaskIds.add(taskId);
+      }
+      return;
+    }
+    if (seenTaskIds.has(taskId)) return;
+    seenTaskIds.add(taskId);
+    tasks.set(taskId, {
+      taskId,
+      taskType,
+      description: info.description ?? launch?.description ?? null,
+      command: null,
+      status: "running",
+      startedAt: launch?.startedAt ?? activity.createdAt,
+      completedAt: null,
+      exitCode: null,
+      toolUseId: launch?.toolUseId ?? null,
+      noticeActivityId: info.noticeActivityId,
+    });
+  };
+  for (const activity of ordered) {
+    const payload = asRecord(activity.payload);
+    if (
+      activity.kind === "runtime.warning" &&
+      payload?.nativeEventType === "background_tasks_changed"
+    ) {
+      const announced = asRecord(payload.data)?.tasks;
+      if (!Array.isArray(announced)) continue;
+      for (const task of announced) {
+        const record = asRecord(task);
+        const taskId = asTrimmedString(record?.task_id);
+        if (!taskId) continue;
+        admit(taskId, activity, {
+          taskType: asTrimmedString(record?.task_type),
+          description: asTrimmedString(record?.description),
+          noticeActivityId: activity.id,
+        });
+      }
+      continue;
+    }
+    const taskId = asTrimmedString(payload?.taskId);
+    if (!taskId) continue;
+    if (activity.kind === "task.started") {
+      const launch = {
+        toolUseId: asTrimmedString(payload?.toolUseId),
+        taskType: asTrimmedString(payload?.taskType),
+        description: asTrimmedString(payload?.detail),
+        startedAt: activity.createdAt,
+      };
+      started.set(taskId, launch);
+      const task = tasks.get(taskId);
+      if (task) {
+        if (launch.taskType === "local_agent") {
+          admit(taskId, activity, {
+            taskType: launch.taskType,
+            description: null,
+            noticeActivityId: null,
+          });
+          continue;
+        }
+        task.toolUseId ??= launch.toolUseId;
+        task.description ??= asTrimmedString(payload?.detail);
+      }
+      continue;
+    }
+    if (activity.kind === "task.updated" && payload?.isBackgrounded === true) {
+      admit(taskId, activity, {
+        taskType: asTrimmedString(payload?.taskType),
+        description: asTrimmedString(payload?.detail),
+        noticeActivityId: null,
+      });
+    }
+    const task = tasks.get(taskId);
+    const reconcilesStop = payload?.reconcilesStop === true && task?.status === "stopped";
+    const outcome = backgroundTaskOutcome(payload?.status);
+    if (task && reconcilesStop && outcome && task.status !== outcome) {
+      delete task.completionActivityId;
+    }
+    if (
+      task &&
+      activity.kind === "task.completed" &&
+      outcome &&
+      (task.status === "running" || task.status === outcome || reconcilesStop)
+    ) {
+      task.completionActivityId ??= activity.id;
+    }
+    if (!task || (task.status !== "running" && !reconcilesStop)) continue;
+    if (reconcilesStop && activity.kind === "task.updated" && payload?.status === "running") {
+      task.status = "running";
+      task.completedAt = null;
+      delete task.completionActivityId;
+      task.exitCode = null;
+      continue;
+    }
+    if (activity.kind === "task.updated" || activity.kind === "task.completed") {
+      if (!outcome) continue;
+      const detail = asTrimmedString(payload?.detail);
+      task.status = outcome;
+      task.completedAt = activity.createdAt;
+      task.exitCode = parseBackgroundTaskExitCode(detail);
+    }
+  }
+  return { tasks, noticesAnnouncingSubagents };
+}
+
+function hasBackgroundTaskActivity(ordered: ReadonlyArray<OrchestrationThreadActivity>): boolean {
+  return ordered.some(
+    (activity) =>
+      (activity.kind === "runtime.warning" &&
+        asRecord(activity.payload)?.nativeEventType === "background_tasks_changed") ||
+      (activity.kind === "task.updated" && asRecord(activity.payload)?.isBackgrounded === true),
+  );
+}
+
+export function deriveThreadBackgroundTasks(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+): WorkLogBackgroundTask[] {
+  const ordered = orderedActivities(activities);
+  if (!hasBackgroundTaskActivity(ordered)) {
+    return [];
+  }
+  const { tasks } = deriveBackgroundTaskStates(ordered);
+  const launchToolUseIds = new Set<string>();
+  for (const task of tasks.values()) {
+    if (task.toolUseId) launchToolUseIds.add(task.toolUseId);
+  }
+  const commandByToolUseId = new Map<string, string>();
+  if (launchToolUseIds.size > 0) {
+    for (const activity of ordered) {
+      const payload = asRecord(activity.payload);
+      const toolCallId = extractToolCallId(payload);
+      if (!toolCallId || !launchToolUseIds.has(toolCallId)) continue;
+      const { command, rawCommand } = extractToolCommand(payload);
+      const launchCommand = rawCommand ?? command;
+      if (launchCommand) commandByToolUseId.set(toolCallId, launchCommand);
+    }
+  }
+  return [...tasks.values()].map(({ toolUseId, noticeActivityId: _noticeActivityId, ...task }) => {
+    task.command = (toolUseId ? commandByToolUseId.get(toolUseId) : undefined) ?? null;
+    return task;
+  });
+}
+
+function withBackgroundTaskRows<Entry extends WorkLogEntry>(
+  entries: ReadonlyArray<Entry>,
+  ordered: ReadonlyArray<OrchestrationThreadActivity>,
+  translate: typeof t,
+): ReadonlyArray<WorkLogEntry> {
+  if (!hasBackgroundTaskActivity(ordered)) {
+    return entries;
+  }
+  const { tasks, noticesAnnouncingSubagents } = deriveBackgroundTaskStates(ordered);
+  if (tasks.size === 0) {
+    return entries;
+  }
+  const launchEntryByToolUseId = new Map<string, Entry>();
+  for (const entry of entries) {
+    if (entry.toolCallId) launchEntryByToolUseId.set(entry.toolCallId, entry);
+  }
+  const taskByToolUseId = new Map<string, BackgroundTaskState>();
+  const tasksByNoticeId = new Map<string, BackgroundTaskState[]>();
+  for (const task of tasks.values()) {
+    const launchEntry = task.toolUseId ? launchEntryByToolUseId.get(task.toolUseId) : undefined;
+    if (launchEntry && task.toolUseId) {
+      task.command = launchEntry.rawCommand ?? launchEntry.command ?? null;
+      taskByToolUseId.set(task.toolUseId, task);
+    } else if (task.noticeActivityId) {
+      const noticeTasks = tasksByNoticeId.get(task.noticeActivityId) ?? [];
+      noticeTasks.push(task);
+      tasksByNoticeId.set(task.noticeActivityId, noticeTasks);
+    }
+  }
+  const rowFor = (task: BackgroundTaskState, anchor: WorkLogEntry, id: string): WorkLogEntry => {
+    const { toolUseId: _toolUseId, noticeActivityId: _noticeActivityId, ...backgroundTask } = task;
+    return {
+      id,
+      createdAt: anchor.createdAt,
+      ...(anchor.sequence !== undefined ? { sequence: anchor.sequence } : {}),
+      ...(anchor.turnId ? { turnId: anchor.turnId } : {}),
+      label: translate("chat:backgroundTask"),
+      tone: "tool",
+      ...(anchor.activityKind ? { activityKind: anchor.activityKind } : {}),
+      backgroundTask,
+    };
+  };
+  const rows: WorkLogEntry[] = [];
+  for (const entry of entries) {
+    const launchedTask = entry.toolCallId ? taskByToolUseId.get(entry.toolCallId) : undefined;
+    if (launchedTask) {
+      rows.push(rowFor(launchedTask, entry, entry.id));
+      continue;
+    }
+    if (entry.nativeEventType === "background_tasks_changed") {
+      for (const task of tasksByNoticeId.get(entry.id) ?? []) {
+        rows.push(rowFor(task, entry, `${entry.id}:${task.taskId}`));
+      }
+      if (noticesAnnouncingSubagents.has(entry.id)) {
+        rows.push(entry);
+      }
+      continue;
+    }
+    rows.push(entry);
+  }
+  return rows;
+}
+
+function subagentOutcomeFromStatus(
+  status: string | null | undefined,
+): "completed" | "failed" | "stopped" | undefined {
+  switch (status?.trim().toLowerCase()) {
+    case "completed":
+      return "completed";
+    case "failed":
+    case "error":
+      return "failed";
+    case "stopped":
+    case "interrupted":
+    case "cancelled":
+    case "killed":
+      return "stopped";
+    default:
+      return undefined;
+  }
+}
+
+// Older hosts stored Claude warnings the adapter now only logs; history follows the live policy.
+function isLogOnlyClaudeWarning(activity: OrchestrationThreadActivity): boolean {
+  if (activity.kind !== "runtime.warning" || activity.tone === "error") return false;
+  const payload = asRecord(activity.payload);
+  const message = asTrimmedString(payload?.message) ?? "";
+  if (message.startsWith("Unhandled Claude ")) {
+    return !/^Unhandled Claude system message subtype '(mirror_error|instruction_size_warning|session_writes_lost|file_attachments_missing)'\.$/.test(
+      message,
+    );
+  }
+  if (message.startsWith("Claude reported ") && message.includes("outside cache in one request")) {
+    return true;
+  }
+  const detail = asRecord(payload?.data) ?? asRecord(payload?.detail);
+  if (detail?.subtype !== "api_retry" || detail.type !== "system") return false;
+  const attempt = typeof detail.attempt === "number" ? detail.attempt : 0;
+  const maxRetries = typeof detail.max_retries === "number" ? detail.max_retries : 0;
+  return detail.error !== "rate_limit" && attempt < Math.min(3, maxRetries);
+}
+
+export interface SubagentTaskEnd {
+  outcome: "completed" | "failed" | "stopped";
+  endedAt: string;
+  previous?: SubagentTaskEnd;
+}
+
+/** A background subagent's thread ends its first turn at launch, so the parent's task completions are its only reliable end. */
+export function deriveSubagentTaskEnds(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+): ReadonlyMap<string, SubagentTaskEnd> {
+  const ends = new Map<string, SubagentTaskEnd>();
+  const resumed = new Set<string>();
+  const openToolUseIdByTaskId = new Map<string, string>();
+  for (const activity of activities) {
+    const payload = asRecord(activity.payload);
+    const taskId = asTrimmedString(payload?.taskId);
+    const ownToolUseId = asTrimmedString(payload?.toolUseId);
+    if (activity.kind === "task.started" && taskId) {
+      if (ownToolUseId) openToolUseIdByTaskId.set(taskId, ownToolUseId);
+      else openToolUseIdByTaskId.delete(taskId);
+    }
+    if (activity.kind === "task.started" && ownToolUseId && ends.has(ownToolUseId)) {
+      resumed.add(ownToolUseId);
+    }
+    if (
+      activity.kind === "task.updated" &&
+      payload?.reconcilesStop === true &&
+      payload.status === "running" &&
+      ownToolUseId
+    ) {
+      const stopped = ends.get(ownToolUseId);
+      if (stopped?.outcome === "stopped") {
+        // Explicit native replay retracts only the provisional stop, keeping earlier invocations and the eventual completion's correlation.
+        if (stopped.previous) ends.set(ownToolUseId, stopped.previous);
+        else ends.delete(ownToolUseId);
+        resumed.add(ownToolUseId);
+        if (taskId) openToolUseIdByTaskId.set(taskId, ownToolUseId);
+      }
+    }
+    if (activity.kind !== "task.completed") continue;
+    const toolUseId = ownToolUseId ?? (taskId ? openToolUseIdByTaskId.get(taskId) : undefined);
+    if (taskId) openToolUseIdByTaskId.delete(taskId);
+    const outcome = subagentOutcomeFromStatus(asTrimmedString(payload?.status));
+    if (toolUseId && outcome) {
+      const previous = resumed.has(toolUseId) ? ends.get(toolUseId) : ends.get(toolUseId)?.previous;
+      ends.set(toolUseId, {
+        outcome,
+        endedAt: activity.createdAt,
+        ...(previous ? { previous } : {}),
+      });
+      resumed.delete(toolUseId);
+    }
+  }
+  return ends;
+}
+
+// A resumed task reuses its tool id but a task.started after settlement opens a new scope; background progress can span turns.
+function withSubagentProgressOutcomes<Entry extends WorkLogEntry>(
+  entries: ReadonlyArray<Entry>,
+  ordered: ReadonlyArray<OrchestrationThreadActivity>,
+): ReadonlyArray<Entry> {
+  if (!entries.some((entry) => entry.subagentProgress !== undefined)) {
+    return entries;
+  }
+  type Invocation = { id?: string; outcome?: WorkLogSubagentProgress["outcome"] };
+  const invocationByToolUseId = new Map<string, Invocation>();
+  const invocationByProgressId = new Map<string, Invocation>();
+  const currentInvocation = (toolUseId: string): Invocation => {
+    let invocation = invocationByToolUseId.get(toolUseId);
+    if (!invocation) {
+      invocation = {};
+      invocationByToolUseId.set(toolUseId, invocation);
+    }
+    return invocation;
+  };
+  for (const activity of ordered) {
+    const payload = asRecord(activity.payload);
+    if (activity.kind === "task.started") {
+      const toolUseId = asTrimmedString(payload?.toolUseId);
+      if (toolUseId && invocationByToolUseId.get(toolUseId)?.outcome !== undefined) {
+        invocationByToolUseId.set(toolUseId, {});
+      }
+      continue;
+    }
+    if (activity.kind === "task.progress") {
+      const toolUseId = asTrimmedString(payload?.toolUseId);
+      if (toolUseId) {
+        const invocation = currentInvocation(toolUseId);
+        invocation.id ??= activity.id;
+        invocationByProgressId.set(activity.id, invocation);
+      }
+      continue;
+    }
+    if (activity.kind === "task.completed") {
+      const toolUseId = asTrimmedString(payload?.toolUseId);
+      const outcome = subagentOutcomeFromStatus(asTrimmedString(payload?.status));
+      if (toolUseId && outcome) currentInvocation(toolUseId).outcome = outcome;
+      continue;
+    }
+    if (
+      (activity.kind === "tool.updated" || activity.kind === "tool.completed") &&
+      extractWorkLogItemType(payload) === "collab_agent_tool_call"
+    ) {
+      for (const [threadId, state] of Object.entries(
+        decodeSubagentAgentStates(collabPayloadItem(payload)),
+      )) {
+        const outcome = subagentOutcomeFromStatus(state.status);
+        if (outcome) currentInvocation(threadId).outcome = outcome;
+      }
+    }
+  }
+  return entries.map((entry) => {
+    const invocation = entry.subagentProgress ? invocationByProgressId.get(entry.id) : undefined;
+    return invocation && entry.subagentProgress
+      ? {
+          ...entry,
+          subagentProgress: {
+            ...entry.subagentProgress,
+            invocationId: invocation.id ?? entry.id,
+            ...(invocation.outcome ? { outcome: invocation.outcome } : {}),
+          },
+        }
+      : entry;
+  });
+}
+
 function deriveHandoffFastModeNotices(
   ordered: ReadonlyArray<OrchestrationThreadActivity>,
+  translate: typeof t,
 ): ReadonlyMap<string, Pick<ProviderHandoffInfo, "sourceFastModeNotice" | "targetFastModeNotice">> {
   const notices = new Map<
     string,
@@ -486,7 +1210,7 @@ function deriveHandoffFastModeNotices(
   let openHandoffId: string | null = null;
   for (const activity of ordered) {
     if (activity.kind === FAST_MODE_STATE_ACTIVITY_KIND) {
-      sessionNotice = fastModeNoticeFromActivity(activity);
+      sessionNotice = fastModeNoticeFromActivity(activity, translate);
       if (openHandoffId !== null) {
         notices.set(openHandoffId, {
           ...notices.get(openHandoffId),
@@ -496,7 +1220,6 @@ function deriveHandoffFastModeNotices(
       continue;
     }
     if (activity.kind === PROVIDER_HANDOFF_FAILED_ACTIVITY_KIND) {
-      // The target never started, so the source session keeps running.
       if (sessionNotice) notices.set(activity.id, { sourceFastModeNotice: sessionNotice });
       continue;
     }
@@ -518,8 +1241,16 @@ function isTurnFailureActivity(activity: OrchestrationThreadActivity): boolean {
   );
 }
 
+// Claude reports `rate_limit`; Codex reports its quota variants by name.
+const USAGE_LIMIT_ERROR_CODES: ReadonlySet<string> = new Set([
+  "rate_limit",
+  "usageLimitExceeded",
+  "rateLimitExceeded",
+]);
+
 function deriveTurnFailureEntries(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
+  translate: typeof t,
 ): WorkLogEntry[] {
   const terminalStates = new Map<string, unknown>();
   for (const activity of activities) {
@@ -552,40 +1283,89 @@ function deriveTurnFailureEntries(
       previous?.turnFailure?.cause ??
       "The provider reported an error.";
     const errorCode = asTrimmedString(payload?.errorCode) ?? previous?.turnFailure?.errorCode;
+    const provider = asTrimmedString(payload?.provider) ?? previous?.turnFailure?.provider;
     const overloaded =
       errorCode === "server_overloaded" || /selected model is at capacity/i.test(cause);
     const message = overloaded
-      ? "The task was interrupted because the model is at capacity. Work remains incomplete."
-      : `The task was interrupted by a provider error. Work remains incomplete. ${cause}`;
+      ? translate("chat:theTaskWasInterruptedBecauseTheModelIsAt")
+      : translate("chat:theTaskWasInterruptedByAProviderErrorWork", {
+          value0:
+            asTrimmedString(payload?.errorMessage) ??
+            asTrimmedString(payload?.message) ??
+            previous?.turnFailure?.cause ??
+            translate("chat:theProviderReportedAnError"),
+        });
     failures.set(id, {
       id,
       createdAt: previous?.createdAt ?? activity.createdAt,
       ...(previous?.sequence !== undefined
         ? { sequence: previous.sequence }
-        : activity.sequence !== undefined
-          ? { sequence: activity.sequence }
-          : {}),
+        : withProviderSequence(activity)),
       ...(activity.turnId ? { turnId: activity.turnId } : {}),
       tone: "error",
-      label: "Task interrupted",
+      label: translate("chat:taskInterrupted"),
       activityKind: activity.kind,
-      turnFailure: { cause, message, ...(errorCode ? { errorCode } : {}) },
+      turnFailure: {
+        cause,
+        message,
+        ...(errorCode ? { errorCode } : {}),
+        ...(provider ? { provider } : {}),
+        ...(errorCode && USAGE_LIMIT_ERROR_CODES.has(errorCode) ? { usageLimit: true } : {}),
+      },
     });
   }
   return [...failures.values()];
 }
 
-// Completions of tasks a visible "Moved to background" notice announced. They
-// carry no turn id (they land between turns), so they bypass the turn filter
-// once the notice that launched them is visible.
+// A completion arriving while its turn is already working is a status update, not a wake-up that starts a new response.
+function deriveMidTurnNotificationIds(
+  ordered: ReadonlyArray<OrchestrationThreadActivity>,
+): Set<string> {
+  const workingTurnIds = new Set<string>();
+  const taskLaunchCallIds = new Set<string>();
+  const ids = new Set<string>();
+  for (const activity of ordered) {
+    const payload = asRecord(activity.payload);
+    if (
+      activity.kind === "task.started" ||
+      activity.kind === "task.updated" ||
+      activity.kind === "task.completed"
+    ) {
+      const launchCallId = asTrimmedString(payload?.toolUseId);
+      if (launchCallId) taskLaunchCallIds.add(launchCallId);
+    }
+    const turnId = activity.turnId;
+    if (!turnId) continue;
+    if (activity.kind === "turn.completed" || activity.kind === "turn.aborted") {
+      workingTurnIds.delete(turnId);
+    } else if (activity.kind.startsWith("tool.")) {
+      // The call that launched a task settles with the task, which can be long after its turn ended.
+      const callId = extractToolCallId(payload);
+      if (!callId || !taskLaunchCallIds.has(callId)) workingTurnIds.add(turnId);
+    } else if (activity.kind.startsWith("approval.") || activity.kind === "task.started") {
+      workingTurnIds.add(turnId);
+    } else if (
+      workingTurnIds.has(turnId) &&
+      (activity.kind === "task.completed" ||
+        (activity.kind === "runtime.warning" && payload?.nativeEventType === "monitor_event"))
+    ) {
+      ids.add(activity.id);
+    }
+  }
+  return ids;
+}
+
+// Completions of announced tasks belong to the launching turn, since they can arrive after the user started another turn.
 function deriveBackgroundTaskCompletionEntries(
   ordered: ReadonlyArray<OrchestrationThreadActivity>,
   latestTurnId: TurnId | undefined,
   visibleTurnIds: ReadonlySet<TurnId | string> | undefined,
+  midTurnNotificationIds: ReadonlySet<string>,
+  translate: typeof t,
 ): WorkLogEntry[] {
   const backgroundTasks = new Map<
     string,
-    { taskType: string | null; description: string | null }
+    { taskType: string | null; description: string | null; turnId: TurnId | null }
   >();
   const completions: WorkLogEntry[] = [];
   for (const activity of ordered) {
@@ -603,15 +1383,30 @@ function deriveBackgroundTaskCompletionEntries(
         backgroundTasks.set(record.task_id, {
           taskType: typeof record.task_type === "string" ? record.task_type : null,
           description: typeof record.description === "string" ? record.description : null,
+          turnId: activity.turnId,
         });
       }
       continue;
     }
     if (activity.kind !== "task.completed" || typeof payload?.taskId !== "string") continue;
-    const task = backgroundTasks.get(payload.taskId);
-    if (!task) continue;
+    const launched = backgroundTasks.get(payload.taskId);
+    if (!launched) continue;
     backgroundTasks.delete(payload.taskId);
-    const noun = task.taskType === "local_agent" ? "Subagent" : "Background task";
+    if (midTurnNotificationIds.has(activity.id)) continue;
+    const { turnId: launchTurnId, ...task } = launched;
+    const turnId = launchTurnId ?? activity.turnId;
+    const outcomeKeys =
+      task.taskType === "local_agent"
+        ? {
+            finished: "common:subagentFinished",
+            failed: "common:subagentFailed",
+            stopped: "common:subagentStopped",
+          }
+        : {
+            finished: "common:backgroundTaskFinished",
+            failed: "common:backgroundTaskFailed",
+            stopped: "common:backgroundTaskStopped",
+          };
     const outcome =
       payload.status === "failed"
         ? "failed"
@@ -621,15 +1416,24 @@ function deriveBackgroundTaskCompletionEntries(
     completions.push({
       id: activity.id,
       createdAt: activity.createdAt,
-      ...(activity.sequence !== undefined ? { sequence: activity.sequence } : {}),
-      // Status first: a trailing "finished" is trimmed as a tool status word.
-      label: task.description ? `${noun} ${outcome}: ${task.description}` : `${noun} ${outcome}`,
+      ...withProviderSequence(activity),
+      ...(turnId ? { turnId } : {}),
+      label: task.description
+        ? translate("common:symbol8", {
+            value0: translate(outcomeKeys[outcome]),
+            value1: task.description,
+          })
+        : translate(outcomeKeys[outcome]),
       tone: payload.status === "failed" ? "error" : "info",
       activityKind: activity.kind,
-      backgroundTaskCompletion: { taskId: payload.taskId, ...task },
+      backgroundTaskCompletion: { taskId: payload.taskId, ...task, outcome },
     });
   }
   return completions;
+}
+
+export function isCodexRuntimeWarningType(nativeEventType: unknown): boolean {
+  return nativeEventType === "codex.guardianWarning" || nativeEventType === "codex.warning";
 }
 
 function shouldKeepActivityForWorkLog(
@@ -637,8 +1441,6 @@ function shouldKeepActivityForWorkLog(
   latestTurnId: TurnId | undefined,
   visibleTurnIds: ReadonlySet<TurnId | string> | undefined,
 ): boolean {
-  // Context lifecycle evidence must survive message visibility filters. It is
-  // the durable explanation for why a turn may behave differently after reload.
   if (
     activity.kind === PROVIDER_CONTEXT_LIFECYCLE_ACTIVITY_KIND ||
     activity.kind === PROVIDER_HANDOFF_ACTIVITY_KIND ||
@@ -653,23 +1455,38 @@ function shouldKeepActivityForWorkLog(
   )
     return true;
 
-  // Authentication can start or finish outside a turn. Keep its latest state
-  // visible even when the transcript has turn-scoped assistant messages.
+  // Authentication can start or finish outside a turn, so keep its latest state visible.
   if (activity.kind === "auth.status") return true;
 
-  // Thread-level compaction progress has no provider turn id but should stay visible.
+  // A rejected child steer starts no provider turn, but its user message still needs delivery feedback.
+  if (
+    activity.kind === "provider.turn.start.failed" &&
+    asTrimmedString(asRecord(activity.payload)?.messageId)
+  ) {
+    return true;
+  }
+
+  // Codex Guardian and hook warnings carry no provider turn id.
+  if (
+    activity.kind === "runtime.warning" &&
+    activity.turnId === null &&
+    isCodexRuntimeWarningType(asRecord(activity.payload)?.nativeEventType)
+  )
+    return true;
+
   if (activity.kind === "context-compaction" && activity.turnId === null) {
     return true;
   }
 
-  // Created-automation milestones are thread-scoped and carry no provider turn id;
-  // keep them so the transcript card survives once the thread has turn-stamped messages.
-  if (activity.kind === "automation.created") {
+  // Automation milestones are thread-scoped with no turn id; keep them so the card survives turn-stamped messages.
+  if (activity.kind === "automation.created" || activity.kind === "mcp.connector.proposed") {
     return true;
   }
 
-  // Failed Undo and skipped baseline feedback can precede a provider turn id,
-  // or refer to a turn that Undo rolled out of view. Keep this feedback visible.
+  if (activity.kind === "subagent.materialization.capped") {
+    return true;
+  }
+
   if (
     activity.kind === CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND ||
     activity.kind === "checkpoint.baseline.skipped"
@@ -677,8 +1494,7 @@ function shouldKeepActivityForWorkLog(
     return true;
   }
 
-  // A computer-control denial is the only actionable feedback for a desktop
-  // tool call rejected mid-turn; never let turn-visibility filtering hide it.
+  // A computer-control denial is the only actionable feedback for a rejected desktop call; turn filtering must not hide it.
   if (activity.kind === COMPUTER_SETUP_REQUIRED_ACTIVITY_KIND) {
     return true;
   }
@@ -686,9 +1502,14 @@ function shouldKeepActivityForWorkLog(
     return true;
   }
 
-  // Coordinator monitor rows are posted server-side with no turn id; a
-  // coordinator conversation is all turns, so the turn filter would hide every
-  // settle/stuck/roll-up pill.
+  if (activity.kind === MATE_REPORT_ACTIVITY_KIND) return false;
+
+  // SynMate cards are posted server-side with no turn id; a rule's approval line is the only trace of that answer.
+  if (activity.kind.startsWith("mates.") || activity.kind === MATE_RULE_ALLOWED_ACTIVITY_KIND) {
+    return true;
+  }
+
+  // Monitor rows are posted with no turn id and a coordinator conversation is all turns, so the filter would hide them.
   if (
     activity.kind === "synara.worker.settled" ||
     activity.kind === "synara.worker.stuck" ||
@@ -698,9 +1519,7 @@ function shouldKeepActivityForWorkLog(
     return true;
   }
 
-  // An empty set means the transcript has no turn-stamped assistant messages
-  // (e.g. providers that never supply turn ids); fall back to the legacy
-  // latest-turn filter instead of hiding the whole work log.
+  // With no turn-stamped assistant messages (providers without turn ids), fall back to the latest-turn filter.
   if (visibleTurnIds && visibleTurnIds.size > 0) {
     return activity.turnId !== null && visibleTurnIds.has(activity.turnId);
   }
@@ -709,20 +1528,115 @@ function shouldKeepActivityForWorkLog(
 }
 
 function isQuietTurnLifecycleActivity(activity: OrchestrationThreadActivity): boolean {
+  if (activity.kind === "turn.started" || activity.kind === "turn.stop-requested") {
+    return true;
+  }
   if (activity.kind !== "turn.completed" && activity.kind !== "turn.aborted") {
     return false;
   }
-  // Provider lifecycle rows close internal state; assistant/result text is rendered from messages.
   return activity.tone !== "error";
+}
+
+function grantedCommandApprovalActivityIds(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+  activeTurnId: TurnId | null | undefined,
+): ReadonlySet<string> | undefined {
+  if (!activeTurnId) return undefined;
+  const openRequests = new Map<string, string>();
+  const granted = new Set<string>();
+  for (const activity of activities) {
+    if (
+      activity.turnId !== activeTurnId ||
+      (activity.kind !== "approval.requested" && activity.kind !== "approval.resolved")
+    ) {
+      continue;
+    }
+    const payload = asRecord(activity.payload);
+    const requestId = asTrimmedString(payload?.requestId);
+    if (!requestId || extractWorkLogRequestKind(payload) !== "command") continue;
+    const key = pendingRequestInstanceKey(
+      requestId,
+      asTrimmedString(payload?.lifecycleGeneration) ?? undefined,
+    );
+    if (activity.kind === "approval.requested") {
+      openRequests.set(key, activity.id);
+      continue;
+    }
+    const requestedId = openRequests.get(key);
+    openRequests.delete(key);
+    if (
+      requestedId &&
+      activity.tone !== "error" &&
+      (payload?.decision === "accept" || payload?.decision === "acceptForSession")
+    ) {
+      granted.add(requestedId);
+      granted.add(activity.id);
+    }
+  }
+  return granted;
+}
+
+function declinedToolCallKey(turnId: string | null | undefined, toolCallId: string): string {
+  return `${turnId ?? ""}\u001f${toolCallId}`;
+}
+
+function declinedApprovalToolCallKeys(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+): ReadonlySet<string> | undefined {
+  const requestedToolCallIds = new Map<string, string>();
+  let declined: Set<string> | undefined;
+  for (const activity of activities) {
+    if (activity.kind !== "approval.requested" && activity.kind !== "approval.resolved") {
+      continue;
+    }
+    const payload = asRecord(activity.payload);
+    const requestId = asTrimmedString(payload?.requestId);
+    const key = requestId
+      ? pendingRequestInstanceKey(
+          requestId,
+          asTrimmedString(payload?.lifecycleGeneration) ?? undefined,
+        )
+      : null;
+    const ownToolCallId = asTrimmedString(payload?.toolCallId);
+    if (activity.kind === "approval.requested") {
+      if (key && ownToolCallId) requestedToolCallIds.set(key, ownToolCallId);
+      continue;
+    }
+    const toolCallId = ownToolCallId ?? (key ? requestedToolCallIds.get(key) : undefined);
+    if (!toolCallId || activity.tone === "error" || payload?.decision !== "decline") continue;
+    declined ??= new Set();
+    declined.add(declinedToolCallKey(activity.turnId, toolCallId));
+  }
+  return declined;
+}
+
+// ACP agents report a declined call as failed though it never ran, so show Declined rather than Ran, Failed.
+function withDeclinedApprovalOutcome(
+  entry: WorkLogEntry,
+  declinedToolCalls: ReadonlySet<string>,
+): WorkLogEntry {
+  if (
+    !entry.toolCallId ||
+    (entry.toolStatus !== "failed" && entry.toolStatus !== "cancelled") ||
+    !declinedToolCalls.has(declinedToolCallKey(entry.turnId, entry.toolCallId))
+  ) {
+    return entry;
+  }
+  return {
+    ...entry,
+    toolStatus: "cancelled",
+    toolDeclined: true,
+    ...(entry.liveActivity?.state === "failed"
+      ? { liveActivity: { ...entry.liveActivity, state: "cancelled" as const } }
+      : {}),
+  };
 }
 
 function isQuietApprovalResolutionActivity(activity: OrchestrationThreadActivity): boolean {
   if (activity.kind !== "approval.resolved" || activity.tone === "error") {
     return false;
   }
-  // Keep refusals, cancellations and broader grants visible. Only accepted
-  // routine requests are noise; Computer/Device consent remains part of the log,
-  // including clipboard consent, which has no task scope.
+  // Computer and Device consent stays in the log, including clipboard consent, which has no task scope.
   const payload = asRecord(activity.payload);
   return (
     payload?.decision === "accept" &&
@@ -820,7 +1734,15 @@ function extractWorkLogSynaraThreadCreation(
     typeof payload.createdCount === "number" && Number.isInteger(payload.createdCount)
       ? payload.createdCount
       : threads.length;
-  return { operationId, requestedCount, createdCount, threads };
+  const environmentId = asTrimmedString(payload.environmentId);
+  const hostName = asTrimmedString(payload.hostName);
+  return {
+    operationId,
+    requestedCount,
+    createdCount,
+    threads,
+    ...(environmentId ? { environmentId, ...(hostName ? { hostName } : {}) } : {}),
+  };
 }
 
 function extractWorkLogSynaraWorkerNotice(
@@ -893,11 +1815,6 @@ export interface TaskListTaskSnapshot {
   status: "pending" | "inProgress" | "completed";
 }
 
-// Shared parser for `turn.tasks.updated` payloads. Returns null when the
-// payload carries no readable task list (missing/non-array `tasks`, or a
-// non-empty list where every entry is malformed); an explicit empty snapshot
-// parses to an empty array. Consumed here for transcript rows and by
-// session-logic's composer task-list card state.
 export function parseTaskListTasks(payload: unknown): TaskListTaskSnapshot[] | null {
   const record =
     payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
@@ -953,7 +1870,7 @@ function asHandoffModelSelection(
   return fallback as ModelSelection;
 }
 
-function extractProviderHandoffInfo(
+export function extractProviderHandoffInfo(
   payload: Record<string, unknown> | null,
   status: ProviderHandoffInfo["status"],
 ): ProviderHandoffInfo | null {
@@ -980,6 +1897,9 @@ function extractProviderHandoffInfo(
     }),
     contextText: asTrimmedString(payload?.contextText),
     failureDetail: asTrimmedString(payload?.detail),
+    ...(status === "failed" && payload?.reason === PROVIDER_HANDOFF_BACKGROUND_TASKS_REASON
+      ? { blockedByBackgroundTasks: true }
+      : {}),
   };
 }
 
@@ -1029,9 +1949,6 @@ function extractProviderContextLifecycleInfo(
   };
 }
 
-// Store activities are immutable. Reuse their pure normalization when a live
-// update replaces the containing array; turn filtering and settlement still run
-// for each derivation with the current thread context.
 export function parseUserInputQuestions(
   payload: Record<string, unknown> | null,
 ): ReadonlyArray<UserInputQuestion> | null {
@@ -1064,6 +1981,7 @@ export function parseUserInputQuestions(
           return {
             label: optionRecord.label,
             description: optionRecord.description,
+            ...(typeof optionRecord.value === "string" ? { value: optionRecord.value } : {}),
           };
         })
         .filter((option): option is UserInputQuestion["options"][number] => option !== null);
@@ -1072,6 +1990,9 @@ export function parseUserInputQuestions(
         header: question.header,
         question: question.question,
         options,
+        ...(typeof question.customAnswerId === "string" && question.customAnswerId.length > 0
+          ? { customAnswerId: question.customAnswerId }
+          : {}),
         ...(question.multiSelect === true ? { multiSelect: true } : {}),
       };
     })
@@ -1079,13 +2000,15 @@ export function parseUserInputQuestions(
   return parsed.length > 0 ? parsed : null;
 }
 
-// Answers arrive keyed by question id (Codex, Synara UI) or by question text
-// (Claude's AskUserQuestion), as a string, a list, or `{ answers: [...] }`.
 function formatUserInputAnswer(
   answers: Record<string, unknown> | null,
   question: UserInputQuestion,
 ): string | null {
   const value = answers?.[question.id] ?? answers?.[question.question];
+  if (value == null && question.customAnswerId) {
+    const custom = answers?.[question.customAnswerId];
+    if (typeof custom === "string") return custom.trim() || null;
+  }
   const parts =
     typeof value === "string"
       ? [value]
@@ -1096,7 +2019,7 @@ function formatUserInputAnswer(
           : [];
   const text = parts
     .filter((part): part is string => typeof part === "string")
-    .map((part) => part.trim())
+    .map((part) => (question.options.find((option) => option.value === part)?.label ?? part).trim())
     .filter((part) => part.length > 0)
     .join(", ");
   return text.length > 0 ? text : null;
@@ -1107,8 +2030,7 @@ const userInputExchangeEntryCache = new WeakMap<
   { request: OrchestrationThreadActivity; entry: DerivedWorkLogEntry }
 >();
 
-// Replay requests in order so a reused ID cannot pair an old answer with a newer
-// question. Only the exact requested row represented by an exchange is removed.
+// Replay requests in order so a reused id cannot pair an old answer with a newer question.
 function withUserInputExchanges(
   entries: DerivedWorkLogEntry[],
   ordered: ReadonlyArray<OrchestrationThreadActivity>,
@@ -1140,7 +2062,6 @@ function withUserInputExchanges(
     const key = pendingRequestInstanceKey(requestId, generation);
     if (activity.kind === "user-input.requested") {
       const questions = parseUserInputQuestions(payload);
-      // An invalid replacement must not leave an earlier question available to pair.
       openRequests.delete(key);
       if (questions) openRequests.set(key, { request: activity, questions });
     } else {
@@ -1175,7 +2096,62 @@ function withUserInputExchanges(
   return withExchanges.filter((entry) => !answeredActivityIds.has(entry.id));
 }
 
+const publicWorkLogEntryCache = new WeakMap<
+  DerivedWorkLogEntry,
+  WeakMap<typeof t, { locale: string; entry: WorkLogEntry }>
+>();
+
+function toPublicWorkLogEntry(derived: DerivedWorkLogEntry, translate: typeof t): WorkLogEntry {
+  const locale = i18n.language;
+  const translations = publicWorkLogEntryCache.get(derived);
+  const cached = translations?.get(translate);
+  if (cached?.locale === locale) return cached.entry;
+  const {
+    collapseCommand: _collapseCommand,
+    collapseKey: _collapseKey,
+    runtimeWarningMessage: _runtimeWarningMessage,
+    runtimeWarningRepeatCount: _runtimeWarningRepeatCount,
+    suppressStandaloneCommandStart: _suppressStandaloneCommandStart,
+    taskListHasTasks: _taskListHasTasks,
+    labelTranslation,
+    taskListProgress,
+    subagentActionCount,
+    toolTitlePresentation,
+    ...entry
+  } = derived;
+  if (toolTitlePresentation) {
+    const displayTitle = toolTitlePresentation(translate);
+    if (displayTitle !== entry.toolTitle) entry.displayToolTitle = displayTitle;
+  }
+  if (labelTranslation) entry.label = translate(labelTranslation.message, labelTranslation.values);
+  else if (taskListProgress)
+    entry.label = translate("chat:taskProgress", {
+      completed: taskListProgress.completed,
+      count: taskListProgress.total,
+    });
+  if (entry.subagentAction)
+    entry.subagentAction = {
+      ...entry.subagentAction,
+      summaryText: summarizeSubagentAction(
+        entry.subagentAction.tool,
+        subagentActionCount ?? 0,
+        translate,
+      ),
+    };
+  const cache = translations ?? new WeakMap();
+  cache.set(translate, { locale, entry });
+  if (!translations) publicWorkLogEntryCache.set(derived, cache);
+  return entry;
+}
+
+const decodeInlineVisualPayload = Schema.decodeUnknownOption(InlineVisualActivityPayload);
 const derivedWorkLogEntryCache = new WeakMap<OrchestrationThreadActivity, DerivedWorkLogEntry>();
+
+function withProviderSequence(activity: OrchestrationThreadActivity): { sequence?: number } {
+  return activity.sequence !== undefined && activity.sequenceSource !== "orchestration"
+    ? { sequence: activity.sequence }
+    : {};
+}
 
 function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWorkLogEntry {
   const cached = derivedWorkLogEntryCache.get(activity);
@@ -1191,19 +2167,30 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
   const changedFiles = extractChangedFiles(payload);
   const title = extractToolTitle(payload);
   const toolName = extractToolName(payload);
+  const nestedToolCalls = extractNestedToolCalls(payload);
+  const nestedMcpServer =
+    nestedToolCalls.length > 0
+      ? (parseMcpToolPair(nestedToolCalls[0]!.tool)?.server ?? null)
+      : null;
+  const mcpServer = extractMcpServerName(toolName, payload) ?? nestedMcpServer;
   const toolCallId = extractToolCallId(payload);
   const toolStatus = deriveToolLifecycleStatus(activity.kind, payload);
   const entry: DerivedWorkLogEntry = {
     id: activity.id,
     createdAt: activity.createdAt,
-    ...(activity.sequence !== undefined ? { sequence: activity.sequence } : {}),
+    ...withProviderSequence(activity),
     ...(activity.turnId !== null ? { turnId: activity.turnId } : {}),
     label: activity.summary,
     tone: activity.tone === "approval" ? "info" : activity.tone,
     activityKind: activity.kind,
     ...(toolName ? { toolName } : {}),
+    ...(mcpServer ? { mcpServer } : {}),
+    ...(nestedToolCalls.length > 0 ? { nestedToolCalls } : {}),
     ...(toolCallId ? { toolCallId } : {}),
     ...(toolStatus ? { toolStatus } : {}),
+    ...(toolStatus === "cancelled" && isDeclinedToolLifecyclePayload(payload)
+      ? { toolDeclined: true as const }
+      : {}),
   };
   const itemType = extractWorkLogItemType(payload);
   const requestKind = extractWorkLogRequestKind(payload);
@@ -1233,17 +2220,54 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
     activity.kind === "runtime.warning" &&
     typeof payload?.message === "string" &&
     payload.message.trim().length > 0
-      ? stripTerminalControlSequences(payload.message).trim()
+      ? normalizeCodexUserVisibleErrorMessage(payload.message)
       : undefined;
   if (runtimeWarningMessage) {
     entry.detail = runtimeWarningMessage;
     entry.runtimeWarningMessage = runtimeWarningMessage;
+    if (entry.label === "Runtime warning") entry.label = runtimeWarningMessage;
     if (payload?.willRetry === true || asRecord(payload?.data)?.willRetry === true) {
       entry.label = "Provider retrying";
+      entry.labelTranslation = { message: "chat:providerRetrying" };
     }
+  }
+  if (activity.kind === "runtime.warning" && nativeEventType === "monitor_event") {
+    const taskId = asTrimmedString(asRecord(payload?.data)?.task_id);
+    const data = asRecord(payload?.data);
+    const outcome =
+      data?.outcome === "completed" || data?.outcome === "failed" || data?.outcome === "stopped"
+        ? data.outcome
+        : "updated";
+    const name = asTrimmedString(data?.name) ?? "";
+    entry.monitorNotification = {
+      taskId: taskId ?? activity.id,
+      name,
+      output: asTrimmedString(data?.output) ?? runtimeWarningMessage ?? "",
+      outcome,
+    };
+    entry.label = `Monitor${name ? ` · ${name}` : ""} ${outcome === "completed" ? "finished" : outcome}`;
+    const message =
+      outcome === "completed"
+        ? "chat:monitorFinished"
+        : outcome === "failed"
+          ? "chat:monitorFailed"
+          : outcome === "stopped"
+            ? "chat:monitorStopped"
+            : "chat:monitorUpdated";
+    entry.labelTranslation = { message, values: { value0: name ? ` · ${name}` : "" } };
+    if (outcome === "failed") entry.tone = "error";
   }
   if (activity.kind === "auth.status") {
     entry.collapseKey = `auth:${asTrimmedString(payload?.provider) ?? "provider"}`;
+  }
+  if (activity.kind === "task.progress") {
+    const subagentToolUseId = asTrimmedString(payload?.toolUseId);
+    if (subagentToolUseId) {
+      entry.subagentProgress = {
+        toolUseId: subagentToolUseId,
+        title: asTrimmedString(payload?.subagentTitle),
+      };
+    }
   }
   if (activity.kind === "turn.tasks.updated") {
     const tasks = parseTaskListTasks(payload);
@@ -1251,6 +2275,8 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
       entry.taskListHasTasks = true;
       const completedCount = tasks.filter((task) => task.status === "completed").length;
       entry.label = `${completedCount} out of ${tasks.length} ${pluralize(tasks.length, "task")} completed`;
+      entry.taskListProgress = { completed: completedCount, total: tasks.length };
+      entry.taskList = tasks;
       const inProgressTask = tasks.find((task) => task.status === "inProgress");
       if (inProgressTask) {
         entry.detail = inProgressTask.task;
@@ -1258,10 +2284,7 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
         delete entry.detail;
       }
     }
-    // Providers snapshot the whole checklist on every change, so one row per
-    // turn (keep-latest) is the entire task history. Without a turn id there is
-    // no safe boundary between separate turns, so keep those snapshots
-    // independent instead of collapsing the whole thread into one row.
+    // Without a turn id there is no safe boundary between turns, so keep those task snapshots independent.
     if (activity.turnId !== null) {
       entry.collapseKey = `taskList:${activity.turnId}`;
     }
@@ -1300,13 +2323,52 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
   }
   const subagentAction = extractCollabAction(payload, subagents);
   if (subagentAction) {
-    entry.subagentAction = subagentAction;
+    const { count, ...action } = subagentAction;
+    entry.subagentAction = action;
+    entry.subagentActionCount = count;
   }
   if (activity.kind === "automation.created") {
     const automation = extractWorkLogAutomation(payload);
     if (automation) {
       entry.automation = automation;
     }
+  }
+  if (activity.kind === "mcp.connector.proposed") {
+    const proposalId = asTrimmedString(payload?.proposalId);
+    if (proposalId) entry.connectorProposalId = proposalId;
+  }
+  if (activity.kind === SECRET_REQUESTED_ACTIVITY_KIND) {
+    const requestId = asTrimmedString(payload?.requestId);
+    const label = asTrimmedString(payload?.label);
+    const reason = asTrimmedString(payload?.reason);
+    if (requestId && label && reason) {
+      const url = asTrimmedString(payload?.url);
+      const placeholder = asTrimmedString(payload?.placeholder);
+      entry.secretRequest = {
+        requestId,
+        label,
+        reason,
+        ...(url ? { url } : {}),
+        ...(placeholder ? { placeholder } : {}),
+      };
+    }
+  }
+  if (activity.kind === INLINE_VISUAL_ACTIVITY_KIND && INLINE_VISUALS_ON) {
+    const inlineVisual = Option.getOrUndefined(decodeInlineVisualPayload(activity.payload));
+    if (inlineVisual && !inlineVisual.converted) {
+      entry.inlineVisual = inlineVisual;
+    }
+  }
+  if (activity.kind === CANVAS_TURN_ACTIVITY_KIND) {
+    const workId = asTrimmedString(payload?.workId);
+    const pageId = asTrimmedString(payload?.pageId);
+    if (workId && pageId)
+      entry.canvasTurn = {
+        workId,
+        pageId,
+        workTitle: asTrimmedString(payload?.workTitle) ?? "Canvas",
+        turnId: activity.turnId ?? null,
+      };
   }
   if (activity.kind === "synara.threads.created") {
     const synaraThreadCreation = extractWorkLogSynaraThreadCreation(payload);
@@ -1324,6 +2386,13 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
     if (notice) {
       entry.synaraWorkerNotice = notice;
     }
+  }
+  if (activity.kind.startsWith("mates.")) {
+    entry.matesNotice = { kind: activity.kind, payload: activity.payload };
+  }
+  if (activity.kind === MATE_RULE_ALLOWED_ACTIVITY_KIND) {
+    const command = asTrimmedString(payload?.command);
+    if (command) entry.ruleAllowedCommand = command;
   }
   if (activity.kind === COMPUTER_SETUP_REQUIRED_ACTIVITY_KIND) {
     const buildSignature = asComputerBuildSignature(payload?.buildSignature);
@@ -1355,35 +2424,46 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
       entry.providerHandoff = providerHandoff;
     }
   }
-  const computerToolDescription = deriveComputerToolDescription({
+  const computerToolInput = {
     activity,
     payload,
     toolName,
     title: commandActionDisplay?.title ?? title,
-  });
-  const readableTitle =
-    extractCollabActionTitle(payload) ??
-    computerToolDescription?.summary ??
-    deriveSynaraMcpToolTitle({
-      toolName,
-      title: commandActionDisplay?.title ?? title,
-      fallbackLabel: activity.summary,
-      status: toolStatus,
-    }) ??
-    deriveReadableToolTitle({
-      title: commandActionDisplay?.title ?? title,
-      fallbackLabel: activity.summary,
-      itemType,
-      requestKind,
-      command: commandPreview.command,
-      payload,
-      isRunning: activity.kind !== "tool.completed",
-    });
-  // Task-list rows derive their own progress heading above. The generic
-  // activity summary ("Tasks updated") would otherwise become toolTitle and
-  // take precedence over that progress label in TimelineWorkEntryRow.
+  };
+  const synaraToolTitleInput = {
+    toolName,
+    title: commandActionDisplay?.title ?? title,
+    fallbackLabel: activity.summary,
+    status: toolStatus,
+  };
+  const readableToolTitleInput = {
+    title: commandActionDisplay?.title ?? title,
+    fallbackLabel: activity.summary,
+    itemType,
+    requestKind,
+    command: commandPreview.command,
+    payload,
+    isRunning: activity.kind !== "tool.completed",
+  };
+  const collabTitle = extractCollabActionTitle(payload);
+  const nestedToolTitle =
+    nestedToolCalls.length > 0 &&
+    isCodeModeToolEntry(toolName, commandActionDisplay?.title ?? title) &&
+    isCodeModeGenericTitle(commandActionDisplay?.title ?? title)
+      ? describeNestedToolCalls(nestedToolCalls)
+      : null;
+  // Resolve from the source context so a language change does not treat an inferred English title as a provider override.
+  const resolveToolTitle = (translate: typeof t) =>
+    nestedToolTitle ??
+    collabTitle ??
+    deriveComputerToolDescription(computerToolInput, translate)?.summary ??
+    deriveSynaraMcpToolTitle(synaraToolTitleInput, translate) ??
+    deriveReadableToolTitle(readableToolTitleInput, translate);
+  const readableTitle = resolveToolTitle(sourceTranslate);
+  // The generic summary "Tasks updated" would otherwise become toolTitle and override the progress label.
   if (readableTitle && activity.kind !== "turn.tasks.updated") {
     entry.toolTitle = readableTitle;
+    entry.toolTitlePresentation = (translate) => resolveToolTitle(translate) ?? readableTitle;
   }
   const liveActivity = deriveWorkLogLiveActivity(activity, payload, entry);
   if (liveActivity) {
@@ -1446,11 +2526,7 @@ function deriveProviderRuntimeReconciliationCollapseKey(
   ) {
     return undefined;
   }
-  // Session and turn projections converge independently. A single stale turn
-  // can therefore be observed first as interrupted, then as terminal or
-  // failed. Those settlement actions refine one recovery; a runtime
-  // realignment remains distinct because its live turn id identifies separate
-  // evidence.
+  // Session and turn projections converge independently; settlement actions refine one recovery, runtime realignment stays distinct.
   const operation = action === "align-running-turn" ? action : "settle-running-turn";
   return `provider-runtime-reconcile:${JSON.stringify([
     provider,
@@ -1504,11 +2580,24 @@ function deriveWorkLogLiveActivity(
         : null);
   const progress = deriveWorkLogLiveActivityProgress(payload, data);
   const elapsedSeconds = firstFiniteNumber(payload?.elapsedSeconds, data?.elapsedSeconds);
+  const updatedAt = asTrimmedString(payload?.lastActivityAt);
+  const lastActivityAt =
+    updatedAt !== null && !Number.isNaN(Date.parse(updatedAt)) ? updatedAt : activity.createdAt;
+  const inspection: WorkLogLiveActivity["inspection"] =
+    data?.kind === "read"
+      ? { kind: "read" }
+      : data?.kind === "search"
+        ? {
+            kind: "search",
+            pattern: asTrimmedString(asRecord(data.rawInput)?.pattern)?.slice(0, 120) ?? null,
+          }
+        : undefined;
 
   return {
     state,
+    ...(inspection ? { inspection } : {}),
     label: entry.toolTitle ?? entry.label,
-    lastActivityAt: activity.createdAt,
+    lastActivityAt,
     ...(activity.kind === "tool.started" ? { startedAt: activity.createdAt } : {}),
     ...(detail ? { detail } : {}),
     ...(progress !== undefined ? { progress } : {}),
@@ -1562,6 +2651,15 @@ function isCancelledToolLifecyclePayload(payload: Record<string, unknown> | null
       ["cancelled", "canceled", "declined", "interrupted", "killed", "stopped", "aborted"].includes(
         status.trim().toLowerCase(),
       ),
+  );
+}
+
+function isDeclinedToolLifecyclePayload(payload: Record<string, unknown> | null): boolean {
+  const data = asRecord(payload?.data);
+  const state = asRecord(data?.state);
+  const rawOutput = asRecord(data?.rawOutput);
+  return [payload?.status, data?.status, state?.status, rawOutput?.status].some(
+    (status) => typeof status === "string" && status.trim().toLowerCase() === "declined",
   );
 }
 
@@ -1660,24 +2758,9 @@ function collapseDerivedWorkLogEntries(
   entries: ReadonlyArray<DerivedWorkLogEntry>,
 ): DerivedWorkLogEntry[] {
   const collapsed: DerivedWorkLogEntry[] = [];
-  // Tools that carry a unique tool-call id (collapseKey "tool:<id>") merge by that
-  // id regardless of position. This is what fixes providers that emit every tool's
-  // started event before any of their completed events — Claude's parallel tool
-  // calls — which the adjacency-only path below renders as a started row plus a
-  // separate completed row. The id is unique per call, so distinct calls of the
-  // same tool never merge into each other.
   const stableToolIndexByKey = new Map<string, number>();
-  // Older servers included the current observation sequence in recovery ids,
-  // so the same repair could be persisted more than once while projections
-  // converged. Preserve the first row for each semantic repair and hide only
-  // exact repeats; different turns and runtime realignments remain independently
-  // visible.
+  // Older servers put the observation sequence in recovery ids and persisted one repair repeatedly; hide only exact repeats.
   const seenRuntimeReconciliationKeys = new Set<string>();
-  // Task-list snapshots (collapseKey "taskList:<turnId>") fold into one row per
-  // turn: each update replaces the row's content while the row itself stays
-  // anchored at the first update's position, so the transcript shows a single
-  // progressing checklist row instead of one "Tasks updated" row per snapshot.
-  // Authentication uses the same replacement rule for its latest provider state.
   const snapshotIndexByKey = new Map<string, number>();
   for (const entry of entries) {
     const runtimeReconciliationKey = entry.collapseKey?.startsWith("provider-runtime-reconcile:")
@@ -1788,13 +2871,7 @@ function mergeRuntimeWarningEntries(
   };
 }
 
-// Authentication and task-list snapshots supersede earlier content wholesale. Task providers
-// resend the full checklist, so keep the newest content while preserving the
-// first row's id and createdAt: the id keeps React rows stable across updates
-// and the createdAt keeps the row anchored where the checklist first appeared.
-// A snapshot without readable tasks (explicit clear, or an unreadable payload)
-// carries no progress copy, so it must not overwrite a progressed row with the
-// generic "Tasks updated" label — keep the previous row's content instead.
+// Keep the first row's id and createdAt for stable React rows; a snapshot without readable tasks must not overwrite progress.
 function mergeSnapshotEntries(
   previous: DerivedWorkLogEntry,
   next: DerivedWorkLogEntry,
@@ -1810,12 +2887,7 @@ function mergeSnapshotEntries(
   };
 }
 
-// Ingestion emits compaction progress ("Compacting context") and its
-// terminal row ("Context compacted" / "... failed" / "... manually") as separate
-// activities; fold the terminal row into the in-progress one so the work log
-// shows a single resolving compaction entry instead of a stale spinner row.
 function isContextCompactionProgressLabel(label: string): boolean {
-  // Keep resolving progress rows persisted by older servers, too.
   return label === "Compacting context" || label === "Compacting conversation...";
 }
 
@@ -1832,8 +2904,6 @@ function shouldCollapseContextCompactionEntries(
   if (previous.turnId !== next.turnId) {
     return false;
   }
-  // Only merge into a row that is still in progress; a terminal row belongs to
-  // an earlier compaction and must not swallow the next one's progress row.
   return isContextCompactionProgressLabel(previous.label);
 }
 
@@ -1882,12 +2952,15 @@ function mergeDerivedWorkLogEntries(
   const command = next.command ?? previous.command;
   const rawCommand = next.rawCommand ?? previous.rawCommand;
   const preview = next.preview ?? previous.preview;
-  const toolTitle = mergeWorkLogToolTitle(previous, next);
+  // A progress update projected as a generic MCP call must not replace what the row says it is doing.
   const preservePreviousToolSemantics =
     next.activityKind === "tool.updated" &&
     next.itemType === "mcp_tool_call" &&
     previous.itemType !== undefined &&
     previous.itemType !== "mcp_tool_call";
+  const toolTitle = preservePreviousToolSemantics
+    ? (previous.toolTitle ?? next.toolTitle)
+    : mergeWorkLogToolTitle(previous, next);
   const itemType = preservePreviousToolSemantics
     ? previous.itemType
     : (next.itemType ?? previous.itemType);
@@ -1897,8 +2970,11 @@ function mergeDerivedWorkLogEntries(
   const subagents = next.subagents ?? previous.subagents;
   const subagentAction = next.subagentAction ?? previous.subagentAction;
   const synaraThreadCreation = next.synaraThreadCreation ?? previous.synaraThreadCreation;
+  const canvasTurn = next.canvasTurn ?? previous.canvasTurn;
   const collapseKey = next.collapseKey ?? previous.collapseKey;
   const toolName = next.toolName ?? previous.toolName;
+  const mcpServer = next.mcpServer ?? previous.mcpServer;
+  const nestedToolCalls = next.nestedToolCalls ?? previous.nestedToolCalls;
   const toolCallId = next.toolCallId ?? previous.toolCallId;
   const preservePreviousTerminalState =
     previous.liveActivity !== undefined &&
@@ -1910,12 +2986,17 @@ function mergeDerivedWorkLogEntries(
     : (next.toolStatus ?? previous.toolStatus);
   const liveActivity = mergeWorkLogLiveActivity(previous.liveActivity, next.liveActivity);
   const toolDetails = mergeWorkLogToolDetails(previous.toolDetails, next.toolDetails);
-  // Keep the visual anchor below, but let the latest known turn own lifecycle
-  // settlement and live composer state when a background tool spans turns.
+  // Let the latest known turn own lifecycle settlement when a background tool spans turns.
   const turnId = next.turnId ?? previous.turnId;
   return {
     ...previous,
     ...next,
+    label: preservePreviousToolSemantics ? previous.label : next.label,
+    labelTranslation: preservePreviousToolSemantics
+      ? previous.labelTranslation
+      : next.labelTranslation,
+    toolTitlePresentation:
+      toolTitle === next.toolTitle ? next.toolTitlePresentation : previous.toolTitlePresentation,
     id: previous.id,
     createdAt: previous.createdAt,
     ...(previous.sequence !== undefined ? { sequence: previous.sequence } : {}),
@@ -1931,8 +3012,11 @@ function mergeDerivedWorkLogEntries(
     ...(subagents ? { subagents } : {}),
     ...(subagentAction ? { subagentAction } : {}),
     ...(synaraThreadCreation ? { synaraThreadCreation } : {}),
+    ...(canvasTurn ? { canvasTurn } : {}),
     ...(collapseKey ? { collapseKey } : {}),
     ...(toolName ? { toolName } : {}),
+    ...(mcpServer ? { mcpServer } : {}),
+    ...(nestedToolCalls ? { nestedToolCalls } : {}),
     ...(toolCallId ? { toolCallId } : {}),
     ...(toolStatus ? { toolStatus } : {}),
     ...(liveActivity ? { liveActivity } : {}),
@@ -1981,6 +3065,9 @@ function mergeWorkLogLiveActivity(
   return {
     state: next.state,
     label: next.label || previous.label,
+    ...(next.inspection || previous.inspection
+      ? { inspection: next.inspection ?? previous.inspection }
+      : {}),
     lastActivityAt: next.lastActivityAt,
     ...(startedAt ? { startedAt } : {}),
     ...(next.detail || previous.detail ? { detail: next.detail ?? previous.detail } : {}),
@@ -2042,6 +3129,7 @@ function reconcileSettledLiveActivities(
     latestTurnId &&
     latestTerminalState &&
     options.latestTurnCompletedAt &&
+    options.activeTurnId !== latestTurnId &&
     !terminalByTurnId.has(latestTurnId)
   ) {
     terminalByTurnId.set(latestTurnId, {
@@ -2171,18 +3259,12 @@ function mergeChangedFiles(
   return [...new Set(merged)];
 }
 
-// ACP providers restart their tool-call ids every turn. The server then scopes
-// the runtime item id per turn and records the raw id as `providerToolCallId`,
-// while the activity data keeps carrying that raw id as `toolCallId`.
+// ACP providers restart tool-call ids every turn; the server records the raw id as providerToolCallId.
 function hasTurnScopedProviderToolCallId(payload: Record<string, unknown> | null): boolean {
   return typeof asRecord(payload?.data)?.providerToolCallId === "string";
 }
 
-// Keep a stable lifecycle key so providers like Claude can stream many
-// in-progress tool deltas without turning each partial update into its own row.
-// Globally unique ids merge across turns on purpose (a background command can
-// outlive the turn that started it); per-turn ids only identify a call within
-// their turn.
+// Globally unique ids merge across turns on purpose (a background command outlives its turn); per-turn ids identify a call within it.
 function deriveToolLifecycleCollapseKey(
   entry: DerivedWorkLogEntry,
   turnScopedToolCallId = false,
@@ -2307,9 +3389,25 @@ function inferSubagentActionTool(item: Record<string, unknown> | null): string |
   return "spawnAgent";
 }
 
-function summarizeSubagentAction(tool: string, count: number): string {
+function summarizeSubagentAction(tool: string, count: number, translate?: typeof t): string {
   const normalizedTool = normalizeCollabIdentifier(tool) ?? "";
   const effectiveCount = Math.max(1, count);
+  if (translate) {
+    const messageKeys: Record<string, string> = {
+      spawnagent: "chat:subagentsSpawning",
+      wait: "chat:subagentsWaiting",
+      waitagent: "chat:subagentsWaiting",
+      closeagent: "chat:subagentsClosing",
+      resumeagent: "chat:subagentsResuming",
+      sendinput: "chat:subagentsUpdating",
+    };
+    const messageKey = messageKeys[normalizedTool];
+    return messageKey
+      ? translate(messageKey, { count: effectiveCount })
+      : effectiveCount === 1
+        ? translate("chat:agentActivity")
+        : translate("chat:agentActivity2", { value0: effectiveCount });
+  }
   const noun = pluralize(effectiveCount, "agent");
   switch (normalizedTool) {
     case "spawnagent":
@@ -2322,7 +3420,7 @@ function summarizeSubagentAction(tool: string, count: number): string {
     case "resumeagent":
       return `Resuming ${effectiveCount} ${noun}`;
     case "sendinput":
-      return `Updating ${pluralize(effectiveCount, "agent")}`;
+      return `Updating ${noun}`;
     default:
       return effectiveCount === 1 ? "Agent activity" : `Agent activity (${effectiveCount})`;
   }
@@ -2331,7 +3429,7 @@ function summarizeSubagentAction(tool: string, count: number): string {
 function extractCollabAction(
   payload: Record<string, unknown> | null,
   subagents: ReadonlyArray<WorkLogSubagent>,
-): WorkLogSubagentAction | undefined {
+): (WorkLogSubagentAction & { count: number }) | undefined {
   const itemType = extractWorkLogItemType(payload);
   if (itemType !== "collab_agent_tool_call") {
     return undefined;
@@ -2367,6 +3465,7 @@ function extractCollabAction(
     tool: tool ?? "spawnAgent",
     status,
     summaryText: summarizeSubagentAction(tool ?? "spawnAgent", count),
+    count,
     ...(model ? { model } : {}),
     ...(prompt ? { prompt } : {}),
   };
@@ -2575,6 +3674,24 @@ function extractToolCommand(
   const dataInput = asRecord(data?.input);
   const dataArguments = asCommandArgumentRecord(data?.arguments ?? data?.args ?? data?.params);
   const rawInput = asCommandArgumentRecord(data?.rawInput);
+  if (hasTurnScopedProviderToolCallId(payload)) {
+    // Older ACP events copied backticked read/search targets into data.command; sparse starts may omit the kind before a completion.
+    const kind = data?.kind;
+    const legacyTarget =
+      /^(?:read(?:ing)?|find(?:ing)?|found|search(?:ing|ed)?)\s+`([^`]+)`/iu.exec(
+        asTrimmedString(payload?.title) ?? "",
+      )?.[1];
+    const hasLegacyTitleCommand =
+      (kind === undefined || kind === "other") &&
+      legacyTarget !== undefined &&
+      asTrimmedString(data?.command) === legacyTarget.trim() &&
+      !normalizeCommandValue(rawInput?.command) &&
+      !normalizeCommandValue(rawInput?.cmd) &&
+      !asTrimmedString(rawInput?.executable);
+    if (kind === "read" || kind === "search" || hasLegacyTitleCommand) {
+      return { command: null, rawCommand: null };
+    }
+  }
   const detailCommand =
     isCommandLikeDetail(payload) && typeof payload?.detail === "string"
       ? stripTrailingExitCode(payload.detail).output
@@ -2652,8 +3769,7 @@ function extractPrimaryCommandAction(
   return null;
 }
 
-// Codex has emitted commandActions both on the item and on the surrounding raw
-// payload; scan the nearby envelopes before falling back to generic command text.
+// Codex has emitted commandActions on the item and the surrounding raw payload; scan nearby envelopes before generic command text.
 function collectCommandActions(
   payload: Record<string, unknown> | null,
   data: Record<string, unknown> | null,
@@ -2757,10 +3873,15 @@ function extractToolName(payload: Record<string, unknown> | null): string | null
   const itemInput = asRecord(item?.input);
   const dataInvocation = asRecord(data?.invocation);
   const itemInvocation = asRecord(item?.invocation);
+  // ACP adapters keep the provider-native name in rawInput (e.g. Grok's `read_file`/`bash`); only Computer names reach data.toolName.
+  const rawInput = asRecord(data?.rawInput);
   const candidates = [
     payload?.toolName,
     data?.toolName,
     data?.tool,
+    rawInput?._toolName,
+    rawInput?.toolName,
+    rawInput?.tool_name,
     dataInvocation?.tool,
     dataInvocation?.toolName,
     item?.toolName,
@@ -2779,38 +3900,133 @@ function extractToolName(payload: Record<string, unknown> | null): string | null
   return null;
 }
 
-function deriveComputerToolDescription(input: {
-  activity: OrchestrationThreadActivity;
-  payload: Record<string, unknown> | null;
-  toolName: string | null;
-  title: string | null;
-}) {
+function extractNestedToolCalls(
+  payload: Record<string, unknown> | null,
+): ReadonlyArray<WorkLogNestedToolCall> {
+  const data = asRecord(payload?.data);
+  const state = asRecord(data?.state);
+  const metadata = asRecord(state?.metadata) ?? asRecord(data?.metadata);
+  const candidates = [metadata?.toolCalls, data?.toolCalls];
+  for (const candidate of candidates) {
+    if (!Array.isArray(candidate)) {
+      continue;
+    }
+    const calls: WorkLogNestedToolCall[] = [];
+    for (const item of candidate) {
+      const record = asRecord(item);
+      const tool = asTrimmedString(record?.tool ?? record?.toolName ?? record?.name);
+      if (!tool) {
+        continue;
+      }
+      const status = asTrimmedString(record?.status);
+      const input = asRecord(record?.input);
+      calls.push({
+        tool,
+        ...(status ? { status } : {}),
+        ...(input ? { input } : {}),
+      });
+    }
+    if (calls.length > 0) {
+      return calls;
+    }
+  }
+  return [];
+}
+
+function isCodeModeToolEntry(toolName: string | null, title: string | null): boolean {
+  if (isCodeModeToolName(toolName)) {
+    return true;
+  }
+  const normalizedTitle = title?.toLowerCase().replace(/[^a-z]/g, "") ?? "";
+  return normalizedTitle === "execute" || normalizedTitle === "codemode";
+}
+
+function isCodeModeGenericTitle(title: string | null): boolean {
+  if (!title) {
+    return true;
+  }
+  const normalized = title.toLowerCase().replace(/[^a-z]/g, "");
+  return normalized === "execute" || normalized === "codemode" || isGenericToolTitle(title);
+}
+
+function humanizeNestedToolName(value: string): string {
+  const pair = humanizeMcpToolPair(value);
+  if (pair) {
+    return pair;
+  }
+  const words = value.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  return words.length === 0 ? value : `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+}
+
+function describeNestedToolCalls(calls: ReadonlyArray<WorkLogNestedToolCall>): string | null {
+  const counts = new Map<string, number>();
+  for (const call of calls) {
+    const label = humanizeNestedToolName(call.tool);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  const labels = [...counts.entries()];
+  if (labels.length === 0) {
+    return null;
+  }
+  if (labels.length === 1) {
+    const [label, count] = labels[0]!;
+    return count > 1 ? `${label} ×${count}` : label;
+  }
+  const visible = labels.slice(0, 2).map(([label]) => label);
+  const remaining = labels.slice(2).reduce((total, [, count]) => total + count, 0);
+  return remaining > 0 ? `${visible.join(", ")} +${remaining}` : visible.join(", ");
+}
+
+function deriveComputerToolDescription(
+  input: {
+    activity: OrchestrationThreadActivity;
+    payload: Record<string, unknown> | null;
+    toolName: string | null;
+    title: string | null;
+  },
+  translate: typeof t = sourceTranslate,
+) {
   if (input.payload?.approvalScope === "computer-foreground") {
     return {
-      summary:
+      summary: translate(
         input.activity.kind === "approval.requested"
-          ? "Asked to show Computer on screen"
+          ? "chat:askedToShowComputerOnScreen"
           : input.payload.decision === "accept"
-            ? "Computer allowed on screen"
+            ? "chat:computerAllowedOnScreen"
             : input.payload.decision === "decline"
-              ? "Computer kept in the background"
-              : "On-screen request cancelled",
+              ? "chat:computerKeptInTheBackground"
+              : "chat:onScreenRequestCancelled",
+      ),
     };
   }
   if (
     input.payload?.approvalScope === "computer-task" ||
     input.payload?.approvalScope === "device-task"
   ) {
-    const family = input.payload.approvalScope === "device-task" ? "Device" : "Computer";
+    const keys =
+      input.payload.approvalScope === "device-task"
+        ? {
+            requested: "common:deviceTaskApprovalRequested",
+            accepted: "common:deviceTaskApproved",
+            declined: "common:deviceTaskDeclined",
+            cancelled: "common:deviceTaskApprovalCancelled",
+          }
+        : {
+            requested: "common:computerTaskApprovalRequested",
+            accepted: "common:computerTaskApproved",
+            declined: "common:computerTaskDeclined",
+            cancelled: "common:computerTaskApprovalCancelled",
+          };
     return {
-      summary:
+      summary: translate(
         input.activity.kind === "approval.requested"
-          ? `${family} task approval requested`
+          ? keys.requested
           : input.payload.decision === "accept"
-            ? `${family} task approved`
+            ? keys.accepted
             : input.payload.decision === "decline"
-              ? `${family} task declined`
-              : `${family} task approval cancelled`,
+              ? keys.declined
+              : keys.cancelled,
+      ),
     };
   }
   if (!computerToolName(input.toolName)) {
@@ -2833,10 +4049,13 @@ function deriveComputerToolDescription(input: {
   ) {
     return { summary: progressTitle };
   }
-  return describeComputerToolCall({
-    toolName: input.toolName,
-    args: extractComputerToolArgs(input.payload) ?? undefined,
-  });
+  return describeComputerToolCall(
+    {
+      toolName: input.toolName,
+      args: extractComputerToolArgs(input.payload) ?? undefined,
+    },
+    translate,
+  );
 }
 
 function extractComputerToolArgs(
@@ -2909,9 +4128,16 @@ function parseHistoricalToolParamsDisplay(value: unknown): Record<string, unknow
   return Object.keys(result).length > 0 ? result : null;
 }
 
+// Older servers stored Claude tool heartbeats under synthetic ids, so each 30 s became an unsettled row; fold them back.
+const LEGACY_TOOL_HEARTBEAT_ID = /^(.+)-heartbeat-\d+$/u;
+
 function extractToolCallId(payload: Record<string, unknown> | null): string | null {
   const data = asRecord(payload?.data);
   const item = asRecord(data?.item);
+  const progressToolUseId = data?.toolCallId == null ? asTrimmedString(data?.toolUseId) : null;
+  if (progressToolUseId !== null) {
+    return LEGACY_TOOL_HEARTBEAT_ID.exec(progressToolUseId)?.[1] ?? progressToolUseId;
+  }
   return asTrimmedString(
     data?.toolCallId ?? data?.toolUseId ?? data?.callID ?? data?.callId ?? item?.id,
   );
@@ -2946,7 +4172,6 @@ function extractWorkLogItemType(
   if (typeof topLevel === "string" && isToolLifecycleItemType(topLevel)) {
     return topLevel;
   }
-  // Defensive: some provider payloads nest the type inside data or data.item
   const data = asRecord(payload?.data);
   const item = asRecord(data?.item);
   const nested = data?.itemType ?? item?.type ?? item?.kind ?? payload?.type ?? payload?.kind;
@@ -3073,7 +4298,7 @@ function compareActivitiesByOrder(
     return -1;
   }
 
-  const createdAtComparison = left.createdAt.localeCompare(right.createdAt);
+  const createdAtComparison = compareCodeUnits(left.createdAt, right.createdAt);
   if (createdAtComparison !== 0) {
     return createdAtComparison;
   }
@@ -3084,9 +4309,7 @@ function compareActivitiesByOrder(
     return lifecycleRankComparison;
   }
 
-  // Compaction progress and terminal rows can share a millisecond; keep the
-  // progress row first so the work-log collapse can fold the pair (event ids
-  // are random and would otherwise order them arbitrarily).
+  // Compaction progress and terminal rows can share a millisecond and event ids are random, so rank the progress row first.
   if (left.kind === "context-compaction" && right.kind === "context-compaction") {
     const compactionRankComparison =
       contextCompactionOrderRank(left.summary) - contextCompactionOrderRank(right.summary);
@@ -3115,12 +4338,9 @@ function compareActivityLifecycleRank(kind: string): number {
   return 1;
 }
 
-// Time first: messages carry no sequence, and mergeTimelineEntries is only
-// correct when both sides sort by the same key. Sequence-first let one late
-// row with an unrelated low sequence lead the work list, and every message of
-// the block was emitted above all of that block's work.
+// Time first: messages carry no sequence, and sequence-first let one late low-sequence row lead the work list.
 function compareTimelineEntries(left: TimelineEntry, right: TimelineEntry): number {
-  const createdAtComparison = left.createdAt.localeCompare(right.createdAt);
+  const createdAtComparison = compareCodeUnits(left.createdAt, right.createdAt);
   if (createdAtComparison !== 0) {
     return createdAtComparison;
   }
@@ -3193,14 +4413,11 @@ function mergeTimelineEntries(
   return merged;
 }
 
-// Keep one grouping per source message; obsolete snapshots can be collected.
 const coalescedMessageCache = new WeakMap<
   ChatMessage,
   { readonly signature: string; readonly displayMessage: ChatMessage }
 >();
 
-/** Old snapshots can contain one segment per token. Only a visible intervening
- * row warrants another Markdown document; keep the persisted text untouched. */
 function coalesceAdjacentMessageSegments(entries: TimelineEntry[]): TimelineEntry[] {
   if (
     !entries.some((entry, index) => {
@@ -3278,26 +4495,94 @@ function coalesceAdjacentMessageSegments(entries: TimelineEntry[]): TimelineEntr
   return runs.map((run) => (Array.isArray(run) ? (replacements.get(run) ?? run[0]!) : run));
 }
 
+export function startsNewUserTurn(message: ChatMessage): boolean {
+  return (
+    message.role === "user" &&
+    (message.startsNewTurn ??
+      (message.dispatchMode !== "steer" ||
+        (message.turnId !== null && message.turnId !== undefined)))
+  );
+}
+
+function isSequenced(row: TimelineEntry): boolean {
+  return row.kind === "work" && row.sequence !== undefined;
+}
+
+// The SDK and transcript can report one Monitor termination twice; coalesce only adjacent matching notices.
+function coalesceMonitorTerminalNotices(entries: TimelineEntry[]): TimelineEntry[] {
+  let result: TimelineEntry[] | undefined;
+  for (let index = 1; index < entries.length; index += 1) {
+    const previous = result?.at(-1) ?? entries[index - 1]!;
+    const current = entries[index]!;
+    if (previous.kind === "work" && current.kind === "work") {
+      const monitorRow = previous.entry.monitorNotification ? previous : current;
+      const completionRow = previous.entry.backgroundTaskCompletion ? previous : current;
+      const monitor = monitorRow.entry.monitorNotification;
+      const completion = completionRow.entry.backgroundTaskCompletion;
+      if (
+        monitorRow !== completionRow &&
+        monitor &&
+        completion &&
+        monitor.outcome !== "updated" &&
+        monitor.taskId === completion.taskId &&
+        monitor.outcome ===
+          (completion.outcome === "finished" ? "completed" : completion.outcome) &&
+        (!previous.entry.turnId ||
+          !current.entry.turnId ||
+          previous.entry.turnId === current.entry.turnId)
+      ) {
+        result ??= entries.slice(0, index);
+        result[result.length - 1] = { ...monitorRow, createdAt: previous.createdAt };
+        continue;
+      }
+    }
+    result?.push(current);
+  }
+  return result ?? entries;
+}
+
+interface CachedTimelineDerivation {
+  readonly proposedPlans: ProposedPlan[];
+  readonly workEntries: WorkLogEntry[];
+  readonly suppressCoordinatorCheckins: boolean;
+  readonly result: TimelineEntry[];
+}
+
+const timelineDerivationCache = new WeakMap<ChatMessage[], CachedTimelineDerivation>();
+
 export function deriveTimelineEntries(
   messages: ChatMessage[],
   proposedPlans: ProposedPlan[],
   workEntries: WorkLogEntry[],
   options?: { readonly suppressCoordinatorCheckins?: boolean },
 ): TimelineEntry[] {
-  // Coordinator check-ins (automation-dispatched heartbeat/wake turns) never
-  // render: the automation prompt row, its work/plan rows bound to the check-in
-  // turn, and the reply when it is a silent "nothing to report". A non-silent
-  // reply stays as an ordinary coordinator message.
-  const checkinSuppression = options?.suppressCoordinatorCheckins
+  const suppressCoordinatorCheckins = options?.suppressCoordinatorCheckins === true;
+  const cached = timelineDerivationCache.get(messages);
+  if (
+    cached &&
+    cached.proposedPlans === proposedPlans &&
+    cached.workEntries === workEntries &&
+    cached.suppressCoordinatorCheckins === suppressCoordinatorCheckins
+  ) {
+    return cached.result;
+  }
+  const checkinSuppression = suppressCoordinatorCheckins
     ? suppressCoordinatorCheckinMessages(messages)
     : null;
-  const visibleMessages = checkinSuppression ? checkinSuppression.messages : messages;
+  const visibleMessages = (checkinSuppression ? checkinSuppression.messages : messages).filter(
+    (message) => !isMatesReportMessageId(message.id),
+  );
   const checkinTurnIds = checkinSuppression?.checkinTurnIds;
   const visibleProposedPlans = checkinTurnIds
     ? proposedPlans.filter((plan) => plan.turnId == null || !checkinTurnIds.has(plan.turnId))
     : proposedPlans;
   const visibleWorkEntries = checkinTurnIds
-    ? workEntries.filter((entry) => entry.turnId == null || !checkinTurnIds.has(entry.turnId))
+    ? workEntries.filter(
+        (entry) =>
+          entry.turnId == null ||
+          !checkinTurnIds.has(entry.turnId) ||
+          entry.turnFailure !== undefined,
+      )
     : workEntries;
   const proposedPlanTurnIds = new Set(
     visibleProposedPlans.flatMap((proposedPlan) =>
@@ -3317,11 +4602,6 @@ export function deriveTimelineEntries(
     ) {
       return [];
     }
-    // Completed assistant messages whose streamed text was interleaved with
-    // tool rows render as one row per text segment, each positioned at its own
-    // start time, so the merged timeline shows reasoning next to the tool that
-    // interrupted it instead of one block above every tool. While the message
-    // is still streaming, keep the single live row (the streaming surface).
     const textSegments = displayMessage.textSegments;
     if (
       displayMessage.role === "assistant" &&
@@ -3361,40 +4641,44 @@ export function deriveTimelineEntries(
     entry,
   }));
 
-  // Late tool completion/replay timestamps must not move an earlier turn's
-  // work below a new user request and inflate that request's tool disclosure.
+  // Late tool replay timestamps must not move an earlier turn's work below a new user request.
   const userStarts: string[] = [];
   const messageOrder = new Map<string, number>();
   const turnOrder = new Map<string, number>();
   const messagesOrdered = visibleMessages.every(
     (message, index) =>
-      index === 0 || visibleMessages[index - 1]!.createdAt.localeCompare(message.createdAt) <= 0,
+      index === 0 ||
+      compareCodeUnits(visibleMessages[index - 1]!.createdAt, message.createdAt) <= 0,
   );
   const orderedMessages = messagesOrdered
     ? visibleMessages
-    : visibleMessages.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
+    : visibleMessages.toSorted((a, b) => compareCodeUnits(a.createdAt, b.createdAt));
+  // A user message sent while an earlier turn runs owns its own block, so the earlier answer stays under its request.
+  let userTurnCount = 0;
   for (const message of orderedMessages) {
-    // Effective dispatch semantics are recorded before an emulated steer waits
-    // for interruption/promotion. Fall back to turn binding for events written
-    // before startsNewTurn existed; native steers remain continuations.
-    const startsNewTurn =
-      message.startsNewTurn ??
-      (message.dispatchMode !== "steer" ||
-        (message.turnId !== null && message.turnId !== undefined));
-    if (message.role === "user" && startsNewTurn) {
+    if (!startsNewUserTurn(message)) continue;
+    userTurnCount += 1;
+    if (message.turnId && !turnOrder.has(message.turnId)) {
+      turnOrder.set(message.turnId, userTurnCount);
+    }
+  }
+  for (const message of orderedMessages) {
+    if (startsNewUserTurn(message)) {
       userStarts.push(message.createdAt);
     }
-    const order = userStarts.length;
+    const order =
+      message.role !== "user" && message.turnId
+        ? (turnOrder.get(message.turnId) ?? userStarts.length)
+        : userStarts.length;
     messageOrder.set(message.id, order);
     if (message.turnId && !turnOrder.has(message.turnId)) turnOrder.set(message.turnId, order);
   }
-  // Unattributed legacy activity keeps its chronological position.
   const chronologicalOrder = (createdAt: string): number => {
     let low = 0;
     let high = userStarts.length;
     while (low < high) {
       const mid = (low + high) >>> 1;
-      if (userStarts[mid]!.localeCompare(createdAt) <= 0) low = mid + 1;
+      if (compareCodeUnits(userStarts[mid]!, createdAt) <= 0) low = mid + 1;
       else high = mid;
     }
     return low;
@@ -3408,9 +4692,7 @@ export function deriveTimelineEntries(
       );
       continue;
     }
-    // A merged work/plan row can carry a newer turnId than its anchor (a
-    // background tool's update owns the new turn) while a late replay can carry
-    // an old turnId with a fresh timestamp. Anchor it at whichever is earlier.
+    // A late replay can carry an old turnId with a fresh timestamp and a merged row a newer turnId than its anchor; anchor at the earlier.
     const turnId =
       (entry.kind === "work" ? entry.entry.turnId : entry.proposedPlan.turnId) ?? undefined;
     const turnBlock = turnId === undefined ? undefined : turnOrder.get(turnId);
@@ -3423,15 +4705,35 @@ export function deriveTimelineEntries(
   const compare: TimelineComparator = (left, right) =>
     orderByEntry.get(left)! - orderByEntry.get(right)! || compareTimelineEntries(left, right);
 
-  return coalesceAdjacentMessageSegments(
-    mergeTimelineEntries(
+  // Keep provider-sequenced work separate from server rows so unrelated counters never break ties against each other.
+  const sequencedWorkRows = workRows.filter(isSequenced);
+  const timedWorkRows =
+    sequencedWorkRows.length === workRows.length ? [] : workRows.filter((row) => !isSequenced(row));
+  const result = coalesceMonitorTerminalNotices(
+    coalesceAdjacentMessageSegments(
       mergeTimelineEntries(
-        sortedTimelineEntries(messageRows, compare),
-        sortedTimelineEntries(proposedPlanRows, compare),
+        mergeTimelineEntries(
+          mergeTimelineEntries(
+            sortedTimelineEntries(messageRows, compare),
+            sortedTimelineEntries(proposedPlanRows, compare),
+            compare,
+          ),
+          sortedTimelineEntries(timedWorkRows, compare),
+          compare,
+        ),
+        sortedTimelineEntries(
+          sequencedWorkRows.length === workRows.length ? workRows : sequencedWorkRows,
+          compare,
+        ),
         compare,
       ),
-      sortedTimelineEntries(workRows, compare),
-      compare,
     ),
   );
+  timelineDerivationCache.set(messages, {
+    proposedPlans,
+    workEntries,
+    suppressCoordinatorCheckins,
+    result,
+  });
+  return result;
 }

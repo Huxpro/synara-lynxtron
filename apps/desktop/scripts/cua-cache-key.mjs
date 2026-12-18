@@ -1,5 +1,3 @@
-// The Actions cache is only a transport. The key binds the build environment;
-// provisioning still checks every executable and Linux sidecar on import.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, appendFileSync } from "node:fs";
@@ -23,19 +21,7 @@ export function cuaBuildFlags(env) {
   );
 }
 
-export function collectCuaCacheInputs(root, env = process.env) {
-  // Compiler paths/wrappers may change bytes at an unchanged path. The release
-  // cache supports the selected runner toolchain, not arbitrary wrappers.
-  for (const key of Object.keys(env)) {
-    if (
-      /^(RUSTC($|_)|RUSTDOC$|CC($|_)|CXX($|_)|AR($|_)|CARGO_BUILD_(RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER)$|CARGO_TARGET_.*_LINKER$)/.test(
-        key,
-      ) &&
-      env[key]
-    )
-      throw new Error(`Release Cua cache does not support toolchain override ${key}.`);
-  }
-  const output = (command, args) => execFileSync(command, args, { encoding: "utf8" }).trim();
+export function collectCuaFileFingerprints(root, platform = process.platform) {
   const hashFile = (path) =>
     createHash("sha256")
       .update(readFileSync(resolve(root, path)))
@@ -49,16 +35,33 @@ export function collectCuaCacheInputs(root, env = process.env) {
     "apps/desktop/scripts/find-cua-artifact.mjs",
     "scripts/lib/build-timing.ts",
     ".github/actions/provision-cua/action.yml",
+    ...(platform === "darwin" ? ["apps/desktop/scripts/strip-mac-cua-symbols.mjs"] : []),
     ...readdirSync(resolve(root, patchRoot))
       .toSorted()
       .map((name) => `${patchRoot}/${name}`),
   ];
+  return Object.fromEntries(paths.map((path) => [path, hashFile(path)]));
+}
+
+export function collectCuaCacheInputs(root, env = process.env) {
+  for (const key of Object.keys(env)) {
+    if (
+      /^(RUSTC($|_)|RUSTDOC$|CC($|_)|CXX($|_)|AR($|_)|CARGO_BUILD_(RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER)$|CARGO_TARGET_.*_LINKER$)/.test(
+        key,
+      ) &&
+      env[key]
+    )
+      throw new Error(`Release Cua cache does not support toolchain override ${key}.`);
+  }
+  const output = (command, args) => execFileSync(command, args, { encoding: "utf8" }).trim();
   return {
     platform: process.platform,
     arch: process.arch,
+    targetArch: env.SYNARA_CUA_TARGET_ARCH || process.arch,
+    // Hosted runners serve several images of one label at once; a patch-level key made legs on the other image rebuild from source.
     os:
       process.platform === "darwin"
-        ? output("sw_vers", ["-productVersion"])
+        ? output("sw_vers", ["-productVersion"]).split(".")[0]
         : readFileSync("/etc/os-release", "utf8"),
     rust: output("rustc", ["-vV"]),
     cargo: output("cargo", ["--version"]),
@@ -87,7 +90,7 @@ export function collectCuaCacheInputs(root, env = process.env) {
             "pkg-config",
           ]),
     flags: cuaBuildFlags(env),
-    files: Object.fromEntries(paths.map((path) => [path, hashFile(path)])),
+    files: collectCuaFileFingerprints(root),
   };
 }
 

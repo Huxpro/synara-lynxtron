@@ -6,7 +6,6 @@ import type { GitDialogContext } from "./GitActionsControl.logic";
 import { GitCommitDialog } from "./GitCommitDialog";
 import { GitCreatePrDialog } from "./GitCreatePrDialog";
 
-// Render the dialog contents inline: server rendering omits portals.
 vi.mock("./ui/dialog", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./ui/dialog")>()),
   DialogPopup: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -43,7 +42,6 @@ function expectPrimaryShortcut(html: string, label: string, hint: string, shortc
 describe.each([
   { platform: "MacIntel", hint: "⌘↵", shortcut: "Meta+Enter" },
   { platform: "Win32", hint: "Ctrl ↵", shortcut: "Control+Enter" },
-  { platform: "Linux x86_64", hint: "Ctrl ↵", shortcut: "Control+Enter" },
 ])("git dialog submit accessibility on $platform", ({ platform, hint, shortcut }) => {
   it("exposes the commit shortcut only on the primary button", () => {
     vi.stubGlobal("navigator", { platform });

@@ -1,11 +1,3 @@
-/**
- * Provider status cache helpers.
- *
- * Keeps provider readiness snapshots durable across restarts without making
- * the cache authoritative over fresh CLI probes.
- *
- * @module providerStatusCache
- */
 import {
   ServerProviderStatus,
   defaultInstanceIdForDriver,
@@ -47,6 +39,11 @@ export const orderProviderStatuses = (
     return (left.instanceId ?? left.provider).localeCompare(right.instanceId ?? right.provider);
   });
 
+export function withoutProviderAccountIdentity(status: ServerProviderStatus): ServerProviderStatus {
+  const { accountEmail: _email, accountOrganization: _organization, ...readiness } = status;
+  return readiness;
+}
+
 function normalizeProviderStatusIdentity(status: ServerProviderStatus): ServerProviderStatus {
   return {
     ...status,
@@ -63,8 +60,6 @@ export function resolveProviderStatusCachePath(input: {
   return `${input.stateDir}/provider-status/${input.instanceId ?? input.provider}.json`;
 }
 
-// Ignore unreadable or malformed cache entries so the server can still boot
-// and fall back to fresh probes or empty state.
 export const readProviderStatusCache = (
   filePath: string,
   expected?: {
@@ -98,7 +93,9 @@ export const readProviderStatusCache = (
     if (!status) {
       return undefined;
     }
-    const normalizedStatus = normalizeProviderStatusIdentity(status);
+    const normalizedStatus = normalizeProviderStatusIdentity(
+      withoutProviderAccountIdentity(status),
+    );
     if (!expected) {
       return normalizedStatus;
     }
@@ -128,6 +125,6 @@ export const writeProviderStatusCache = (input: {
 }) => {
   return writeFileStringAtomically({
     filePath: input.filePath,
-    contents: `${JSON.stringify(input.provider, null, 2)}\n`,
+    contents: `${JSON.stringify(withoutProviderAccountIdentity(input.provider), null, 2)}\n`,
   });
 };

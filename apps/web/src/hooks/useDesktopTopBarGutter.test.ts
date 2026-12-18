@@ -1,21 +1,17 @@
-// FILE: useDesktopTopBarGutter.test.ts
-// Purpose: Covers pure desktop top-bar gutter decision helpers.
-// Layer: Hook unit tests
-// Depends on: useDesktopTopBarGutter pure helpers and Vitest assertions.
-
 import { describe, expect, it } from "vitest";
 
 import {
+  resolveDesktopTopBarWindowControlsGutterClassName,
   shouldReserveDesktopTopBarTrafficLightGutter,
   shouldReserveDesktopTopBarWindowControlsGutter,
 } from "./useDesktopTopBarGutter";
 
 describe("shouldReserveDesktopTopBarTrafficLightGutter", () => {
-  it("never reserves a gutter for non-macOS desktop windows", () => {
+  it("never reserves a gutter without window controls at the top-left", () => {
     expect(
       shouldReserveDesktopTopBarTrafficLightGutter({
         isElectron: true,
-        isMacDesktop: false,
+        hasLeadingWindowControls: false,
         sidebarOpen: false,
         isMobile: false,
       }),
@@ -26,7 +22,7 @@ describe("shouldReserveDesktopTopBarTrafficLightGutter", () => {
     expect(
       shouldReserveDesktopTopBarTrafficLightGutter({
         isElectron: true,
-        isMacDesktop: true,
+        hasLeadingWindowControls: true,
         sidebarOpen: true,
         isMobile: false,
       }),
@@ -37,7 +33,7 @@ describe("shouldReserveDesktopTopBarTrafficLightGutter", () => {
     expect(
       shouldReserveDesktopTopBarTrafficLightGutter({
         isElectron: true,
-        isMacDesktop: true,
+        hasLeadingWindowControls: true,
         sidebarOpen: false,
         isMobile: false,
       }),
@@ -49,7 +45,7 @@ describe("shouldReserveDesktopTopBarTrafficLightGutter", () => {
       expect(
         shouldReserveDesktopTopBarTrafficLightGutter({
           isElectron: true,
-          isMacDesktop: true,
+          hasLeadingWindowControls: true,
           sidebarOpen,
           isMobile: true,
         }),
@@ -75,5 +71,16 @@ describe("shouldReserveDesktopTopBarWindowControlsGutter", () => {
         customTitleBarActive: true,
       }),
     ).toBe(true);
+  });
+});
+
+describe("resolveDesktopTopBarWindowControlsGutterClassName", () => {
+  it("narrows the gutter to the caption buttons a desktop layout keeps on the right", () => {
+    expect(resolveDesktopTopBarWindowControlsGutterClassName(1)).toBe("pr-[46px]! sm:pr-[46px]!");
+    expect(resolveDesktopTopBarWindowControlsGutterClassName(2)).toBe("pr-[92px]! sm:pr-[92px]!");
+  });
+
+  it("reserves nothing when every caption button sits on the left", () => {
+    expect(resolveDesktopTopBarWindowControlsGutterClassName(0)).toBeNull();
   });
 });

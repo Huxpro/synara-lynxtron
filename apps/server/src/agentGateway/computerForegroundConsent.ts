@@ -8,20 +8,20 @@ import {
   computerForegroundAuthorizationForMessages,
   type ComputerForegroundAuthorization,
 } from "../computer/computerVisibleUse.ts";
-import type { AgentGatewayComputerToolsOptions } from "./computerTools.ts";
+import type {
+  AgentGatewayComputerToolsOptions,
+  ForegroundConsentOutcome,
+} from "./computerTools.ts";
 import type { ToolContext } from "./toolRuntime.ts";
 
-/** Include agent-origin rows so an existing row cannot look like new steering. */
 function lastUserRowId(messages: readonly OrchestrationMessage[]): string | undefined {
   return messages.findLast((message) => message.role === "user")?.id;
 }
 
 export interface ComputerForegroundConsentOptions {
   readonly gate: Pick<ComputerApprovalGate, "hasForegroundGrant" | "requestForegroundTask">;
-  /** The caller thread's messages, or undefined when the thread is gone. */
   readonly loadMessages: (threadId: string) => Promise<readonly OrchestrationMessage[] | undefined>;
   readonly knownAppNames: () => readonly string[];
-  /** Publishes the approval card for one prompt and later its resolution. */
   readonly publish: (
     name: string,
     args: Record<string, unknown>,
@@ -29,15 +29,6 @@ export interface ComputerForegroundConsentOptions {
   ) => (requestId: string, decision?: ProviderApprovalDecision) => Promise<void>;
 }
 
-/**
- * Whether a computer task may bring windows in front of the user. Native apps
- * and browsers share it, and full-access mode alone never answers yes.
- *
- * Two sources count: the user's own words in this task, or their click on the
- * visible-use approval card this turn. The card is asked only when the words
- * did not already answer, and its answer (either way) holds for the turn, so
- * the model can neither word its way past it nor make the user repeat it.
- */
 export function makeComputerForegroundConsent(options: ComputerForegroundConsentOptions): {
   readonly resolveForegroundAuthorization: NonNullable<
     AgentGatewayComputerToolsOptions["resolveForegroundAuthorization"]
@@ -73,30 +64,32 @@ export function makeComputerForegroundConsent(options: ComputerForegroundConsent
     args: Record<string, unknown>,
     context: ToolContext,
     signal: AbortSignal,
-  ): Promise<boolean> => {
-    if (context.callerTurnId === null) return false;
+  ): Promise<ForegroundConsentOutcome> => {
+    if (context.callerTurnId === null) return "cancelled";
     await Effect.runPromise(context.assertCallerTurnActive(), { signal });
     if (options.gate.hasForegroundGrant(context.callerThreadId, context.callerTurnId)) {
-      return (await resolveForegroundAuthorization(context)).userRequestedVisibleUse;
+      return (await resolveForegroundAuthorization(context)).userRequestedVisibleUse
+        ? "authorized"
+        : "declined";
     }
     const before = await options.loadMessages(context.callerThreadId);
-    if (before === undefined) return false;
+    if (before === undefined) return "cancelled";
     const beforeMessageId = lastUserRowId(before);
-    const accepted = await options.gate.requestForegroundTask({
+    const outcome = await options.gate.requestForegroundTask({
       threadId: context.callerThreadId,
       turnId: context.callerTurnId,
       signal,
       publish: options.publish(name, args, context),
     });
-    if (!accepted) return false;
+    if (outcome !== "accept") return outcome === "decline" ? "declined" : "cancelled";
     const messages = await options.loadMessages(context.callerThreadId);
     if (messages === undefined || computerForegroundScopeChangedSince(messages, beforeMessageId))
-      return false;
+      return "declined";
     cardGrantFrontiers.set(context.callerThreadId, {
       turnId: context.callerTurnId,
       lastMessageId: lastUserRowId(messages),
     });
-    return true;
+    return "authorized";
   };
 
   return { resolveForegroundAuthorization, requestForegroundConsent };

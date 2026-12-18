@@ -1,7 +1,4 @@
-// FILE: AppSnapCoordinator.tsx
-// Purpose: Routes native macOS AppSnaps into the correct Synara composer draft.
-// Layer: Root web coordinator
-// Depends on: Desktop bridge, focused chat context, and existing composer attachment intake.
+import { readExecutionContext } from "~/lib/hosts/executionContext";
 
 import {
   type DesktopAppSnapCapture,
@@ -10,7 +7,7 @@ import {
   type ThreadId,
 } from "@synara/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef } from "react";
 
 import { useAppSettings } from "../appSettings";
 import {
@@ -21,23 +18,15 @@ import {
   hasPersistedAppSnapCapture,
   persistedAppSnapCaptureBlobKeys,
   resolveAppSnapTarget,
-  REQUEST_CURRENT_APP_SNAP_EVENT,
 } from "../appSnap.logic";
 import { attachAppSnapCapture } from "../appSnapAttach";
 import { sourceWithCachedIcon } from "../appSnapIntake";
-import {
-  type ComposerImageAttachment,
-  type PersistedComposerImageAttachment,
-  isComposerImageBlobReferenced,
-  useComposerDraftStore,
-} from "../composerDraftStore";
+import { useComposerDraftStore } from "../composerDraftStore";
+import { hydratePersistedComposerImageBlobs } from "../composerImageBlobHydration";
 import { requestComposerFocus } from "../composerFocusRequestStore";
 import { useFocusedChatContext } from "../focusedChatContext";
 import { useHandleNewChat } from "../hooks/useHandleNewChat";
-import {
-  deleteOrphanedComposerImageBlobs,
-  readComposerImageBlob,
-} from "../lib/composerImageBlobStore";
+import { readComposerImageBlob } from "../lib/composerImageBlobStore";
 import { playAppSnapCaptureSound } from "../lib/appSnapSound";
 import { isComposerAppSnapCaptureSource } from "../lib/composerImageSource";
 import { resolveRecentThreadSplitActivation } from "../recentViewActivation.logic";
@@ -45,16 +34,9 @@ import { useSplitViewStore } from "../splitViewStore";
 import { useStore } from "../store";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { toastManager } from "./ui/toast";
+import { useTranslation } from "~/i18n";
 
 const MAX_REMEMBERED_CAPTURE_IDS = 100;
-
-interface PersistedAppSnapHydrationTarget {
-  attachments: ReadonlyArray<PersistedComposerImageAttachment>;
-  images: ReadonlyArray<ComposerImageAttachment>;
-  hasAttachment: (attachmentId: string) => boolean;
-  addImage: (image: ComposerImageAttachment) => void;
-  removeAttachment: (attachmentId: string) => Promise<unknown>;
-}
 
 function captureTimestampMs(capture: DesktopAppSnapCapture): number {
   const parsed = Date.parse(capture.capturedAt);
@@ -82,108 +64,36 @@ function rememberCaptureId(captureIds: Map<string, true>, captureId: string): bo
   return true;
 }
 
-// Kept at module scope so its try/finally stays out of the compiled coordinator.
-// `blobHydrationInFlight` and `isDisposed` are the coordinator's mutable cells,
-// passed in so the routine can dedupe in-flight blobs and bail after unmount.
+const SETTLED_CAPTURE_QUEUE: Promise<void> = Promise.resolve();
+
+// Module scope: React Compiler cannot lower a `throw` inside the caller's try/catch.
+function requireReadyAppSnapAttach<Attach>(attach: Attach | null): Attach {
+  if (!attach) throw new Error("The AppSnap composer is not ready yet.");
+  return attach;
+}
+
 async function hydratePersistedAppSnaps(
   captureId: string | undefined,
-  blobHydrationInFlight: Set<string>,
   isDisposed: () => boolean,
 ): Promise<void> {
-  const draftStore = useComposerDraftStore.getState();
-  for (const [rawThreadId, draft] of Object.entries(draftStore.draftsByThreadId)) {
-    const threadId = rawThreadId as ThreadId;
-    const targets: PersistedAppSnapHydrationTarget[] = [
-      {
-        attachments: draft.persistedAttachments,
-        images: draft.images,
-        hasAttachment: (attachmentId) =>
-          useComposerDraftStore
-            .getState()
-            .draftsByThreadId[threadId]?.persistedAttachments.some(
-              (attachment) => attachment.id === attachmentId,
-            ) ?? false,
-        addImage: (image) => useComposerDraftStore.getState().addImage(threadId, image),
-        removeAttachment: (attachmentId) => {
-          const latestAttachments =
-            useComposerDraftStore.getState().draftsByThreadId[threadId]?.persistedAttachments ?? [];
-          return useComposerDraftStore.getState().syncPersistedAttachments(
-            threadId,
-            latestAttachments.filter((attachment) => attachment.id !== attachmentId),
-          );
-        },
-      },
-    ];
-    if (draft.promptHistorySavedDraft) {
-      targets.push({
-        attachments: draft.promptHistorySavedDraft.persistedAttachments,
-        images: draft.promptHistorySavedDraft.images,
-        hasAttachment: (attachmentId) =>
-          useComposerDraftStore
-            .getState()
-            .draftsByThreadId[threadId]?.promptHistorySavedDraft?.persistedAttachments.some(
-              (attachment) => attachment.id === attachmentId,
-            ) ?? false,
-        addImage: (image) =>
-          useComposerDraftStore.getState().addPromptHistorySavedDraftImage(threadId, image),
-        removeAttachment: (attachmentId) => {
-          const latestAttachments =
-            useComposerDraftStore.getState().draftsByThreadId[threadId]?.promptHistorySavedDraft
-              ?.persistedAttachments ?? [];
-          return useComposerDraftStore.getState().syncPromptHistorySavedDraftPersistedAttachments(
-            threadId,
-            latestAttachments.filter((attachment) => attachment.id !== attachmentId),
-          );
-        },
-      });
-    }
-
-    for (const target of targets) {
-      const existingImageIds = new Set(target.images.map((image) => image.id));
-      for (const attachment of target.attachments) {
-        if (
-          !attachment.blobKey ||
-          attachment.source?.kind !== "appsnap" ||
-          (captureId !== undefined &&
-            !isComposerAppSnapCaptureSource(attachment.source, captureId)) ||
-          existingImageIds.has(attachment.id) ||
-          blobHydrationInFlight.has(attachment.blobKey)
-        ) {
-          continue;
-        }
-        blobHydrationInFlight.add(attachment.blobKey);
-        try {
-          const [file, source] = await Promise.all([
-            readComposerImageBlob(attachment.blobKey),
-            sourceWithCachedIcon(attachment.source),
-          ]);
-          if (!file) {
-            await target.removeAttachment(attachment.id);
-            continue;
-          }
-          if (isDisposed() || !target.hasAttachment(attachment.id)) continue;
-          target.addImage({
-            type: "image",
-            id: attachment.id,
-            name: attachment.name,
-            mimeType: attachment.mimeType,
-            sizeBytes: attachment.sizeBytes,
-            previewUrl: URL.createObjectURL(file),
-            file,
-            source,
-          });
-          existingImageIds.add(attachment.id);
-        } catch (error) {
-          console.warn("[appsnap] Could not restore persisted AppSnap", error);
-        } finally {
-          blobHydrationInFlight.delete(attachment.blobKey);
-        }
-      }
-    }
-  }
+  await hydratePersistedComposerImageBlobs({
+    include: (attachment) =>
+      attachment.source?.kind === "appsnap" &&
+      (captureId === undefined || isComposerAppSnapCaptureSource(attachment.source, captureId)),
+    resolveSource: async (attachment) =>
+      attachment.source?.kind === "appsnap" ? sourceWithCachedIcon(attachment.source) : undefined,
+    isDisposed,
+    label: "appsnap",
+  });
 }
 
 export function AppSnapCoordinator() {
+  return readExecutionContext()?.remote ? null : <LocalAppSnapCoordinator />;
+}
+
+function LocalAppSnapCoordinator() {
+  const { t } = useTranslation();
+
   const navigate = useNavigate();
   const { settings } = useAppSettings();
   const { handleNewChat } = useHandleNewChat();
@@ -193,8 +103,7 @@ export function AppSnapCoordinator() {
   const lastInteractionRef = useRef<TimedAppSnapThreadTarget | null>(null);
   const lastAppSnapRef = useRef<TimedAppSnapThreadTarget | null>(null);
   const captureIdsRef = useRef(new Map<string, true>());
-  const captureQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const blobHydrationInFlightRef = useRef(new Set<string>());
+  const captureQueueRef = useRef<Promise<void>>(SETTLED_CAPTURE_QUEUE);
   const hydratePersistedAppSnapsRef = useRef<(captureId?: string) => Promise<void>>(async () => {});
   const attachCaptureRef = useRef<
     | ((
@@ -204,8 +113,7 @@ export function AppSnapCoordinator() {
       ) => Promise<"persisted" | "unverified">)
     | null
   >(null);
-  // Read through a ref so toggling the sound preference doesn't resubscribe the
-  // capture listener (which would re-deliver pending captures).
+  // Read through a ref so toggling sound does not resubscribe the capture listener, which would re-deliver pending captures.
   const playCaptureSoundRef = useRef(settings.appSnapPlaySound);
   const enableAppSnapRef = useRef(settings.enableAppSnap);
   useEffect(() => {
@@ -219,23 +127,14 @@ export function AppSnapCoordinator() {
     let hydrationQueue = Promise.resolve();
     const enqueueHydration = (captureId?: string) => {
       const hydration = hydrationQueue.then(() =>
-        hydratePersistedAppSnaps(captureId, blobHydrationInFlightRef.current, () => disposed),
+        hydratePersistedAppSnaps(captureId, () => disposed),
       );
       hydrationQueue = hydration.catch(() => undefined);
       return hydration;
     };
     hydratePersistedAppSnapsRef.current = enqueueHydration;
 
-    void enqueueHydration().then(() => {
-      if (disposed) return;
-      void deleteOrphanedComposerImageBlobs({
-        isReferenced: (blobKey) =>
-          blobHydrationInFlightRef.current.has(blobKey) ||
-          isComposerImageBlobReferenced(useComposerDraftStore.getState().draftsByThreadId, blobKey),
-      }).catch((error) =>
-        console.warn("[appsnap] Could not sweep orphaned composer images", error),
-      );
-    });
+    void enqueueHydration();
     const unsubscribe = useComposerDraftStore.subscribe((state, previousState) => {
       if (didAppSnapHydrationInputsChange(state.draftsByThreadId, previousState.draftsByThreadId)) {
         void enqueueHydration();
@@ -274,8 +173,7 @@ export function AppSnapCoordinator() {
     };
   }, []);
 
-  // Settings objects are re-decoded from localStorage on every write, so key
-  // this effect on the chord's primitive fields rather than object identity.
+  // Settings are re-decoded from localStorage on every write, so key this effect on the chord's primitive fields.
   const shortcutModifier =
     settings.appSnapShortcut.kind === "key-chord" ? settings.appSnapShortcut.modifier : null;
   const shortcutKey =
@@ -288,10 +186,7 @@ export function AppSnapCoordinator() {
       shortcutModifier && shortcutKey
         ? { kind: "key-chord", modifier: shortcutModifier, key: shortcutKey }
         : { kind: "both-option-keys" };
-    // The opt-in preference lives in the renderer settings store. This root
-    // coordinator is mounted for the full UI lifetime and owns the native listener.
-    // AppSnap is macOS-only, so unsupported desktop platforms must not attempt
-    // shortcut registration or log the expected platform availability result.
+    // AppSnap is macOS-only; unsupported desktop platforms must not attempt shortcut registration or log the expected unavailability.
     void bridge
       .getState()
       .then((state) => {
@@ -311,8 +206,6 @@ export function AppSnapCoordinator() {
   const activateExistingTarget = useCallback(
     async (target: AppSnapThreadTarget) => {
       openChatThreadPage(target.threadId);
-      // Same thread is only "already active" when the split pane matches too;
-      // a capture aimed at another pane still needs activation below.
       const focused = focusedTargetRef.current;
       if (
         focused?.threadId === target.threadId &&
@@ -372,9 +265,6 @@ export function AppSnapCoordinator() {
           target = { threadId: result.threadId };
           openChatThreadPage(target.threadId);
         } else {
-          // A null threadId means a concurrent navigation superseded the
-          // fresh-thread creation: the user actively went somewhere else, so
-          // follow them there instead of failing the capture.
           const focused = focusedTargetRef.current;
           if (!focused) throw new Error("Synara could not create a task for this AppSnap.");
           target = focused;
@@ -391,78 +281,30 @@ export function AppSnapCoordinator() {
         toastManager.add({
           type: persistenceResult === "unverified" ? "warning" : "success",
           title:
-            persistenceResult === "unverified" ? "AppSnap added with a warning" : "AppSnap added",
+            persistenceResult === "unverified"
+              ? t("common:appSnapAddedWithAWarning")
+              : t("common:appSnapAdded"),
           description:
             persistenceResult === "unverified"
-              ? "The capture is attached, but Synara could not verify its draft metadata. If it is missing after a reload, Synara will attach it again."
+              ? t("common:theCaptureIsAttachedButSynaraCouldNotVerify")
               : capture.sourceAppName
-                ? `Captured ${capture.sourceAppName} and added it to the composer.`
-                : "The frontmost window was added to the composer.",
+                ? t("common:capturedAndAddedItToTheComposer", {
+                    value0: capture.sourceAppName,
+                  })
+                : t("common:theFrontmostWindowWasAddedToTheComposer"),
           data: { allowCrossThreadVisibility: true },
         });
       return persistenceResult;
     },
-    [activateExistingTarget, handleNewChat, openChatThreadPage],
+    [activateExistingTarget, handleNewChat, openChatThreadPage, t],
   );
-  // Keep the native subscription stable while navigation callbacks change.
-  // Pending captures can then never cross a cleanup/re-subscribe dedupe gap.
-  // (Mirrored in an effect: capture events only arrive post-commit.)
+  // Keep the native subscription stable while navigation callbacks change, so pending captures never cross a re-subscribe dedupe gap.
   useEffect(() => {
     attachCaptureRef.current = attachCapture;
   }, [attachCapture]);
 
-  useEffect(() => {
-    const bridge = window.desktopBridge?.appSnap;
-    if (!bridge?.captureCurrentApp) return;
-    let cancelActive: (() => void) | undefined;
-    const onRequest = () => {
-      cancelActive?.();
-      const target = focusedTargetRef.current;
-      if (!target) return;
-      const requestId = crypto.randomUUID();
-      let cancelled = false;
-      const cancel = () => {
-        cancelled = true;
-        clearTimeout(timer);
-        void bridge.cancelCapture(requestId).catch(() => {});
-      };
-      cancelActive = cancel;
-      const timer = setTimeout(() => {
-        void bridge
-          .captureCurrentApp(requestId)
-          .then(async (capture) => {
-            if (cancelled) return;
-            const attach = attachCaptureRef.current;
-            if (!attach) throw new Error("The AppSnap composer is not ready yet.");
-            await attach(capture, bridge, target);
-          })
-          .catch((error: unknown) => {
-            if (!cancelled)
-              toastManager.add({
-                type: "error",
-                title: "AppSnap could not capture the app",
-                description: error instanceof Error ? error.message : "Capture failed.",
-              });
-          })
-          .finally(() => {
-            if (cancelActive === cancel) cancelActive = undefined;
-          });
-      }, 3_000);
-      toastManager.add({
-        type: "info",
-        title: "Switch to the app to share",
-        description:
-          "A window from the active app will be captured in 3 seconds and attached to this task. Nothing is sent automatically.",
-        actionProps: { children: "Cancel", onClick: cancel },
-        data: { allowCrossThreadVisibility: true },
-      });
-    };
-    window.addEventListener(REQUEST_CURRENT_APP_SNAP_EVENT, onRequest);
-    return () => {
-      window.removeEventListener(REQUEST_CURRENT_APP_SNAP_EVENT, onRequest);
-      cancelActive?.();
-    };
-  }, []);
+  // The native subscription stays mounted across language changes; later toasts must still use the current translations.
+  const readTranslation = useEffectEvent(() => t);
 
   useEffect(() => {
     const bridge = window.desktopBridge?.appSnap;
@@ -475,17 +317,12 @@ export function AppSnapCoordinator() {
         .then(async () => {
           const drafts = Object.values(useComposerDraftStore.getState().draftsByThreadId);
           if (hasPersistedAppSnapCapture(drafts, capture.id)) {
-            // Draft metadata alone is not proof the screenshot survived: only
-            // acknowledge (which deletes the desktop pending file) once the
-            // persisted blob bytes are actually readable. Otherwise fall
-            // through and attach the capture again from the pending bytes.
+            // Draft metadata does not prove the screenshot survived; acknowledge (deleting the desktop pending file) only once blob bytes are readable.
             const blobKeys = persistedAppSnapCaptureBlobKeys(drafts, capture.id);
             const blobs = await Promise.all(
               blobKeys.map((blobKey) => readComposerImageBlob(blobKey).catch(() => null)),
             );
             if (blobs.some((file) => file !== null)) {
-              // Durable metadata is not enough: wait until its blob has become
-              // a visible image chip before deleting the desktop recovery copy.
               await hydratePersistedAppSnapsRef.current(capture.id);
               const hydratedDrafts = Object.values(
                 useComposerDraftStore.getState().draftsByThreadId,
@@ -499,18 +336,16 @@ export function AppSnapCoordinator() {
             }
           }
           try {
-            // Missing blob bytes make the old metadata unusable. Purge every
-            // row for this capture (including prompt-history snapshots) before
-            // rebuilding it from the desktop pending copy.
             useComposerDraftStore.getState().removeAppSnapCapture(capture.id);
-            const attach = attachCaptureRef.current;
-            if (!attach) throw new Error("The AppSnap composer is not ready yet.");
+            const attach = requireReadyAppSnapAttach(attachCaptureRef.current);
             await attach(capture, bridge);
           } catch (error) {
+            const translate = readTranslation();
             toastManager.add({
               type: "error",
-              title: "AppSnap could not be added",
-              description: error instanceof Error ? error.message : "AppSnap capture failed.",
+              title: translate("common:appSnapCouldNotBeAdded"),
+              description:
+                error instanceof Error ? error.message : translate("common:appSnapCaptureFailed"),
               actionProps: {
                 children: "Retry",
                 onClick: () => {
@@ -527,9 +362,6 @@ export function AppSnapCoordinator() {
     };
 
     const unsubscribeCaptured = bridge.onCaptured((capture) => {
-      // Shutter cue for live captures only; captures restored from the pending
-      // store on mount, or replayed after a did-finish-load reload, were
-      // already handled and should land silently.
       if (playCaptureSoundRef.current && !captureIdsRef.current.has(capture.id)) {
         void playAppSnapCaptureSound();
       }
@@ -538,7 +370,7 @@ export function AppSnapCoordinator() {
     const unsubscribeError = bridge.onError((error) => {
       toastManager.add({
         type: "error",
-        title: "AppSnap failed",
+        title: readTranslation()("common:appSnapFailed"),
         description: error.message,
         ...(error.code === "helper-stopped"
           ? {

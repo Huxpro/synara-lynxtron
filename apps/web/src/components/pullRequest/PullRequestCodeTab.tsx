@@ -1,9 +1,4 @@
-// FILE: PullRequestCodeTab.tsx
-// Purpose: The Code tab of the pull request detail surface — owns the diff query and the
-//          patch viewport. Lazy-loaded by PullRequestDetailPanel so the diff renderer and its
-//          worker infrastructure never ship to users who only read the list or Summary.
-// Layer: Pull request presentation
-// Exports: PullRequestCodeTab (default export for React.lazy)
+// Lazy-loaded so the diff renderer and worker infrastructure never ship to users who only read the list or Summary.
 
 import type { PullRequestDetail, PullRequestDetailInput } from "@synara/contracts";
 import { useQuery } from "@tanstack/react-query";
@@ -24,6 +19,7 @@ import { PullRequestDiffStat } from "./PullRequestDiffStat";
 import { PullRequestMetaLine } from "./PullRequestMetaLine";
 import { PR_META_TEXT_CLASS_NAME } from "./pullRequestText";
 import { PullRequestWarningNote } from "./PullRequestWarningNote";
+import { useTranslation } from "~/i18n";
 
 export function PullRequestCodeTab({
   input,
@@ -32,13 +28,13 @@ export function PullRequestCodeTab({
   input: PullRequestDetailInput;
   detail: PullRequestDetail;
 }) {
+  const { t } = useTranslation();
+
   const { resolvedTheme } = useTheme();
   const [collapsedFiles, setCollapsedFiles] = useState<Set<string>>(() => new Set());
   const diffQuery = useQuery(pullRequestDiffQueryOptions(input));
 
-  // Parse once per distinct patch (mirroring DiffPanel): every collapse toggle
-  // and theme change re-renders this tab, and the patch can be up to 8 MiB.
-  // Totals come from the parsed result rather than a second full parse.
+  // Parse once per distinct patch: every collapse toggle or theme change re-renders this tab and a patch can be 8 MiB.
   const patch = diffQuery.data?.patch;
   const renderablePatch = useMemo(
     () => getRenderablePatch(patch, `pull-request:${input.projectId}:${input.number}`),
@@ -58,17 +54,19 @@ export function PullRequestCodeTab({
       <div className="flex h-full min-h-0 flex-col">
         {diffQuery.data?.truncated ? (
           <PullRequestWarningNote shape="banner">
-            Diff exceeded 8 MiB and was truncated.
+            {t("git:diffExceeded8MiBAndWasTruncated")}
           </PullRequestWarningNote>
         ) : null}
         {patchTotals ? (
           <PullRequestMetaLine
             className={cn(
               PR_META_TEXT_CLASS_NAME,
-              "border-b border-border/60 px-3 py-2 text-muted-foreground",
+              "border-b border-border px-3 py-2 text-muted-foreground",
             )}
           >
-            <span>{patchTotals.fileCount} files</span>
+            <span>
+              {patchTotals.fileCount} {t("chat:files")}
+            </span>
             <PullRequestDiffStat
               additions={patchTotals.additions}
               deletions={patchTotals.deletions}
@@ -77,7 +75,7 @@ export function PullRequestCodeTab({
           </PullRequestMetaLine>
         ) : null}
         {diffQuery.isPending ? (
-          <DiffPanelLoadingState label="Loading pull request diff…" />
+          <DiffPanelLoadingState label={t("git:loadingPullRequestDiff")} />
         ) : (
           <DiffPanelPatchViewport
             renderablePatch={renderablePatch}
@@ -104,7 +102,7 @@ export function PullRequestCodeTab({
                   : "Could not load diff."
                 : null
             }
-            loadingLabel="Loading pull request diff…"
+            loadingLabel={t("git:loadingPullRequestDiff")}
             emptyLabel="This pull request has no file changes."
             unavailableLabel="The pull request diff is unavailable."
             viewKind="repo"

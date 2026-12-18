@@ -13,7 +13,7 @@ import {
 
 export const CHAT_WIDTH_SETTING_KEY = "chatWidth";
 
-/** Upstream's `CHAT_WIDTH_OPTIONS` (routes/_chat.settings.tsx): value and label. */
+/** Upstream's `CHAT_WIDTH_OPTIONS` (components/settings/views/AppearanceSettingsView.tsx): value and label. */
 export const CHAT_WIDTH_OPTIONS = [
   { value: "standard", label: "Standard" },
   { value: "wide", label: "Wide" },

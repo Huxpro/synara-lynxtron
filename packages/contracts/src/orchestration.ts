@@ -1,11 +1,15 @@
 import { Effect, Option, Schema, SchemaIssue, SchemaTransformation, Struct } from "effect";
 import {
+  FindProjectImportSessionsInput,
+  FindProjectImportSessionsResult,
   LoadProjectImportHistoryInput,
   LoadProjectImportHistoryResult,
   ImportProjectInput,
   ImportProjectResult,
   ListProjectImportsInput,
-  ListProjectImportsResult,
+  ListProjectImportsWireResult,
+  ListProjectImportThreadsInput,
+  ListProjectImportThreadsResult,
 } from "./projectImport";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -32,14 +36,25 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
 } from "./model";
 import { ProviderInstanceId } from "./providerInstance";
+import {
+  UsageLimitRecovery,
+  UsageLimitRecoveryFields,
+  UsageLimitRecoverySource,
+} from "./usageLimit";
 import { ProviderMentionReference, ProviderSkillReference } from "./providerDiscovery";
 import { AsyncUserInput, AsyncUserInputQuestions, AsyncUserInputResponse } from "./asyncUserInput";
 import { ProjectKind } from "./project";
+import { ArtifactRequest, ArtifactResult } from "./artifact";
 import { ClaudeCacheObservation } from "./claudeCache";
+import {
+  OrchestrationGetInlineVisualInput,
+  OrchestrationGetInlineVisualResult,
+} from "./inlineVisual";
 import {
   ApprovalRequestId,
   CheckpointRef,
   CommandId,
+  EnvironmentId,
   EventId,
   IsoDateTime,
   MessageId,
@@ -63,12 +78,16 @@ export const ORCHESTRATION_WS_METHODS = {
   settleTurnDispatch: "orchestration.settleTurnDispatch",
   importThread: "orchestration.importThread",
   listProjectImports: "orchestration.listProjectImports",
+  listProjectImportThreads: "orchestration.listProjectImportThreads",
+  findProjectImportSessions: "orchestration.findProjectImportSessions",
   importProject: "orchestration.importProject",
   loadProjectImportHistory: "orchestration.loadProjectImportHistory",
   regenerateThreadTitle: "orchestration.regenerateThreadTitle",
   repairState: "orchestration.repairState",
   getTurnDiff: "orchestration.getTurnDiff",
   getFullThreadDiff: "orchestration.getFullThreadDiff",
+  artifact: "orchestration.artifact",
+  getInlineVisual: "orchestration.getInlineVisual",
   replayEvents: "orchestration.replayEvents",
   listProviderDeliveryBlockers: "orchestration.listProviderDeliveryBlockers",
   reconcileProviderDelivery: "orchestration.reconcileProviderDelivery",
@@ -99,27 +118,15 @@ export const ProviderKind = Schema.Literals([
 ]);
 export type ProviderKind = typeof ProviderKind.Type;
 
-/**
- * Providers that no longer exist as `ProviderKind` members but may survive in
- * persisted data. Renamed providers map to their successor; removed providers
- * map to the runtime that hosted their sessions. Add an entry here whenever a
- * provider is renamed or removed so persisted payloads keep decoding.
- */
 export const LEGACY_PROVIDER_MIGRATIONS: Readonly<Record<string, ProviderKind>> = {
   gemini: "antigravity",
   kilo: "opencode",
 };
 
-/**
- * Decodes a persisted provider value, mapping legacy provider names through
- * `LEGACY_PROVIDER_MIGRATIONS`. Use for durable payloads (handoffs, snapshots)
- * where a removed provider must not make the whole row undecodable.
- */
 export const PersistedProviderKind = Schema.String.pipe(
   Schema.decodeTo(
     ProviderKind,
     SchemaTransformation.transform({
-      // ProviderKind still validates the result, so unknown strings fail decode.
       decode: (provider) => (LEGACY_PROVIDER_MIGRATIONS[provider] ?? provider) as ProviderKind,
       encode: (provider: ProviderKind) => provider as string,
     }),
@@ -244,8 +251,6 @@ function inferProviderForModelSelection(input: {
 }
 
 function defaultModelForProvider(provider: ProviderKind): string {
-  // OMP has no static default model; an empty model fails the per-provider
-  // schema below instead of inventing one.
   if (provider === "omp") return "";
   return provider === "pi" ? "openai/gpt-5.5" : DEFAULT_MODEL_BY_PROVIDER[provider];
 }
@@ -343,8 +348,6 @@ const ModelSelectionByProvider = Schema.Union([
   OmpModelSelection,
 ]);
 
-// Keep persisted inputs loose so malformed or mixed legacy drafts reach the
-// transform; the discriminated target union remains the canonical contract.
 const ModelSelectionJsonValue: Schema.Codec<unknown, unknown> = Schema.Json.pipe(
   Schema.decodeTo(
     Schema.Unknown,
@@ -485,12 +488,6 @@ const SidechatSourceThreadId = Schema.optional(Schema.NullOr(ThreadId)).pipe(
 const SidechatLifecycleTimestamp = Schema.optional(Schema.NullOr(IsoDateTime)).pipe(
   Schema.withDecodingDefault(() => null),
 );
-/**
- * What a standalone sidechat is about. A sidechat either forks a source thread
- * (`sidechatSourceThreadId`) or, with no source thread, carries this context: today only a
- * GitHub pull request or issue asked about from the inbox. Identifiers only; the item's
- * title, body and comments reach the provider as untrusted data in the user's own message.
- */
 export const ThreadSidechatContext = Schema.Struct({
   kind: Schema.Literal("github-item"),
   // Same literals as `GitHubInboxItemKind`; importing it here would create a module cycle.
@@ -500,7 +497,6 @@ export const ThreadSidechatContext = Schema.Struct({
   url: TrimmedNonEmptyString,
 });
 export type ThreadSidechatContext = typeof ThreadSidechatContext.Type;
-// Absent on every event and projection written before standalone sidechats existed.
 const SidechatContextField = Schema.optional(Schema.NullOr(ThreadSidechatContext)).pipe(
   Schema.withDecodingDefault(() => null),
 );
@@ -514,18 +510,11 @@ export const ProviderRequestKind = Schema.Literals([
 export type ProviderRequestKind = typeof ProviderRequestKind.Type;
 export const AssistantDeliveryMode = Schema.Literals(["buffered", "streaming"]);
 export type AssistantDeliveryMode = typeof AssistantDeliveryMode.Type;
-// Queue is the default "send message" behavior; steer is an urgent redirect.
 export const TurnDispatchMode = Schema.Literals(["queue", "steer"]);
 export type TurnDispatchMode = typeof TurnDispatchMode.Type;
 export const DEFAULT_TURN_DISPATCH_MODE: TurnDispatchMode = "queue";
-// Marks who dispatched a user turn: a person typing, an automation run, or
-// another agent through the Synara agent gateway (MCP tools).
-// Absent is treated as "user"; only server-dispatched turns carry the flag.
 export const MessageDispatchOrigin = Schema.Literals(["user", "automation", "agent"]);
 export type MessageDispatchOrigin = typeof MessageDispatchOrigin.Type;
-// "automation_run" marks only the per-run throwaway threads standalone automations
-// create. Dedicated automations' own threads stay unmarked: they are persistent
-// conversations the user keeps, not run artifacts.
 export const ThreadCreationSource = Schema.Literals([
   "synara_mcp",
   "external_mcp",
@@ -570,19 +559,15 @@ export const OrchestrationMessageSource = Schema.Literals([
 export type OrchestrationMessageSource = typeof OrchestrationMessageSource.Type;
 
 export const PROVIDER_SEND_TURN_MAX_INPUT_CHARS = 120_000;
+export const ATTACHMENT_THUMBNAIL_MAX_BYTES = 256 * 1024;
 export const MAX_PINNED_PROJECTS = 3;
 const CHAT_ATTACHMENT_ID_MAX_CHARS = 128;
 export const CHAT_ASSISTANT_SELECTION_TEXT_MAX_CHARS = 4_000;
 export const THREAD_NOTES_MAX_CHARS = 16_384;
-// Goals travel the same transport budget as turn input; anything longer than
-// THREAD_GOAL_INLINE_MAX_CHARS is materialized to an on-disk file server-side
-// and persisted as a "read this file" reference (Codex-style large-input
-// handling), so the cap exists only to bound the wire payload.
 export const THREAD_GOAL_MAX_CHARS = PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
 export const THREAD_GOAL_INLINE_MAX_CHARS = 1_000;
 export const PINNED_MESSAGES_MAX_COUNT = 100;
 export const PINNED_MESSAGE_LABEL_MAX_CHARS = 60;
-// Correlation id is command id by design in this model.
 export const CorrelationId = CommandId;
 export type CorrelationId = typeof CorrelationId.Type;
 
@@ -594,6 +579,7 @@ export type ChatAttachmentId = typeof ChatAttachmentId.Type;
 
 export const ChatImageAttachment = Schema.Struct({
   type: Schema.Literal("image"),
+  sourcePath: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4096))),
   id: ChatAttachmentId,
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
   mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100), Schema.isPattern(/^image\//i)),
@@ -675,9 +661,7 @@ export type ProjectScript = typeof ProjectScript.Type;
 
 export const SPACE_NAME_MAX_LENGTH = 32;
 export const SPACES_MAX_COUNT = 50;
-/** Reserved client-side identity for the virtual collection of unassigned projects. */
 export const RESERVED_VOID_SPACE_ID = "void";
-/** Per-command cap for bulk assignment; clients chunk larger selections. */
 export const SPACE_PROJECTS_ASSIGN_MAX_COUNT = 200;
 export const SPACE_ICON_NAMES = [
   "bag",
@@ -727,13 +711,8 @@ export const OrchestrationSpaceShell = Schema.Struct({
 });
 export type OrchestrationSpaceShell = typeof OrchestrationSpaceShell.Type;
 
-/** Upper bound on extra source folders a project may list next to its primary `workspaceRoot`. */
 export const PROJECT_ADDITIONAL_FOLDERS_MAX_COUNT = 16;
 
-/**
- * Extra source folders a project spans besides its primary `workspaceRoot`, in display
- * order. Absolute, canonical paths. Empty for an ordinary single-folder project.
- */
 export const ProjectAdditionalFolders = Schema.Array(TrimmedNonEmptyString).check(
   Schema.isMaxLength(PROJECT_ADDITIONAL_FOLDERS_MAX_COUNT),
 );
@@ -778,7 +757,6 @@ export const OrchestrationMessageRole = Schema.Literals(["user", "assistant", "s
 export type OrchestrationMessageRole = typeof OrchestrationMessageRole.Type;
 
 export const OrchestrationMessageTextSegment = Schema.Struct({
-  /** Causal orchestration-event order; disambiguates equal timestamps. */
   sequence: NonNegativeInt,
   startedAt: IsoDateTime,
   endedAt: IsoDateTime,
@@ -786,10 +764,6 @@ export const OrchestrationMessageTextSegment = Schema.Struct({
 });
 export type OrchestrationMessageTextSegment = typeof OrchestrationMessageTextSegment.Type;
 
-// One contiguous run of assistant text deltas between row-making provider
-// events (tool calls, warnings, ...). The web timeline interleaves these
-// segments with tool rows so streamed reasoning renders in execution order
-// instead of one block above every tool call.
 export const OrchestrationMessage = Schema.Struct({
   id: MessageId,
   role: OrchestrationMessageRole,
@@ -812,8 +786,8 @@ export type OrchestrationMessage = typeof OrchestrationMessage.Type;
 
 export const ThreadHandoff = Schema.Struct({
   sourceThreadId: ThreadId,
-  // Handoff metadata is durable: a removed source provider must not make the
-  // whole thread row (and with it the thread list) undecodable.
+  sourceEnvironmentId: Schema.optional(EnvironmentId),
+  // Handoff metadata is durable: a removed source provider must not make the thread row undecodable.
   sourceProvider: PersistedProviderKind,
   importedAt: IsoDateTime,
   bootstrapStatus: ThreadHandoffBootstrapStatus,
@@ -855,15 +829,11 @@ export const OrchestrationSession = Schema.Struct({
   status: OrchestrationSessionStatus,
   providerName: Schema.NullOr(TrimmedNonEmptyString),
   providerInstanceId: Schema.optional(ProviderInstanceId),
+  supportsNativeTurnSteering: Schema.optional(Schema.Boolean),
   runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(() => DEFAULT_RUNTIME_MODE)),
   activeTurnId: Schema.NullOr(TurnId),
   lastError: Schema.NullOr(TrimmedNonEmptyString),
-  /** Last provider-runtime activity of any kind observed on the thread
-   * (streamed output, tool lifecycle, messages, requests). Maintained by
-   * runtime ingestion, not by session lifecycle events. */
   lastActivityAt: Schema.optional(Schema.NullOr(IsoDateTime)),
-  /** Last activity that produced real work (agent output, tool lifecycle,
-   * turn boundaries) — a steer/nudge echo does not advance it. */
   lastProgressAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   updatedAt: IsoDateTime,
 });
@@ -887,6 +857,7 @@ export const OrchestrationCheckpointSummary = Schema.Struct({
   status: OrchestrationCheckpointStatus,
   files: Schema.Array(OrchestrationCheckpointFile),
   assistantMessageId: Schema.NullOr(MessageId),
+  startedAt: Schema.optional(IsoDateTime),
   completedAt: IsoDateTime,
 });
 export type OrchestrationCheckpointSummary = typeof OrchestrationCheckpointSummary.Type;
@@ -899,14 +870,37 @@ export const OrchestrationThreadActivityTone = Schema.Literals([
 ]);
 export type OrchestrationThreadActivityTone = typeof OrchestrationThreadActivityTone.Type;
 
+// Payloads come from JSON.parse, so checking only the top level avoids ~15-20 ms of nested Schema.Json traversal per large snapshot.
+const ActivityPayloadJson: Schema.Codec<Schema.Json, Schema.Json> = Schema.declare(
+  (input): input is Schema.Json =>
+    input === null ||
+    typeof input === "string" ||
+    typeof input === "boolean" ||
+    (typeof input === "number" && Number.isFinite(input)) ||
+    typeof input === "object",
+  {
+    identifier: "ActivityPayloadJson",
+    toCodecJson: () => Schema.link<Schema.Json>()(Schema.Any, SchemaTransformation.passthrough()),
+    toJsonSchema: () => ({}),
+  },
+);
+
+export const CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND = "checkpoint.revert.failed";
+export const PROVIDER_CONTEXT_LIFECYCLE_ACTIVITY_KIND = "provider.context.changed";
+export const PROVIDER_HANDOFF_ACTIVITY_KIND = "provider.handoff";
+export const PROVIDER_HANDOFF_FAILED_ACTIVITY_KIND = "provider.handoff.failed";
+export const PROVIDER_HANDOFF_BACKGROUND_TASKS_REASON = "background-tasks";
+
 export const OrchestrationThreadActivity = Schema.Struct({
   id: EventId,
   tone: OrchestrationThreadActivityTone,
   kind: TrimmedNonEmptyString,
   summary: TrimmedNonEmptyString,
-  payload: Schema.Json,
+  payload: ActivityPayloadJson,
   turnId: Schema.NullOr(TurnId),
   sequence: Schema.optional(NonNegativeInt),
+  /** `sequence` may be the orchestration event sequence, unrelated to provider sequences, so never compare them for ordering. */
+  sequenceSource: Schema.optional(Schema.Literal("orchestration")),
   createdAt: IsoDateTime,
 });
 export type OrchestrationThreadActivity = typeof OrchestrationThreadActivity.Type;
@@ -925,6 +919,7 @@ export const OrchestrationLatestTurn = Schema.Struct({
   requestedAt: IsoDateTime,
   startedAt: Schema.NullOr(IsoDateTime),
   completedAt: Schema.NullOr(IsoDateTime),
+  pendingMessageId: Schema.optional(Schema.NullOr(MessageId)),
   assistantMessageId: Schema.NullOr(MessageId),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
 });
@@ -937,8 +932,7 @@ export const OrchestrationThreadPullRequest = Schema.Struct({
   baseBranch: TrimmedNonEmptyString,
   headBranch: TrimmedNonEmptyString,
   state: Schema.Literals(["open", "closed", "merged"]),
-  // Optional so `last_known_pr_json` rows persisted before these fields existed still
-  // decode. Literals stay inline: importing git.ts here would create an import cycle.
+  // Optional so old `last_known_pr_json` rows still decode; literals inline because importing git.ts would create a cycle.
   isDraft: Schema.optional(Schema.Boolean),
   mergeability: Schema.optional(Schema.Literals(["mergeable", "conflicting", "unknown"])),
   additions: Schema.optional(Schema.NullOr(NonNegativeInt)),
@@ -947,41 +941,57 @@ export const OrchestrationThreadPullRequest = Schema.Struct({
 });
 export type OrchestrationThreadPullRequest = typeof OrchestrationThreadPullRequest.Type;
 
-/**
- * A message the user pinned to the chat's sidebar checklist. `label` is an
- * optional user override; when null the UI derives a label from the message
- * text. `done` tracks the checklist "addressed" state. Decoding defaults keep
- * older/partial persisted entries decodable as the shape evolves.
- */
+/** Adding a source or required link field needs a migration bump so an older build refuses the database instead of misreading links. */
+export const OrchestrationThreadPullRequestLinkSource = Schema.Literals([
+  "created",
+  "agent",
+  "user",
+  "checkout",
+  "discovered",
+  "legacy",
+]);
+export type OrchestrationThreadPullRequestLinkSource =
+  typeof OrchestrationThreadPullRequestLinkSource.Type;
+
+export const OrchestrationThreadPullRequestExplicitLinkSource = Schema.Literals([
+  "created",
+  "agent",
+  "user",
+  "checkout",
+]);
+export type OrchestrationThreadPullRequestExplicitLinkSource =
+  typeof OrchestrationThreadPullRequestExplicitLinkSource.Type;
+
+export const OrchestrationThreadPullRequestLink = Schema.Struct({
+  pullRequest: OrchestrationThreadPullRequest,
+  source: OrchestrationThreadPullRequestLinkSource,
+  linkedAt: IsoDateTime,
+  dismissedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+});
+export type OrchestrationThreadPullRequestLink = typeof OrchestrationThreadPullRequestLink.Type;
+
 export const ThreadNotes = Schema.String.check(Schema.isMaxLength(THREAD_NOTES_MAX_CHARS));
 export type ThreadNotes = typeof ThreadNotes.Type;
 export const ThreadGoal = Schema.String.check(Schema.isMaxLength(THREAD_GOAL_MAX_CHARS));
 export type ThreadGoal = typeof ThreadGoal.Type;
-export const ThreadGoalStartBehavior = Schema.Literals(["start-if-idle", "defer"]);
+export const ThreadGoalStartBehavior = Schema.Literals([
+  "start-if-idle",
+  "start-with-message",
+  "defer",
+]);
 export type ThreadGoalStartBehavior = typeof ThreadGoalStartBehavior.Type;
 export const ThreadGoalContinuationTrigger = Schema.Literals([
   "goal-updated",
   "interaction-mode-updated",
   "turn-completed",
   "startup-recovery",
+  "manual-resume",
 ]);
 export type ThreadGoalContinuationTrigger = typeof ThreadGoalContinuationTrigger.Type;
-/**
- * Goal pursuit timing. `goalStartedAt` is (re)stamped by the decider whenever a
- * non-empty goal is set and rebased on resume so `now - goalStartedAt` is always
- * the active pursuit duration. A non-null `goalPausedAt` means the goal is
- * paused: injection stops and the elapsed clock freezes at `goalPausedAt`.
- */
 export const ThreadGoalTimingFields = {
   goalStartedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   goalPausedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
 };
-/**
- * A completed goal, recorded when the decider processes a `goalAchieved` intent.
- * `elapsedMs` is the pause-adjusted pursuit duration (null for legacy goals with
- * no recorded start) and `turnId` anchors the transcript "Goal achieved" badge to
- * the turn that was live when the goal completed.
- */
 export const ThreadGoalAchievement = Schema.Struct({
   goal: ThreadGoal,
   achievedAt: IsoDateTime,
@@ -1027,7 +1037,6 @@ export type ProjectionPendingInteractionStatus = typeof ProjectionPendingInterac
 export const ProjectionPendingInteractionDecision = Schema.NullOr(ProviderApprovalDecision);
 export type ProjectionPendingInteractionDecision = typeof ProjectionPendingInteractionDecision.Type;
 
-/** Unresolved provider interaction settlement exposed to thread-detail consumers. */
 export const OrchestrationPendingInteraction = Schema.Struct({
   interactionKind: ProjectionPendingInteractionKind,
   requestId: ApprovalRequestId,
@@ -1058,8 +1067,8 @@ export const PendingClaudeCacheReview = Schema.Struct({
 });
 export type PendingClaudeCacheReview = typeof PendingClaudeCacheReview.Type;
 
-export const OrchestrationThread = Schema.Struct({
-  /** Durable project-import provenance; ordinary chats never request imported history. */
+const ThreadSnapshotFields = {
+  ...UsageLimitRecoveryFields,
   isProjectImport: Schema.optional(Schema.Boolean),
   claudeCacheReview: Schema.optional(Schema.NullOr(PendingClaudeCacheReview)),
   id: ThreadId,
@@ -1117,10 +1126,6 @@ export const OrchestrationThread = Schema.Struct({
   forkSourceThreadId: Schema.optional(Schema.NullOr(ThreadId)).pipe(
     Schema.withDecodingDefault(() => null),
   ),
-  /**
-   * Source message a fork was taken from ("Fork from this turn"). The provider
-   * fork must not carry native history past it. Null/absent = whole thread.
-   */
   forkSourceMessageId: Schema.optional(Schema.NullOr(MessageId)),
   sidechatSourceThreadId: SidechatSourceThreadId,
   sidechatContext: SidechatContextField,
@@ -1128,6 +1133,9 @@ export const OrchestrationThread = Schema.Struct({
   sidechatExpiredAt: SidechatLifecycleTimestamp,
   lastKnownPr: Schema.optional(Schema.NullOr(OrchestrationThreadPullRequest)).pipe(
     Schema.withDecodingDefault(() => null),
+  ),
+  pullRequests: Schema.optional(Schema.Array(OrchestrationThreadPullRequestLink)).pipe(
+    Schema.withDecodingDefault(() => []),
   ),
   latestTurn: Schema.NullOr(OrchestrationLatestTurn),
   latestUserMessageAt: Schema.optional(Schema.NullOr(IsoDateTime)),
@@ -1149,6 +1157,10 @@ export const OrchestrationThread = Schema.Struct({
   snoozeReminderAt: Schema.optional(Schema.NullOr(IsoDateTime)).pipe(
     Schema.withDecodingDefault(() => null),
   ),
+} as const;
+
+export const OrchestrationThread = Schema.Struct({
+  ...ThreadSnapshotFields,
   deletedAt: Schema.NullOr(IsoDateTime),
   handoff: Schema.NullOr(ThreadHandoff).pipe(Schema.withDecodingDefault(() => null)),
   pinnedMessages: Schema.optional(ThreadPinnedMessages),
@@ -1165,97 +1177,16 @@ export const OrchestrationThread = Schema.Struct({
 });
 export type OrchestrationThread = typeof OrchestrationThread.Type;
 
+export const THREAD_LATEST_REPLY_PREVIEW_MAX_LENGTH = 240;
+
 export const OrchestrationThreadShell = Schema.Struct({
-  /** Durable project-import provenance; ordinary chats never request imported history. */
-  isProjectImport: Schema.optional(Schema.Boolean),
-  claudeCacheReview: Schema.optional(Schema.NullOr(PendingClaudeCacheReview)),
-  id: ThreadId,
-  projectId: ProjectId,
-  title: TrimmedNonEmptyString,
-  modelSelection: ModelSelection,
-  runtimeMode: RuntimeMode,
-  interactionMode: ProviderInteractionMode.pipe(
-    Schema.withDecodingDefault(() => DEFAULT_PROVIDER_INTERACTION_MODE),
-  ),
-  envMode: Schema.optional(ThreadEnvironmentMode).pipe(Schema.withDecodingDefault(() => "local")),
-  branch: Schema.NullOr(TrimmedNonEmptyString),
-  worktreePath: Schema.NullOr(TrimmedNonEmptyString),
-  workingDirectory: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  associatedWorktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  associatedWorktreeBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  associatedWorktreeRef: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  createBranchFlowCompleted: Schema.optional(Schema.Boolean).pipe(
-    Schema.withDecodingDefault(() => false),
-  ),
-  isPinned: Schema.optional(Schema.Boolean).pipe(Schema.withDecodingDefault(() => false)),
-  parentThreadId: Schema.optional(Schema.NullOr(ThreadId)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  creationSource: Schema.optional(Schema.NullOr(ThreadCreationSource)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  sourceThreadId: Schema.optional(Schema.NullOr(ThreadId)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  sourceTurnId: Schema.optional(Schema.NullOr(TurnId)).pipe(Schema.withDecodingDefault(() => null)),
-  gatewayOperationId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  gatewayOperationIndex: Schema.optional(Schema.NullOr(NonNegativeInt)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  subagentAgentId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  subagentNickname: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  subagentRole: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  forkSourceThreadId: Schema.optional(Schema.NullOr(ThreadId)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  forkSourceMessageId: Schema.optional(Schema.NullOr(MessageId)),
-  sidechatSourceThreadId: SidechatSourceThreadId,
-  sidechatContext: SidechatContextField,
-  sidechatLastActivityAt: SidechatLifecycleTimestamp,
-  sidechatExpiredAt: SidechatLifecycleTimestamp,
-  lastKnownPr: Schema.optional(Schema.NullOr(OrchestrationThreadPullRequest)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  latestTurn: Schema.NullOr(OrchestrationLatestTurn),
-  latestUserMessageAt: Schema.optional(Schema.NullOr(IsoDateTime)),
-  latestHumanMessageAt: Schema.optional(Schema.NullOr(IsoDateTime)),
-  hasPendingApprovals: Schema.optional(Schema.Boolean),
-  hasPendingUserInput: Schema.optional(Schema.Boolean),
-  hasActionableProposedPlan: Schema.optional(Schema.Boolean),
-  createdAt: IsoDateTime,
-  updatedAt: IsoDateTime,
-  archivedAt: Schema.optional(Schema.NullOr(IsoDateTime)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  settledAt: Schema.optional(Schema.NullOr(IsoDateTime)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  snoozedUntil: Schema.optional(Schema.NullOr(IsoDateTime)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
-  snoozeReminderAt: Schema.optional(Schema.NullOr(IsoDateTime)).pipe(
-    Schema.withDecodingDefault(() => null),
-  ),
+  ...ThreadSnapshotFields,
   handoff: Schema.NullOr(ThreadHandoff).pipe(Schema.withDecodingDefault(() => null)),
   goal: Schema.optional(ThreadGoal),
   ...ThreadGoalTimingFields,
   session: Schema.NullOr(OrchestrationSession),
+  pendingBackgroundTaskCount: Schema.optional(NonNegativeInt),
+  latestReplyPreview: Schema.optional(Schema.String),
 });
 export type OrchestrationThreadShell = typeof OrchestrationThreadShell.Type;
 
@@ -1271,6 +1202,7 @@ export type OrchestrationReadModel = typeof OrchestrationReadModel.Type;
 export const OrchestrationShellSnapshot = Schema.Struct({
   snapshotSequence: NonNegativeInt,
   requiresEmptyProjectShellRepair: Schema.optional(Schema.Boolean),
+  emptyThreadShellVerified: Schema.optional(Schema.Boolean),
   spaces: Schema.Array(OrchestrationSpaceShell),
   projects: Schema.Array(OrchestrationProjectShell),
   threads: Schema.Array(OrchestrationThreadShell),
@@ -1323,9 +1255,26 @@ export const OrchestrationShellStreamItem = Schema.Union([
     kind: Schema.Literal("snapshot"),
     snapshot: OrchestrationShellSnapshot,
   }),
+  Schema.Struct({
+    kind: Schema.Literal("replay"),
+    events: Schema.Array(OrchestrationShellStreamEvent),
+    highWaterSequence: NonNegativeInt,
+  }),
   OrchestrationShellStreamEvent,
 ]);
 export type OrchestrationShellStreamItem = typeof OrchestrationShellStreamItem.Type;
+
+export const OrchestrationCompactWireItem = Schema.Struct({
+  kind: Schema.Literal("c"),
+  d: Schema.Json,
+});
+export type OrchestrationCompactWireItem = typeof OrchestrationCompactWireItem.Type;
+
+export const OrchestrationShellWireStreamItem = Schema.Union([
+  OrchestrationShellStreamItem,
+  OrchestrationCompactWireItem,
+]);
+export type OrchestrationShellWireStreamItem = typeof OrchestrationShellWireStreamItem.Type;
 
 export const SpaceCreateCommand = Schema.Struct({
   type: Schema.Literal("space.create"),
@@ -1357,11 +1306,6 @@ export const SpaceDeleteCommand = Schema.Struct({
   spaceId: SpaceId,
 });
 
-/**
- * Bulk assignment into one target space, applied atomically in a single transaction.
- * Moving projects out to Void stays per-project via `project.meta.update` — the only
- * bulk surface in the app files projects *into* a space.
- */
 export const SpaceProjectsAssignCommand = Schema.Struct({
   type: Schema.Literal("space.projects.assign"),
   commandId: CommandId,
@@ -1379,23 +1323,13 @@ export const ProjectCreateCommand = Schema.Struct({
   kind: Schema.optional(ProjectKind).pipe(Schema.withDecodingDefault(() => "project")),
   title: TrimmedNonEmptyString,
   workspaceRoot: TrimmedNonEmptyString,
-  /** Importing into an existing folder must preserve even an empty project shell. */
   preserveExistingProject: Schema.optional(Schema.Boolean),
   createWorkspaceRootIfMissing: Schema.optional(Schema.Boolean).pipe(
     Schema.withDecodingDefault(() => false),
   ),
   defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   isPinned: Schema.optional(Schema.Boolean).pipe(Schema.withDecodingDefault(() => false)),
-  /**
-   * Space the project is born into (usually the client's active space). Best-effort:
-   * an unusable target (deleted space, non-ordinary kind) degrades to Void rather
-   * than failing creation.
-   */
   spaceId: Schema.optional(Schema.NullOr(SpaceId)),
-  /**
-   * Extra source folders for a multi-folder project; `workspaceRoot` stays the primary
-   * folder. Only ordinary projects accept them, and each one must already exist.
-   */
   additionalFolders: Schema.optional(ProjectAdditionalFolders),
   createdAt: IsoDateTime,
 });
@@ -1414,6 +1348,7 @@ const ProjectMetaUpdateCommand = Schema.Struct({
   scripts: Schema.optional(Schema.Array(ProjectScript)),
   isPinned: Schema.optional(Schema.Boolean),
   spaceId: Schema.optional(Schema.NullOr(SpaceId)),
+  additionalFolders: Schema.optional(ProjectAdditionalFolders),
 });
 
 const ProjectDeleteCommand = Schema.Struct({
@@ -1422,10 +1357,7 @@ const ProjectDeleteCommand = Schema.Struct({
   projectId: ProjectId,
 });
 
-const ThreadCreateCommand = Schema.Struct({
-  type: Schema.Literal("thread.create"),
-  commandId: CommandId,
-  threadId: ThreadId,
+const ThreadCreationFields = {
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
   modelSelection: ModelSelection,
@@ -1443,6 +1375,13 @@ const ThreadCreateCommand = Schema.Struct({
   createBranchFlowCompleted: Schema.optional(Schema.Boolean).pipe(
     Schema.withDecodingDefault(() => false),
   ),
+} as const;
+
+const ThreadCreateCommand = Schema.Struct({
+  type: Schema.Literal("thread.create"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  ...ThreadCreationFields,
   isPinned: Schema.optional(Schema.Boolean).pipe(Schema.withDecodingDefault(() => false)),
   parentThreadId: Schema.optional(Schema.NullOr(ThreadId)).pipe(
     Schema.withDecodingDefault(() => null),
@@ -1464,7 +1403,6 @@ const ThreadCreateCommand = Schema.Struct({
   lastKnownPr: Schema.optional(Schema.NullOr(OrchestrationThreadPullRequest)).pipe(
     Schema.withDecodingDefault(() => null),
   ),
-  /** Makes the thread a standalone sidechat (no source thread). */
   sidechatContext: Schema.optional(ThreadSidechatContext),
   createdAt: IsoDateTime,
 });
@@ -1474,6 +1412,7 @@ export const ThreadHandoffImportedMessage = Schema.Struct({
   role: Schema.Literals(["user", "assistant"]),
   text: Schema.String,
   attachments: Schema.optional(Schema.Array(ChatAttachment)),
+  dispatchOrigin: Schema.optional(MessageDispatchOrigin),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -1484,25 +1423,16 @@ const ThreadHandoffCreateCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   sourceThreadId: ThreadId,
-  projectId: ProjectId,
-  title: TrimmedNonEmptyString,
-  modelSelection: ModelSelection,
-  runtimeMode: RuntimeMode,
-  interactionMode: ProviderInteractionMode.pipe(
-    Schema.withDecodingDefault(() => DEFAULT_PROVIDER_INTERACTION_MODE),
-  ),
-  envMode: Schema.optional(ThreadEnvironmentMode).pipe(Schema.withDecodingDefault(() => "local")),
-  branch: Schema.NullOr(TrimmedNonEmptyString),
-  worktreePath: Schema.NullOr(TrimmedNonEmptyString),
-  workingDirectory: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-  associatedWorktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-  associatedWorktreeBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-  associatedWorktreeRef: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-  createBranchFlowCompleted: Schema.optional(Schema.Boolean).pipe(
-    Schema.withDecodingDefault(() => false),
-  ),
+  ...ThreadCreationFields,
   importedMessages: Schema.Array(ThreadHandoffImportedMessage),
   createdAt: IsoDateTime,
+});
+
+const ThreadRemoteHandoffCreateCommand = Schema.Struct({
+  ...ThreadHandoffCreateCommand.fields,
+  type: Schema.Literal("thread.remote-handoff.create"),
+  sourceEnvironmentId: EnvironmentId,
+  sourceProvider: PersistedProviderKind,
 });
 
 const ThreadForkCreateCommand = Schema.Struct({
@@ -1510,27 +1440,13 @@ const ThreadForkCreateCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   sourceThreadId: ThreadId,
-  projectId: ProjectId,
-  title: TrimmedNonEmptyString,
-  modelSelection: ModelSelection,
-  runtimeMode: RuntimeMode,
-  interactionMode: ProviderInteractionMode.pipe(
-    Schema.withDecodingDefault(() => DEFAULT_PROVIDER_INTERACTION_MODE),
-  ),
-  envMode: Schema.optional(ThreadEnvironmentMode).pipe(Schema.withDecodingDefault(() => "local")),
-  branch: Schema.NullOr(TrimmedNonEmptyString),
-  worktreePath: Schema.NullOr(TrimmedNonEmptyString),
-  workingDirectory: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-  associatedWorktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-  associatedWorktreeBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-  associatedWorktreeRef: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-  createBranchFlowCompleted: Schema.optional(Schema.Boolean).pipe(
-    Schema.withDecodingDefault(() => false),
-  ),
+  ...ThreadCreationFields,
   sidechatSourceThreadId: SidechatSourceThreadId,
-  /** Fork from a specific turn: the source message the imported transcript ends at. */
   throughMessageId: Schema.optional(MessageId),
-  importedMessages: Schema.Array(ThreadHandoffImportedMessage),
+  importedMessages: Schema.Union([
+    Schema.Array(ThreadHandoffImportedMessage),
+    Schema.Literal("source-thread"),
+  ]),
   createdAt: IsoDateTime,
 });
 
@@ -1538,12 +1454,14 @@ const ThreadDeleteCommand = Schema.Struct({
   type: Schema.Literal("thread.delete"),
   commandId: CommandId,
   threadId: ThreadId,
+  requireActive: Schema.optional(Schema.Boolean),
 });
 
 const ThreadArchiveCommand = Schema.Struct({
   type: Schema.Literal("thread.archive"),
   commandId: CommandId,
   threadId: ThreadId,
+  includeAgentCreatedChildren: Schema.optional(Schema.Boolean),
 });
 
 const ThreadUnarchiveCommand = Schema.Struct({
@@ -1557,9 +1475,9 @@ const ThreadMetaUpdateCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   title: Schema.optional(TrimmedNonEmptyString),
-  /** Apply the title only while no newer durable title event exists. */
   expectedTitleSequence: Schema.optional(NonNegativeInt),
   modelSelection: Schema.optional(ModelSelection),
+  expectedModelSelection: Schema.optional(ModelSelection),
   envMode: Schema.optional(ThreadEnvironmentMode),
   branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   worktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -1569,10 +1487,8 @@ const ThreadMetaUpdateCommand = Schema.Struct({
   associatedWorktreeRef: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   createBranchFlowCompleted: Schema.optional(Schema.Boolean),
   isPinned: Schema.optional(Schema.Boolean),
-  // Desired settled state; the decider stamps the authoritative settledAt timestamp.
   isSettled: Schema.optional(Schema.Boolean),
   snoozedUntil: Schema.optional(Schema.NullOr(IsoDateTime)),
-  /** A matching due deadline authorizes the server to deliver the reminder. */
   expectedSnoozedUntil: Schema.optional(Schema.NullOr(IsoDateTime)),
   parentThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   subagentAgentId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -1584,14 +1500,33 @@ const ThreadMetaUpdateCommand = Schema.Struct({
   notes: Schema.optional(ThreadNotes),
   goal: Schema.optional(ThreadGoal),
   goalStartBehavior: Schema.optional(ThreadGoalStartBehavior),
-  // Desired paused state; the decider stamps the authoritative goal timestamps.
   goalPaused: Schema.optional(Schema.Boolean),
-  // Marks the active goal accomplished: the decider records a ThreadGoalAchievement
-  // (with pause-adjusted elapsed time) and clears the goal in the same event.
   goalAchieved: Schema.optional(Schema.Boolean),
-  // Applies `modelSelection` as a same-thread provider handoff: the server starts
-  // the target session now and records the handoff (or reverts) in the timeline.
   providerHandoff: Schema.optional(Schema.Boolean),
+  providerHandoffStopsBackgroundTasks: Schema.optional(Schema.Boolean),
+});
+
+const ThreadPullRequestLinkCommand = Schema.Struct({
+  type: Schema.Literal("thread.pull-request.link"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  pullRequest: OrchestrationThreadPullRequest,
+  source: Schema.optional(OrchestrationThreadPullRequestExplicitLinkSource),
+});
+
+const ThreadPullRequestUnlinkCommand = Schema.Struct({
+  type: Schema.Literal("thread.pull-request.unlink"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  url: TrimmedNonEmptyString,
+});
+
+const ThreadPullRequestSyncCommand = Schema.Struct({
+  type: Schema.Literal("thread.pull-request.sync"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  discovered: Schema.optional(Schema.NullOr(OrchestrationThreadPullRequest)),
+  snapshots: Schema.optional(Schema.Array(OrchestrationThreadPullRequest)),
 });
 
 const ThreadPinnedMessageAddCommand = Schema.Struct({
@@ -1632,7 +1567,19 @@ const ThreadRuntimeModeSetCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+export const ThreadInteractionModeSetReason = Schema.Literal("plan-approved");
+export type ThreadInteractionModeSetReason = typeof ThreadInteractionModeSetReason.Type;
+
 const ThreadInteractionModeSetCommand = Schema.Struct({
+  type: Schema.Literal("thread.interaction-mode.set"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  interactionMode: ProviderInteractionMode,
+  planApprovalTurnId: Schema.optional(TurnId),
+  createdAt: IsoDateTime,
+});
+
+const ClientThreadInteractionModeSetCommand = Schema.Struct({
   type: Schema.Literal("thread.interaction-mode.set"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1642,6 +1589,16 @@ const ThreadInteractionModeSetCommand = Schema.Struct({
 
 export const ComputerControlMode = Schema.Literals(["off", "request", "chat"]);
 export type ComputerControlMode = typeof ComputerControlMode.Type;
+
+export const TURN_RESUME_MAX_PROMPT_CHARS = 2_000;
+const TurnResumePrompt = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(TURN_RESUME_MAX_PROMPT_CHARS),
+);
+
+const ThreadResumePreconditionSchema = Schema.Struct({
+  recordedTurnId: Schema.NullOr(TurnId),
+  recordedAt: IsoDateTime,
+});
 
 export const ThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
@@ -1666,25 +1623,48 @@ export const ThreadTurnStartCommand = Schema.Struct({
   dispatchMode: Schema.optional(TurnDispatchMode).pipe(
     Schema.withDecodingDefault(() => DEFAULT_TURN_DISPATCH_MODE),
   ),
-  // Set by the automation engine when it dispatches a turn. Clients cannot set it:
-  // ClientThreadTurnStartCommand omits the field, so decoding strips any spoofed value.
   dispatchOrigin: Schema.optional(MessageDispatchOrigin),
   runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(() => DEFAULT_RUNTIME_MODE)),
   interactionMode: ProviderInteractionMode.pipe(
     Schema.withDecodingDefault(() => DEFAULT_PROVIDER_INTERACTION_MODE),
   ),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
+  // Accept a steer only while this turn is the one running. A client that keeps its own
+  // queue sets it, so a steer that arrives after the run ended is refused and can wait
+  // behind that queue instead of opening a new turn ahead of it.
+  expectedActiveTurnId: Schema.optional(TurnId),
   // Server-only (quit resume): accept the turn only while the thread is not archived,
   // has nothing in flight, and no turn finished on its own since the record was
   // taken (the recorded turn itself, or any later one). Clients cannot set it:
   // ClientThreadTurnStartCommand omits the field, so decoding strips a spoofed value.
-  resumePrecondition: Schema.optional(
+  resumePrecondition: Schema.optional(ThreadResumePreconditionSchema),
+  gatewayCompletionPrecondition: Schema.optional(
     Schema.Struct({
-      /** Turn in flight when the chat was recorded; null while the provider was still connecting. */
-      recordedTurnId: Schema.NullOr(TurnId),
-      recordedAt: IsoDateTime,
+      sourceTurnId: TurnId,
+      provider: ProviderKind,
+      instanceId: Schema.optional(ProviderInstanceId),
+      runtimeMode: RuntimeMode,
+      latestUserMessageAt: Schema.NullOr(IsoDateTime),
     }),
   ),
+  createdAt: IsoDateTime,
+});
+
+const ThreadTurnResumeCommand = Schema.Struct({
+  type: Schema.Literal("thread.turn.resume"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  computerControlGeneration: Schema.optional(NonNegativeInt),
+  resumePrecondition: Schema.optional(ThreadResumePreconditionSchema),
+  continuationPrompt: Schema.optional(TurnResumePrompt),
+  createdAt: IsoDateTime,
+});
+
+const ClientThreadTurnResumeCommand = Schema.Struct({
+  type: Schema.Literal("thread.turn.resume"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  computerControlGeneration: Schema.optional(NonNegativeInt),
   createdAt: IsoDateTime,
 });
 
@@ -1714,6 +1694,7 @@ const ClientThreadTurnStartCommand = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
+  expectedActiveTurnId: Schema.optional(TurnId),
   createdAt: IsoDateTime,
 });
 
@@ -1748,11 +1729,15 @@ const ThreadClaudeCacheCompactedCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+const TurnInterruptRequestedBy = Schema.Literals(["user", "agent", "system"]);
+
 const ThreadTurnInterruptCommand = Schema.Struct({
+  usageLimitRecoveryId: Schema.optional(TrimmedNonEmptyString),
   type: Schema.Literal("thread.turn.interrupt"),
   commandId: CommandId,
   threadId: ThreadId,
   turnId: Schema.optional(TurnId),
+  requestedBy: Schema.optional(TurnInterruptRequestedBy),
   createdAt: IsoDateTime,
 });
 
@@ -1777,6 +1762,7 @@ const ThreadDispatchQueuedTurnCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   messageId: MessageId,
+  initialGoalStartedAt: Schema.optional(IsoDateTime),
   modelSelection: Schema.optional(ModelSelection),
   providerOptions: Schema.optional(ProviderStartOptions),
   enableComputerControl: Schema.optional(Schema.Boolean),
@@ -1883,6 +1869,8 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
   ThreadMetaUpdateCommand,
+  ThreadPullRequestLinkCommand,
+  ThreadPullRequestUnlinkCommand,
   ThreadPinnedMessageAddCommand,
   ThreadPinnedMessageRemoveCommand,
   ThreadPinnedMessageDoneSetCommand,
@@ -1890,6 +1878,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadRuntimeModeSetCommand,
   ThreadInteractionModeSetCommand,
   ThreadTurnStartCommand,
+  ThreadTurnResumeCommand,
   ThreadClaudeCacheRespondCommand,
   ThreadTurnInterruptCommand,
   ThreadTaskStopCommand,
@@ -1920,13 +1909,16 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
   ThreadMetaUpdateCommand,
+  ThreadPullRequestLinkCommand,
+  ThreadPullRequestUnlinkCommand,
   ThreadPinnedMessageAddCommand,
   ThreadPinnedMessageRemoveCommand,
   ThreadPinnedMessageDoneSetCommand,
   ThreadPinnedMessageLabelSetCommand,
   ThreadRuntimeModeSetCommand,
-  ThreadInteractionModeSetCommand,
+  ClientThreadInteractionModeSetCommand,
   ClientThreadTurnStartCommand,
+  ClientThreadTurnResumeCommand,
   ThreadClaudeCacheRespondCommand,
   ThreadTurnInterruptCommand,
   ThreadTaskStopCommand,
@@ -1941,10 +1933,12 @@ export const ClientOrchestrationCommand = Schema.Union([
 export type ClientOrchestrationCommand = typeof ClientOrchestrationCommand.Type;
 
 const ThreadSessionSetCommand = Schema.Struct({
+  usageLimitRecovery: Schema.optional(UsageLimitRecovery),
   type: Schema.Literal("thread.session.set"),
   commandId: CommandId,
   threadId: ThreadId,
   session: OrchestrationSession,
+  pendingResumeMessageId: Schema.optional(MessageId),
   expectedSessionStatus: Schema.optional(OrchestrationSessionStatus),
   expectedSessionUpdatedAt: Schema.optional(IsoDateTime),
   createdAt: IsoDateTime,
@@ -1974,16 +1968,19 @@ const ThreadMessageAssistantDeltaCommand = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,
   delta: Schema.String,
+  attachments: Schema.optional(
+    Schema.Array(ChatImageAttachment).check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS)),
+  ),
   turnId: Schema.optional(TurnId),
-  // Present only when this delta starts a NEW text segment: a row-making
-  // provider event (tool call, warning, ...) intervened since the previous
-  // assistant delta. Positions the segment in the merged timeline.
   segmentStartedAt: Schema.optional(IsoDateTime),
   segmentSequence: Schema.optional(NonNegativeInt),
   createdAt: IsoDateTime,
 });
 
 const ThreadMessageAssistantCompleteCommand = Schema.Struct({
+  attachments: Schema.optional(
+    Schema.Array(ChatImageAttachment).check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS)),
+  ),
   asyncQuestions: Schema.optional(AsyncUserInputQuestions),
   type: Schema.Literal("thread.message.assistant.complete"),
   commandId: CommandId,
@@ -2030,6 +2027,8 @@ const ThreadTurnDiffCompleteCommand = Schema.Struct({
   files: Schema.Array(OrchestrationCheckpointFile),
   assistantMessageId: Schema.optional(MessageId),
   checkpointTurnCount: NonNegativeInt,
+  providerTurnSucceeded: Schema.optional(Schema.Literal(true)),
+  providerTurnFailed: Schema.optional(Schema.Literal(true)),
   preserveLatestTurn: Schema.optional(Schema.Boolean),
   checkpointRevertTurnCount: Schema.optional(NonNegativeInt),
   createdAt: IsoDateTime,
@@ -2069,7 +2068,89 @@ const ThreadSidechatExpireCommand = Schema.Struct({
   expiredAt: IsoDateTime,
 });
 
+const ThreadUsageLimitAdmitCommand = Schema.Struct({
+  recoveryId: Schema.optional(TrimmedNonEmptyString),
+  type: Schema.Literal("thread.usage-limit.admit"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  admissionSequence: NonNegativeInt,
+  policyEpoch: NonNegativeInt,
+  createdAt: IsoDateTime,
+});
+const ThreadUsageLimitSourceCommand = Schema.Struct({
+  expectedBindingKey: Schema.optional(Schema.String),
+  type: Schema.Literal("thread.usage-limit.source"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  source: UsageLimitRecoverySource,
+  createdAt: IsoDateTime,
+});
+const ThreadUsageLimitScheduleCommand = Schema.Struct({
+  type: Schema.Literal("thread.usage-limit.schedule"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  recovery: UsageLimitRecovery,
+  createdAt: IsoDateTime,
+});
+const ThreadUsageLimitResumeCommand = Schema.Struct({
+  type: Schema.Literal("thread.usage-limit.resume"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  recoveryId: TrimmedNonEmptyString,
+  policyEpoch: NonNegativeInt,
+  createdAt: IsoDateTime,
+});
+const ThreadUsageLimitDeferCommand = Schema.Struct({
+  type: Schema.Literal("thread.usage-limit.defer"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  recoveryId: TrimmedNonEmptyString,
+  createdAt: IsoDateTime,
+});
+const ThreadUsageLimitStartedCommand = Schema.Struct({
+  type: Schema.Literal("thread.usage-limit.started"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  recoveryId: TrimmedNonEmptyString,
+  turnId: TurnId,
+  createdAt: IsoDateTime,
+});
+const ThreadUsageLimitFinishCommand = Schema.Struct({
+  type: Schema.Literal("thread.usage-limit.finish"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  recoveryId: TrimmedNonEmptyString,
+  turnId: TurnId,
+  createdAt: IsoDateTime,
+});
+const ThreadUsageLimitCancelTurnCommand = Schema.Struct({
+  type: Schema.Literal("thread.usage-limit.cancel-turn"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  recoveryId: TrimmedNonEmptyString,
+  sourceTurnId: TurnId,
+  turnId: TurnId,
+  createdAt: IsoDateTime,
+});
+const ThreadUsageLimitCancelCommand = Schema.Struct({
+  type: Schema.Literal("thread.usage-limit.cancel"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  recoveryId: Schema.optional(TrimmedNonEmptyString),
+  createdAt: IsoDateTime,
+});
+
 const InternalOrchestrationCommand = Schema.Union([
+  ThreadRemoteHandoffCreateCommand,
+  ThreadUsageLimitAdmitCommand,
+  ThreadUsageLimitSourceCommand,
+  ThreadUsageLimitScheduleCommand,
+  ThreadUsageLimitDeferCommand,
+  ThreadUsageLimitStartedCommand,
+  ThreadUsageLimitFinishCommand,
+  ThreadUsageLimitResumeCommand,
+  ThreadUsageLimitCancelCommand,
+  ThreadUsageLimitCancelTurnCommand,
   ThreadClaudeCacheCompactedCommand,
   ThreadClaudeCacheSetCommand,
   ThreadSessionSetCommand,
@@ -2088,6 +2169,7 @@ const InternalOrchestrationCommand = Schema.Union([
   ThreadDispatchQueuedTurnCommand,
   ThreadSidechatActivityRecordCommand,
   ThreadSidechatExpireCommand,
+  ThreadPullRequestSyncCommand,
 ]);
 export type InternalOrchestrationCommand = typeof InternalOrchestrationCommand.Type;
 
@@ -2198,6 +2280,7 @@ export const ProjectMetaUpdatedPayload = Schema.Struct({
   scripts: Schema.optional(Schema.Array(ProjectScript)),
   isPinned: Schema.optional(Schema.Boolean),
   spaceId: Schema.optional(Schema.NullOr(SpaceId)),
+  additionalFolders: Schema.optional(ProjectAdditionalFolders),
   updatedAt: IsoDateTime,
 });
 
@@ -2254,10 +2337,6 @@ export const ThreadCreatedPayload = Schema.Struct({
   forkSourceThreadId: Schema.optional(Schema.NullOr(ThreadId)).pipe(
     Schema.withDecodingDefault(() => null),
   ),
-  /**
-   * Source message a fork was taken from ("Fork from this turn"). The provider
-   * fork must not carry native history past it. Null/absent = whole thread.
-   */
   forkSourceMessageId: Schema.optional(Schema.NullOr(MessageId)),
   sidechatSourceThreadId: SidechatSourceThreadId,
   sidechatContext: SidechatContextField,
@@ -2266,6 +2345,7 @@ export const ThreadCreatedPayload = Schema.Struct({
   lastKnownPr: Schema.optional(Schema.NullOr(OrchestrationThreadPullRequest)).pipe(
     Schema.withDecodingDefault(() => null),
   ),
+  pullRequests: Schema.optional(Schema.Array(OrchestrationThreadPullRequestLink)),
   handoff: Schema.NullOr(ThreadHandoff).pipe(Schema.withDecodingDefault(() => null)),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -2289,25 +2369,24 @@ export const ThreadSidechatExpiredPayload = Schema.Struct({
 
 export const ThreadArchivedPayload = Schema.Struct({
   threadId: ThreadId,
-  // Required for new events, optional for legacy events
   archivedAt: Schema.optional(IsoDateTime),
   updatedAt: Schema.optional(IsoDateTime),
 });
 
 export const ThreadUnarchivedPayload = Schema.Struct({
   threadId: ThreadId,
-  // Legacy field - kept for backward compatibility with old events
   unarchivedAt: Schema.optional(IsoDateTime),
-  // Required for new events
   updatedAt: Schema.optional(IsoDateTime),
 });
 
 export const ThreadProviderHandoff = Schema.Struct({
   sourceModelSelection: ModelSelection,
+  stopBackgroundTasks: Schema.optional(Schema.Boolean),
 });
 export type ThreadProviderHandoff = typeof ThreadProviderHandoff.Type;
 
 export const ThreadMetaUpdatedPayload = Schema.Struct({
+  ...UsageLimitRecoveryFields,
   threadId: ThreadId,
   title: Schema.optional(TrimmedNonEmptyString),
   modelSelection: Schema.optional(ModelSelection),
@@ -2329,6 +2408,7 @@ export const ThreadMetaUpdatedPayload = Schema.Struct({
   subagentRole: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   handoff: Schema.optional(Schema.NullOr(ThreadHandoff)),
   lastKnownPr: Schema.optional(Schema.NullOr(OrchestrationThreadPullRequest)),
+  pullRequests: Schema.optional(Schema.Array(OrchestrationThreadPullRequestLink)),
   pinnedMessages: Schema.optional(ThreadPinnedMessages),
   notes: Schema.optional(ThreadNotes),
   goal: Schema.optional(ThreadGoal),
@@ -2378,6 +2458,7 @@ export const ThreadInteractionModeSetPayload = Schema.Struct({
   interactionMode: ProviderInteractionMode.pipe(
     Schema.withDecodingDefault(() => DEFAULT_PROVIDER_INTERACTION_MODE),
   ),
+  reason: Schema.optional(ThreadInteractionModeSetReason),
   updatedAt: IsoDateTime,
 });
 
@@ -2387,9 +2468,6 @@ export const ThreadMessageSentPayload = Schema.Struct({
   messageId: MessageId,
   role: OrchestrationMessageRole,
   text: Schema.String,
-  // Mirrors ThreadMessageAssistantDeltaCommand.segmentStartedAt: set on the
-  // first delta of a new text segment (after a row-making event). The message
-  // projection persists segment boundaries into the message's textSegments.
   segmentStartedAt: Schema.optional(IsoDateTime),
   segmentSequence: Schema.optional(NonNegativeInt),
   attachments: Schema.optional(Schema.Array(ChatAttachment)),
@@ -2424,8 +2502,11 @@ export const ThreadClaudeCacheResponseRequestedPayload = Schema.Struct({
 });
 
 export const ThreadTurnStartRequestedPayload = Schema.Struct({
+  usageLimitRecovery: Schema.optional(UsageLimitRecovery),
+  expectedActiveTurnId: Schema.optional(TurnId),
   threadId: ThreadId,
   messageId: MessageId,
+  initialGoalStartedAt: Schema.optional(IsoDateTime),
   modelSelection: Schema.optional(ModelSelection),
   providerOptions: Schema.optional(ProviderStartOptions),
   enableComputerControl: Schema.optional(Schema.Boolean),
@@ -2446,16 +2527,23 @@ export const ThreadTurnStartRequestedPayload = Schema.Struct({
 export const ThreadTurnQueuedPayload = ThreadTurnStartRequestedPayload;
 
 export const ThreadGoalContinuationRequestedPayload = Schema.Struct({
+  usageLimitRecovery: Schema.optional(UsageLimitRecovery),
   threadId: ThreadId,
   goalStartedAt: Schema.NullOr(IsoDateTime),
   trigger: ThreadGoalContinuationTrigger,
   sourceTurnId: Schema.optional(TurnId),
+  resumePrompt: Schema.optional(TurnResumePrompt),
+  resumeComputerControlGeneration: Schema.optional(NonNegativeInt),
   createdAt: IsoDateTime,
 });
 
 export const ThreadTurnInterruptRequestedPayload = Schema.Struct({
+  usageLimitRecoveryCancelledAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  usageLimitRecoveryCancelledTurnId: Schema.optional(Schema.NullOr(TurnId)),
+  usageLimitRecoveryId: Schema.optional(TrimmedNonEmptyString),
   threadId: ThreadId,
   turnId: Schema.optional(TurnId),
+  requestedBy: Schema.optional(TurnInterruptRequestedBy),
   createdAt: IsoDateTime,
 });
 
@@ -2498,6 +2586,7 @@ export const ThreadCheckpointRevertRequestedPayload = Schema.Struct({
 
 export const ThreadRevertedPayload = Schema.Struct({
   threadId: ThreadId,
+  removedTurnIds: Schema.optional(Schema.Array(TurnId)),
   turnCount: NonNegativeInt,
 });
 
@@ -2534,6 +2623,8 @@ export const ThreadMessageEditResendRequestedPayload = Schema.Struct({
 });
 
 export const ThreadSessionStopRequestedPayload = Schema.Struct({
+  usageLimitRecoveryCancelledAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  usageLimitRecoveryCancelledTurnId: Schema.optional(Schema.NullOr(TurnId)),
   threadId: ThreadId,
   createdAt: IsoDateTime,
 });
@@ -2541,6 +2632,7 @@ export const ThreadSessionStopRequestedPayload = Schema.Struct({
 export const ThreadSessionSetPayload = Schema.Struct({
   threadId: ThreadId,
   session: OrchestrationSession,
+  pendingResumeMessageId: Schema.optional(MessageId),
 });
 
 export const ThreadProposedPlanUpsertedPayload = Schema.Struct({
@@ -2557,6 +2649,8 @@ export const ThreadTurnDiffCompletedPayload = Schema.Struct({
   files: Schema.Array(OrchestrationCheckpointFile),
   assistantMessageId: Schema.NullOr(MessageId),
   completedAt: IsoDateTime,
+  providerTurnSucceeded: Schema.optional(Schema.Literal(true)),
+  providerTurnFailed: Schema.optional(Schema.Literal(true)),
   preserveLatestTurn: Schema.optional(Schema.Boolean),
 });
 
@@ -2804,15 +2898,11 @@ export type OrchestrationEvent = typeof OrchestrationEvent.Type;
 export const OrchestrationThreadDetailSnapshot = Schema.Struct({
   snapshotSequence: NonNegativeInt,
   thread: OrchestrationThread,
+  historyRevisionSequence: Schema.optional(NonNegativeInt),
 });
 export type OrchestrationThreadDetailSnapshot = typeof OrchestrationThreadDetailSnapshot.Type;
 
-// The whole cursor-resume gap in one item, sent only when the subscriber
-// opted in with `batchReplay`. Clients apply it as one store update, so a
-// stale cached turn jumps straight to its current state instead of
-// rendering every intermediate step of the catch-up. The named interface
-// keeps declaration emit from inlining the event union into the RPC groups,
-// which otherwise exceeds the compiler's serialization limit (TS7056).
+// The named interface keeps declaration emit from inlining the event union into the RPC groups (compiler limit TS7056).
 export interface OrchestrationThreadReplayItemSchema extends Schema.Struct<{
   readonly kind: Schema.Literal<"replay">;
   readonly events: Schema.$Array<typeof OrchestrationEvent>;
@@ -2829,12 +2919,22 @@ export const OrchestrationThreadStreamItem = Schema.Union([
     snapshot: OrchestrationThreadDetailSnapshot,
   }),
   Schema.Struct({
+    kind: Schema.Literal("preview"),
+    snapshot: OrchestrationThreadDetailSnapshot,
+  }),
+  Schema.Struct({
     kind: Schema.Literal("event"),
     event: OrchestrationEvent,
   }),
   OrchestrationThreadReplayItem,
 ]);
 export type OrchestrationThreadStreamItem = typeof OrchestrationThreadStreamItem.Type;
+
+export const OrchestrationThreadWireStreamItem = Schema.Union([
+  OrchestrationThreadStreamItem,
+  OrchestrationCompactWireItem,
+]);
+export type OrchestrationThreadWireStreamItem = typeof OrchestrationThreadWireStreamItem.Type;
 
 export const OrchestrationCommandReceiptStatus = Schema.Literals(["accepted", "rejected"]);
 export type OrchestrationCommandReceiptStatus = typeof OrchestrationCommandReceiptStatus.Type;
@@ -2894,8 +2994,6 @@ export const DispatchResult = Schema.Struct({
 });
 export type DispatchResult = typeof DispatchResult.Type;
 
-// Resolves a lost turn-start acknowledgement without starting a new turn. If
-// the command was never accepted, the server durably rejects late arrivals.
 export const OrchestrationSettleTurnDispatchInput = Schema.Struct({
   command: ClientThreadTurnStartCommand,
 });
@@ -3011,32 +3109,30 @@ export const OrchestrationReconcileProviderDeliveryResult = Schema.Struct({
 export type OrchestrationReconcileProviderDeliveryResult =
   typeof OrchestrationReconcileProviderDeliveryResult.Type;
 
-/**
- * Desktop quit with "Resume chats automatically": the server durably records the
- * listed threads (plus their current turn) and interrupts them in one step, so
- * the renderer can reply to the quit request only after the record exists.
- */
 export const QUIT_RESUME_MAX_THREADS = 256;
-export const QUIT_RESUME_MAX_PROMPT_CHARS = 2_000;
+export const QUIT_RESUME_MAX_PROMPT_CHARS = TURN_RESUME_MAX_PROMPT_CHARS;
 
 export const OrchestrationPrepareQuitResumeInput = Schema.Struct({
   threadIds: Schema.Array(ThreadId).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(QUIT_RESUME_MAX_THREADS),
   ),
-  /** User-turn text dispatched on each recorded thread at the next server start. */
+  resume: Schema.optional(Schema.Boolean),
   continuationPrompt: TrimmedNonEmptyString.check(Schema.isMaxLength(QUIT_RESUME_MAX_PROMPT_CHARS)),
 });
 export type OrchestrationPrepareQuitResumeInput = typeof OrchestrationPrepareQuitResumeInput.Type;
 
 export const OrchestrationPrepareQuitResumeResult = Schema.Struct({
-  /** Threads durably recorded for resume (unknown or deleted threads are dropped). */
   recordedThreadIds: Schema.Array(ThreadId),
   recordedAt: IsoDateTime,
 });
 export type OrchestrationPrepareQuitResumeResult = typeof OrchestrationPrepareQuitResumeResult.Type;
 
-export const OrchestrationSubscribeShellInput = Schema.Struct({});
+export const OrchestrationSubscribeShellInput = Schema.Struct({
+  afterSequence: Schema.optional(NonNegativeInt),
+  batchReplay: Schema.optional(Schema.Boolean),
+  compact: Schema.optional(Schema.Boolean),
+});
 export type OrchestrationSubscribeShellInput = typeof OrchestrationSubscribeShellInput.Type;
 
 export const OrchestrationUnsubscribeShellInput = Schema.Struct({});
@@ -3044,15 +3140,10 @@ export type OrchestrationUnsubscribeShellInput = typeof OrchestrationUnsubscribe
 
 export const OrchestrationSubscribeThreadInput = Schema.Struct({
   threadId: ThreadId,
-  // Cursor of the last event the client already applied. When present and the
-  // gap fits the server's replay limit, the stream replays only the gap and
-  // skips the full-history snapshot. Optional so older clients keep the
-  // snapshot-first behavior unchanged.
   afterSequence: Schema.optional(NonNegativeInt),
-  // Asks the server to deliver a cursor-resume gap as one `replay` stream item
-  // instead of one `event` item per event. Opt-in so older clients, which do
-  // not know the `replay` item, keep per-event replay.
   batchReplay: Schema.optional(Schema.Boolean),
+  progressiveSnapshot: Schema.optional(Schema.Boolean),
+  compact: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationSubscribeThreadInput = typeof OrchestrationSubscribeThreadInput.Type;
 
@@ -3068,12 +3159,10 @@ export const OrchestrationGetThreadDetailSnapshotResult = Schema.NullOr(
 export type OrchestrationGetThreadDetailSnapshotResult =
   typeof OrchestrationGetThreadDetailSnapshotResult.Type;
 
-// Exported so server and web enforce the same bounds the schema validates.
 export const ORCHESTRATION_SEARCH_THREADS_MIN_QUERY_LENGTH = 2;
 export const ORCHESTRATION_SEARCH_THREADS_MAX_LIMIT = 50;
 export const ORCHESTRATION_SEARCH_THREADS_MAX_EXCERPT_LENGTH = 320;
 
-/** Message-content search over persisted history, independent of what a client has hydrated. */
 export const OrchestrationSearchThreadsInput = Schema.Struct({
   query: TrimmedNonEmptyString.check(Schema.isMaxLength(200)).check(
     Schema.isMinLength(ORCHESTRATION_SEARCH_THREADS_MIN_QUERY_LENGTH),
@@ -3086,7 +3175,6 @@ export type OrchestrationSearchThreadsInput = typeof OrchestrationSearchThreadsI
 
 export const OrchestrationThreadSearchMatch = Schema.Struct({
   threadId: ThreadId,
-  /** Text around the first hit of the thread's best matching message. */
   excerpt: Schema.String.check(Schema.isMaxLength(ORCHESTRATION_SEARCH_THREADS_MAX_EXCERPT_LENGTH)),
   matchCount: PositiveInt,
 });
@@ -3162,7 +3250,15 @@ export const OrchestrationRpcSchemas = {
     input: OrchestrationImportThreadInput,
     output: OrchestrationImportThreadResult,
   },
-  listProjectImports: { input: ListProjectImportsInput, output: ListProjectImportsResult },
+  listProjectImports: { input: ListProjectImportsInput, output: ListProjectImportsWireResult },
+  listProjectImportThreads: {
+    input: ListProjectImportThreadsInput,
+    output: ListProjectImportThreadsResult,
+  },
+  findProjectImportSessions: {
+    input: FindProjectImportSessionsInput,
+    output: FindProjectImportSessionsResult,
+  },
   importProject: { input: ImportProjectInput, output: ImportProjectResult },
   loadProjectImportHistory: {
     input: LoadProjectImportHistoryInput,
@@ -3179,6 +3275,11 @@ export const OrchestrationRpcSchemas = {
   getFullThreadDiff: {
     input: OrchestrationGetFullThreadDiffInput,
     output: OrchestrationGetFullThreadDiffResult,
+  },
+  artifact: { input: ArtifactRequest, output: ArtifactResult },
+  getInlineVisual: {
+    input: OrchestrationGetInlineVisualInput,
+    output: OrchestrationGetInlineVisualResult,
   },
   replayEvents: {
     input: OrchestrationReplayEventsInput,

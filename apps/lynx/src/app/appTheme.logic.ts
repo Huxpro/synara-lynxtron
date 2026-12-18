@@ -119,8 +119,7 @@ export function resolveSliceThemeVariables(
   const codeFontFamily = resolveSliceCodeFontFamily(themeState, systemDark);
   const theme = resolveThemePack(themeState, variant);
   const variables = buildThemeCssVariables(theme, variant, {
-    electron: false,
-    isMac: true,
+    windowTranslucency: null,
     systemUiFont: themeState.systemUiFont,
   }).variables;
   const uiFontFamily = resolveSliceUiFontFamily(themeState, systemDark);

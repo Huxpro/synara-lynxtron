@@ -7,12 +7,12 @@ import {
   type ServerSettings,
   type ServerSettingsPatch,
 } from "@synara/contracts";
+import * as Equal from "effect/Equal";
 import { deepMerge, type DeepPartial } from "./Struct";
 import { defaultInstanceIdForProvider, deriveProviderInstances } from "./providerInstances";
 
 function defaultModelForProvider(provider: ProviderKind): string | undefined {
-  // OMP resolves its model through role config, so a provider switch keeps the
-  // current model rather than inventing a default.
+  // OMP resolves its model through role config, so a provider switch keeps the current model rather than inventing a default.
   if (provider === "omp") return undefined;
   return provider === "pi" ? "openai/gpt-5.5" : DEFAULT_MODEL_BY_PROVIDER[provider];
 }
@@ -32,10 +32,25 @@ export function applyServerSettingsPatch(
 ): ServerSettings {
   const selectionPatch = patch.textGenerationModelSelection;
   const merged = deepMerge(current, patch as DeepPartial<ServerSettings>);
-  const next: ServerSettings =
+  const withInstances: ServerSettings =
     patch.providerInstances !== undefined
       ? { ...merged, providerInstances: patch.providerInstances }
       : merged;
+  const newThreadSelections = patch.newThreadDefaults?.modelSelectionByProvider;
+  // A deep merge would keep options the client just cleared (fast mode off, effort reset), so a patched selection replaces the stored one.
+  const next: ServerSettings =
+    newThreadSelections !== undefined
+      ? {
+          ...withInstances,
+          newThreadDefaults: {
+            ...withInstances.newThreadDefaults,
+            modelSelectionByProvider: {
+              ...current.newThreadDefaults.modelSelectionByProvider,
+              ...newThreadSelections,
+            },
+          },
+        }
+      : withInstances;
   if (!selectionPatch) {
     return next;
   }
@@ -74,7 +89,15 @@ export function applyServerSettingsPatch(
   };
 }
 
-/** Server-owned launch options derived from the persisted non-secret settings snapshot. */
+/** New-chat defaults change with every composer pick and matter only to clients, so provider probes and refetches can skip them. */
+export function settingsChangedBeyondNewThreadDefaults<
+  Settings extends { readonly newThreadDefaults: unknown },
+>(previous: Settings, next: Settings): boolean {
+  const { newThreadDefaults: _previousDefaults, ...previousRest } = previous;
+  const { newThreadDefaults: _nextDefaults, ...nextRest } = next;
+  return !Equal.equals(previousRest, nextRest);
+}
+
 export function providerStartOptionsFromServerSettings(
   settings: ServerSettings,
 ): ProviderStartOptions {

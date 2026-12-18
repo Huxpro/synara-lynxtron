@@ -51,9 +51,15 @@ describe("Synara logo adapter", () => {
 
   it("uses the same shared path source as the Electron renderer", () => {
     const styles = fs.readFileSync(path.resolve(__dirname, "synara-logo.css"), "utf8");
-    expect(source).toContain(
-      'import { SYNARA_LOGO_PATHS } from "@synara-web/assets/synaraLogoPath"',
+    // Upstream's mark is an inline DOM `<svg>` module (`@synara/profile-ui/logo`), so the
+    // path data is a tracked copy rather than an import.
+    const upstream = fs.readFileSync(
+      path.resolve(__dirname, "../../../../packages/profile-ui/src/logo.tsx"),
+      "utf8",
     );
+    const paths = /export const SYNARA_LOGO_PATHS = \[[\s\S]*?\] as const;/.exec(upstream)?.[0];
+    expect(paths).toBeDefined();
+    expect(source).toContain(paths);
     expect(source).toContain('viewBox="0 0 470 504"');
     expect(source).not.toContain("lynxtron-mark-");
     expect(source).not.toContain("useLynxInteractiveState");

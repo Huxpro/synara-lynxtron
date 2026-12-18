@@ -1,9 +1,3 @@
-// FILE: recapStats.ts
-// Purpose: Time-window recap for the Inbox from Synara's local projection DB:
-// prompts, chats, turns, agent run time and token deltas per slot, plus the
-// window's top projects and models. Shares the token SQL with profileStats.ts.
-// Layer: server stats query service (SqlClient). Available in Stable and Beta.
-
 import {
   type ProviderKind,
   STATS_RECAP_MAX_WINDOW_MS,
@@ -32,12 +26,9 @@ import {
 
 const RECAP_TOP_LIMIT = 5;
 const HOUR_MS = 3_600_000;
-// A turn still running from before the window counts only if it started within
-// a day of it, so a legacy row no restart ever closed cannot claim the window.
 const RUNNING_TURN_LOOKBACK_MS = 24 * HOUR_MS;
 const MODEL_DATE_SUFFIX_PATTERN = /-\d{8}$/u;
 
-/** A half-open `[from, to)` range as canonical ISO instants and epoch ms. */
 export interface RecapRange {
   readonly from: string;
   readonly to: string;
@@ -50,7 +41,6 @@ export interface RecapRanges {
   readonly slots: ReadonlyArray<RecapRange>;
 }
 
-/** One prompt the user sent in the window; the project only when it ranks (a real project). */
 interface PromptRow {
   readonly threadId: string;
   readonly createdAt: string;
@@ -66,6 +56,7 @@ interface TokenBucketRow {
   readonly projectId: string | null;
   readonly title: string | null;
   readonly tokens: number;
+  readonly cacheTokens: number;
 }
 
 interface TurnRow {
@@ -77,8 +68,6 @@ interface TurnRow {
   readonly model: string | null;
 }
 
-// ── Pure helpers ───────────────────────────────────────────────────────
-
 function recapRange(fromMs: number, toMs: number): RecapRange {
   return {
     from: new Date(fromMs).toISOString(),
@@ -88,11 +77,6 @@ function recapRange(fromMs: number, toMs: number): RecapRange {
   };
 }
 
-/**
- * The window and its slots, as canonical ISO instants so SQL text comparisons
- * match stored timestamps. Returns an error message for a window the recap
- * refuses (reversed, too long, or boundaries outside or unordered).
- */
 export function resolveRecapRanges(
   input: StatsGetRecapInput,
 ): RecapRanges | { readonly error: string } {
@@ -126,11 +110,6 @@ function recapOrigin(value: string | null): keyof StatsRecapTokens {
   return value === "automation" || value === "agent" ? value : "user";
 }
 
-/**
- * One model per release: drops the Claude context-window qualifier (`[1m]`) and
- * a provider date stamp, so the selected model a turn records and the dated id
- * its usage reports land on the same row.
- */
 export function recapModelName(provider: ProviderKind | "unknown", model: string | null): string {
   const slug = nonEmptyString(model);
   if (!slug) return "unknown";
@@ -138,11 +117,6 @@ export function recapModelName(provider: ProviderKind | "unknown", model: string
   return stripClaudeContextWindowSuffix(normalized).replace(MODEL_DATE_SUFFIX_PATTERN, "");
 }
 
-/**
- * When a turn ran, in epoch ms. A turn without a completion time runs up to now
- * only while its state says it is running; anything else never ran or never
- * reported an end.
- */
 export function turnRunSpan(
   turn: Pick<TurnRow, "startedAt" | "completedAt" | "state">,
   nowMs: number,
@@ -167,8 +141,9 @@ function isWithin(ms: number, range: RecapRange): boolean {
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
-type MutableRecapSlot = Mutable<Omit<StatsRecapSlot, "tokens">> & {
+type MutableRecapSlot = Mutable<Omit<StatsRecapSlot, "tokens" | "cacheReadTokens">> & {
   tokens: Mutable<StatsRecapTokens>;
+  cacheReadTokens: number;
 };
 
 function emptySlot(range: RecapRange): MutableRecapSlot {
@@ -181,10 +156,10 @@ function emptySlot(range: RecapRange): MutableRecapSlot {
     failedTurns: 0,
     agentWorkMs: 0,
     tokens: { user: 0, automation: 0, agent: 0 },
+    cacheReadTokens: 0,
   };
 }
 
-/** SQL bucket 0 is the whole window; bucket `i` is slot `i - 1`. */
 function sqlBuckets(ranges: RecapRanges): ReadonlyArray<RecapRange> {
   return [ranges.window, ...ranges.slots];
 }
@@ -197,7 +172,6 @@ export function buildRecap(input: {
   readonly nowMs: number;
 }): StatsGetRecapResult {
   const { ranges } = input;
-  // Same order as sqlBuckets, so a row's bucket number indexes this list.
   const buckets = sqlBuckets(ranges).map((range) => ({ range, slot: emptySlot(range) }));
   const [totals = emptySlot(ranges.window), ...slots] = buckets.map((bucket) => bucket.slot);
   const slotForBucket = (bucket: unknown) => buckets[num(bucket)]?.slot;
@@ -213,7 +187,6 @@ export function buildRecap(input: {
     projects.set(id, created);
     return created;
   };
-  // Prompts are few per day, so they are bucketed here with the same rule as turns.
   const chatsByBucket = buckets.map(() => new Set<string>());
   const chatsByProject = new Map<string, Set<string>>();
   for (const row of input.promptRows) {
@@ -257,6 +230,7 @@ export function buildRecap(input: {
     const tokens = Math.round(num(row.tokens));
     if (!slot || tokens <= 0) continue;
     slot.tokens[recapOrigin(row.origin)] += tokens;
+    slot.cacheReadTokens += Math.min(tokens, Math.max(0, Math.round(num(row.cacheTokens))));
     if (slot !== totals) continue;
     const provider = normalizeProviderKind(row.provider);
     if (provider !== "unknown") providersWithTokens.add(provider);
@@ -279,8 +253,6 @@ export function buildRecap(input: {
     if (!isWithin(requestedMs, ranges.window)) continue;
     modelFor(turn.provider, turn.model).turns += 1;
     const provider = normalizeProviderKind(turn.provider);
-    // Only a completed turn proves that a provider reports no usage: a running
-    // turn has none yet, and one that failed early may never have emitted any.
     if (provider !== "unknown" && turn.state === "completed") {
       providersWithCompletedTurns.add(provider);
     }
@@ -314,8 +286,6 @@ export function buildRecap(input: {
   };
 }
 
-// ── Service ────────────────────────────────────────────────────────────
-
 export interface RecapStatsQueryShape {
   readonly getRecap: (input: StatsGetRecapInput) => Effect.Effect<StatsGetRecapResult, unknown>;
 }
@@ -347,7 +317,6 @@ export const makeRecapStatsQuery = (
         ),
       );
 
-    // Only real projects rank: per-chat and Studio containers, and deleted projects, don't.
     const queryPrompts = (ranges: RecapRanges) =>
       sql<PromptRow>`
         WITH prompt_events AS (${userPromptEventsQuery(sql, ranges.window)})
@@ -363,12 +332,6 @@ export const makeRecapStatsQuery = (
          AND p.deleted_at IS NULL
       `;
 
-    // Deltas need each thread's full history (see tokenDeltaCtes), so the scope
-    // is every thread with token activity in the window and the time filter
-    // applies to the computed delta rows. A purged thread keeps its user prompts and
-    // user tokens here (the Profile archive stores those with their times) but its
-    // turns, agent time, and automation or agent tokens leave the recap: the archive
-    // keeps only untimed turn totals and user-dispatched tokens.
     const queryTokens = (ranges: RecapRanges) => {
       const { window } = ranges;
       return sql<TokenBucketRow>`
@@ -388,18 +351,21 @@ export const makeRecapStatsQuery = (
             r.provider AS provider,
             r.model AS model,
             t.project_id AS project_id,
-            r.tokens AS tokens
+            r.tokens AS tokens,
+            r.cache_tokens AS cache_tokens
           FROM token_delta_rows r
           JOIN projection_threads t ON t.thread_id = r.thread_id
           WHERE r.created_at >= ${window.from} AND r.created_at < ${window.to}
           UNION ALL
+          -- The deletion archive keeps totals only, so its cache share is unknown.
           SELECT
             d.created_at,
             'user',
             COALESCE(d.provider, 'unknown'),
             COALESCE(d.model, 'unknown'),
             dt.project_id,
-            d.tokens
+            d.tokens,
+            0
           FROM profile_stats_deleted_tokens d
           LEFT JOIN profile_stats_deleted_threads dt ON dt.thread_id = d.thread_id
           WHERE d.created_at >= ${window.from}
@@ -413,7 +379,8 @@ export const makeRecapStatsQuery = (
           r.model AS model,
           p.project_id AS projectId,
           p.title AS title,
-          SUM(r.tokens) AS tokens
+          SUM(r.tokens) AS tokens,
+          SUM(r.cache_tokens) AS cacheTokens
         FROM recap_buckets b
         JOIN recap_token_rows r ON r.created_at >= b.bucket_from AND r.created_at < b.bucket_to
         LEFT JOIN projection_projects p
@@ -424,9 +391,6 @@ export const makeRecapStatsQuery = (
       `;
     };
 
-    // Turns requested in the window, earlier turns that ran into it, and turns
-    // still running since shortly before it. Subagent (provider-native child)
-    // threads are left out: their parent turn already covers that work.
     const queryTurns = (ranges: RecapRanges) => {
       const { window } = ranges;
       const runningSince = new Date(window.fromMs - RUNNING_TURN_LOOKBACK_MS).toISOString();
@@ -507,7 +471,6 @@ export const makeRecapStatsQuery = (
             new WsRpcError({ message: ranges.error, code: "INVALID_INPUT", retryable: false }),
           );
         }
-        // One transaction so every part of the recap reads the same snapshot.
         const rows = yield* sql.withTransaction(
           Effect.all({
             promptRows: queryPrompts(ranges),

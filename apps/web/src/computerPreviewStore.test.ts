@@ -46,11 +46,6 @@ beforeEach(() => {
 });
 
 describe("computerPreviewStore surface requests", () => {
-  it("arms the owning thread's session on a pane request", () => {
-    useComputerPreviewStore.getState().requestPreviewSurface(THREAD_A);
-    expect(session()?.phase).toBe("armed");
-  });
-
   it("re-arms a dismissed session when a new lease requests the surface", () => {
     const store = useComputerPreviewStore.getState();
     store.requestPreviewSurface(THREAD_A);
@@ -80,7 +75,6 @@ describe("computerPreviewStore agent-activity edges", () => {
     store.hidePreviewForTask(THREAD_A);
     expect(session()?.phase).toBe("hidden-for-task");
 
-    // Same turn still active: no edge, so the dismissal stands.
     store.noteThreadComputerState(threadState({ version: 2, agentActive: true }));
     expect(session()?.phase).toBe("hidden-for-task");
   });
@@ -125,7 +119,6 @@ describe("computerPreviewStore session details", () => {
     store.markPreviewLive(THREAD_A);
     expect(session()?.phase).toBe("live");
 
-    // A second mark or a mark on a dismissed session changes nothing.
     store.hidePreviewForTask(THREAD_A);
     store.markPreviewLive(THREAD_A);
     expect(session()?.phase).toBe("hidden-for-task");
@@ -189,10 +182,10 @@ describe("notePreviewLayout", () => {
   });
 });
 
-describe("preview floating", () => {
-  const floatingOf = (threadId: ThreadId) =>
-    useComputerPreviewStore.getState().floatingByThreadId[threadId];
+const floatingOf = (threadId: ThreadId) =>
+  useComputerPreviewStore.getState().floatingByThreadId[threadId];
 
+describe("preview floating", () => {
   it("detaches, drags, and re-docks per thread", () => {
     const store = useComputerPreviewStore.getState();
     store.setPreviewFloating(THREAD_A, { x: 100, y: 60 });

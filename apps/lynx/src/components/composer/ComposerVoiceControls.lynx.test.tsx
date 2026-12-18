@@ -3,6 +3,7 @@ import { describe, expect, it } from "@rstest/core";
 import { readFileSync } from "node:fs";
 
 import { ComposerVoiceButton } from "./ComposerVoiceControls.lynx";
+import { DEFAULT_LIGHT_ICON_SECONDARY } from "../../adapters/defaultThemePaint.testUtils";
 
 describe("Native composer voice controls", () => {
   it("embeds semantic secondary paint in the generated microphone SVG", () => {
@@ -10,7 +11,7 @@ describe("Native composer voice controls", () => {
 
     expect(
       elementTree.root?.querySelector(".ComposerVoiceIconLynx")?.getAttribute("content"),
-    ).toContain('stroke="rgba(13, 13, 13, 0.598)"');
+    ).toContain(`stroke="${DEFAULT_LIGHT_ICON_SECONDARY}"`);
   });
 
   it("matches source action anatomy and exposes recording controls", () => {

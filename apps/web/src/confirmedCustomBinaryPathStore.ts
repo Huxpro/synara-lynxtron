@@ -1,9 +1,4 @@
-// FILE: confirmedCustomBinaryPathStore.ts
-// Purpose: Persist which custom provider binary paths a successful session has
-//   already confirmed, so the "uses a custom local binary path" warning does not
-//   reappear on every app restart for a path that is already known to work.
-// Layer: Web UI state utilities
-// Exports: load/save helpers for the confirmed-path record.
+import { executionStorage } from "./lib/hosts/executionStorage";
 
 import { ProviderInstanceId } from "@synara/contracts";
 import { Schema } from "effect";
@@ -19,7 +14,7 @@ export function loadConfirmedCustomBinaryPaths(): Partial<Record<ProviderInstanc
   }
   let raw: string | null = null;
   try {
-    raw = window.localStorage.getItem(STORAGE_KEY);
+    raw = executionStorage.getItem(STORAGE_KEY);
   } catch {
     return {};
   }
@@ -35,8 +30,7 @@ export function loadConfirmedCustomBinaryPaths(): Partial<Record<ProviderInstanc
   if (!isPlainObject(parsed)) {
     return {};
   }
-  // Validating keys against the provider-instance id schema also blocks prototype
-  // pollution (e.g. "__proto__") from untrusted persisted input.
+  // Validating keys against the instance id schema also blocks prototype pollution (e.g. __proto__) from untrusted persisted input.
   const result: Partial<Record<ProviderInstanceId, string>> = {};
   for (const [key, value] of Object.entries(parsed)) {
     if (!isProviderInstanceId(key) || typeof value !== "string") {
@@ -57,8 +51,6 @@ export function saveConfirmedCustomBinaryPaths(
     return;
   }
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(paths));
-  } catch {
-    // Best-effort persistence; ignore quota/availability errors.
-  }
+    executionStorage.setItem(STORAGE_KEY, JSON.stringify(paths));
+  } catch {}
 }

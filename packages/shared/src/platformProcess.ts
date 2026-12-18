@@ -1,27 +1,18 @@
-// FILE: platformProcess.ts
-// Purpose: Plans child-process launches behind one cross-platform boundary.
-// Layer: Shared platform runtime
-
 import { statSync } from "node:fs";
 import os from "node:os";
 import { win32 } from "node:path";
 
-import { hasPathSeparator, resolveExecutable } from "./executable";
-import { resolveWindowsPowerShellExecutable } from "./platformEnvironment";
+import { hasPathSeparator, resolveExecutable } from "./executable.ts";
+import { resolveWindowsPowerShellExecutable } from "./platformEnvironment.ts";
 import {
   parseWindowsWslUncPath,
   prepareWindowsSafeProcess,
   type WindowsSafeProcessCommand,
-} from "./windowsProcess";
+} from "./windowsProcess.ts";
 
 export type ProcessExecutionBackend = "native" | "wsl";
 
-/**
- * Best-effort CPU scheduling only: no background I/O or network QoS.
- * Windows callers and unresolved POSIX commands apply this after spawn.
- * Resolved POSIX launches adjust priority before exec so initial agent threads
- * and descendants inherit it.
- */
+/** Best-effort CPU scheduling only; resolved POSIX launches adjust priority before exec so initial threads inherit it. */
 export function lowerProcessPriority(
   pid: number | undefined,
   input: { readonly platform?: NodeJS.Platform } = {},
@@ -33,7 +24,6 @@ export function lowerProcessPriority(
       ? os.constants.priority.PRIORITY_BELOW_NORMAL
       : 5;
   try {
-    // Preserve inherited lower priority rather than requiring permission to raise it.
     if (os.getPriority(pid) < priority) os.setPriority(pid, priority);
   } catch (cause) {
     console.warn(
@@ -47,9 +37,7 @@ export interface ProcessLaunchInput {
   readonly platform?: NodeJS.Platform;
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
-  /** Fail before spawn when the native executable cannot be resolved. */
   readonly requireExecutable?: boolean;
-  /** Apply CPU priority before exec on POSIX, including Windows launches through WSL. */
   readonly lowerPriority?: boolean;
 }
 
@@ -57,7 +45,6 @@ export interface ProcessLaunchPlan extends WindowsSafeProcessCommand {
   readonly requestedCommand: string;
   readonly resolvedCommand: string;
   readonly executionBackend: ProcessExecutionBackend;
-  /** A POSIX launcher will attempt priority adjustment before agent exec. */
   readonly priorityBeforeExec?: boolean;
 }
 
@@ -72,14 +59,30 @@ export class ExecutableNotFoundError extends Error {
   }
 }
 
+/** A missing cwd fails with ENOENT, which callers and the Claude Agent SDK report as a missing executable; name the folder instead. */
+export class WorkingDirectoryNotFoundError extends Error {
+  readonly _tag = "WorkingDirectoryNotFoundError";
+  readonly cwd: string;
+
+  constructor(cwd: string) {
+    super(`Working directory not found: ${cwd}`);
+    this.name = "WorkingDirectoryNotFoundError";
+    this.cwd = cwd;
+  }
+}
+
+function isMissingDirectory(path: string): boolean {
+  try {
+    return statSync(path, { throwIfNoEntry: false })?.isDirectory() !== true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOTDIR";
+  }
+}
+
 const WINDOWS_COMMAND_NOT_FOUND_EXIT_CODE = 9009;
 const WINDOWS_COMMAND_NOT_FOUND_PATTERN = /is not recognized as an internal or external command/iu;
 
-/**
- * True when a finished process reported "command not found" through its exit
- * rather than a spawn error. cmd.exe does this for a `.cmd` shim whose target
- * is missing, so a batch-wrapped launch can only be diagnosed after exit.
- */
+/** cmd.exe reports a missing `.cmd` shim target through its exit code, so a batch-wrapped launch is only diagnosable after exit. */
 export function isCommandNotFoundExit(input: {
   readonly code: number | null;
   readonly stderr: string;
@@ -137,7 +140,6 @@ function priorityExecArgs(
 
 function inheritedAgentPriority(): number {
   try {
-    // Do not raise an agent when the server already inherited a lower priority.
     return Math.max(5, os.getPriority());
   } catch (cause) {
     console.warn("Failed to read inherited agent process priority; using nice +5", cause);
@@ -145,11 +147,6 @@ function inheritedAgentPriority(): number {
   }
 }
 
-/**
- * Converts one logical command into the exact executable/argv pair the host
- * runtime must use. Application and provider code must not reproduce the
- * Windows `.cmd`, `cmd.exe`, PATHEXT, or WSL rules represented here.
- */
 export function prepareProcess(
   command: string,
   args: ReadonlyArray<string>,
@@ -160,8 +157,7 @@ export function prepareProcess(
   const wslWorkspace = platform === "win32" && input.cwd ? parseWindowsWslUncPath(input.cwd) : null;
 
   if (wslWorkspace) {
-    // The Windows launcher priority does not set Linux guest scheduling. Adjust
-    // the guest shell before exec, with literal argv and a logged fail-open fallback.
+    // Windows launcher priority doesn't set Linux guest scheduling, so adjust the guest shell before exec with a logged fail-open fallback.
     const guestCommand = input.lowerPriority ? "/bin/sh" : command;
     const guestArgs = input.lowerPriority ? priorityExecArgs(command, args, 5) : args;
     const prepared = prepareWindowsSafeProcess(guestCommand, guestArgs, {
@@ -178,6 +174,9 @@ export function prepareProcess(
     };
   }
 
+  if (input.requireExecutable && input.cwd !== undefined && isMissingDirectory(input.cwd)) {
+    throw new WorkingDirectoryNotFoundError(input.cwd);
+  }
   const resolved = nativeExecutable(command, platform, env, input.cwd);
   if (input.requireExecutable && resolved === null) {
     throw new ExecutableNotFoundError(command);
@@ -185,9 +184,7 @@ export function prepareProcess(
   const resolvedCommand = resolved ?? command;
 
   if (platform !== "win32") {
-    // Let the runtime preserve ENOENT/EACCES for unresolved commands instead of
-    // converting startup errors to shell exit codes. A successful direct spawn
-    // still receives best-effort post-spawn priority from the runtime boundary.
+    // Leave ENOENT/EACCES unconverted for unresolved commands; a successful direct spawn still gets post-spawn priority.
     let priorityBeforeExec = input.lowerPriority === true && resolved !== null;
     if (priorityBeforeExec && resolveExecutable("/bin/sh", { platform, env }) === null) {
       console.warn("Agent priority launcher /bin/sh is unavailable; using post-spawn priority");

@@ -1,4 +1,5 @@
 import { getAppTypographyScale } from "@synara-web/lib/appTypography";
+import { getFormatLocale, t } from "~/i18n";
 import { useState } from "@lynx-js/react";
 import { formatPastedTextCountLabel, pastedTextTitle } from "@synara-web/lib/composerPastedText";
 import {
@@ -17,7 +18,6 @@ import { CircleAlertIcon, FileIcon } from "../lib/icons.lynx";
 import { Hugeicon } from "../lib/hugeicons.lynx";
 import { colorizeLynxSvg } from "../lib/themedSvg.lynx";
 import bubbleSvg from "@synara-central-icons/bubble-text.svg?raw";
-import hammerSvg from "@synara-central-icons/hammer.svg?raw";
 import issueSvg from "@synara-central-icons/record.svg?raw";
 import { Tooltip, TooltipTrigger, TooltipPopup } from "../components/ui/tooltip.lynx";
 import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../components/ui/menu.lynx";
@@ -61,7 +61,7 @@ function PastedTextCard(props: {
   readonly fontSizePx: number;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const label = `${expanded ? "Hide" : "Show"} text · ${formatPastedTextCountLabel(props)}`;
+  const label = `${expanded ? "Hide" : "Show"} text · ${formatPastedTextCountLabel(props, t, getFormatLocale())}`;
   const action = useLynxInteractiveState({
     baseClassName: "ComposerReferenceCardActionLynx",
     accessibleLabel: label,
@@ -86,16 +86,12 @@ function PastedTextCard(props: {
 function PullRequestIcon(props: { readonly context: ParsedPullRequestContextEntry }) {
   const { semanticIconColor } = useTheme();
   const name = USER_CONTEXT_SCOPE_ICONS[props.context.scope];
-  if (props.context.itemKind === "issue" || name === "ChatBubbleIcon" || name === "HammerIcon")
+  if (props.context.itemKind === "issue" || name === "ChatBubbleIcon")
     return (
       <svg
         style={{ width: 16, height: 16 }}
         content={colorizeLynxSvg(
-          props.context.itemKind === "issue"
-            ? issueSvg
-            : name === "ChatBubbleIcon"
-              ? bubbleSvg
-              : hammerSvg,
+          props.context.itemKind === "issue" ? issueSvg : bubbleSvg,
           semanticIconColor("secondary"),
         )}
       />

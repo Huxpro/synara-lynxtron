@@ -1,8 +1,22 @@
+import { remoteConnectionsUnavailableReason } from "./remoteFeaturePolicy";
 import { ProjectionPendingInteractionRepositoryLive } from "./persistence/Layers/ProjectionPendingInteractions";
+import { ProjectionTurnRepositoryLive } from "./persistence/Layers/ProjectionTurns";
+import { ProviderSessionRuntimeRepositoryLive } from "./persistence/Layers/ProviderSessionRuntime";
 import http from "node:http";
 
 import type { ServerSettingsError } from "@synara/contracts";
-import { Effect, Exit, FileSystem, Layer, Path, Schema, Scope, ServiceMap } from "effect";
+import {
+  Cause,
+  Duration,
+  Effect,
+  Exit,
+  FileSystem,
+  Layer,
+  Path,
+  Schema,
+  Scope,
+  ServiceMap,
+} from "effect";
 import { HttpRouter } from "effect/unstable/http";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -35,11 +49,17 @@ import {
   type OrchestrationReactorShape,
 } from "./orchestration/Services/OrchestrationReactor";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery";
+import { ProviderCommandReactor } from "./orchestration/Services/ProviderCommandReactor";
 import { ProjectionPendingInteractionRepository } from "./persistence/Services/ProjectionPendingInteractions";
 import { ThreadDeletionReactor } from "./orchestration/Services/ThreadDeletionReactor";
 import { ThreadSnoozeReactor } from "./orchestration/Services/ThreadSnoozeReactor";
+import { UsageLimitRecoveryReactor } from "./orchestration/Services/UsageLimitRecoveryReactor";
 import {
   claimQuitResumeRecordAtStartup,
+  captureCrashResumeRecord,
+  persistCrashResumeRecord,
+  type QuitResumeRecordRead,
+  readPendingQuitResumeRecord,
   resumeQuitInterruptedChats,
 } from "./orchestration/quitResume";
 import { reconcileRestartStuckTurns } from "./orchestration/startupTurnReconciliation";
@@ -56,8 +76,12 @@ import { makeBoundedNodeHttpServer } from "./nodeHttpServer";
 import { websocketRpcRouteLayer } from "./wsRpc";
 import { recoverGitHandoffOperations } from "./gitHandoffOperations";
 import { externalMcpRouteLayer } from "./externalMcp/httpRoute";
+import { hostRemoteWebSocketRouteLayer } from "./remoteSessions";
+import { hostConnectionRouteLayer } from "./hostConnections/httpRoute";
 import { ExternalMcpGateway } from "./externalMcp/Services/ExternalMcpGateway";
 import { ExternalMcpService } from "./externalMcp/Services/ExternalMcpService";
+import { mcpConnectorsRouteLayer } from "./mcpConnectors/httpRoute";
+import { McpConnectors } from "./mcpConnectors/Services/McpConnectors";
 
 export interface ServerShape {
   readonly start: Effect.Effect<
@@ -68,6 +92,7 @@ export interface ServerShape {
     | AgentGatewayCredentials
     | ExternalMcpGateway
     | ExternalMcpService
+    | McpConnectors
     | FileSystem.FileSystem
     | Path.Path
     | Keybindings
@@ -82,6 +107,7 @@ export interface ServerShape {
     | OrchestrationReactor
     | ProjectionPendingInteractionRepository
     | ProjectionSnapshotQuery
+    | ProviderCommandReactor
     | ProviderSessionReaper
     | ProviderRuntimeReconciler
     | ProviderService
@@ -89,6 +115,7 @@ export interface ServerShape {
     | ServerSettingsService
     | ThreadDeletionReactor
     | ThreadSnoozeReactor
+    | UsageLimitRecoveryReactor
     | SqlClient.SqlClient
   >;
   readonly stopSignal: Effect.Effect<void, never>;
@@ -109,33 +136,61 @@ export class ServerLifecycleError extends Schema.TaggedErrorClass<ServerLifecycl
 export function closeServerRuntimePipeline(input: {
   readonly orchestrationEngine: Pick<OrchestrationEngineShape, "quiesce" | "drain" | "stop">;
   readonly providerService: Pick<ProviderServiceShape, "closeRuntimeEvents">;
+  readonly orchestrationReactor: Pick<OrchestrationReactorShape, "drainProviderCommands">;
   readonly managedAttachmentCleanup: Pick<ManagedAttachmentCleanupShape, "drain">;
   readonly subscriptionsScope: Scope.Closeable;
 }): Effect.Effect<void> {
-  return input.orchestrationEngine.quiesce.pipe(
-    // Drain already-admitted commands while every subscriber is live. Provider
-    // close then fences terminal runtime events into subscriber workers; scope
-    // close drains those workers before the engine accepts its final stop.
-    Effect.andThen(input.orchestrationEngine.drain),
-    Effect.andThen(input.providerService.closeRuntimeEvents),
-    Effect.andThen(Scope.close(input.subscriptionsScope, Exit.void)),
-    Effect.andThen(input.managedAttachmentCleanup.drain),
-    Effect.andThen(input.orchestrationEngine.stop),
-  );
+  return Effect.gen(function* () {
+    let failure: Cause.Cause<never> | undefined;
+    const settle = (operation: Effect.Effect<unknown>) =>
+      Effect.exit(operation).pipe(
+        Effect.map((exit) => {
+          if (Exit.isFailure(exit)) {
+            failure = failure ? Cause.combine(failure, exit.cause) : exit.cause;
+          }
+        }),
+      );
+    yield* settle(
+      input.orchestrationEngine.quiesce.pipe(Effect.andThen(input.orchestrationEngine.drain)),
+    );
+
+    const drainBudgetMs = 2_000;
+    const beforeCloseLimitMs = 1_000;
+    const drainProviderCommands = (phase: "before-close" | "after-close", timeLimitMs: number) =>
+      input.orchestrationReactor.drainProviderCommands.pipe(
+        Effect.interruptible,
+        Effect.timeoutOrElse({
+          duration: timeLimitMs,
+          onTimeout: () =>
+            Effect.logWarning("provider shutdown drain reached its deadline", { phase }),
+        }),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("provider shutdown drain did not complete", { phase, cause }),
+        ),
+      );
+
+    const [beforeCloseElapsed] = yield* settle(
+      drainProviderCommands("before-close", beforeCloseLimitMs),
+    ).pipe(Effect.timed);
+    yield* settle(input.providerService.closeRuntimeEvents);
+    yield* settle(
+      drainProviderCommands(
+        "after-close",
+        drainBudgetMs - Math.min(Duration.toMillis(beforeCloseElapsed), beforeCloseLimitMs),
+      ),
+    );
+    yield* settle(
+      Scope.close(input.subscriptionsScope, failure ? Exit.failCause(failure) : Exit.void),
+    );
+    yield* settle(input.managedAttachmentCleanup.drain);
+    yield* settle(input.orchestrationEngine.stop);
+    if (failure) yield* Effect.failCause(failure);
+  }).pipe(Effect.uninterruptible);
 }
 
 /**
- * Starts the subscriber pipeline in the order restart recovery depends on.
- *
- * The orchestration reactor starts first: runtime ingestion replays the
- * provider events the previous process journaled but never ingested, so a turn
- * whose terminal event reached the journal completes normally instead of being
- * reported as interrupted. Restart reconciliation then settles the turns whose
- * runtimes died with that process. The remaining reactors start last, because
- * their first pass reads thread state (a heartbeat automation skips a target
- * thread with an active turn, the runtime reconciler settles stale running
- * turns) and a restart-orphaned turn still reads as running until
- * reconciliation settles it.
+ * The orchestration reactor starts first so replayed provider events complete turns normally.
+ * Other reactors start last because their first pass reads thread state.
  */
 export function startServerRuntimePipeline<R>(input: {
   readonly orchestrationReactor: Pick<
@@ -151,14 +206,12 @@ export function startServerRuntimePipeline<R>(input: {
   return Effect.gen(function* () {
     yield* Scope.provide(input.orchestrationReactor.start, input.subscriptionsScope);
     yield* input.reconcileRestartStuckTurns;
-    // The reconciliation above terminalizes durable turn projections without a
-    // provider terminal event. Remove their replay-ledger rows now so the next
-    // process start cannot replay state-dependent commands against the terminal
-    // projection.
     yield* input.orchestrationReactor.reconcileSettledOpenTurns;
-    for (const reactor of input.reactors) {
-      yield* Scope.provide(reactor.start(), input.subscriptionsScope);
-    }
+    yield* Effect.forEach(
+      input.reactors,
+      (reactor) => Scope.provide(reactor.start(), input.subscriptionsScope),
+      { concurrency: "unbounded", discard: true },
+    );
   });
 }
 
@@ -189,28 +242,29 @@ export const createEffectServer = Effect.fn(function* (
   const keepAwake = yield* KeepAwakeService;
   const threadDeletionReactor = yield* ThreadDeletionReactor;
   const threadSnoozeReactor = yield* ThreadSnoozeReactor;
+  const usageLimitRecoveryReactor = yield* UsageLimitRecoveryReactor;
   const readiness = yield* makeServerReadiness;
 
-  // Start the runtime before serving config snapshots. This both performs the
-  // startup sync and attaches the file watcher; calling only the sync helper
-  // leaves live edits invisible until the next server restart.
-  yield* keybindings.start.pipe(
-    Effect.catch((error) =>
-      Effect.logWarning("failed to start keybindings runtime on startup", {
-        path: error.configPath,
-        detail: error.detail,
-        cause: error.cause,
-      }),
-    ),
+  yield* Effect.all(
+    [
+      keybindings.start.pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("failed to start keybindings runtime on startup", {
+            path: error.configPath,
+            detail: error.detail,
+            cause: error.cause,
+          }),
+        ),
+      ),
+      serverSettings.start,
+    ],
+    { concurrency: "unbounded", discard: true },
   );
-  yield* serverSettings.start;
   yield* readiness.markPushBusReady;
   yield* readiness.markKeybindingsReady;
 
   let nodeServer: http.Server | null = null;
   patchBunWebSocketCloseEventCompatibility();
-  // Keep embedded/test callers safe if they construct ServerConfig without
-  // passing through the CLI's loopback-default resolution.
   const listenOptions = { host: config.host ?? "127.0.0.1", port: config.port };
   const httpServer = yield* makeBoundedNodeHttpServer(() => {
     nodeServer = http.createServer();
@@ -224,6 +278,10 @@ export const createEffectServer = Effect.fn(function* (
     websocketRpcRouteLayer,
     agentGatewayRouteLayer,
     externalMcpRouteLayer,
+    ...(remoteConnectionsUnavailableReason(config.stateDir)
+      ? []
+      : [hostRemoteWebSocketRouteLayer, hostConnectionRouteLayer]),
+    mcpConnectorsRouteLayer,
   );
   const httpApp = yield* HttpRouter.toHttpEffect(routesLayer);
   yield* httpServer
@@ -252,33 +310,55 @@ export const createEffectServer = Effect.fn(function* (
   yield* readiness.markHttpListening;
 
   const subscriptionsScope = yield* Scope.make("sequential");
+  let runtimePipelineStarted = false;
   yield* Effect.addFinalizer(() =>
-    closeServerRuntimePipeline({
-      orchestrationEngine,
-      providerService,
-      managedAttachmentCleanup,
-      subscriptionsScope,
-    }),
+    Effect.suspend(() =>
+      closeServerRuntimePipeline({
+        orchestrationEngine,
+        providerService,
+        orchestrationReactor: {
+          drainProviderCommands: runtimePipelineStarted
+            ? orchestrationReactor.drainProviderCommands
+            : Effect.void,
+        },
+        managedAttachmentCleanup,
+        subscriptionsScope,
+      }),
+    ),
   );
+  const previousResumeRecord = yield* readPendingQuitResumeRecord(config.quitResumeStatePath);
+  let inMemoryCrashResume: QuitResumeRecordRead = { kind: "absent" };
   yield* startServerRuntimePipeline({
     orchestrationReactor,
-    // Heal turns orphaned by the previous process exit (their in-memory runtimes
-    // died, so they can never complete on their own) before clients can observe
-    // the stale "Working" state.
-    reconcileRestartStuckTurns: reconcileRestartStuckTurns.pipe(
+    reconcileRestartStuckTurns: Effect.gen(function* () {
+      if (previousResumeRecord.kind === "absent") {
+        const crashResumeRecord = yield* captureCrashResumeRecord;
+        if (crashResumeRecord.kind === "record") {
+          inMemoryCrashResume = yield* persistCrashResumeRecord({
+            path: config.quitResumeStatePath,
+            record: crashResumeRecord.record,
+          });
+        }
+      }
+      yield* reconcileRestartStuckTurns;
+    }).pipe(
       Effect.provide(ProjectionPendingInteractionRepositoryLive),
+      Effect.provide(ProjectionTurnRepositoryLive),
+      Effect.provide(ProviderSessionRuntimeRepositoryLive),
     ),
     reactors: [
       automationScheduler,
       automationRunReactor,
       threadDeletionReactor,
       threadSnoozeReactor,
+      usageLimitRecoveryReactor,
       providerSessionReaper,
       providerRuntimeReconciler,
       { start: () => keepAwake.start },
     ],
     subscriptionsScope,
   });
+  runtimePipelineStarted = true;
   yield* readiness.markOrchestrationSubscriptionsReady;
   yield* readiness.markTerminalSubscriptionsReady;
   yield* recoverGitHandoffOperations((command) => orchestrationEngine.dispatch(command)).pipe(
@@ -286,12 +366,16 @@ export const createEffectServer = Effect.fn(function* (
       (cause) => new ServerLifecycleError({ operation: "recoverGitHandoffOperations", cause }),
     ),
   );
-  // Claim the previous quit's "Resume chats automatically" record while no
-  // command (and so no new quit) can run yet; a missing record costs one stat.
-  const quitResumeRecord = yield* claimQuitResumeRecordAtStartup;
+  const claimedResumeRecord = yield* claimQuitResumeRecordAtStartup;
+  const quitResumeRecord =
+    claimedResumeRecord.kind === "absent" ? inMemoryCrashResume : claimedResumeRecord;
   yield* runtimeStartup.markCommandReady;
-  // The recorded chats get their continuation turn now that the orphaned turns
-  // above are settled. Forked so the (rare) dispatch work never delays readiness.
+  // Notify the desktop supervisor over IPC so it need not wait for the next /health poll.
+  if (typeof process.send === "function") {
+    try {
+      process.send({ type: "synara:server:startup-ready", port: listeningPort });
+    } catch {}
+  }
   yield* resumeQuitInterruptedChats(quitResumeRecord).pipe(Effect.forkIn(subscriptionsScope));
 
   yield* lifecycleEvents.publish({

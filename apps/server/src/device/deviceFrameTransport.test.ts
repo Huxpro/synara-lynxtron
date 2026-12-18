@@ -1,13 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { decodeDeviceFrame } from "@synara/shared/deviceFrame";
+import { decodeDeviceFrame, encodeDeviceFrame } from "@synara/shared/deviceFrame";
 
 import type { DeviceStreamFrame } from "./DeviceBackend.ts";
 import { DeviceFrameTransport, type DeviceFrameSink } from "./deviceFrameTransport.ts";
 
 const DEVICE = "FAKE-0001";
 
-/** A sink whose socket backlog and open state the test drives directly. */
 class RecordingSink implements DeviceFrameSink {
   readonly received: Uint8Array[] = [];
   buffered = 0;
@@ -56,6 +55,34 @@ describe("device frame transport framing", () => {
 
     expect(sinkA.received).toHaveLength(1);
     expect(sinkB.received).toHaveLength(0);
+  });
+
+  it("forwards a pre-encoded helper envelope without re-allocating it", () => {
+    const transport = new DeviceFrameTransport();
+    const sink = new RecordingSink();
+    transport.subscribe(DEVICE, sink);
+    const encodedEnvelope = encodeDeviceFrame({
+      header: {
+        deviceId: DEVICE,
+        sequence: 9,
+        timestampMs: 42,
+        keyframe: true,
+        codecConfig: false,
+      },
+      payload: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65]),
+    });
+
+    transport.publish(DEVICE, {
+      sequence: 9,
+      timestampMs: 42,
+      keyframe: true,
+      codecConfig: false,
+      data: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65]),
+      encodedEnvelope,
+    });
+
+    expect(sink.received).toHaveLength(1);
+    expect(sink.received[0]).toBe(encodedEnvelope);
   });
 });
 
@@ -147,8 +174,6 @@ describe("device frame transport backpressure", () => {
     transport.publish(DEVICE, frame({ sequence: 10, keyframe: true }));
     transport.publish(DEVICE, frame({ sequence: 11 }));
 
-    // Nothing between the overflow and the re-sync keyframe is delivered, and
-    // delivery resumes exactly at that keyframe.
     expect(sink.sequences).toEqual([1, 10, 11]);
     expect(transport.statsFor(DEVICE)[0]?.dropped).toBeGreaterThan(0);
   });

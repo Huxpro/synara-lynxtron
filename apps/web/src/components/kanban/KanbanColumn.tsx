@@ -1,8 +1,3 @@
-// FILE: KanbanColumn.tsx
-// Purpose: One kanban column — droppable body, sortable draft cards.
-// Layer: UI component (project-board building block)
-// Exports: KanbanColumn, kanbanColumnDropId, parseKanbanColumnDropId
-
 import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -16,11 +11,10 @@ import { KanbanCardView, type KanbanCardPrLookup } from "./KanbanCardView";
 import { KanbanStatusIcon } from "./KanbanStatusIcon";
 import { KANBAN_COLUMN_V2_LABELS } from "@synara/shared/kanban";
 import { resolveDraftDropAction, type KanbanCard, type KanbanColumnKey } from "./kanban.logic";
+import { useTranslation } from "~/i18n";
 
 const COLUMN_DROP_ID_PREFIX = "kanban-column";
 const DONE_RENDER_CAP = 30;
-// Done columns grow unbounded; cap the initial render so opening the board
-// stays cheap for long-lived projects.
 
 export function kanbanColumnDropId(projectId: ProjectId, column: KanbanColumnKey): string {
   return `${COLUMN_DROP_ID_PREFIX}|${column}|${projectId}`;
@@ -103,24 +97,18 @@ function KanbanColumnComponent({
   columnKey: KanbanColumnKey;
   cards: readonly KanbanCard[];
   onOpenCard: (card: KanbanCard) => void;
-  /** Right-click handler forwarded to each card's context menu. */
   onCardContextMenu?: ((card: KanbanCard, event: React.MouseEvent) => void) | undefined;
-  /** Keyboard handler forwarded to each card (board: Alt+Arrow draft reorder). */
   onCardKeyDown?: ((card: KanbanCard, event: React.KeyboardEvent) => void) | undefined;
-  /** Draft column in the project board: cards reorder via dnd-kit sortable. */
   sortable?: boolean;
-  /** Project board only — the column body registers as a drop target. */
   droppable?: boolean;
-  /** Card currently being dragged, for drop-target affordances. */
   activeCard?: KanbanCard | null;
-  /** Renders a + button in the column header (Draft column's new-task entry point). */
   onNewCard?: (() => void) | undefined;
   prByThreadId: KanbanCardPrLookup;
-  /** Shared board clock for live elapsed labels. */
   nowMs?: number;
-  /** The review board owns its fold; other boards keep the local Done cap. */
   capDone?: boolean;
 }) {
+  const { t } = useTranslation();
+
   const sortable = sortableProp ?? false;
   const droppable = droppableProp ?? false;
   const activeCard = activeCardProp ?? null;
@@ -169,23 +157,23 @@ function KanbanColumnComponent({
   return (
     <section className="flex min-h-0 min-w-64 flex-1 flex-col">
       <header className="flex shrink-0 items-center gap-2 px-1.5 pb-2">
-        <h3 className="text-ui-lg font-medium text-foreground/90">
+        <h3 className="text-ui-lg font-medium text-foreground">
           {KANBAN_COLUMN_V2_LABELS[columnKey]}
         </h3>
-        <span className="text-ui leading-snug text-muted-foreground/70">{cards.length}</span>
+        <span className="text-ui leading-snug text-muted-foreground">{cards.length}</span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
           {dispatchTarget ? (
-            <span className="text-ui-sm leading-snug text-sky-600 dark:text-sky-300/90">
-              Drop to send
+            <span className="text-ui-sm leading-snug text-info">
+              {t("common:columnUi_dropToSend")}
             </span>
           ) : null}
           {onNewCard ? (
             <Button
               size="icon-xs"
               variant="ghost"
-              className="shrink-0 text-muted-foreground/70 hover:text-foreground"
-              aria-label="New task"
-              title="New task"
+              className="shrink-0 text-muted-foreground hover:text-foreground"
+              aria-label={t("common:kanban_newTask")}
+              title={t("common:kanban_newTask")}
               onClick={onNewCard}
             >
               <PlusIcon className="size-3.5" />
@@ -198,8 +186,8 @@ function KanbanColumnComponent({
         ref={setNodeRef}
         className={cn(
           "flex min-h-24 flex-1 flex-col gap-2 overflow-y-auto rounded-xl p-1 transition-colors",
-          dispatchTarget && "bg-sky-500/5 ring-1 ring-sky-400/30",
-          dispatchTarget && isOver && "bg-sky-500/10 ring-sky-400/60",
+          dispatchTarget && "bg-info/5 ring-1 ring-info/30",
+          dispatchTarget && isOver && "bg-info/10 ring-info/60",
         )}
       >
         {sortable ? (
@@ -210,8 +198,8 @@ function KanbanColumnComponent({
           cardElements
         )}
         {cards.length === 0 ? (
-          <li className="list-none rounded-lg border border-dashed border-border/60 px-3 py-4 text-center text-ui leading-snug text-muted-foreground/60">
-            No cards
+          <li className="list-none rounded-lg border border-dashed border-[color:var(--color-border)] px-3 py-4 text-center text-ui leading-snug text-muted-foreground">
+            {t("common:columnUi_noCards")}
           </li>
         ) : null}
         {hiddenCount > 0 ? (
@@ -219,9 +207,9 @@ function KanbanColumnComponent({
             <button
               type="button"
               onClick={() => setShowAll(true)}
-              className="w-full rounded-lg px-3 py-1.5 text-center text-ui leading-snug text-muted-foreground/80 transition-colors hover:bg-muted/40 hover:text-foreground"
+              className="w-full rounded-lg px-3 py-1.5 text-center text-ui leading-snug text-muted-foreground transition-colors hover:bg-[var(--color-background-elevated-secondary)] hover:text-foreground"
             >
-              Show {hiddenCount} more
+              {t("chat:show")} {hiddenCount} {t("common:more2")}
             </button>
           </li>
         ) : null}

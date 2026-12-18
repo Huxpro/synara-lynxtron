@@ -169,7 +169,7 @@
   flex-direction: row;
   align-items: center;
   gap: 6px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: 10px;
   -x-app-region: no-drag;
 }

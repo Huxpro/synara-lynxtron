@@ -1,7 +1,3 @@
-// FILE: useProviderUsageSummary.test.tsx
-// Purpose: Verifies how the shared provider-usage summary hook arbitrates live,
-// local, OpenUsage, and thread-derived fallback usage signals.
-
 import type { ServerProviderUsageSnapshot } from "@synara/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
@@ -59,8 +55,6 @@ function readProviderUsageSummary(input: {
   providerSnapshot?: ServerProviderUsageSnapshot | undefined;
   fetchOpenUsageData?: boolean;
 }) {
-  // Capture into a ref-style holder: the hook only runs inside the closure, so a
-  // plain `let` would narrow to `never` after the guard (TS can't see <Probe/> run).
   const captured: { current: ReturnType<typeof useProviderUsageSummary> | null } = {
     current: null,
   };
@@ -118,7 +112,7 @@ describe("useProviderUsageSummary", () => {
 
   it("scopes the default live account without mixing newer provider-wide telemetry", () => {
     const queryClient = createQueryClient();
-    queryClient.setQueryData(serverQueryKeys.allProviderUsage(), [
+    queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), [
       snapshot({
         instanceId: "claudeAgent",
         limits: [{ window: "Weekly", usedPercent: 20, windowDurationMins: 10080 }],
@@ -140,7 +134,7 @@ describe("useProviderUsageSummary", () => {
 
   it("uses the selected account snapshot rather than another account in the batch", () => {
     const queryClient = createQueryClient();
-    queryClient.setQueryData(serverQueryKeys.allProviderUsage(), [
+    queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), [
       snapshot({ instanceId: "claudeAgent", ...fallbackSnapshot() }),
       snapshot({
         instanceId: "claude_work",
@@ -156,7 +150,7 @@ describe("useProviderUsageSummary", () => {
 
   it("keeps an explicit account snapshot authoritative over the shared batch", () => {
     const queryClient = createQueryClient();
-    queryClient.setQueryData(serverQueryKeys.allProviderUsage(), [fallbackSnapshot()]);
+    queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), [fallbackSnapshot()]);
 
     const summary = readProviderUsageSummary({
       queryClient,
@@ -172,7 +166,7 @@ describe("useProviderUsageSummary", () => {
     "does not mix provider-wide fallback data into the %s account",
     (instanceId) => {
       const queryClient = createQueryClient();
-      queryClient.setQueryData(serverQueryKeys.allProviderUsage(), []);
+      queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), []);
       queryClient.setQueryData(
         serverQueryKeys.providerUsage("claudeAgent", null),
         fallbackSnapshot(),
@@ -204,13 +198,13 @@ describe("useProviderUsageSummary", () => {
       enabled: false,
     });
     expect(
-      queryClient.getQueryCache().find({ queryKey: serverQueryKeys.allProviderUsage() }),
+      queryClient.getQueryCache().find({ queryKey: serverQueryKeys.scopedProviderUsage("other") }),
     ).toBeDefined();
   });
 
   it("does not show local fallback rows when the live batch reports a non-ok status", () => {
     const queryClient = createQueryClient();
-    queryClient.setQueryData(serverQueryKeys.allProviderUsage(), [
+    queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), [
       snapshot({ status: "needs-auth", detail: "Sign in with claude to see usage." }),
     ]);
     queryClient.setQueryData(
@@ -226,7 +220,7 @@ describe("useProviderUsageSummary", () => {
 
   it("still uses local fallback rows when no live snapshot exists", () => {
     const queryClient = createQueryClient();
-    queryClient.setQueryData(serverQueryKeys.allProviderUsage(), []);
+    queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), []);
     queryClient.setQueryData(
       serverQueryKeys.providerUsage("claudeAgent", null),
       fallbackSnapshot(),
@@ -243,7 +237,7 @@ describe("useProviderUsageSummary", () => {
 
   it("accepts precomputed thread fallback rows from aggregate provider surfaces", () => {
     const queryClient = createQueryClient();
-    queryClient.setQueryData(serverQueryKeys.allProviderUsage(), []);
+    queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), []);
 
     const summary = readProviderUsageSummary({
       queryClient,
@@ -275,7 +269,7 @@ describe("useProviderUsageSummary", () => {
     "merges Fable telemetry at %s without replacing the weekly allowance",
     (updatedAt, remaining) => {
       const queryClient = createQueryClient();
-      queryClient.setQueryData(serverQueryKeys.allProviderUsage(), [
+      queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), [
         snapshot({
           updatedAt: "2099-04-08T18:00:00.000Z",
           limits: [
@@ -312,7 +306,7 @@ describe("useProviderUsageSummary", () => {
 
   it("surfaces the throttle notice from an ok snapshot that carries a detail", () => {
     const queryClient = createQueryClient();
-    queryClient.setQueryData(serverQueryKeys.allProviderUsage(), [
+    queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), [
       snapshot({
         status: "ok",
         detail: "Anthropic is rate-limiting usage checks — showing your last values.",
@@ -335,7 +329,7 @@ describe("useProviderUsageSummary", () => {
 
   it("has no notice when the live snapshot is non-ok", () => {
     const queryClient = createQueryClient();
-    queryClient.setQueryData(serverQueryKeys.allProviderUsage(), [
+    queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), [
       snapshot({ status: "error", detail: "Usage is currently unavailable." }),
     ]);
 
@@ -346,7 +340,7 @@ describe("useProviderUsageSummary", () => {
 
   it("does not show fallback rows when an explicit provider card snapshot is non-ok", () => {
     const queryClient = createQueryClient();
-    queryClient.setQueryData(serverQueryKeys.allProviderUsage(), []);
+    queryClient.setQueryData(serverQueryKeys.scopedProviderUsage("other"), []);
     queryClient.setQueryData(
       serverQueryKeys.providerUsage("claudeAgent", null),
       fallbackSnapshot(),

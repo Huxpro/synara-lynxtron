@@ -4,17 +4,33 @@ import type {
   ServerConfig,
   ServerConsumeCodexResetCreditInput,
   ServerListProviderUsageInput,
+  ServerProviderUsageSnapshot,
   ServerProviderStatus,
   ServerStopLocalServerInput,
   StatsGetRecapInput,
+  StatsGetUsageAnalyticsInput,
   ThreadId,
 } from "@synara/contracts";
 import { mutationOptions, queryOptions, type QueryClient } from "@tanstack/react-query";
 import { ensureNativeApi } from "~/nativeApi";
-import { EXPENSIVE_READ_RETRY_OPTIONS } from "./expensiveReadRetry";
+import {
+  readLatestServerConfigSnapshot,
+  readLatestServerSettingsSnapshot,
+  waitForInitialServerConfigSnapshot,
+  waitForInitialServerSettingsSnapshot,
+} from "~/wsNativeApi";
+import {
+  EXPENSIVE_READ_RETRY_OPTIONS,
+  expensiveReadErrorRefetchInterval,
+  expensiveReadRetryDelay,
+  shouldRetryExpensiveRead,
+} from "./expensiveReadRetry";
+import { withWorkspaceKeybindings } from "./hosts/workspaceKeybindings";
 
 export const LOCAL_SERVERS_VISIBLE_REFETCH_INTERVAL_MS = 10_000;
 const LOCAL_SERVERS_DEFAULT_STALE_TIME_MS = 3_000;
+
+type ProviderUsageScope = "antigravity" | "other";
 
 export const serverQueryKeys = {
   all: ["server"] as const,
@@ -28,12 +44,16 @@ export const serverQueryKeys = {
     ["server", "providerUsage", provider ?? null, homePath ?? null] as const,
   providerUsageRoot: () => ["server", "providerUsage"] as const,
   allProviderUsage: () => ["server", "allProviderUsage"] as const,
+  scopedProviderUsage: (scope: ProviderUsageScope) =>
+    ["server", "allProviderUsage", scope] as const,
   profileStats: (utcOffsetMinutes: number) =>
     ["server", "profileStats", "peak-hour-v2", utcOffsetMinutes] as const,
   profileTokenStats: (utcOffsetMinutes: number) =>
     ["server", "profileTokenStats", utcOffsetMinutes] as const,
   recap: (input: StatsGetRecapInput) =>
     ["server", "recap", input.from, input.to, input.slotBoundaries.join(",")] as const,
+  usageAnalytics: (input: StatsGetUsageAnalyticsInput) =>
+    ["server", "usageAnalytics", input.from, input.to, input.scope ?? "synara"] as const,
   studioThreadOutputs: (threadId: ThreadId | null) =>
     ["server", "studioThreadOutputs", threadId] as const,
   computerStatus: () => ["server", "computerStatus"] as const,
@@ -44,18 +64,59 @@ export const serverMutationKeys = {
   stopLocalServer: () => ["server", "mutation", "stopLocalServer"] as const,
 };
 
+type NativeApiInstance = ReturnType<typeof ensureNativeApi>;
+
+let sharedInitialServerConfigRequest: {
+  readonly api: NativeApiInstance;
+  readonly request: Promise<ServerConfig>;
+} | null = null;
+
+function fetchInitialServerConfigShared(): Promise<ServerConfig> {
+  // Bound before awaiting: resolving the API again could open a new connection for a disposed transport.
+  const api = ensureNativeApi();
+  const streamSnapshot = readLatestServerConfigSnapshot();
+  if (streamSnapshot !== null) {
+    return Promise.resolve(streamSnapshot);
+  }
+  if (sharedInitialServerConfigRequest?.api === api) {
+    return sharedInitialServerConfigRequest.request;
+  }
+  const pendingStreamSnapshot = waitForInitialServerConfigSnapshot();
+  const request = (
+    pendingStreamSnapshot !== null
+      ? pendingStreamSnapshot.then((awaitedSnapshot) => awaitedSnapshot ?? api.server.getConfig())
+      : api.server.getConfig()
+  ).finally(() => {
+    if (sharedInitialServerConfigRequest?.request === request) {
+      sharedInitialServerConfigRequest = null;
+    }
+  });
+  sharedInitialServerConfigRequest = { api, request };
+  return request;
+}
+
 export function serverConfigQueryOptions() {
   return queryOptions({
     queryKey: serverQueryKeys.config(),
-    queryFn: async () => {
-      const api = ensureNativeApi();
-      return api.server.getConfig();
+    queryFn: async ({ client, queryKey }) => {
+      if (client.getQueryData(queryKey) !== undefined) {
+        return withWorkspaceKeybindings(await ensureNativeApi().server.getConfig());
+      }
+      const config = await fetchInitialServerConfigShared();
+      const latest = latestProviderStatusSnapshotByQueryClient.get(client);
+      return withWorkspaceKeybindings(
+        latest?.reconciled
+          ? {
+              ...config,
+              providers: mergeProviderStatusSnapshots(config.providers, latest.providers),
+            }
+          : config,
+      );
     },
     staleTime: Infinity,
   });
 }
 
-/** Polled while the Computer use settings panel is visible, so keep it refetchable. */
 export const COMPUTER_STATUS_VISIBLE_REFETCH_INTERVAL_MS = 10_000;
 
 export function computerStatusQueryOptions() {
@@ -74,7 +135,6 @@ export function computerStatusQueryOptions() {
   });
 }
 
-/** Share one setup request across the settings panel and transcript cards. */
 let computerProvisionInFlight: Promise<ComputerProvisionResult> | undefined;
 export function provisionComputer(): Promise<ComputerProvisionResult> {
   if (computerProvisionInFlight) return computerProvisionInFlight;
@@ -129,10 +189,7 @@ function mergeProviderStatusSnapshots(
       return status;
     }
 
-    // Provider refreshes can overlap: a slow initial Pi probe may publish its
-    // warning after the fast recovery probe has already published ready.
-    // checkedAt is stamped when each probe begins, so never let an older
-    // snapshot resurrect a stale banner/toast in the web cache.
+    // checkedAt is stamped when a probe begins and refreshes overlap, so an older snapshot must not resurrect a stale banner.
     const priorCheckedAt = Date.parse(prior.checkedAt);
     const nextCheckedAt = Date.parse(status.checkedAt);
     return Number.isFinite(priorCheckedAt) &&
@@ -157,11 +214,6 @@ function recordProviderStatusSnapshot(
   return snapshot;
 }
 
-/**
- * Folds an authoritative provider snapshot into server.config. Provider streams
- * can win the race against the initial config query, so retain the latest
- * snapshot and apply it after config hydration instead of dropping it.
- */
 export async function reconcileServerProviderStatuses(
   queryClient: QueryClient,
   providers: readonly ServerProviderStatus[],
@@ -198,9 +250,8 @@ export async function reconcileServerProviderStatuses(
     (async () => {
       const inFlight = providerConfigHydrationByQueryClient.get(queryClient);
       if (inFlight) return inFlight;
-      // Coalesce initial stream hydration without fetchQuery's automatic cache
-      // write, which would erase a newer cache writer before reconciliation.
-      const request = ensureNativeApi().server.getConfig();
+      // Avoid fetchQuery's automatic cache write: it would erase a newer cache writer before reconciliation.
+      const request = fetchInitialServerConfigShared();
       providerConfigHydrationByQueryClient.set(queryClient, request);
       try {
         return await request;
@@ -211,8 +262,6 @@ export async function reconcileServerProviderStatuses(
   const hydratedConfig = await loadConfig();
   const latestSnapshot = latestProviderStatusSnapshotByQueryClient.get(queryClient) ?? snapshot;
   queryClient.setQueryData<ServerConfig>(serverQueryKeys.config(), (current) => {
-    // Hydration and another cache writer may both know about a newer probe.
-    // Keep stream membership, but choose the freshest status for each instance.
     const reconciledProviders = mergeProviderStatusSnapshots(
       current?.providers,
       mergeProviderStatusSnapshots(hydratedConfig.providers, latestSnapshot.providers),
@@ -225,10 +274,6 @@ export async function reconcileServerProviderStatuses(
   });
 }
 
-/**
- * Refreshes the config projection when the WebSocket reopens without letting
- * the response overwrite a provider snapshot that arrived while it was in flight.
- */
 export async function refreshServerConfigAfterTransportOpen(
   queryClient: QueryClient,
   options?: {
@@ -245,8 +290,7 @@ export async function refreshServerConfigAfterTransportOpen(
     providers: providerSnapshotAtStart?.providers ?? [],
     reconciled: false,
   });
-  // A reconnect must issue a fresh projection read. fetchQuery can share an
-  // older in-flight request and write its stale membership before we reconcile.
+  // fetchQuery can share an older in-flight request and write its stale membership, so a reconnect reads fresh.
   const loadConfig = options?.loadConfig ?? (() => ensureNativeApi().server.getConfig());
   const config = await loadConfig();
   if (configRefreshRevisionByQueryClient.get(queryClient) !== configRefreshRevision) return;
@@ -264,8 +308,6 @@ export async function refreshServerConfigAfterTransportOpen(
         : mergeProviderStatusSnapshots(providerSnapshotAtStart?.providers, config.providers),
     ),
   );
-  // A configuration refresh can be newer than the last stream event. Retain
-  // its statuses too, without pretending a fresh stream snapshot has arrived.
   latestProviderStatusSnapshotByQueryClient.set(queryClient, {
     revision: latestProviderSnapshot?.revision ?? providerRevisionAtStart,
     providers,
@@ -288,11 +330,6 @@ export function serverAuthSessionQueryOptions() {
   });
 }
 
-/**
- * The execution environment (OS, arch, server version) is fixed for the life of
- * a server process, so it caches indefinitely; a restart drops the socket and
- * remounts the app, which refetches.
- */
 export function serverEnvironmentQueryOptions() {
   return queryOptions({
     queryKey: serverQueryKeys.environment(),
@@ -307,8 +344,22 @@ export function serverEnvironmentQueryOptions() {
 export function serverSettingsQueryOptions() {
   return queryOptions({
     queryKey: serverQueryKeys.settings(),
-    queryFn: async () => {
+    queryFn: async ({ client, queryKey }) => {
       const api = ensureNativeApi();
+      // A refetch always asks the server: it can run before the push for the change that caused it.
+      if (client.getQueryData(queryKey) === undefined) {
+        const immediateSnapshot = readLatestServerSettingsSnapshot();
+        if (immediateSnapshot !== null) {
+          return immediateSnapshot;
+        }
+        const pendingStreamSnapshot = waitForInitialServerSettingsSnapshot();
+        if (pendingStreamSnapshot !== null) {
+          const awaitedSnapshot = await pendingStreamSnapshot;
+          if (awaitedSnapshot !== null) {
+            return awaitedSnapshot;
+          }
+        }
+      }
       return api.server.getSettings();
     },
     staleTime: Infinity,
@@ -355,8 +406,7 @@ export function serverLocalServersQueryOptions(
   });
 }
 
-// Sidebar project badges need a snapshot, but idle Home should not keep shelling out
-// through lsof/ps; active Synara-owned runs still poll for responsive status.
+// Idle Home should not keep shelling out through lsof/ps; active Synara-owned runs still poll.
 export function sidebarLocalServersQueryOptions(input: {
   hasActiveProjectRun: boolean;
   hasProjects: boolean;
@@ -370,10 +420,6 @@ export function sidebarLocalServersQueryOptions(input: {
 
 const STUDIO_THREAD_OUTPUTS_STALE_TIME_MS = 10_000;
 
-/**
- * Outbox files attributed server-side to one Studio chat. Domain events invalidate this
- * query after checkpoint and non-Git file-change updates.
- */
 export function studioThreadOutputsQueryOptions(input: {
   threadId: ThreadId | null;
   enabled?: boolean;
@@ -437,13 +483,35 @@ export async function fetchAllProviderUsage(input: ServerListProviderUsageInput 
   return api.server.listProviderUsage(input);
 }
 
+function filterProviderUsageScope(
+  data: readonly ServerProviderUsageSnapshot[],
+  scope: ProviderUsageScope,
+) {
+  return data.filter(
+    (snapshot) => (snapshot.provider === "antigravity") === (scope === "antigravity"),
+  );
+}
+
+export function setProviderUsageQueryData(
+  queryClient: QueryClient,
+  data: readonly ServerProviderUsageSnapshot[],
+) {
+  queryClient.setQueryData(serverQueryKeys.allProviderUsage(), data);
+  queryClient.setQueryData(
+    serverQueryKeys.scopedProviderUsage("antigravity"),
+    filterProviderUsageScope(data, "antigravity"),
+  );
+  queryClient.setQueryData(
+    serverQueryKeys.scopedProviderUsage("other"),
+    filterProviderUsageScope(data, "other"),
+  );
+}
+
 export async function consumeCodexResetCredit(input: ServerConsumeCodexResetCreditInput) {
   const api = ensureNativeApi();
   return api.server.consumeCodexResetCredit(input);
 }
 
-/** Provider enablement changes alter the membership of the batch and invalidate any
- * provider-scoped result that may otherwise survive after a provider is disabled. */
 export async function invalidateProviderUsageQueries(queryClient: QueryClient): Promise<void> {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: serverQueryKeys.allProviderUsage() }),
@@ -451,8 +519,6 @@ export async function invalidateProviderUsageQueries(queryClient: QueryClient): 
   ]);
 }
 
-// Local profile + shareable-card core statistics. The client passes its own fixed
-// UTC offset; all metrics are computed from Synara's local DB projections.
 export function serverProfileStatsQueryOptions(input: { enabled?: boolean } = {}) {
   const utcOffsetMinutes = -new Date().getTimezoneOffset();
   return queryOptions({
@@ -470,8 +536,6 @@ export function serverProfileStatsQueryOptions(input: { enabled?: boolean } = {}
   });
 }
 
-// DB-backed token totals and token heatmap, split from core stats so the Profile
-// page can paint first and upgrade token-only surfaces later.
 export function serverProfileTokenStatsQueryOptions(input: { enabled?: boolean } = {}) {
   const utcOffsetMinutes = -new Date().getTimezoneOffset();
   return queryOptions({
@@ -489,10 +553,6 @@ export function serverProfileTokenStatsQueryOptions(input: { enabled?: boolean }
   });
 }
 
-// Inbox recap of one window (a working day and its slots), from Synara's local DB. A recap
-// generated after its window ended is final and stays fresh. Anything earlier is refetched,
-// including yesterday's entry when it is the one "today" left behind after the day rolled
-// over (same window, same key). The current window refreshes while the Inbox is open.
 export function serverRecapQueryOptions(
   input: StatsGetRecapInput,
   options: { enabled?: boolean; live?: boolean } = {},
@@ -507,33 +567,67 @@ export function serverRecapQueryOptions(
       if (generatedAtMs >= windowEndMs) return Number.POSITIVE_INFINITY;
       return live ? 60_000 : 0;
     },
-    // Opening the Inbox always shows today's latest numbers.
     refetchOnMount: live ? "always" : true,
-    refetchInterval: live ? 5 * 60_000 : false,
+    refetchInterval: (query) =>
+      expensiveReadErrorRefetchInterval(query) || (live ? 5 * 60_000 : false),
     refetchOnWindowFocus: false,
-    retry: false,
+    retry: (failureCount, error) => {
+      const failure = error as { code?: unknown; retryable?: unknown } | null;
+      return (
+        failure?.code !== "FEATURE_UNAVAILABLE" &&
+        failure?.retryable !== false &&
+        shouldRetryExpensiveRead(failureCount, error)
+      );
+    },
+    retryDelay: expensiveReadRetryDelay,
     queryFn: async () => ensureNativeApi().stats.getRecap(input),
   });
 }
 
-// Live remaining-usage for every provider. Always fetches the full batch under a single query
-// key so every surface (settings panel, header chips, branch toolbar) shares one cache entry
-// and one request cycle; the server caches per-account snapshots, so the batch is cheap.
+export function serverUsageAnalyticsQueryOptions(
+  input: StatsGetUsageAnalyticsInput,
+  options: { enabled?: boolean } = {},
+) {
+  return queryOptions({
+    queryKey: serverQueryKeys.usageAnalytics(input),
+    enabled: options.enabled ?? true,
+    staleTime: 60_000,
+    refetchInterval: 5 * 60_000,
+    refetchOnWindowFocus: false,
+    placeholderData: (previous) => previous,
+    retry: shouldRetryExpensiveRead,
+    retryDelay: expensiveReadRetryDelay,
+    queryFn: async () => ensureNativeApi().stats.getUsageAnalytics(input),
+  });
+}
+
+// Scoped single-provider batches keep Antigravity's CLI from delaying unrelated quota.
 export function serverAllProviderUsageQueryOptions(
   input:
     | boolean
     | {
         enabled?: boolean;
+        scope?: ProviderUsageScope;
       } = true,
 ) {
   const enabled = typeof input === "boolean" ? input : (input.enabled ?? true);
+  const scope = typeof input === "boolean" ? undefined : input.scope;
   return queryOptions({
-    queryKey: serverQueryKeys.allProviderUsage(),
+    queryKey: scope
+      ? serverQueryKeys.scopedProviderUsage(scope)
+      : serverQueryKeys.allProviderUsage(),
     enabled,
     staleTime: 60_000,
     refetchInterval: 60_000,
     refetchOnWindowFocus: false,
     retry: false,
-    queryFn: async () => fetchAllProviderUsage(),
+    queryFn: async () => {
+      if (!scope) return fetchAllProviderUsage();
+      const data = await fetchAllProviderUsage(
+        scope === "antigravity" ? { provider: "antigravity" } : { excludeProvider: "antigravity" },
+      );
+      // Older remote hosts can ignore excludeProvider. Keep each rail cache scoped.
+      return filterProviderUsageScope(data, scope);
+    },
   });
 }

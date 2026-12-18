@@ -1,17 +1,10 @@
-/**
- * ProjectionThreadRepository - Projection repository interface for threads.
- *
- * Owns persistence operations for projected thread records in the
- * orchestration read model.
- *
- * @module ProjectionThreadRepository
- */
 import {
   IsoDateTime,
   MessageId,
   ModelSelection,
   NonNegativeInt,
   OrchestrationThreadPullRequest,
+  OrchestrationThreadPullRequestLink,
   PendingClaudeCacheReview,
   ThreadNotes,
   ThreadGoal,
@@ -25,6 +18,8 @@ import {
   ThreadCreationSource,
   ThreadEnvironmentMode,
   ThreadId,
+  UsageLimitRecovery,
+  UsageLimitRecoverySource,
   TurnId,
 } from "@synara/contracts";
 import { Option, Schema, ServiceMap } from "effect";
@@ -70,7 +65,6 @@ export const ProjectionThread = Schema.Struct({
   forkSourceThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   forkSourceMessageId: Schema.optional(Schema.NullOr(MessageId)),
   sidechatSourceThreadId: Schema.optional(Schema.NullOr(ThreadId)),
-  // Standalone sidechats only (see ThreadSidechatContext); null for every other thread.
   sidechatContext: Schema.optional(Schema.NullOr(ThreadSidechatContext)),
   sidechatLastActivityAt: Schema.optional(Schema.NullOr(IsoDateTime)).pipe(
     Schema.withDecodingDefault(() => null),
@@ -79,10 +73,9 @@ export const ProjectionThread = Schema.Struct({
     Schema.withDecodingDefault(() => null),
   ),
   lastKnownPr: Schema.NullOr(OrchestrationThreadPullRequest),
+  pullRequests: Schema.optional(Schema.NullOr(Schema.Array(OrchestrationThreadPullRequestLink))),
   latestTurnId: Schema.NullOr(TurnId),
   handoff: Schema.NullOr(ThreadHandoff),
-  // Omission preserves an existing review during legacy whole-row upserts;
-  // null explicitly clears it.
   claudeCacheReview: Schema.optional(Schema.NullOr(PendingClaudeCacheReview)),
   pinnedMessages: Schema.NullOr(ThreadPinnedMessages),
   notes: Schema.NullOr(ThreadNotes),
@@ -109,6 +102,11 @@ export const ProjectionThread = Schema.Struct({
   settledAt: Schema.optional(Schema.NullOr(IsoDateTime)).pipe(
     Schema.withDecodingDefault(() => null),
   ),
+  usageLimitRecovery: Schema.optional(Schema.NullOr(UsageLimitRecovery)),
+  usageLimitRecoverySource: Schema.optional(Schema.NullOr(UsageLimitRecoverySource)),
+  usageLimitRecoveryCancelledAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  usageLimitRecoveryCancelledTurnId: Schema.optional(Schema.NullOr(TurnId)),
+  usageLimitRecoveryLastResetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   snoozedUntil: Schema.optional(Schema.NullOr(IsoDateTime)).pipe(
     Schema.withDecodingDefault(() => null),
   ),
@@ -134,44 +132,22 @@ export const ListProjectionThreadsByProjectInput = Schema.Struct({
 });
 export type ListProjectionThreadsByProjectInput = typeof ListProjectionThreadsByProjectInput.Type;
 
-/**
- * ProjectionThreadRepositoryShape - Service API for projected thread records.
- */
 export interface ProjectionThreadRepositoryShape {
-  /**
-   * Insert or replace a projected thread row.
-   *
-   * Upserts by `threadId`.
-   */
   readonly upsert: (thread: ProjectionThread) => Effect.Effect<void, ProjectionRepositoryError>;
 
-  /**
-   * Read a projected thread row by id.
-   */
   readonly getById: (
     input: GetProjectionThreadInput,
   ) => Effect.Effect<Option.Option<ProjectionThread>, ProjectionRepositoryError>;
 
-  /**
-   * List projected threads for a project.
-   *
-   * Returned in deterministic creation order.
-   */
   readonly listByProjectId: (
     input: ListProjectionThreadsByProjectInput,
   ) => Effect.Effect<ReadonlyArray<ProjectionThread>, ProjectionRepositoryError>;
 
-  /**
-   * Soft-delete a projected thread row by id.
-   */
   readonly deleteById: (
     input: DeleteProjectionThreadInput,
   ) => Effect.Effect<void, ProjectionRepositoryError>;
 }
 
-/**
- * ProjectionThreadRepository - Service tag for thread projection persistence.
- */
 export class ProjectionThreadRepository extends ServiceMap.Service<
   ProjectionThreadRepository,
   ProjectionThreadRepositoryShape

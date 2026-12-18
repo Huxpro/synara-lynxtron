@@ -1,17 +1,15 @@
-// FILE: shortcutsSheet.ts
-// Purpose: Build the shortcut reference sections shown by the keyboard shortcuts sheet, and list
-//          the commands the Settings shortcut editor can bind.
-// Layer: UI helper
-// Depends on: keybinding label resolution, project script command mapping, and platform helpers.
-
 import {
   SPACE_JUMP_KEYBINDING_COMMANDS,
   STATIC_KEYBINDING_COMMANDS,
   THREAD_JUMP_KEYBINDING_COMMANDS,
+  THREAD_TAB_JUMP_KEYBINDING_COMMANDS,
   type KeybindingCommand,
   type ResolvedKeybindingRule,
   type ResolvedKeybindingsConfig,
 } from "@synara/contracts";
+import { NATIVE_EDITOR_ON } from "./betaFeatures";
+import { canvasShortcutSheetRows } from "./components/canvas/editor/canvasShortcuts";
+import { t } from "./i18n";
 import { isMacPlatform } from "./lib/utils";
 import { formatShortcutLabel, resolveKeybindingForCommand } from "./keybindings";
 import { commandForProjectScript } from "./projectScripts";
@@ -46,6 +44,7 @@ interface BuildShortcutSheetSectionsOptions {
   projectScripts: ReadonlyArray<ProjectScript>;
   platform: string;
   context: ShortcutSheetContext;
+  canvas?: boolean;
 }
 
 interface ShortcutDefinition {
@@ -60,7 +59,6 @@ const EFFORT_CYCLE_DEFINITION: ShortcutDefinition = {
   description: "Cycle the model's available effort levels and briefly show the selected level.",
 };
 
-// Space jumps address the switcher's visual tab order, so slot 1 is always Void.
 const SPACE_JUMP_DEFINITIONS: readonly ShortcutDefinition[] = Array.from(
   { length: 9 },
   (_, index) => ({
@@ -72,6 +70,23 @@ const SPACE_JUMP_DEFINITIONS: readonly ShortcutDefinition[] = Array.from(
         : "Switch straight to this tab of the space switcher.",
   }),
 );
+
+const THREAD_TAB_JUMP_DEFINITIONS: readonly ShortcutDefinition[] = Array.from(
+  { length: 9 },
+  (_, index) => ({
+    command: `threadTab.jump.${index + 1}` as KeybindingCommand,
+    label: `Jump to tab ${index + 1}`,
+    description: "Switch straight to this open thread tab, counted from the left.",
+  }),
+);
+
+// Registered with the OS by the desktop app, so it works while Synara is in the
+// background. Listed only in Settings, where it can be changed or turned off.
+const QUICK_CHAT_DEFINITION: ShortcutDefinition = {
+  command: "quickChat.toggle",
+  label: "Quick chat",
+  description: "Open a floating prompt from any app to start a new chat.",
+};
 
 const AVAILABLE_NOW_DEFINITIONS: readonly ShortcutDefinition[] = [
   {
@@ -239,6 +254,16 @@ const AVAILABLE_NOW_DEFINITIONS: readonly ShortcutDefinition[] = [
     description: "Open or hide a side chat beside the main conversation.",
   },
   {
+    command: "rightDock.toggle",
+    label: "Toggle right dock",
+    description: "Show or hide the right dock with its last active pane.",
+  },
+  {
+    command: "rightDock.terminal",
+    label: "Terminal beside chat",
+    description: "Open a terminal in the right dock beside the chat, or hide the dock.",
+  },
+  {
     command: "browser.toggle",
     label: "Toggle browser",
     description: "Reveal the built-in browser panel for the active thread.",
@@ -279,6 +304,12 @@ const AVAILABLE_NOW_DEFINITIONS: readonly ShortcutDefinition[] = [
     description: "Cycle to the next thread that is currently visible in the sidebar.",
   },
   {
+    command: "chat.attention.next",
+    label: "Next chat needing attention",
+    description:
+      "Open the most urgent other chat: one waiting on you first, then unseen work, as Activity's Priority ranks them.",
+  },
+  {
     command: "threadTab.previous",
     label: "Previous tab",
     description: "Switch to the open thread tab on the left of the active one.",
@@ -289,14 +320,15 @@ const AVAILABLE_NOW_DEFINITIONS: readonly ShortcutDefinition[] = [
     description: "Switch to the open thread tab on the right of the active one.",
   },
   {
+    command: "threadTab.close",
+    label: "Close tab",
+    description: "Close the active open-thread tab, like a browser tab.",
+  },
+  ...THREAD_TAB_JUMP_DEFINITIONS,
+  {
     command: "editor.openFavorite",
     label: "Open in favorite editor",
     description: "Send the current thread or workspace target to your preferred editor.",
-  },
-  {
-    command: "editor.file.save",
-    label: "Save file",
-    description: "Write the focused editor's unsaved changes back to disk.",
   },
   {
     command: "git.commitAndPush",
@@ -337,6 +369,85 @@ const WORKSPACE_DEFINITIONS: readonly ShortcutDefinition[] = [
   },
 ] as const;
 
+const EDITOR_SAVE_DEFINITION: ShortcutDefinition = {
+  command: "editor.file.save",
+  label: "Save file",
+  description: "Write the focused editor's unsaved changes back to disk.",
+};
+
+const CODE_EDITOR_DEFINITIONS: readonly ShortcutDefinition[] = [
+  {
+    command: "editor.commands",
+    label: "Editor commands",
+    description: "Open the editor command picker for the focused code editor.",
+  },
+  {
+    command: "editor.rename",
+    label: "Rename symbol",
+    description: "Rename the symbol under the cursor across the workspace.",
+  },
+  {
+    command: "editor.goToDefinition",
+    label: "Go to definition",
+    description: "Jump to the definition of the symbol under the cursor.",
+  },
+  {
+    command: "editor.findReferences",
+    label: "Find references",
+    description: "List references to the symbol under the cursor.",
+  },
+  {
+    command: "editor.goToSymbol",
+    label: "Go to symbol in file",
+    description: "Jump to a symbol in the open file.",
+  },
+  {
+    command: "editor.goToLine",
+    label: "Go to line",
+    description: "Jump to a line, or line:column, in the open file.",
+  },
+  {
+    command: "editor.problems",
+    label: "Show problems",
+    description: "List diagnostics for the open file.",
+  },
+  {
+    command: "editor.quickFix",
+    label: "Quick fix",
+    description: "Show quick fixes and refactorings for the code at the cursor.",
+  },
+  {
+    command: "editor.debug.start",
+    label: "Start or continue debugging",
+    description: "Launch the debugger for the open file, or continue a paused session.",
+  },
+  {
+    command: "editor.debug.stop",
+    label: "Stop debugging",
+    description: "Stop the current debug session.",
+  },
+  {
+    command: "editor.debug.toggleBreakpoint",
+    label: "Toggle breakpoint",
+    description: "Add or remove a breakpoint on the cursor line.",
+  },
+  {
+    command: "editor.debug.stepOver",
+    label: "Step over",
+    description: "Run the next statement without entering calls.",
+  },
+  {
+    command: "editor.debug.stepInto",
+    label: "Step into",
+    description: "Enter the next call.",
+  },
+  {
+    command: "editor.debug.stepOut",
+    label: "Step out",
+    description: "Run until the current call returns.",
+  },
+] as const;
+
 const SIDEBAR_TOGGLE_DEFINITION: ShortcutDefinition = {
   command: "sidebar.toggle",
   label: "Toggle sidebar",
@@ -347,12 +458,7 @@ export interface ShortcutEditorDefinition {
   id: string;
   label: string;
   description: string;
-  /**
-   * Commands the row edits together: one, the aliases of one action, or the nine
-   * members of a numbered family in key order.
-   */
   commands: readonly KeybindingCommand[];
-  /** Set for a numbered family; one single-command definition per number key. */
   members?: readonly ShortcutEditorDefinition[];
 }
 
@@ -372,21 +478,31 @@ function singleCommandEditorDefinitions(
 
 /**
  * Every built-in command in the order Settings → Keybindings lists it, bound or not.
- * The two 1–9 families come back as one definition each so the editor can show and
+ * The three 1–9 families come back as one definition each so the editor can show and
  * rebind them as a single shortcut.
  */
-export function listShortcutEditorDefinitions(): ShortcutEditorDefinition[] {
-  const spaceJumpCommands = new Set<KeybindingCommand>(SPACE_JUMP_KEYBINDING_COMMANDS);
+export function listShortcutEditorDefinitions(
+  options: { quickChat?: boolean } = {},
+): ShortcutEditorDefinition[] {
+  const numberedFamilyCommands = new Set<KeybindingCommand>([
+    ...SPACE_JUMP_KEYBINDING_COMMANDS,
+    ...THREAD_TAB_JUMP_KEYBINDING_COMMANDS,
+  ]);
   const definitions: ShortcutEditorDefinition[] = [
     ...singleCommandEditorDefinitions([SIDEBAR_TOGGLE_DEFINITION]),
     ...singleCommandEditorDefinitions(
       AVAILABLE_NOW_DEFINITIONS.filter(
         (definition) =>
           Array.isArray(definition.command) ||
-          !spaceJumpCommands.has(definition.command as KeybindingCommand),
+          !numberedFamilyCommands.has(definition.command as KeybindingCommand),
       ),
     ),
+    ...singleCommandEditorDefinitions([
+      EDITOR_SAVE_DEFINITION,
+      ...(NATIVE_EDITOR_ON ? CODE_EDITOR_DEFINITIONS : []),
+    ]),
     ...singleCommandEditorDefinitions(WORKSPACE_DEFINITIONS),
+    ...(options.quickChat ? singleCommandEditorDefinitions([QUICK_CHAT_DEFINITION]) : []),
     {
       id: "thread.jump",
       label: "Jump to visible thread 1–9",
@@ -401,11 +517,28 @@ export function listShortcutEditorDefinitions(): ShortcutEditorDefinition[] {
       commands: SPACE_JUMP_KEYBINDING_COMMANDS,
       members: singleCommandEditorDefinitions(SPACE_JUMP_DEFINITIONS),
     },
+    {
+      id: "threadTab.jump",
+      label: "Jump to tab 1–9",
+      description: "Switch straight to an open thread tab, counted from the left.",
+      commands: THREAD_TAB_JUMP_KEYBINDING_COMMANDS,
+      members: singleCommandEditorDefinitions(THREAD_TAB_JUMP_DEFINITIONS),
+    },
   ];
 
   const covered = new Set(definitions.flatMap((definition) => definition.commands));
+  // Keep editor commands aligned with the editing engine available on this host, and
+  // leave out the quick chat shortcut where the desktop cannot register it.
+  const hidden = new Set<KeybindingCommand>([
+    ...(NATIVE_EDITOR_ON
+      ? []
+      : singleCommandEditorDefinitions(CODE_EDITOR_DEFINITIONS).flatMap((d) => d.commands)),
+    ...(options.quickChat ? [] : [QUICK_CHAT_DEFINITION.command as KeybindingCommand]),
+  ]);
   for (const command of STATIC_KEYBINDING_COMMANDS) {
-    if (covered.has(command) || command.startsWith("terminal.split")) continue;
+    if (covered.has(command) || hidden.has(command) || command.startsWith("terminal.split")) {
+      continue;
+    }
     definitions.push({
       id: command,
       label: command,
@@ -420,13 +553,14 @@ function modSlashLabel(platform: string): string {
   return isMacPlatform(platform) ? "⌘/" : "Ctrl+/";
 }
 
-/** Human-readable sheet label for a keybinding command, e.g. `chat.new` → "New thread". */
 export function shortcutSheetCommandLabel(command: KeybindingCommand): string | null {
   for (const definitions of [
     [SIDEBAR_TOGGLE_DEFINITION],
     AVAILABLE_NOW_DEFINITIONS,
+    CODE_EDITOR_DEFINITIONS,
     WORKSPACE_DEFINITIONS,
     THREAD_JUMP_DEFINITIONS,
+    [QUICK_CHAT_DEFINITION],
   ]) {
     for (const definition of definitions) {
       const commands = Array.isArray(definition.command)
@@ -584,6 +718,22 @@ export function buildShortcutSheetSections(
     });
   }
 
+  const codeEditorEntries = definitionsToEntries(
+    [EDITOR_SAVE_DEFINITION, ...(NATIVE_EDITOR_ON ? CODE_EDITOR_DEFINITIONS : [])],
+    options.keybindings,
+    options.platform,
+    { ...options.context, terminalFocus: false, editorFocus: true },
+  );
+  if (codeEditorEntries.length > 0) {
+    sections.push({
+      id: "code-editor",
+      title: "Code editor",
+      description: "Available while a code editor has focus.",
+      tone: "muted",
+      entries: codeEditorEntries,
+    });
+  }
+
   if (!currentEntries.some((entry) => entry.command === EFFORT_CYCLE_DEFINITION.command)) {
     const composerEntries = definitionsToEntries(
       [EFFORT_CYCLE_DEFINITION],
@@ -602,12 +752,26 @@ export function buildShortcutSheetSections(
     }
   }
 
+  if (options.canvas === true) {
+    sections.push({
+      id: "canvas",
+      title: t("workspace:canvasShortcutsSection"),
+      description: t("workspace:canvasShortcutsSectionDescription"),
+      tone: "muted",
+      entries: canvasShortcutSheetRows(options.platform).map((row) => ({
+        id: row.id,
+        command: null,
+        binding: null,
+        label: t(row.label),
+        description: "",
+        shortcutLabel: row.shortcutLabel,
+      })),
+    });
+  }
+
   return sections;
 }
 
-// Match a single entry against a free-text query on the human-readable label, the
-// description, and the rendered shortcut label, so a user can search by action name
-// ("terminal"), intent ("split"), or even the key combo itself ("⌘N" / "ctrl+n").
 function shortcutSheetEntryMatchesQuery(entry: ShortcutSheetEntry, needle: string): boolean {
   return (
     entry.label.toLowerCase().includes(needle) ||
@@ -616,9 +780,6 @@ function shortcutSheetEntryMatchesQuery(entry: ShortcutSheetEntry, needle: strin
   );
 }
 
-// Filter each section's entries against a free-text query, dropping sections that end up
-// empty. Shared by the keyboard-shortcuts dialog (Mod+/) and the settings reference panel
-// so the two surfaces search identically.
 export function filterShortcutSheetSections(
   sections: ShortcutSheetSection[],
   query: string,

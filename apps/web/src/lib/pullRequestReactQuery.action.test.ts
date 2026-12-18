@@ -32,6 +32,15 @@ import {
 } from "./pullRequestReactQuery";
 import { deferred } from "./pullRequestReactQuery.testUtils";
 
+const snapshot = (pullRequest: GitResolvedPullRequest) =>
+  ({
+    pullRequest,
+    checks: [],
+    comments: [],
+    commentsTruncated: false,
+    commentsError: null,
+  }) satisfies GitPullRequestSnapshotResult;
+
 describe("pullRequestActionMutationOptions", () => {
   beforeEach(() => {
     getGitStatus.mockReset();
@@ -84,7 +93,6 @@ describe("pullRequestActionMutationOptions", () => {
         pr: { isDraft: pr.isDraft },
       });
 
-      // Git activity and check updates must survive a failed status change.
       queryClient.setQueryData<Record<string, unknown>>(statusKey, (current) =>
         current ? { ...current, aheadCount: 2 } : current,
       );
@@ -271,14 +279,6 @@ describe("pullRequestActionMutationOptions", () => {
       ...matchingPullRequest,
       url: "https://github.com/other/repository/pull/42",
     };
-    const snapshot = (pullRequest: GitResolvedPullRequest) =>
-      ({
-        pullRequest,
-        checks: [],
-        comments: [],
-        commentsTruncated: false,
-        commentsError: null,
-      }) satisfies GitPullRequestSnapshotResult;
     const matchingRequest = deferred<GitPullRequestSnapshotResult>();
     const otherNumberRequest = deferred<GitPullRequestSnapshotResult>();
     const otherRepositoryRequest = deferred<GitPullRequestSnapshotResult>();
@@ -375,8 +375,6 @@ describe("pullRequestActionMutationOptions", () => {
       invalidate.mockRestore();
     }
 
-    // Mirrors TanStack's mutation lifecycle: a rejected onSuccess callback is routed through
-    // onError/onSettled even though the mutation function itself already returned success.
     if (callbackError) {
       await Reflect.apply(action.onError!, undefined, [callbackError, input, context, undefined]);
     }

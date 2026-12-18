@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "@rstest/core";
+import { t } from "~/i18n";
 
 import {
   sidebarPendingApprovalColorClass,
@@ -28,9 +29,18 @@ describe("sidebar status glyph", () => {
       new URL("../../../../web/src/components/SidebarStatusTrailingGlyph.tsx", import.meta.url),
       "utf8",
     );
-    expect(upstream).toContain('aria-label="Snooze reminder"');
-    expect(upstream).toContain(
-      'count > 0 ? `In background · ${count} ${count === 1 ? "task" : "tasks"}` : "In background"',
+    // Upstream names them by message key (since v1.1.0); the English messages are the copy.
+    expect(upstream).toContain('aria-label={t("workspace:snoozeReminder")}');
+    expect(upstream.replace(/\s+/g, " ")).toContain(
+      'count > 0 ? t("workspace:inBackground2", { value0: count, value1: count === 1 ? t("workspace:task") : t("common:view_tasks"), }) : t("workspace:inBackground")',
+    );
+    expect(t("workspace:snoozeReminder")).toBe(sidebarStatusGlyphLabel({ label: "Reminder" }));
+    expect(t("workspace:inBackground")).toBe(sidebarStatusGlyphLabel({ label: "In Background" }));
+    expect(t("workspace:inBackground2", { value0: 3, value1: t("common:view_tasks") })).toBe(
+      sidebarStatusGlyphLabel({ label: "In Background", backgroundTaskCount: 3 }),
+    );
+    expect(t("workspace:inBackground2", { value0: 1, value1: t("workspace:task") })).toBe(
+      sidebarStatusGlyphLabel({ label: "In Background", backgroundTaskCount: 1 }),
     );
   });
 

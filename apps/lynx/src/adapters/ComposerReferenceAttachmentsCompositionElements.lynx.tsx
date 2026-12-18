@@ -1,4 +1,5 @@
 import { ReferenceAttachmentCard } from "./ReferenceAttachmentCard.lynx";
+import { getFormatLocale, t } from "~/i18n";
 import { type ReactNode } from "@lynx-js/react";
 
 import { formatPastedTextCountLabel, pastedTextTitle } from "@synara-web/lib/composerPastedText";
@@ -158,7 +159,7 @@ export function ComposerPastedTextAttachmentElement({
       subtitle={
         <view className={showInteraction.className} {...showInteraction.eventProps}>
           <text className="ComposerReferenceCardActionTextLynx">
-            Show in text field · {formatPastedTextCountLabel(pastedText)}
+            Show in text field · {formatPastedTextCountLabel(pastedText, t, getFormatLocale())}
           </text>
           <ChevronRightIcon
             className="ComposerReferenceActionChevronLynx"
@@ -169,7 +170,7 @@ export function ComposerPastedTextAttachmentElement({
       }
       remove={
         <ComposerReferenceRemoveButton
-          label={`Remove pasted text (${formatPastedTextCountLabel(pastedText)})`}
+          label={`Remove pasted text (${formatPastedTextCountLabel(pastedText, t, getFormatLocale())})`}
           onRemove={onRemove}
         />
       }

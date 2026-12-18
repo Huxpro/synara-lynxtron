@@ -1,12 +1,3 @@
-/**
- * ProviderAdapterRegistryLive - In-memory provider adapter lookup layer.
- *
- * Binds provider kinds (codex/claudeAgent/...) to concrete adapter services.
- * This layer only performs adapter lookup; it does not route session-scoped
- * calls or own provider lifecycle workflows.
- *
- * @module ProviderAdapterRegistryLive
- */
 import type { ProviderInstanceId, ProviderRuntimeEvent, ProviderSession } from "@synara/contracts";
 import { deriveProviderInstances } from "@synara/shared/providerInstances";
 import { Effect, Layer, Stream } from "effect";
@@ -49,10 +40,6 @@ function stampSessionForInstance(
     : { ...session, providerInstanceId: instanceId };
 }
 
-// Some adapters do not persist providerInstanceId on their sessions. The
-// registry remembers which instance started each untagged thread so those
-// live sessions stay visible to the facade that owns them instead of being
-// misattributed to the driver's default instance.
 type UntaggedSessionClaims = Map<string, ProviderInstanceId>;
 
 function sessionBelongsToInstance(
@@ -127,16 +114,23 @@ function adapterFacadeForInstance(
         ),
       );
 
-  const hasSession: ProviderAdapterShape<ProviderAdapterError>["hasSession"] = (threadId) =>
+  const hasRetainedSession: ProviderAdapterShape<ProviderAdapterError>["hasSession"] = (threadId) =>
     listSessions().pipe(
       Effect.map((sessions) => sessions.some((session) => session.threadId === threadId)),
     );
 
-  const stopSession: ProviderAdapterShape<ProviderAdapterError>["stopSession"] = (threadId) =>
-    hasSession(threadId).pipe(
-      Effect.flatMap((hasActiveSession) =>
-        hasActiveSession ? adapter.stopSession(threadId) : Effect.void,
+  const hasSession: ProviderAdapterShape<ProviderAdapterError>["hasSession"] = (threadId) =>
+    hasRetainedSession(threadId).pipe(
+      Effect.flatMap((retained) =>
+        retained && adapter.hasRetainedSession
+          ? adapter.hasSession(threadId)
+          : Effect.succeed(retained),
       ),
+    );
+
+  const stopSession: ProviderAdapterShape<ProviderAdapterError>["stopSession"] = (threadId) =>
+    hasRetainedSession(threadId).pipe(
+      Effect.flatMap((retained) => (retained ? adapter.stopSession(threadId) : Effect.void)),
       Effect.tap(() =>
         Effect.sync(() => {
           if (untaggedClaims.get(threadId) === instanceId) {
@@ -166,9 +160,6 @@ function adapterFacadeForInstance(
       ),
     );
 
-  // Native forks can spawn an untagged runtime session for the new thread;
-  // claim it for this instance like startSession does so listSessions keeps
-  // seeing it.
   const forkThread: ProviderAdapterShape<ProviderAdapterError>["forkThread"] = adapter.forkThread
     ? (input) =>
         Effect.gen(function* () {
@@ -197,6 +188,7 @@ function adapterFacadeForInstance(
     stopSession,
     listSessions,
     hasSession,
+    ...(adapter.hasRetainedSession ? { hasRetainedSession } : {}),
     stopAll,
     ...(forkThread ? { forkThread } : {}),
     streamEvents: adapter.streamEvents.pipe(

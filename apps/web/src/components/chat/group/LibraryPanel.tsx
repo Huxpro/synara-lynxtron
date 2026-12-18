@@ -1,12 +1,3 @@
-// FILE: LibraryPanel.tsx
-// Purpose: Group Library panel — the third chat auxiliary surface. Lists the
-//          per-group git-versioned file store served by the
-//          `projectAgent.library.*` RPCs and the /api/library/upload route:
-//          search, type filter, list/grid views, expandable folders, preview,
-//          rename/delete, version history with restore, and the remote-push
-//          status pill.
-// Layer: Chat UI component
-
 import { SidePanelOverlay } from "~/components/chat/SidePanelOverlay";
 import type { LibraryCommit, LibraryEntry, ProjectId } from "@synara/contracts";
 import { formatBytes } from "@synara/shared/formatBytes";
@@ -68,6 +59,8 @@ import {
   DEFAULT_EXPANDED_DIRECTORIES,
   DEFAULT_LIBRARY_SORT,
   flattenLibraryRows,
+  entryMatchesLibraryFilters,
+  sortLibraryEntries,
   type LibraryRow,
   type LibrarySortKey,
   type LibrarySortState,
@@ -76,38 +69,50 @@ import {
   nextLibrarySort,
   toggleLibraryDirectory,
 } from "./libraryPanel.logic";
-import { useGroupLibrary } from "./useGroupLibrary";
+import { useGroupLibrary, useLibrarySearch } from "./useGroupLibrary";
+import { useTranslation } from "~/i18n";
 
 export interface LibraryPanelProps {
   open: boolean;
   variant: "docked" | "floating";
+  memberThreadIds?: readonly string[];
   projectId: ProjectId | null;
   onClose: () => void;
 }
 
 const TYPE_FILTER_OPTIONS: ReadonlyArray<{
   readonly value: LibraryTypeFilter;
-  readonly label: string;
+  readonly labelKey: string;
 }> = [
-  { value: "all", label: "All" },
-  { value: "documents", label: "Documents" },
-  { value: "images", label: "Images" },
-  { value: "code", label: "Code" },
-  { value: "other", label: "Other" },
+  { value: "all", labelKey: "workspace:all" },
+  { value: "documents", labelKey: "workspace:documents" },
+  { value: "images", labelKey: "workspace:images" },
+  { value: "code", labelKey: "common:code" },
+  { value: "other", labelKey: "chat:other" },
 ];
+
+const TYPE_FILTER_LABEL_KEY_BY_VALUE = new Map(
+  TYPE_FILTER_OPTIONS.map((option) => [option.value, option.labelKey]),
+);
 
 const VIEW_MODE_OPTIONS = [
-  { value: "list" as const, label: "List" },
-  { value: "grid" as const, label: "Grid" },
+  { value: "list" as const, labelKey: "workspace:list" },
+  { value: "grid" as const, labelKey: "workspace:grid" },
 ];
 
-// The server names delete commits "Delete <relativePath>" (wsRpc.ts) — the only
-// whole-library commit kind the row-level Restore button can act on.
 function deletedPathFromCommitMessage(message: string): string | null {
   return message.startsWith("Delete ") ? message.slice("Delete ".length) : null;
 }
 
-export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanelProps) {
+export function LibraryPanel({
+  open,
+  variant,
+  projectId,
+  memberThreadIds,
+  onClose,
+}: LibraryPanelProps) {
+  const { t, formatLocale } = useTranslation();
+
   const library = useGroupLibrary({ projectId, enabled: open && projectId !== null });
   const [query, setQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState<LibraryTypeFilter>("all");
@@ -120,29 +125,35 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [historyPath, setHistoryPath] = useState<string | null>(null);
   const [historyCommits, setHistoryCommits] = useState<readonly LibraryCommit[] | null>(null);
-  // Empty string = the whole-library log (delete/rename commits included); any other
-  // value is a per-entry log.
   const [historyScope, setHistoryScope] = useState<"entry" | "library">("entry");
   const [deleteTarget, setDeleteTarget] = useState<LibraryEntry | null>(null);
   const [renameTarget, setRenameTarget] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // Set by the row context menu's "Upload here"; cleared after each pick so a
-  // plain + Add still lands at the root.
   const uploadDirectoryRef = useRef<string | undefined>(undefined);
-  // Latest history request wins — a slow response must not clobber a newer view.
   const historyGenerationRef = useRef(0);
 
+  const searchQuery = open ? query.trim() : "";
+  const { page, more } = useLibrarySearch(projectId, searchQuery, library.entriesByDir);
   const rows = useMemo(
     () =>
-      flattenLibraryRows({
-        entriesByDir: library.entriesByDir,
-        expandedDirectories,
-        sort,
-        typeFilter,
-        query,
-      }),
-    [library.entriesByDir, expandedDirectories, sort, typeFilter, query],
+      searchQuery && !page?.legacy
+        ? sortLibraryEntries(
+            (page?.entries ?? []).filter((entry) =>
+              entry.kind === "file"
+                ? entryMatchesLibraryFilters(entry, { typeFilter, query })
+                : typeFilter === "all",
+            ),
+            sort,
+          ).map((entry) => ({ entry, depth: 0 }))
+        : flattenLibraryRows({
+            entriesByDir: library.entriesByDir,
+            expandedDirectories,
+            sort,
+            typeFilter,
+            query,
+          }),
+    [library.entriesByDir, expandedDirectories, sort, typeFilter, query, page, searchQuery],
   );
 
   const openFile = useCallback((entry: LibraryEntry) => {
@@ -163,12 +174,18 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
   const handleEntryClick = useCallback(
     (entry: LibraryEntry) => {
       if (entry.kind === "directory") {
-        toggleDirectory(entry);
+        if (searchQuery) {
+          setQuery("");
+          const parts = entry.relativePath.split("/");
+          const parents = parts.map((_, i) => parts.slice(0, i + 1).join("/"));
+          setExpandedDirectories((previous) => new Set([...previous, ...parents]));
+          for (const dir of parents) void library.loadDirectory(dir);
+        } else toggleDirectory(entry);
       } else {
         openFile(entry);
       }
     },
-    [openFile, toggleDirectory],
+    [openFile, toggleDirectory, searchQuery, library],
   );
 
   const showHistory = useCallback(
@@ -206,8 +223,7 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
     }
   }, [historyPath, historyScope, library]);
 
-  // Cancelling the system picker fires no change event — when focus returns with no
-  // files selected, the "Upload here" target would leak into the next root-level Add.
+  // Cancelling the system picker fires no change event, so the "Upload here" target would leak into the next root-level Add.
   const pickUploadDirectory = useCallback((directory: string | undefined) => {
     uploadDirectoryRef.current = directory;
     fileInputRef.current?.click();
@@ -229,12 +245,12 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
       if (!api) return;
       const clicked = await api.contextMenu.show(
         [
-          { id: "rename" as const, label: "Rename" },
+          { id: "rename" as const, label: t("workspace:rename") },
           ...(entry.kind === "directory"
-            ? [{ id: "upload-here" as const, label: "Upload here" }]
+            ? [{ id: "upload-here" as const, label: t("workspace:uploadHere") }]
             : []),
-          { id: "delete" as const, label: "Delete" },
-          { id: "history" as const, label: "History" },
+          { id: "delete" as const, label: t("computer:detail_delete") },
+          { id: "history" as const, label: t("workspace:history") },
         ],
         { x: event.clientX, y: event.clientY },
       );
@@ -255,7 +271,7 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
         void showHistory(entry);
       }
     },
-    [pickUploadDirectory, showHistory],
+    [pickUploadDirectory, showHistory, t],
   );
 
   const confirmDelete = useCallback(async () => {
@@ -284,8 +300,7 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
   const handleUploadChange = useCallback(
     async (fileList: FileList | null) => {
       if (!fileList) return;
-      // Sequential like composerSend: several max-size uploads must not burst
-      // concurrent body buffers.
+      // Upload sequentially so several max-size uploads do not buffer request bodies concurrently.
       const uploadDirectory = uploadDirectoryRef.current;
       uploadDirectoryRef.current = undefined;
       for (const file of Array.from(fileList)) {
@@ -296,9 +311,6 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
     [library],
   );
 
-  // The coordinator and its threads write into the library on their own — refetch
-  // the loaded listing when the window regains focus and whenever a group thread's
-  // latest turn completes, matching how stale the list actually goes.
   useEffect(() => {
     if (!open || !projectId) return;
     const onFocus = () => void library.load();
@@ -312,11 +324,13 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
     () =>
       sidebarThreads
         .filter(
-          (thread) => thread.projectId === projectId && thread.latestTurn?.state === "completed",
+          (thread) =>
+            (thread.projectId === projectId || memberThreadIds?.includes(thread.id)) &&
+            thread.latestTurn?.state === "completed",
         )
         .map((thread) => `${thread.id}:${thread.latestTurn?.turnId ?? ""}`)
         .join(","),
-    [sidebarThreads, projectId],
+    [sidebarThreads, projectId, memberThreadIds],
   );
   const lastTurnCompleteSignatureRef = useRef(turnCompleteSignature);
   useEffect(() => {
@@ -333,12 +347,12 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
   const content = (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-center gap-1 px-2 pb-1 pt-0.5">
-        <EnvironmentPanelTitle>Library</EnvironmentPanelTitle>
+        <EnvironmentPanelTitle>{t("chat:library")}</EnvironmentPanelTitle>
         <div className="ml-auto flex items-center gap-0.5">
           <IconButton
             type="button"
-            label="Add files"
-            tooltip="Add files"
+            label={t("workspace:addFiles")}
+            tooltip={t("workspace:addFiles")}
             disabled={library.busy}
             onClick={() => pickUploadDirectory(undefined)}
           >
@@ -346,16 +360,16 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
           </IconButton>
           <IconButton
             type="button"
-            label="Library history"
-            tooltip="History"
+            label={t("workspace:libraryHistory")}
+            tooltip={t("workspace:history")}
             onClick={() => void showLibraryHistory()}
           >
             <HistoryIcon className="size-3.5" />
           </IconButton>
           <IconButton
             type="button"
-            label={fullHeight ? "Collapse library" : "Expand library"}
-            tooltip={fullHeight ? "Collapse" : "Expand"}
+            label={fullHeight ? t("workspace:collapseLibrary") : t("workspace:expandLibrary")}
+            tooltip={fullHeight ? t("workspace:collapse") : t("chat:generatedImage_expand")}
             onClick={() => setFullHeight((current) => !current)}
           >
             {fullHeight ? (
@@ -364,7 +378,12 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
               <PanelExpandIcon className="size-3.5" />
             )}
           </IconButton>
-          <IconButton type="button" label="Close library" tooltip="Close" onClick={onClose}>
+          <IconButton
+            type="button"
+            label={t("workspace:closeLibrary")}
+            tooltip={t("common:app_close")}
+            onClick={onClose}
+          >
             <XIcon className="size-3.5" />
           </IconButton>
         </div>
@@ -374,29 +393,33 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
         <SearchInput
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search library..."
-          aria-label="Search library"
+          maxLength={256}
+          placeholder={t("workspace:searchLibrary2")}
+          aria-label={t("workspace:searchLibrary")}
         />
       </div>
 
       <div className="flex items-center gap-1.5 px-2 pb-1.5">
-        {/* Ghost select, like the panel's other pickers: the filter reads as a
-            label until it is used, instead of a boxed native control. */}
         <Select
           value={typeFilter}
           onValueChange={(next) => {
             if (next !== null) setTypeFilter(next as LibraryTypeFilter);
           }}
         >
-          <SelectTrigger variant="ghost" size="xs" className="w-auto min-w-0" aria-label="Type">
+          <SelectTrigger
+            variant="ghost"
+            size="xs"
+            className="w-auto min-w-0"
+            aria-label={t("workspace:type")}
+          >
             <SelectValue>
-              {TYPE_FILTER_OPTIONS.find((option) => option.value === typeFilter)?.label}
+              {t(TYPE_FILTER_LABEL_KEY_BY_VALUE.get(typeFilter) ?? "workspace:all")}
             </SelectValue>
           </SelectTrigger>
           <SelectPopup surface="composer">
             {TYPE_FILTER_OPTIONS.map((option) => (
               <SelectItem key={option.value} value={option.value}>
-                {option.label}
+                {t(option.labelKey)}
               </SelectItem>
             ))}
           </SelectPopup>
@@ -405,8 +428,11 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
           <SettingsSegmentedControl
             value={viewMode}
             onValueChange={setViewMode}
-            options={VIEW_MODE_OPTIONS}
-            ariaLabel="View mode"
+            options={VIEW_MODE_OPTIONS.map((option) => ({
+              value: option.value,
+              label: t(option.labelKey),
+            }))}
+            ariaLabel={t("workspace:viewMode")}
           />
         </div>
         <input
@@ -414,7 +440,7 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
           type="file"
           multiple
           className="hidden"
-          aria-label="Upload files to the library"
+          aria-label={t("workspace:uploadFilesToTheLibrary")}
           onChange={(event) => void handleUploadChange(event.target.files)}
         />
       </div>
@@ -428,14 +454,16 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
                 ? "border-destructive/40 text-destructive"
                 : "border-[color:var(--color-border)] text-muted-foreground",
             )}
-            title={remoteStatus.lastPushError ?? remoteStatus.lastPushAt ?? "Not pushed yet"}
+            title={
+              remoteStatus.lastPushError ?? remoteStatus.lastPushAt ?? t("workspace:notPushedYet")
+            }
           >
             <CloudSyncIcon className="size-3" />
             {remoteStatus.lastPushError
-              ? "Push failed"
+              ? t("git:pushFailed")
               : remoteStatus.lastPushAt
-                ? "Pushed"
-                : "Not pushed yet"}
+                ? t("workspace:pushed")
+                : t("workspace:notPushedYet")}
           </span>
         </div>
       ) : null}
@@ -451,8 +479,8 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
           <div className="flex items-center px-2 pb-1">
             <button
               type="button"
-              aria-label={`Back to library from ${previewPath}`}
-              title="Back to library"
+              aria-label={t("workspace:backToLibraryFrom", { value0: previewPath })}
+              title={t("workspace:backToLibrary")}
               className="flex min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 py-0.5 text-left text-ui-sm text-muted-foreground transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
               onClick={() => setPreviewPath(null)}
             >
@@ -476,8 +504,8 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
           <div className="flex items-center px-2 pb-1">
             <button
               type="button"
-              aria-label="Back to library from history"
-              title="Back to library"
+              aria-label={t("workspace:backToLibraryFromHistory")}
+              title={t("workspace:backToLibrary")}
               className="flex min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 py-0.5 text-left text-ui-sm text-muted-foreground transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
               onClick={() => {
                 setHistoryPath(null);
@@ -487,20 +515,22 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
               <ArrowLeftIcon className="size-3.5 shrink-0" />
               <span
                 className="min-w-0 truncate"
-                title={historyScope === "library" ? "Library" : historyPath}
+                title={historyScope === "library" ? t("chat:library") : historyPath}
               >
-                {historyScope === "library" ? "History" : `History — ${historyPath}`}
+                {historyScope === "library"
+                  ? t("workspace:history")
+                  : t("workspace:history2", { value0: historyPath })}
               </span>
             </button>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-1">
             {historyCommits === null ? (
               <PanelStateMessage density="compact" fill="flex">
-                <p>Loading history…</p>
+                <p>{t("workspace:loadingHistory")}</p>
               </PanelStateMessage>
             ) : historyCommits.length === 0 ? (
               <PanelStateMessage density="compact" fill="flex">
-                <p>No versions yet.</p>
+                <p>{t("workspace:noVersionsYet")}</p>
               </PanelStateMessage>
             ) : (
               <ul className="flex flex-col gap-0.5">
@@ -520,7 +550,8 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
                           {commit.message}
                         </p>
                         <p className="text-ui-xs text-muted-foreground">
-                          {commit.sha.slice(0, 7)} · {formatRelativeTime(commit.at)}
+                          {commit.sha.slice(0, 7)} ·{" "}
+                          {formatRelativeTime(commit.at, undefined, formatLocale)}
                         </p>
                       </div>
                       {restorePath !== null && restoreSha !== undefined ? (
@@ -534,15 +565,18 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
                               if (restored) {
                                 toastManager.add({
                                   type: "success",
-                                  title: "Restored",
-                                  description: `${restorePath} was restored from ${restoreSha.slice(0, 7)}.`,
+                                  title: t("workspace:restored"),
+                                  description: t("workspace:wasRestoredFrom", {
+                                    value0: restorePath,
+                                    value1: restoreSha.slice(0, 7),
+                                  }),
                                 });
                                 void refreshHistory();
                               }
                             });
                           }}
                         >
-                          Restore
+                          {t("common:app_restore")}
                         </Button>
                       ) : null}
                     </li>
@@ -555,23 +589,21 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
       ) : (
         <>
           {viewMode === "list" ? (
-            // Quiet sentence-case sort headers with no rule under them: the rows
-            // below carry the structure.
             <div className="grid grid-cols-[1fr_auto] items-center gap-1 px-3 pb-0.5 text-ui-xs text-muted-foreground">
               {(
                 [
-                  ["name", "Name"],
-                  ["modifiedAt", "Date modified"],
+                  ["name", "common:scripts_name"],
+                  ["modifiedAt", "workspace:dateModified"],
                 ] as ReadonlyArray<readonly [LibrarySortKey, string]>
-              ).map(([key, label]) => (
+              ).map(([key, labelKey]) => (
                 <button
                   key={key}
                   type="button"
                   className="flex items-center gap-0.5 text-left transition-colors hover:text-foreground"
-                  aria-label={`Sort by ${label}`}
+                  aria-label={t("workspace:sortBy", { value0: t(labelKey) })}
                   onClick={() => setSort((current) => nextLibrarySort(current, key))}
                 >
-                  {label}
+                  {t(labelKey)}
                   {sort.key === key ? (
                     sort.direction === "asc" ? (
                       <ArrowUpIcon className="size-2.5" />
@@ -584,12 +616,26 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
             </div>
           ) : null}
           <div className="min-h-0 flex-1 overflow-y-auto p-1" data-library-view={viewMode}>
-            {emptyLibrary ? (
+            {searchQuery && (page?.legacy || page?.partial || page?.error) ? (
+              <p role="status" className="px-2 py-1 text-ui-sm text-muted-foreground">
+                {t(page.legacy ? "workspace:libraryLocalSearch" : "workspace:libraryPartialSearch")}
+              </p>
+            ) : null}
+            {page?.cursor != null ? (
+              <Button size="sm" variant="ghost" disabled={page.busy} onClick={() => void more()}>
+                {t("workspace:libraryMore")}
+              </Button>
+            ) : null}
+            {searchQuery && !page ? (
+              <p className="p-2 text-ui-sm text-muted-foreground" role="status">
+                {t("workspace:librarySearching")}
+              </p>
+            ) : emptyLibrary ? (
               <PanelStateMessage density="compact" fill="flex">
                 {query || typeFilter !== "all" ? (
-                  <p>No files match.</p>
+                  <p>{t("workspace:noFilesMatch")}</p>
                 ) : (
-                  <p>No files yet. Add documents or artifacts for this hub.</p>
+                  <p>{t("workspace:noFilesYetAddDocumentsOrArtifactsForThis")}</p>
                 )}
               </PanelStateMessage>
             ) : viewMode === "grid" ? (
@@ -637,14 +683,9 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
       <SidePanelOverlay
         open={open}
         variant={variant}
-        // Expanded, the overlay spans the whole chat column so the card's
-        // max width is measured against the column, never the window.
         className={fullHeight ? "left-0 items-end" : undefined}
         cardClassName={cn(
           "transition-[width] duration-200 ease-out motion-reduce:transition-none",
-          // Collapsed is a narrow card capped below the overlay; expanded grows
-          // both ways — full height and a reading width for documents — but
-          // never wider than the chat column it sits in.
           fullHeight ? "h-full w-[48rem] max-w-full" : "w-72 max-h-[70%]",
         )}
       >
@@ -659,16 +700,18 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
         <AlertDialogPopup>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              Delete {deleteTarget?.kind === "directory" ? "folder" : "file"} "{deleteTarget?.name}
+              {t("computer:detail_delete")}{" "}
+              {deleteTarget?.kind === "directory" ? t("workspace:folder2") : t("common:file")} "
+              {deleteTarget?.name}
               "?
             </AlertDialogTitle>
             <AlertDialogDescription>
-              This removes it from the library. It can be restored from History.
+              {t("workspace:thisRemovesItFromTheLibraryItCanBe")}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogClose render={<Button variant="outline" size="sm" />}>
-              Cancel
+              {t("common:form_cancel")}
             </AlertDialogClose>
             <Button
               size="sm"
@@ -676,7 +719,7 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
               disabled={library.busy}
               onClick={() => void confirmDelete()}
             >
-              Delete
+              {t("computer:detail_delete")}
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>
@@ -696,6 +739,8 @@ function LibraryListRow(props: {
   onOpen: (entry: LibraryEntry) => void;
   onContextMenu: (entry: LibraryEntry, event: ReactMouseEvent<HTMLElement>) => void;
 }) {
+  const { t, formatLocale } = useTranslation();
+
   const { entry, depth } = props.row;
   return (
     <div
@@ -707,11 +752,12 @@ function LibraryListRow(props: {
           <Input
             autoFocus
             value={props.renameDraft}
-            aria-label={`Rename ${entry.name}`}
+            aria-label={t("workspace:rename2", { value0: entry.name })}
             className="h-6 flex-1 text-ui"
             onChange={(event) => props.onRenameDraftChange(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter") props.onRenameCommit();
+              // An IME composing text owns Enter.
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) props.onRenameCommit();
               if (event.key === "Escape") props.onRenameCancel();
             }}
             onBlur={props.onRenameCommit}
@@ -737,9 +783,12 @@ function LibraryListRow(props: {
           <span className="min-w-0 truncate font-medium">{entry.name}</span>
         </button>
       )}
-      <span className="pr-1 text-ui-xs text-muted-foreground/80">
+      <span className="pr-1 text-ui-xs text-[var(--color-text-foreground-tertiary)]">
         {entry.kind === "file"
-          ? `${formatBytes(entry.sizeBytes)} · ${formatRelativeTime(entry.modifiedAt)}`
+          ? t("common:symbol9", {
+              value0: formatBytes(entry.sizeBytes),
+              value1: formatRelativeTime(entry.modifiedAt, undefined, formatLocale),
+            })
           : ""}
       </span>
     </div>
@@ -756,6 +805,8 @@ function LibraryGridTile(props: {
   onOpen: (entry: LibraryEntry) => void;
   onContextMenu: (entry: LibraryEntry, event: ReactMouseEvent<HTMLElement>) => void;
 }) {
+  const { t } = useTranslation();
+
   const { entry, depth } = props.row;
   if (props.renaming) {
     return (
@@ -763,11 +814,12 @@ function LibraryGridTile(props: {
         <Input
           autoFocus
           value={props.renameDraft}
-          aria-label={`Rename ${entry.name}`}
+          aria-label={t("workspace:rename2", { value0: entry.name })}
           className="h-6 flex-1 text-ui"
           onChange={(event) => props.onRenameDraftChange(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") props.onRenameCommit();
+            // An IME composing text owns Enter.
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) props.onRenameCommit();
             if (event.key === "Escape") props.onRenameCancel();
           }}
           onBlur={props.onRenameCommit}
@@ -791,7 +843,7 @@ function LibraryGridTile(props: {
       <span className="flex min-w-0 flex-1 flex-col items-start overflow-hidden">
         <span className="w-full truncate font-medium">{entry.name}</span>
         {depth > 0 ? (
-          <span className="w-full truncate text-ui-xs text-muted-foreground/70">
+          <span className="w-full truncate text-ui-xs text-[var(--color-text-foreground-tertiary)]">
             {entry.relativePath}
           </span>
         ) : null}

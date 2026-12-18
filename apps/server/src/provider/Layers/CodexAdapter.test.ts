@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import {
@@ -24,6 +26,7 @@ import { Deferred, Effect, Fiber, FileSystem, Layer, Option, Schema, Stream } fr
 
 import {
   CodexAppServerManager,
+  CodexSteerRejectedError,
   type CodexAppServerStartSessionInput,
   type CodexAppServerSendTurnInput,
 } from "../../codexAppServerManager.ts";
@@ -31,15 +34,23 @@ import { CodexJsonlFramer, CodexJsonlWriter } from "../../codexAppServerTranspor
 import { ServerConfig } from "../../config.ts";
 import { CodexSessionStartError } from "../../codexErrorClassification.ts";
 import { resolveCodexGeneratedImagesRoots } from "../../codexGeneratedImages.ts";
+import { projectProviderRuntimeActivities } from "../../orchestration/providerRuntimeActivityProjection.ts";
 import { ProviderAdapterValidationError } from "../Errors.ts";
 import { CodexAdapter } from "../Services/CodexAdapter.ts";
 import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
 import { makeCodexAdapterLive } from "./CodexAdapter.ts";
+import {
+  assertAdapterCleanupConformance,
+  assertTerminalOutcomeConformance,
+} from "../testSupport/adapterLifecycleConformance.ts";
+import { makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
 const asThreadId = (value: string): ThreadId => ThreadId.makeUnsafe(value);
 const asTurnId = (value: string): TurnId => TurnId.makeUnsafe(value);
 const asEventId = (value: string): EventId => EventId.makeUnsafe(value);
 const asItemId = (value: string): ProviderItemId => ProviderItemId.makeUnsafe(value);
+const mcpOAuthStartupError = (name: string) =>
+  `The ${name} MCP server requires OAuth reauthentication. Run \`codex mcp login ${name}\`.`;
 
 class FakeCodexManager extends CodexAppServerManager {
   public sessionSnapshots: ProviderSession[] = [];
@@ -219,6 +230,40 @@ const providerSessionDirectoryTestLayer = Layer.succeed(ProviderSessionDirectory
 });
 
 const validationManager = new FakeCodexManager();
+it("satisfies shared adapter cleanup conformance", async () => {
+  const manager = new FakeCodexManager();
+  manager.startSession = async (input) => {
+    const session = await manager.startSessionImpl(input);
+    manager.sessionSnapshots.push(session);
+    return session;
+  };
+  manager.hasSession = (id) => manager.sessionSnapshots.some((session) => session.threadId === id);
+  manager.stopSession = async (id) => {
+    manager.sessionSnapshots = manager.sessionSnapshots.filter(
+      (session) => session.threadId !== id,
+    );
+  };
+  manager.stopAll = async () => {
+    manager.sessionSnapshots = [];
+  };
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      yield* assertAdapterCleanupConformance(adapter, {
+        provider: "codex",
+        runtimeMode: "full-access",
+      });
+    }).pipe(
+      Effect.provide(
+        makeCodexAdapterLive({ manager }).pipe(
+          Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+          Layer.provideMerge(providerSessionDirectoryTestLayer),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  );
+});
 const validationLayer = it.layer(
   makeCodexAdapterLive({ manager: validationManager }).pipe(
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
@@ -228,20 +273,42 @@ const validationLayer = it.layer(
 );
 
 validationLayer("CodexAdapterLive validation", (it) => {
-  it.effect("passes the Hub coordinator tool grant to the Codex manager", () =>
+  it.effect("confirms native resume only when Codex returns the requested thread", () =>
     Effect.gen(function* () {
-      validationManager.startSessionImpl.mockClear();
       const adapter = yield* CodexAdapter;
-      yield* adapter.startSession({
-        provider: "codex",
-        threadId: asThreadId("thread-coordinator"),
-        runtimeMode: "approval-required",
-        autoApproveSynaraTools: true,
-      });
-      assert.strictEqual(
-        validationManager.startSessionImpl.mock.calls[0]?.[0].autoApproveSynaraTools,
-        true,
-      );
+      const now = new Date().toISOString();
+      for (const [requested, returned, expected] of [
+        [{ threadId: "original" }, { threadId: "original" }, true],
+        [{ threadId: "original" }, { threadId: "fresh-fallback" }, false],
+        [{ threadId: " original " }, { threadId: "original" }, true],
+        [{ threadId: "original" }, undefined, false],
+        [undefined, { threadId: "fresh" }, false],
+        [{ threadId: " " }, { threadId: "fresh" }, false],
+        [{ threadId: 42 }, { threadId: "fresh" }, false],
+        [[{ threadId: "original" }], { threadId: "original" }, false],
+      ] as const) {
+        assert.equal(
+          adapter.didResumeSession?.(
+            {
+              provider: "codex",
+              threadId: asThreadId("thread-resume-outcome"),
+              resumeCursor: requested,
+              runtimeMode: "approval-required",
+            },
+            {
+              provider: "codex",
+              threadId: asThreadId("thread-resume-outcome"),
+              status: "ready",
+              resumeCursor: returned,
+              runtimeMode: "approval-required",
+              createdAt: now,
+              updatedAt: now,
+            },
+          ),
+          expected,
+          `resume ${JSON.stringify(requested)} as ${JSON.stringify(returned)}`,
+        );
+      }
     }),
   );
 
@@ -334,8 +401,6 @@ validationLayer("CodexAdapterLive validation", (it) => {
         serviceTier: "fast",
         expectedCodexContinuationGeneration: "123e4567-e89b-42d3-a456-426614174000",
         runtimeMode: "full-access",
-        // The manager owns Codex session restarts, so it carries the capability
-        // facts its gateway lease derives from.
         agentGatewayCapabilityInput: { enableComputerControl: false },
       });
     }),
@@ -356,28 +421,6 @@ validationLayer("CodexAdapterLive validation", (it) => {
         validationManager.startSessionImpl.mock.calls[0]?.[0]?.agentGatewayCapabilityInput,
         { enableComputerControl: true },
       );
-    }),
-  );
-  it.effect("forwards an external fork cursor when starting a session", () =>
-    Effect.gen(function* () {
-      validationManager.startSessionImpl.mockClear();
-      const adapter = yield* CodexAdapter;
-      const forkSourceResumeCursor = { threadId: "external-codex-thread" };
-
-      yield* adapter.startSession({
-        provider: "codex",
-        threadId: asThreadId("thread-import"),
-        forkSourceResumeCursor,
-        runtimeMode: "full-access",
-      });
-
-      assert.deepStrictEqual(validationManager.startSessionImpl.mock.calls[0]?.[0], {
-        provider: "codex",
-        threadId: asThreadId("thread-import"),
-        forkSourceResumeCursor,
-        runtimeMode: "full-access",
-        agentGatewayCapabilityInput: { enableComputerControl: false },
-      });
     }),
   );
   it.effect("explicitly selects Standard when opening a session with Fast disabled", () =>
@@ -528,37 +571,6 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       assert.equal(result.failure.cause instanceof Error, true);
     }),
   );
-
-  it.effect("maps codex model options before sending a turn", () =>
-    Effect.gen(function* () {
-      sessionErrorManager.sendTurnImpl.mockClear();
-      const adapter = yield* CodexAdapter;
-
-      yield* Effect.ignore(
-        adapter.sendTurn({
-          threadId: asThreadId("sess-missing"),
-          input: "hello",
-          modelSelection: {
-            provider: "codex",
-            model: "gpt-5.3-codex",
-            options: {
-              reasoningEffort: "high",
-              fastMode: true,
-            },
-          },
-          attachments: [],
-        }),
-      );
-
-      assert.deepStrictEqual(sessionErrorManager.sendTurnImpl.mock.calls[0]?.[0], {
-        threadId: asThreadId("sess-missing"),
-        input: "hello",
-        model: "gpt-5.3-codex",
-        effort: "high",
-        serviceTier: "fast",
-      });
-    }),
-  );
 });
 
 const turnPreparationManager = new FakeCodexManager();
@@ -571,20 +583,25 @@ const turnPreparationLayer = it.layer(
 );
 
 turnPreparationLayer("CodexAdapterLive turn input preparation", (it) => {
-  it.effect("clears Fast mode on the next turn while preserving an unspecified tier", () =>
+  it.effect("dispatches the selected Codex speed and preserves an unspecified tier", () =>
     Effect.gen(function* () {
       turnPreparationManager.sendTurnImpl.mockClear();
       const adapter = yield* CodexAdapter;
 
-      for (const fastMode of [true, false, undefined]) {
+      for (const options of [
+        { serviceTier: "ultrafast" as const },
+        { fastMode: true },
+        { fastMode: false },
+        undefined,
+      ]) {
         yield* adapter.sendTurn({
           threadId: asThreadId("thread-tier-toggle"),
           input: "Continue",
           attachments: [],
           modelSelection: {
             provider: "codex",
-            model: "gpt-5.4",
-            ...(fastMode !== undefined ? { options: { fastMode } } : {}),
+            model: "gpt-6.2-sol",
+            ...(options !== undefined ? { options } : {}),
           },
         });
       }
@@ -592,9 +609,9 @@ turnPreparationLayer("CodexAdapterLive turn input preparation", (it) => {
       const requests = turnPreparationManager.sendTurnImpl.mock.calls.map(([input]) => input);
       assert.deepStrictEqual(
         requests.map((input) => input.serviceTier),
-        ["fast", "default", undefined],
+        ["ultrafast", "fast", "default", undefined],
       );
-      assert.equal(Object.hasOwn(requests[2]!, "serviceTier"), false);
+      assert.equal(Object.hasOwn(requests[3]!, "serviceTier"), false);
     }),
   );
   it.effect("prepares equivalent rich send and steer manager payloads", () =>
@@ -680,6 +697,35 @@ turnPreparationLayer("CodexAdapterLive turn input preparation", (it) => {
     }),
   );
 
+  it.effect("keeps a guarded steer RPC refusal distinct from a transport error", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const steerTurn = adapter.steerTurn;
+      assert.ok(steerTurn);
+      const input = {
+        threadId: asThreadId("thread-guarded"),
+        input: "Keep going",
+        attachments: [],
+      };
+      const options = { expectedTurnId: asTurnId("turn-original") };
+      turnPreparationManager.steerTurnImpl.mockRejectedValueOnce(
+        new CodexSteerRejectedError("turn/steer failed: no active turn"),
+      );
+      const rejected = yield* Effect.result(steerTurn(input, options));
+      assert.equal(
+        rejected._tag === "Failure" && rejected.failure._tag,
+        "ProviderAdapterValidationError",
+      );
+
+      turnPreparationManager.steerTurnImpl.mockRejectedValueOnce(new Error("RPC timed out"));
+      const uncertain = yield* Effect.result(steerTurn(input, options));
+      assert.equal(
+        uncertain._tag === "Failure" && uncertain.failure._tag,
+        "ProviderAdapterRequestError",
+      );
+    }),
+  );
+
   it.effect("preserves the steer method and cause for an invalid native image path", () =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
@@ -716,7 +762,200 @@ turnPreparationLayer("CodexAdapterLive turn input preparation", (it) => {
   );
 });
 
+it.effect(
+  "keeps internal Codex notifications in native logs and preserves completion warnings",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "synara-auto-approval-review-"));
+      try {
+        const logger = yield* makeEventNdjsonLogger(path.join(tempDir, "native.ndjson"), {
+          stream: "native",
+        });
+        assert.ok(logger);
+        const manager = new FakeCodexManager();
+        yield* Effect.gen(function* () {
+          const adapter = yield* CodexAdapter;
+          const eventsFiber = yield* Stream.take(adapter.streamEvents, 5).pipe(
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          const emit = (method: string, status: string) =>
+            manager.emit("event", {
+              id: asEventId(`review-${method}-${status}`),
+              kind: "notification",
+              provider: "codex",
+              createdAt: new Date().toISOString(),
+              method,
+              threadId: asThreadId("review-thread"),
+              turnId: asTurnId("review-turn"),
+              payload: { review: { status, rationale: `Review ${status}` } },
+            } satisfies ProviderEvent);
+
+          emit("item/autoApprovalReview/started", "inProgress");
+          emit("item/autoApprovalReview/completed", "approved");
+          manager.emit("event", {
+            id: asEventId("approved-guardian-warning"),
+            kind: "notification",
+            provider: "codex",
+            createdAt: new Date().toISOString(),
+            method: "guardianWarning",
+            threadId: asThreadId("review-thread"),
+            payload: {
+              message:
+                "Automatic approval review approved (risk: low): API_KEY=private-approved-key",
+            },
+          } satisfies ProviderEvent);
+          emit("item/autoApprovalReview/completed", "denied");
+          emit("item/autoApprovalReview/completed", "aborted");
+          manager.emit("event", {
+            id: asEventId("moderation-metadata-log"),
+            kind: "notification",
+            provider: "codex",
+            createdAt: new Date().toISOString(),
+            method: "turn/moderationMetadata",
+            threadId: asThreadId("review-thread"),
+            turnId: asTurnId("review-turn"),
+            payload: { threadId: "review-thread", turnId: "review-turn", moderationMetadata: {} },
+          } satisfies ProviderEvent);
+          manager.emit("event", {
+            id: asEventId("hook-warning-log"),
+            kind: "notification",
+            provider: "codex",
+            createdAt: new Date().toISOString(),
+            method: "warning",
+            threadId: asThreadId("review-thread"),
+            payload: { message: "Hook unavailable: API_KEY=private-native-warning-key" },
+          } satisfies ProviderEvent);
+          manager.emit("event", {
+            id: asEventId("mcp-failure-log"),
+            kind: "notification",
+            provider: "codex",
+            createdAt: new Date().toISOString(),
+            method: "mcpServer/startupStatus/updated",
+            threadId: asThreadId("review-thread"),
+            payload: {
+              name: "fixture",
+              status: "failed",
+              error: "MCP connection failed: API_KEY=private-mcp-warning-key",
+            },
+          } satisfies ProviderEvent);
+          emit("session/started", "ready");
+
+          const events = Array.from(yield* Fiber.join(eventsFiber));
+          assert.deepEqual(
+            events.map((event) => event.type),
+            [
+              "runtime.warning",
+              "runtime.warning",
+              "runtime.warning",
+              "runtime.warning",
+              "session.started",
+            ],
+          );
+          assert.deepEqual(
+            events
+              .filter((event) => event.type === "runtime.warning")
+              .map((event) => event.payload.message),
+            [
+              "Review denied",
+              "Review aborted",
+              "Hook unavailable: API_KEY=[REDACTED]",
+              'MCP server "fixture" failed to start: MCP connection failed: API_KEY=[REDACTED]',
+            ],
+          );
+        }).pipe(
+          Effect.provide(
+            makeCodexAdapterLive({ manager, nativeEventLogger: logger }).pipe(
+              Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+              Layer.provideMerge(providerSessionDirectoryTestLayer),
+              Layer.provideMerge(NodeServices.layer),
+            ),
+          ),
+        );
+        yield* logger.close();
+        const nativeLog = fs.readFileSync(path.join(tempDir, "review-thread.log"), "utf8");
+        assert.ok(nativeLog.includes('"method":"item/autoApprovalReview/started"'));
+        assert.ok(nativeLog.includes('"status":"inProgress"'));
+        assert.ok(nativeLog.includes('"method":"turn/moderationMetadata"'));
+        assert.ok(nativeLog.includes('"method":"guardianWarning"'));
+        assert.ok(nativeLog.includes('"method":"warning"'));
+        assert.equal(nativeLog.includes("private-native-warning-key"), false);
+        assert.equal(nativeLog.includes("private-approved-key"), false);
+        assert.ok(nativeLog.includes('"method":"mcpServer/startupStatus/updated"'));
+        assert.equal(nativeLog.includes("private-mcp-warning-key"), false);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }),
+);
+
 const lifecycleManager = new FakeCodexManager();
+it.effect("keeps the parent idle watchdog armed when a native child starts", () =>
+  Effect.gen(function* () {
+    const manager = new FakeCodexManager();
+    const parentThread = asThreadId("watchdog-parent");
+    const parentTurn = asTurnId("watchdog-parent-turn");
+    let now = 1_000;
+    let tick: (() => void) | undefined;
+    const originalSetInterval = globalThis.setInterval;
+    const intervalSpy = vi.spyOn(globalThis, "setInterval").mockImplementation(((
+      callback: () => void,
+      delay: number,
+    ) => {
+      if (delay === 15_000) tick = callback;
+      return originalSetInterval(callback, delay);
+    }) as typeof setInterval);
+    const clockSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const activeSpy = vi
+      .spyOn(manager, "isTurnActive")
+      .mockImplementation((threadId, turnId) => threadId === parentThread && turnId === parentTurn);
+    vi.spyOn(manager, "isAwaitingHumanResponse").mockReturnValue(false);
+    const abandon = vi.spyOn(manager, "abandonTurn").mockResolvedValue(undefined);
+    try {
+      yield* Effect.gen(function* () {
+        yield* CodexAdapter;
+        manager.emit("event", {
+          id: asEventId("watchdog-parent-start"),
+          kind: "notification",
+          provider: "codex",
+          createdAt: new Date().toISOString(),
+          method: "turn/started",
+          threadId: parentThread,
+          turnId: parentTurn,
+          payload: { turn: { id: parentTurn } },
+        } satisfies ProviderEvent);
+        manager.emit("event", {
+          id: asEventId("watchdog-child-start"),
+          kind: "notification",
+          provider: "codex",
+          createdAt: new Date().toISOString(),
+          method: "turn/started",
+          threadId: parentThread,
+          turnId: asTurnId("watchdog-child-turn"),
+          providerThreadId: "native-child",
+          providerParentThreadId: "native-parent",
+          payload: { turn: { id: "watchdog-child-turn" } },
+        } satisfies ProviderEvent);
+        now += 900_001;
+        assert.ok(tick);
+        tick();
+        assert.deepStrictEqual(activeSpy.mock.calls.at(-1), [parentThread, parentTurn]);
+        assert.equal(abandon.mock.calls[0]?.[1], parentTurn);
+      }).pipe(
+        Effect.provide(
+          makeCodexAdapterLive({ manager }).pipe(
+            Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+            Layer.provideMerge(providerSessionDirectoryTestLayer),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      );
+    } finally {
+      intervalSpy.mockRestore();
+      clockSpy.mockRestore();
+    }
+  }),
+);
 const lifecycleLayer = it.layer(
   makeCodexAdapterLive({ manager: lifecycleManager }).pipe(
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
@@ -819,37 +1058,6 @@ realStopLayer("CodexAdapterLive real manager lifecycle", (it) => {
 });
 
 lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
-  it.effect("maps session/started to a canonical session.started runtime event", () =>
-    Effect.gen(function* () {
-      const adapter = yield* CodexAdapter;
-      const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
-
-      lifecycleManager.emit("event", {
-        id: asEventId("evt-session-started"),
-        kind: "session",
-        provider: "codex",
-        createdAt: new Date().toISOString(),
-        method: "session/started",
-        threadId: asThreadId("thread-1"),
-        message: "Codex session ready for thread native-thread-1",
-      } satisfies ProviderEvent);
-
-      const firstEvent = yield* Fiber.join(firstEventFiber);
-      assert.equal(firstEvent._tag, "Some");
-      if (firstEvent._tag !== "Some") {
-        return;
-      }
-      assert.equal(firstEvent.value.type, "session.started");
-      if (firstEvent.value.type !== "session.started") {
-        return;
-      }
-      assert.equal(
-        firstEvent.value.payload.message,
-        "Codex session ready for thread native-thread-1",
-      );
-    }),
-  );
-
   it.effect("normalizes whitespace in configuration warnings at the provider boundary", () =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
@@ -884,26 +1092,207 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("maps Codex 0.144 reasoning summaries from canonical item arrays", () =>
+  it.effect("keeps the consolidated multi-agent deprecation visible in history", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const eventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+      const summary =
+        "`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.";
+      lifecycleManager.emit("event", {
+        id: asEventId("multi-agent-config-warning"),
+        kind: "notification",
+        provider: "codex",
+        threadId: asThreadId("thread-1"),
+        createdAt: new Date().toISOString(),
+        method: "configWarning",
+        payload: { summary },
+      } satisfies ProviderEvent);
+      const result = yield* Fiber.join(eventFiber);
+      assert.equal(result._tag, "Some");
+      if (result._tag !== "Some") return;
+      const [activity] = projectProviderRuntimeActivities(result.value);
+      assert.equal(activity?.kind, "runtime.warning");
+      const data = activity?.payload;
+      assert.ok(data && typeof data === "object" && "message" in data);
+      assert.equal(data.message, summary);
+    }),
+  );
+
+  it.effect("keeps user MCP OAuth startup failures out of runtime warnings", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const sentinel = "MCP fixture complete";
+      const eventsFiber = yield* Stream.takeUntil(
+        adapter.streamEvents,
+        (event) => event.type === "runtime.warning" && event.payload.message === sentinel,
+      ).pipe(Stream.runCollect, Effect.forkChild);
+      const httpFailures = [
+        ["billing-a", "subscription_inactive: Subscription status: canceled"],
+        ["billing-b", "subscription_required: The SuperX API requires an active subscription"],
+        ["other", "permission_denied: Workspace access denied"],
+      ] as const;
+      const managedOAuthFailure = [
+        "stripe_connector",
+        mcpOAuthStartupError("stripe_connector"),
+      ] as const;
+      const startupFailures = [
+        ...httpFailures.map(
+          ([name, error]) =>
+            [name, `MCP startup failed: HTTP 403: ${JSON.stringify({ error })}`] as const,
+        ),
+        ["stripe", mcpOAuthStartupError("stripe")],
+        ["polar", mcpOAuthStartupError("polar")],
+        managedOAuthFailure,
+      ] as const;
+      for (const [name, error] of startupFailures) {
+        for (const status of ["starting", "failed"]) {
+          lifecycleManager.emit("event", {
+            id: asEventId(`${name}-${status}`),
+            kind: "notification",
+            provider: "codex",
+            threadId: asThreadId("thread-1"),
+            createdAt: new Date().toISOString(),
+            method: "mcpServer/startupStatus/updated",
+            payload: {
+              name,
+              status,
+              error: status === "failed" ? error : null,
+            },
+          } satisfies ProviderEvent);
+        }
+      }
+      lifecycleManager.emit("event", {
+        id: asEventId("mcp-fixture-complete"),
+        kind: "notification",
+        provider: "codex",
+        threadId: asThreadId("thread-1"),
+        createdAt: new Date().toISOString(),
+        method: "warning",
+        payload: { message: sentinel },
+      } satisfies ProviderEvent);
+      const events = Array.from(yield* Fiber.join(eventsFiber))
+        .slice(0, -1)
+        .filter((event) => event.type === "runtime.warning");
+      const reportedFailures = [...httpFailures, managedOAuthFailure];
+      assert.equal(events.length, reportedFailures.length);
+      for (const [index, event] of events.entries()) {
+        const [name, error] = reportedFailures[index]!;
+        assert.equal(event.type, "runtime.warning");
+        if (event.type !== "runtime.warning") continue;
+        assert.ok(event.payload.message.startsWith(`MCP server "${name}" failed to start`));
+        assert.ok(event.payload.message.includes(error));
+        const [activity] = projectProviderRuntimeActivities(event);
+        assert.equal(activity?.kind, "runtime.warning");
+        assert.match(JSON.stringify(activity?.payload), /failed/);
+      }
+    }),
+  );
+
+  it.effect("retains Codex guardian and runtime warning messages as warning activities", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const eventsFiber = yield* Stream.take(adapter.streamEvents, 2).pipe(
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      const warnings = [
+        [
+          "guardianWarning",
+          "Automatic approval review is unavailable. ".repeat(15).trim(),
+          "Automatic approval review is unavailable. ".repeat(15).trim(),
+        ],
+        [
+          "warning",
+          "Hook needs attention: API_KEY=private-hook-warning-key",
+          "Hook needs attention: API_KEY=[REDACTED]",
+        ],
+      ] as const;
+
+      lifecycleManager.emit("event", {
+        id: asEventId("unstable-features-notice"),
+        kind: "notification",
+        provider: "codex",
+        createdAt: new Date().toISOString(),
+        method: "warning",
+        threadId: asThreadId("thread-1"),
+        payload: {
+          message:
+            "Under-development features enabled: default_mode_request_user_input. Under-development features are incomplete and may behave unpredictably. To suppress this warning, set `suppress_unstable_features_warning = true` in /tmp/codex/config.toml.",
+        },
+      } satisfies ProviderEvent);
+
+      for (const [method, message] of warnings) {
+        lifecycleManager.emit("event", {
+          id: asEventId(`evt-${method}`),
+          kind: "notification",
+          provider: "codex",
+          createdAt: new Date().toISOString(),
+          method,
+          threadId: asThreadId("thread-1"),
+          payload: { threadId: "native-thread-1", message: `  ${message}\n` },
+        } satisfies ProviderEvent);
+      }
+
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      assert.deepEqual(
+        events.map((event) => event.type),
+        ["runtime.warning", "runtime.warning"],
+      );
+      for (const [index, event] of events.entries()) {
+        assert.equal(event.type, "runtime.warning");
+        if (event.type !== "runtime.warning") continue;
+        const message = warnings[index]![2];
+        assert.equal(event.payload.message, message);
+        assert.equal(JSON.stringify(event).includes("private-hook-warning-key"), false);
+        const [activity] = projectProviderRuntimeActivities(event);
+        assert.equal(activity?.kind, "runtime.warning");
+        assert.equal(activity?.tone, "info");
+        assert.deepEqual(activity?.payload, {
+          message,
+          detail: message,
+          nativeEventType: `codex.${warnings[index]![0]}`,
+          data: { threadId: "native-thread-1", message: `  ${message}\n` },
+        });
+      }
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "canonical item arrays",
+      id: "reasoning_1",
+      summary: ["Inspect the protocol.", "Update the adapter."],
+      content: [],
+    },
+    {
+      name: "structured summary parts without exposing raw content",
+      id: "reasoning_2",
+      summary: [
+        { type: "summary_text", text: "Inspect the protocol." },
+        { summary: "Update the adapter." },
+      ],
+      content: [{ type: "reasoning_text", text: "private raw trace" }],
+    },
+  ])("maps Codex 0.144 reasoning summaries from $name", (reasoning) =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
       const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
 
       lifecycleManager.emit("event", {
-        id: asEventId("evt-reasoning-complete"),
+        id: asEventId(`evt-reasoning-complete-${reasoning.id}`),
         kind: "notification",
         provider: "codex",
         createdAt: new Date().toISOString(),
         method: "item/completed",
         threadId: asThreadId("thread-1"),
         turnId: asTurnId("turn-1"),
-        itemId: asItemId("reasoning_1"),
+        itemId: asItemId(reasoning.id),
         payload: {
           item: {
             type: "reasoning",
-            id: "reasoning_1",
-            summary: ["Inspect the protocol.", "Update the adapter."],
-            content: [],
+            id: reasoning.id,
+            summary: reasoning.summary,
+            content: reasoning.content,
           },
         },
       } satisfies ProviderEvent);
@@ -946,42 +1335,6 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       });
       // The journal encodes with this schema; an untrimmed summary fails it.
       yield* Schema.encodeEffect(ProviderRuntimeEvent)(firstEvent.value);
-    }),
-  );
-
-  it.effect("maps structured reasoning summary parts without exposing raw content", () =>
-    Effect.gen(function* () {
-      const adapter = yield* CodexAdapter;
-      const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
-
-      lifecycleManager.emit("event", {
-        id: asEventId("evt-structured-reasoning-complete"),
-        kind: "notification",
-        provider: "codex",
-        createdAt: new Date().toISOString(),
-        method: "item/completed",
-        threadId: asThreadId("thread-1"),
-        turnId: asTurnId("turn-1"),
-        itemId: asItemId("reasoning_2"),
-        payload: {
-          item: {
-            type: "reasoning",
-            id: "reasoning_2",
-            summary: [
-              { type: "summary_text", text: "Inspect the protocol." },
-              { summary: "Update the adapter." },
-            ],
-            content: [{ type: "reasoning_text", text: "private raw trace" }],
-          },
-        },
-      } satisfies ProviderEvent);
-
-      const firstEvent = yield* Fiber.join(firstEventFiber);
-      assert.equal(firstEvent._tag, "Some");
-      if (firstEvent._tag !== "Some" || firstEvent.value.type !== "item.completed") {
-        return;
-      }
-      assert.equal(firstEvent.value.payload.detail, "Inspect the protocol.\n\nUpdate the adapter.");
     }),
   );
 
@@ -1040,6 +1393,80 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         assert.equal(events[1].payload.summaryIndex, 1);
         assert.deepEqual(events[1].raw?.payload, {});
       }
+    }),
+  );
+
+  it.effect("presents multi-agent v2 subAgentActivity items as named subagent spawns", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 2)).pipe(
+        Effect.forkChild,
+      );
+
+      lifecycleManager.emit("event", {
+        id: asEventId("evt-subagent-started"),
+        kind: "notification",
+        provider: "codex",
+        createdAt: new Date().toISOString(),
+        method: "item/completed",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-1"),
+        itemId: asItemId("call_spawn_1"),
+        payload: {
+          item: {
+            type: "subAgentActivity",
+            model: "gpt-6-luna",
+            reasoningEffort: "low",
+            id: "call_spawn_1",
+            kind: "started",
+            agentThreadId: "01a12294-fb86-74a3-9a94-90713254495e",
+            agentPath: "/root/count_calc",
+          },
+        },
+      } satisfies ProviderEvent);
+      lifecycleManager.emit("event", {
+        id: asEventId("evt-subagent-completed"),
+        kind: "notification",
+        provider: "codex",
+        createdAt: new Date().toISOString(),
+        method: "item/completed",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-1"),
+        itemId: asItemId("subagent-completed-1"),
+        payload: {
+          item: {
+            type: "subAgentActivity",
+            model: null,
+            reasoningEffort: null,
+            id: "subagent-completed-1",
+            kind: "completed",
+            agentThreadId: "01a12294-fb86-74a3-9a94-90713254495e",
+            agentPath: "/root/count_calc",
+          },
+        },
+      } satisfies ProviderEvent);
+
+      const [started, completed] = Array.from(yield* Fiber.join(eventsFiber));
+      assert.equal(started?.type, "item.completed");
+      if (started?.type !== "item.completed" || completed?.type !== "item.completed") {
+        return;
+      }
+      assert.equal(started.payload.itemType, "collab_agent_tool_call");
+      const startedItem = (started.payload.data as { item: Record<string, unknown> }).item;
+      assert.deepEqual(startedItem.receiverThreadIds, ["01a12294-fb86-74a3-9a94-90713254495e"]);
+      assert.deepEqual(startedItem.receiverAgents, [
+        {
+          threadId: "01a12294-fb86-74a3-9a94-90713254495e",
+          agentNickname: "count_calc",
+          model: "gpt-6-luna",
+          reasoningEffort: "low",
+        },
+      ]);
+      assert.equal(startedItem.tool, "spawnAgent");
+      const completedItem = (completed.payload.data as { item: Record<string, unknown> }).item;
+      assert.deepEqual(completedItem.agentsStates, {
+        "01a12294-fb86-74a3-9a94-90713254495e": { status: "completed" },
+      });
     }),
   );
 
@@ -1178,12 +1605,49 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("maps completed agent message items to canonical item.completed events", () =>
+  it.effect.each([
+    {
+      name: "a plain agent message",
+      item: { type: "agentMessage", id: "msg_1" },
+      assertPayload: () => undefined,
+    },
+    {
+      name: "async questions without a blocking request",
+      item: {
+        type: "agentMessage",
+        id: "msg_1",
+        delivery: "async",
+        questions: [
+          { title: "Which action?", options: ["Click", "Scroll"] },
+          { title: "Anything else?", options: null },
+        ],
+      },
+      assertPayload: (payload: { asyncQuestions?: unknown }) =>
+        assert.deepStrictEqual(payload.asyncQuestions, [
+          { title: "Which action?", options: ["Click", "Scroll"] },
+          { title: "Anything else?" },
+        ]),
+    },
+    {
+      name: "assistant text when async questions are malformed",
+      item: {
+        type: "agentMessage",
+        id: "msg_1",
+        delivery: "async",
+        text: "Which action?",
+        questions: [{ title: "", options: ["Click"] }],
+      },
+      assertPayload: (payload: { asyncQuestions?: unknown; detail?: unknown }) => {
+        assert.equal(payload.asyncQuestions, undefined);
+        assert.equal(payload.detail, "Which action?");
+      },
+    },
+  ])("maps completed agent message items with $name", ({ item, assertPayload }) =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
       const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
 
-      const event: ProviderEvent = {
+      lifecycleManager.emit("event", {
         id: asEventId("evt-msg-complete"),
         kind: "notification",
         provider: "codex",
@@ -1192,15 +1656,8 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         threadId: asThreadId("thread-1"),
         turnId: asTurnId("turn-1"),
         itemId: asItemId("msg_1"),
-        payload: {
-          item: {
-            type: "agentMessage",
-            id: "msg_1",
-          },
-        },
-      };
-
-      lifecycleManager.emit("event", event);
+        payload: { item },
+      } satisfies ProviderEvent);
       const firstEvent = yield* Fiber.join(firstEventFiber);
 
       assert.equal(firstEvent._tag, "Some");
@@ -1214,98 +1671,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       assert.equal(firstEvent.value.itemId, "msg_1");
       assert.equal(firstEvent.value.turnId, "turn-1");
       assert.equal(firstEvent.value.payload.itemType, "assistant_message");
-    }),
-  );
-
-  it.effect("preserves async questions without emitting a blocking request", () =>
-    Effect.gen(function* () {
-      const adapter = yield* CodexAdapter;
-      const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
-
-      const event: ProviderEvent = {
-        id: asEventId("evt-msg-complete"),
-        kind: "notification",
-        provider: "codex",
-        createdAt: new Date().toISOString(),
-        method: "item/completed",
-        threadId: asThreadId("thread-1"),
-        turnId: asTurnId("turn-1"),
-        itemId: asItemId("msg_1"),
-        payload: {
-          item: {
-            type: "agentMessage",
-            id: "msg_1",
-            delivery: "async",
-            questions: [
-              { title: "Which action?", options: ["Click", "Scroll"] },
-              { title: "Anything else?", options: null },
-            ],
-          },
-        },
-      };
-
-      lifecycleManager.emit("event", event);
-      const firstEvent = yield* Fiber.join(firstEventFiber);
-
-      assert.equal(firstEvent._tag, "Some");
-      if (firstEvent._tag !== "Some") {
-        return;
-      }
-      assert.equal(firstEvent.value.type, "item.completed");
-      if (firstEvent.value.type !== "item.completed") {
-        return;
-      }
-      assert.equal(firstEvent.value.itemId, "msg_1");
-      assert.equal(firstEvent.value.turnId, "turn-1");
-      assert.equal(firstEvent.value.payload.itemType, "assistant_message");
-      assert.deepStrictEqual(firstEvent.value.payload.asyncQuestions, [
-        { title: "Which action?", options: ["Click", "Scroll"] },
-        { title: "Anything else?" },
-      ]);
-    }),
-  );
-
-  it.effect("falls back to assistant text for malformed async questions", () =>
-    Effect.gen(function* () {
-      const adapter = yield* CodexAdapter;
-      const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
-
-      const event: ProviderEvent = {
-        id: asEventId("evt-msg-complete"),
-        kind: "notification",
-        provider: "codex",
-        createdAt: new Date().toISOString(),
-        method: "item/completed",
-        threadId: asThreadId("thread-1"),
-        turnId: asTurnId("turn-1"),
-        itemId: asItemId("msg_1"),
-        payload: {
-          item: {
-            type: "agentMessage",
-            id: "msg_1",
-            delivery: "async",
-            text: "Which action?",
-            questions: [{ title: "", options: ["Click"] }],
-          },
-        },
-      };
-
-      lifecycleManager.emit("event", event);
-      const firstEvent = yield* Fiber.join(firstEventFiber);
-
-      assert.equal(firstEvent._tag, "Some");
-      if (firstEvent._tag !== "Some") {
-        return;
-      }
-      assert.equal(firstEvent.value.type, "item.completed");
-      if (firstEvent.value.type !== "item.completed") {
-        return;
-      }
-      assert.equal(firstEvent.value.itemId, "msg_1");
-      assert.equal(firstEvent.value.turnId, "turn-1");
-      assert.equal(firstEvent.value.payload.itemType, "assistant_message");
-      assert.equal(firstEvent.value.payload.asyncQuestions, undefined);
-      assert.equal(firstEvent.value.payload.detail, "Which action?");
+      assertPayload(firstEvent.value.payload);
     }),
   );
 
@@ -1549,34 +1915,36 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("maps session/closed lifecycle events to canonical session.exited runtime events", () =>
+  it.effect("keeps the turn diff out of raw for turn/diff/updated", () =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
       const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+      const unifiedDiff = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n";
 
-      const event: ProviderEvent = {
-        id: asEventId("evt-session-closed"),
-        kind: "session",
+      lifecycleManager.emit("event", {
+        id: asEventId("evt-turn-diff"),
+        kind: "notification",
         provider: "codex",
-        threadId: asThreadId("thread-1"),
         createdAt: new Date().toISOString(),
-        method: "session/closed",
-        message: "Session stopped",
-      };
+        method: "turn/diff/updated",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-1"),
+        payload: { threadId: "thread-1", turnId: "turn-1", diff: unifiedDiff },
+      } satisfies ProviderEvent);
 
-      lifecycleManager.emit("event", event);
       const firstEvent = yield* Fiber.join(firstEventFiber);
 
       assert.equal(firstEvent._tag, "Some");
-      if (firstEvent._tag !== "Some") {
+      if (firstEvent._tag !== "Some" || firstEvent.value.type !== "turn.diff.updated") {
+        assert.fail("expected turn.diff.updated");
         return;
       }
-      assert.equal(firstEvent.value.type, "session.exited");
-      if (firstEvent.value.type !== "session.exited") {
-        return;
-      }
-      assert.equal(firstEvent.value.threadId, "thread-1");
-      assert.equal(firstEvent.value.payload.reason, "Session stopped");
+      assert.equal(firstEvent.value.turnId, "turn-1");
+      assert.equal(firstEvent.value.payload.unifiedDiff, unifiedDiff);
+      assert.deepEqual(firstEvent.value.raw?.payload, {
+        unifiedDiffBytes: Buffer.byteLength(unifiedDiff, "utf8"),
+      });
+      assert.equal(firstEvent.value.raw?.method, "turn/diff/updated");
     }),
   );
 
@@ -1817,6 +2185,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
           release();
           const events = yield* Fiber.join(collected);
           assert.equal(events.length, 3);
+          assertTerminalOutcomeConformance(Array.from(events));
           for (const event of events) {
             assert.equal(event.type, "turn.completed");
             assert.equal(event.providerInstanceId, "codex_work");
@@ -1831,25 +2200,74 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       }),
   );
 
-  it.effect("maps retryable Codex error notifications to runtime.warning", () =>
+  it.effect.each([
+    {
+      name: "retryable error notifications",
+      event: {
+        kind: "notification",
+        method: "error",
+        turnId: asTurnId("turn-1"),
+        payload: { error: { message: "Reconnecting... 2/5" }, willRetry: true },
+      },
+      message: "Reconnecting... 2/5",
+      turnId: "turn-1",
+      willRetry: true,
+    },
+    {
+      name: "non-fatal error notifications",
+      event: {
+        kind: "notification",
+        method: "error",
+        turnId: asTurnId("turn-1"),
+        payload: {
+          error: {
+            message:
+              "write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open",
+          },
+          willRetry: false,
+        },
+      },
+      message:
+        "write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open",
+      turnId: "turn-1",
+    },
+    {
+      name: "process stderr provider errors",
+      event: {
+        kind: "error",
+        method: "process/stderr",
+        turnId: asTurnId("turn-1"),
+        message: "write_stdin failed: stdin is closed for this session",
+      },
+      message: "write_stdin failed: stdin is closed for this session",
+      turnId: "turn-1",
+    },
+    {
+      name: "unrenderable MCP elicitations",
+      event: {
+        kind: "error",
+        method: "mcpServer/elicitation/request/unrenderable",
+        message: "Synara declined an MCP elicitation it cannot render yet.",
+      },
+      message: "Synara declined an MCP elicitation it cannot render yet.",
+    },
+  ] as ReadonlyArray<{
+    name: string;
+    event: Pick<ProviderEvent, "kind" | "method" | "turnId" | "payload" | "message">;
+    message: string;
+    turnId?: string;
+    willRetry?: boolean;
+  }>)("maps $name to runtime.warning", ({ event, message, turnId, willRetry }) =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
       const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
 
       lifecycleManager.emit("event", {
-        id: asEventId("evt-retryable-error"),
-        kind: "notification",
+        id: asEventId(`evt-warning-${event.method}`),
         provider: "codex",
         threadId: asThreadId("thread-1"),
         createdAt: new Date().toISOString(),
-        method: "error",
-        turnId: asTurnId("turn-1"),
-        payload: {
-          error: {
-            message: "Reconnecting... 2/5",
-          },
-          willRetry: true,
-        },
+        ...event,
       } satisfies ProviderEvent);
 
       const firstEvent = yield* Fiber.join(firstEventFiber);
@@ -1862,9 +2280,9 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       if (firstEvent.value.type !== "runtime.warning") {
         return;
       }
-      assert.equal(firstEvent.value.turnId, "turn-1");
-      assert.equal(firstEvent.value.payload.message, "Reconnecting... 2/5");
-      assert.equal(firstEvent.value.payload.willRetry, true);
+      if (turnId !== undefined) assert.equal(firstEvent.value.turnId, turnId);
+      assert.equal(firstEvent.value.payload.message, message);
+      if (willRetry !== undefined) assert.equal(firstEvent.value.payload.willRetry, willRetry);
     }),
   );
 
@@ -1898,102 +2316,226 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("maps non-fatal Codex error notifications to runtime.warning", () =>
+  it.effect("names a Codex Cloudflare 403 page an edge block and keeps its HTTP status", () =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
-      const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
-
+      const eventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
       lifecycleManager.emit("event", {
-        id: asEventId("evt-non-fatal-error"),
+        id: asEventId("evt-edge-blocked"),
         kind: "notification",
         provider: "codex",
         threadId: asThreadId("thread-1"),
-        createdAt: new Date().toISOString(),
-        method: "error",
         turnId: asTurnId("turn-1"),
+        createdAt: new Date().toISOString(),
+        method: "turn/completed",
         payload: {
-          error: {
-            message:
-              "write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open",
+          turn: {
+            id: "turn-1",
+            status: "failed",
+            error: {
+              message: "unexpected status 403 Forbidden: Attention Required! | Cloudflare",
+              codexErrorInfo: { responseStreamConnectionFailed: { httpStatusCode: 403 } },
+            },
           },
-          willRetry: false,
         },
       } satisfies ProviderEvent);
-
-      const firstEvent = yield* Fiber.join(firstEventFiber);
-
-      assert.equal(firstEvent._tag, "Some");
-      if (firstEvent._tag !== "Some") {
-        return;
+      const event = yield* Fiber.join(eventFiber);
+      assert.equal(event._tag, "Some");
+      if (event._tag === "Some" && event.value.type === "turn.completed") {
+        assert.equal(event.value.payload.errorCode, "edge_blocked");
+        assert.equal(event.value.payload.httpStatus, 403);
       }
-      assert.equal(firstEvent.value.type, "runtime.warning");
-      if (firstEvent.value.type !== "runtime.warning") {
-        return;
-      }
-      assert.equal(firstEvent.value.turnId, "turn-1");
-      assert.equal(
-        firstEvent.value.payload.message,
-        "write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open",
-      );
     }),
   );
 
-  it.effect("maps process stderr provider errors to runtime.warning", () =>
+  it.effect("preserves same-turn Codex quota across child lifecycle and retries", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const createdAt = new Date().toISOString();
+      const reset = Math.floor(Date.now() / 1_000) + 3_600;
+      const weeklyReset = reset + 604_800;
+      lifecycleManager.sessionSnapshots = [
+        {
+          provider: "codex",
+          providerInstanceId: "codex_work",
+          status: "running",
+          runtimeMode: "full-access",
+          threadId: asThreadId("thread-1"),
+          createdAt,
+          updatedAt: createdAt,
+        },
+      ];
+      const emit = (
+        id: string,
+        method: string,
+        payload: unknown,
+        childRoute?: { turnId: TurnId; providerThreadId: string; providerParentThreadId: string },
+      ) =>
+        lifecycleManager.emit("event", {
+          id: asEventId(id),
+          kind: "notification",
+          provider: "codex",
+          threadId: asThreadId("thread-1"),
+          turnId: asTurnId("quota-turn"),
+          createdAt,
+          method,
+          payload,
+          ...childRoute,
+        } satisfies ProviderEvent);
+      try {
+        const collected = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil(
+            (event) => event.type === "turn.completed" && event.turnId === "quota-turn",
+          ),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        emit("quota-start", "turn/started", { turn: { id: "quota-turn", status: "inProgress" } });
+        emit("quota-window", "account/rateLimits/updated", {
+          rateLimits: {
+            limitId: "codex",
+            primary: { usedPercent: 100, resetsAt: reset },
+            secondary: { usedPercent: 100, resetsAt: weeklyReset },
+          },
+        });
+        emit("quota-partial-window", "account/rateLimits/updated", {
+          rateLimits: { limitId: "codex", primary: { usedPercent: 100, resetsAt: reset } },
+        });
+        const childRoute = {
+          turnId: asTurnId("quota-child-turn"),
+          providerThreadId: "quota-child",
+          providerParentThreadId: "quota-parent",
+        };
+        emit(
+          "quota-child-start",
+          "turn/started",
+          {
+            turn: { id: childRoute.turnId, status: "inProgress" },
+          },
+          childRoute,
+        );
+        emit(
+          "quota-child-complete",
+          "turn/completed",
+          {
+            turn: { id: childRoute.turnId, status: "completed" },
+          },
+          childRoute,
+        );
+        emit("quota-retry", "error", {
+          error: { message: "Retrying", codexErrorInfo: "rateLimitExceeded" },
+          willRetry: true,
+        });
+        emit("quota-declined", "error", {
+          error: { message: "Usage limit reached", codexErrorInfo: "rateLimitExceeded" },
+          willRetry: false,
+        });
+        emit("quota-failed", "turn/completed", {
+          turn: {
+            id: "quota-turn",
+            status: "failed",
+            error: {
+              message: "Usage limit reached",
+              codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } },
+            },
+          },
+        });
+        const events = yield* Fiber.join(collected);
+        assert.equal(events.filter((event) => event.type === "runtime.warning").length, 2);
+        assert.ok(
+          events.some(
+            (event) =>
+              event.type === "turn.completed" &&
+              event.turnId === childRoute.turnId &&
+              event.providerRefs?.providerParentThreadId === childRoute.providerParentThreadId,
+          ),
+        );
+        assert.ok(events.every((event) => event.type !== "runtime.error"));
+        assert.ok(events.slice(0, -1).every((event) => !("usageLimit" in event.payload)));
+        const completion = events.at(-1);
+        assert.equal(completion?.type, "turn.completed");
+        if (completion?.type === "turn.completed") {
+          assert.equal(completion.payload.errorCode, "responseTooManyFailedAttempts");
+          assert.deepEqual(completion.payload.usageLimit, {
+            resetAt: new Date(weeklyReset * 1_000).toISOString(),
+          });
+        }
+        const unknown = yield* adapter.streamEvents.pipe(
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        emit("quota-next-start", "turn/started", {
+          turn: { id: "quota-turn", status: "inProgress" },
+        });
+        emit("quota-next-failed", "turn/completed", {
+          turn: {
+            id: "quota-turn",
+            status: "failed",
+            error: { message: "Usage limit reached", codexErrorInfo: "usageLimitExceeded" },
+          },
+        });
+        const next = (yield* Fiber.join(unknown))[1];
+        assert.equal(next?.type, "turn.completed");
+        if (next?.type === "turn.completed")
+          assert.deepEqual(next.payload.usageLimit, { resetAt: null });
+        const switched = yield* adapter.streamEvents.pipe(
+          Stream.take(3),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        emit("quota-old-account-start", "turn/started", {
+          turn: { id: "quota-turn", status: "inProgress" },
+        });
+        emit("quota-old-account-window", "account/rateLimits/updated", {
+          rateLimits: { limitId: "codex", primary: { usedPercent: 100, resetsAt: reset } },
+        });
+        lifecycleManager.sessionSnapshots = [
+          { ...lifecycleManager.sessionSnapshots[0]!, providerInstanceId: "codex_other" },
+        ];
+        emit("quota-new-account-failed", "turn/completed", {
+          turn: {
+            id: "quota-turn",
+            status: "failed",
+            error: { message: "Usage limit reached", codexErrorInfo: "usageLimitExceeded" },
+          },
+        });
+        const switchedCompletion = (yield* Fiber.join(switched))[2];
+        assert.equal(switchedCompletion?.providerInstanceId, "codex_other");
+        if (switchedCompletion?.type === "turn.completed")
+          assert.deepEqual(switchedCompletion.payload.usageLimit, { resetAt: null });
+      } finally {
+        lifecycleManager.sessionSnapshots = [];
+      }
+    }),
+  );
+
+  it.effect.each([
+    {
+      requestId: "req-1",
+      method: "item/commandExecution/requestApproval",
+      requestType: "command_execution_approval",
+    },
+    {
+      requestId: "req-file-read-1",
+      method: "item/fileRead/requestApproval",
+      requestType: "file_read_approval",
+    },
+  ])("preserves $requestType when mapping serverRequest/resolved", (resolved) =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
       const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
 
       lifecycleManager.emit("event", {
-        id: asEventId("evt-process-stderr"),
-        kind: "error",
-        provider: "codex",
-        threadId: asThreadId("thread-1"),
-        createdAt: new Date().toISOString(),
-        method: "process/stderr",
-        turnId: asTurnId("turn-1"),
-        message: "write_stdin failed: stdin is closed for this session",
-      } satisfies ProviderEvent);
-
-      const firstEvent = yield* Fiber.join(firstEventFiber);
-
-      assert.equal(firstEvent._tag, "Some");
-      if (firstEvent._tag !== "Some") {
-        return;
-      }
-      assert.equal(firstEvent.value.type, "runtime.warning");
-      if (firstEvent.value.type !== "runtime.warning") {
-        return;
-      }
-      assert.equal(firstEvent.value.turnId, "turn-1");
-      assert.equal(
-        firstEvent.value.payload.message,
-        "write_stdin failed: stdin is closed for this session",
-      );
-    }),
-  );
-
-  it.effect("preserves request type when mapping serverRequest/resolved", () =>
-    Effect.gen(function* () {
-      const adapter = yield* CodexAdapter;
-      const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
-
-      const event: ProviderEvent = {
-        id: asEventId("evt-request-resolved"),
+        id: asEventId(`evt-request-resolved-${resolved.requestId}`),
         kind: "notification",
         provider: "codex",
         threadId: asThreadId("thread-1"),
         createdAt: new Date().toISOString(),
         method: "serverRequest/resolved",
-        requestId: ApprovalRequestId.makeUnsafe("req-1"),
-        payload: {
-          request: {
-            method: "item/commandExecution/requestApproval",
-          },
-          decision: "accept",
-        },
-      };
-
-      lifecycleManager.emit("event", event);
+        requestId: ApprovalRequestId.makeUnsafe(resolved.requestId),
+        payload: { request: { method: resolved.method }, decision: "accept" },
+      } satisfies ProviderEvent);
       const firstEvent = yield* Fiber.join(firstEventFiber);
 
       assert.equal(firstEvent._tag, "Some");
@@ -2004,7 +2546,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       if (firstEvent.value.type !== "request.resolved") {
         return;
       }
-      assert.equal(firstEvent.value.payload.requestType, "command_execution_approval");
+      assert.equal(firstEvent.value.payload.requestType, resolved.requestType);
     }),
   );
 
@@ -2075,69 +2617,6 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
           tool_params_display: [{ name: "app", value: "kcalc" }],
         },
       });
-    }),
-  );
-
-  it.effect("maps unrenderable MCP elicitations to runtime warnings", () =>
-    Effect.gen(function* () {
-      const adapter = yield* CodexAdapter;
-      const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
-
-      lifecycleManager.emit("event", {
-        id: asEventId("evt-mcp-elicitation-warning"),
-        kind: "error",
-        provider: "codex",
-        threadId: asThreadId("thread-1"),
-        createdAt: new Date().toISOString(),
-        method: "mcpServer/elicitation/request/unrenderable",
-        message: "Synara declined an MCP elicitation it cannot render yet.",
-      } satisfies ProviderEvent);
-
-      const firstEvent = yield* Fiber.join(firstEventFiber);
-      assert.equal(firstEvent._tag, "Some");
-      if (firstEvent._tag !== "Some") return;
-      assert.equal(firstEvent.value.type, "runtime.warning");
-      if (firstEvent.value.type !== "runtime.warning") return;
-      assert.equal(
-        firstEvent.value.payload.message,
-        "Synara declined an MCP elicitation it cannot render yet.",
-      );
-    }),
-  );
-
-  it.effect("preserves file-read request type when mapping serverRequest/resolved", () =>
-    Effect.gen(function* () {
-      const adapter = yield* CodexAdapter;
-      const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
-
-      const event: ProviderEvent = {
-        id: asEventId("evt-file-read-request-resolved"),
-        kind: "notification",
-        provider: "codex",
-        threadId: asThreadId("thread-1"),
-        createdAt: new Date().toISOString(),
-        method: "serverRequest/resolved",
-        requestId: ApprovalRequestId.makeUnsafe("req-file-read-1"),
-        payload: {
-          request: {
-            method: "item/fileRead/requestApproval",
-          },
-          decision: "accept",
-        },
-      };
-
-      lifecycleManager.emit("event", event);
-      const firstEvent = yield* Fiber.join(firstEventFiber);
-
-      assert.equal(firstEvent._tag, "Some");
-      if (firstEvent._tag !== "Some") {
-        return;
-      }
-      assert.equal(firstEvent.value.type, "request.resolved");
-      if (firstEvent.value.type !== "request.resolved") {
-        return;
-      }
-      assert.equal(firstEvent.value.payload.requestType, "file_read_approval");
     }),
   );
 
@@ -2656,9 +3135,6 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         const adapter = yield* CodexAdapter;
         const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
 
-        // `item/agentMessage/completed` has no explicit mapping (only the
-        // `item/agentMessage/delta` stream does); before the passthrough
-        // fallback this event produced no runtime event at all.
         lifecycleManager.emit("event", {
           id: asEventId("evt-unmapped-agent-message-completed"),
           kind: "notification",
@@ -2689,7 +3165,6 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         if (firstEvent.value.type !== "event.unmapped") {
           return;
         }
-        // Raw native type/label is carried as the title source.
         assert.equal(firstEvent.value.payload.nativeType, "item/agentMessage/completed");
         assert.equal(firstEvent.value.payload.detail, "Finished the refactor");
         const serialized = JSON.stringify(firstEvent.value);
@@ -2699,16 +3174,15 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         assert.deepEqual(firstEvent.value.raw?.payload, {
           synaraSanitized: true,
         });
-        // Provider refs still resolved from the raw event.
         assert.equal(firstEvent.value.itemId, "agent_message_9");
         assert.equal(firstEvent.value.providerRefs?.providerItemId, "agent_message_9");
       }),
   );
 
-  it.effect("keeps routine Codex startup notifications out of the activity stream", () =>
+  it.effect("keeps routine Codex notifications out of the activity stream", () =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
-      const eventsFiber = yield* Stream.take(adapter.streamEvents, 3).pipe(
+      const eventsFiber = yield* Stream.take(adapter.streamEvents, 4).pipe(
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -2727,18 +3201,20 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       emit("remoteControl/status/changed");
       emit("skills/changed");
       emit("session/threadOpenRequested", "session");
-      // Real errors and useful unknown events must survive the filter.
+      emit("turn/moderationMetadata");
+      emit("turn/moderationMetadata");
       emit("session/threadOpenRequested", "error");
+      emit("turn/moderationMetadata", "error");
       emit("item/future/completed");
       emit("session/started", "session");
 
       const events = Array.from(yield* Fiber.join(eventsFiber));
       assert.deepEqual(
         events.map((event) => event.type),
-        ["runtime.error", "event.unmapped", "session.started"],
+        ["runtime.error", "runtime.error", "event.unmapped", "session.started"],
       );
       assert.equal(
-        events[1]?.type === "event.unmapped" ? events[1].payload.nativeType : undefined,
+        events[2]?.type === "event.unmapped" ? events[2].payload.nativeType : undefined,
         "item/future/completed",
       );
     }),

@@ -1,7 +1,3 @@
-// FILE: TranscriptSelectionActionLayer.tsx
-// Purpose: Renders the transcript selection floating action from controller state.
-// Layer: Chat transcript interaction UI
-
 import type { ThreadEnvironmentMode } from "@synara/contracts";
 import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -12,6 +8,7 @@ import { SelectionNewChatComposer } from "./SelectionNewChatComposer";
 
 import { type PendingTranscriptSelectionAction } from "./useTranscriptAssistantSelectionAction";
 import { TranscriptSelectionAction } from "./TranscriptSelectionAction";
+import { useTranslation } from "~/i18n";
 
 interface TranscriptSelectionActionLayerProps {
   action: PendingTranscriptSelectionAction | null;
@@ -30,6 +27,8 @@ interface TranscriptSelectionActionLayerProps {
 }
 
 export function TranscriptSelectionActionLayer(props: TranscriptSelectionActionLayerProps) {
+  const { t } = useTranslation();
+
   const [composerAction, setComposerAction] = useState<PendingTranscriptSelectionAction | null>(
     null,
   );
@@ -77,8 +76,8 @@ export function TranscriptSelectionActionLayer(props: TranscriptSelectionActionL
           .catch((error: unknown) => {
             toastManager.add({
               type: "error",
-              title: "Could not add selection to Side",
-              description: error instanceof Error ? error.message : "Try again.",
+              title: t("chat:couldNotAddSelectionToSide"),
+              description: error instanceof Error ? error.message : t("chat:tryAgain"),
             });
           })
           .finally(() => {

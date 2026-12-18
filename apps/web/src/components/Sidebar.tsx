@@ -1,13 +1,48 @@
+import { CanvasIcon } from "~/lib/icons";
+import {
+  dispatchSelectedWorkspaceChatCreation,
+  openWorkspacePath,
+} from "../lib/hosts/workspaceCommands";
+import {
+  OPEN_CREATE_PROJECT_EVENT,
+  type WorkspaceSidebarKeyboardEvent,
+} from "../lib/hosts/workspaceFrame";
+import { WorkspaceProjectItem, WorkspaceThreadRow } from "./hosts/WorkspaceProjects";
+import { useRemoteThreadHandoffMenu } from "./hosts/RemoteThreadHandoffDialog";
+import { SidebarProjectRowContent } from "./SidebarProjectRowContent";
+import {
+  readAvailableWorkspaceNavigation,
+  readWorkspaceSessions,
+  useWorkspaceSessions,
+  type WorkspaceSession,
+} from "../lib/hosts/workspaceSessions";
+import {
+  workspaceActivityRows,
+  workspaceThreadKey,
+  deriveWorkspaceProjectThreadRows,
+  mergeSidebarProjects,
+  mergeSidebarChats,
+  remoteSidebarProjects,
+  type WorkspaceProjectEntry,
+  type WorkspaceThreadEntry,
+} from "../lib/hosts/workspaceSidebar";
+import { useLocalStorage } from "../hooks/useLocalStorage";
+import { executionKey } from "../lib/hosts/executionContext";
+import * as Schema from "effect/Schema";
+import { CATALOG_OPEN_EVENT } from "~/lib/projectCatalog/navigation";
+import { readExecutionContext } from "~/lib/hosts/executionContext";
+import { checkoutKey, type CheckoutRef } from "~/lib/projectCatalog/model";
+import { APP_RAIL_LABEL_KEYS } from "./AppRail";
+import { PR_STATE_LABEL_KEYS } from "./pullRequest/pullRequestStatePresentation";
+import { THREAD_STATUS_LABEL_KEYS } from "./Sidebar.logic";
 import { useProjectImportDialogStore } from "~/projectImport/projectImportDialogStore";
-// FILE: Sidebar.tsx
-// Purpose: Renders the project/thread sidebar, including row status, sorting, and thread actions.
-// Exports: Sidebar
 
 import {
   AddPlusIcon,
   ArchiveIcon,
   BookIcon,
   BotIcon,
+  BugReportIcon,
   CircleQuestionIcon,
   ClockIcon,
   CodeReviewIcon,
@@ -45,7 +80,6 @@ import {
 import { PinStatusIcon, pinActionLabel } from "~/lib/pin";
 import { useTasksNeedingAttentionCount, useTodoEventSubscription } from "./tasks/useTodos";
 import { THREAD_CONTEXT_MENU_ICONS } from "~/lib/contextMenuIcons";
-import { ensureNativeApi } from "~/nativeApi";
 import {
   getActiveComposerSendThreadIds,
   subscribeComposerSends,
@@ -54,6 +88,8 @@ import { autoAnimate } from "@formkit/auto-animate";
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   lazy,
   startTransition,
   useMemo,
@@ -65,6 +101,7 @@ import {
   type ComponentType,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import {
@@ -89,7 +126,6 @@ import { restrictToFirstScrollableAncestor, restrictToVerticalAxis } from "@dnd-
 import { CSS } from "@dnd-kit/utilities";
 import {
   type AutomationDefinition,
-  type AutomationListResult,
   MAX_PINNED_PROJECTS,
   type DesktopUpdateState,
   type OrchestrationShellSnapshot,
@@ -97,7 +133,6 @@ import {
   PROVIDER_DISPLAY_NAMES,
   ProjectId,
   SpaceId,
-  type ProviderKind,
   ThreadId,
   type ResolvedKeybindingsConfig,
   WS_GITHUB_PROJECT_PROVISIONING_CAPABILITY,
@@ -105,10 +140,10 @@ import {
 import { isGenericChatThreadTitle } from "@synara/shared/chatThreads";
 import { parseGitHubRepositoryNameWithOwnerFromPullRequestUrl } from "@synara/shared/githubRepository";
 import { getDefaultModel } from "@synara/shared/model";
-import { pluralize } from "@synara/shared/text";
+import { pluralize } from "~/i18n/pluralize";
 import { resolveThreadWorkspaceCwd } from "@synara/shared/threadEnvironment";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import { useLocation, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import {
   type SidebarProjectSortOrder,
   type SidebarThreadSortOrder,
@@ -116,6 +151,7 @@ import {
   type ProviderInstanceOption,
   useAppSettings,
 } from "../appSettings";
+import { useNewChatDefault } from "../hooks/useNewChatDefault";
 import { resolveTasksSurfaceSlot, type SidebarNavItemId } from "../sidebarNavOrdering";
 import { useTasksSurfaceEnabled } from "../tasksSurface";
 import {
@@ -124,7 +160,6 @@ import {
   buildRailSpacesSections,
   normalizeHiddenRailItems,
   normalizeRailItemOrder,
-  RAIL_PANEL_ITEM_LABELS,
   railItemCanHide,
   type RailOrderableItemId,
   railProjectShortcutKey,
@@ -139,16 +174,20 @@ import { formatRelativeTime } from "../lib/relativeTime";
 import {
   isMacNavigatorPlatform,
   newCommandId,
-  newMessageId,
   newProjectId,
   newThreadId,
   randomUUID,
 } from "../lib/utils";
 import { isOrdinarySpaceProject } from "../lib/spaces";
-import { expandProjectHomePath, joinProjectPath } from "../lib/projectPaths";
+import {
+  buildGitHubProjectProvisionRequest,
+  recoverGitHubProjectRegistration,
+  runProjectProvisionWithCancellationRecovery,
+} from "../lib/githubProjectProvisioning";
 import { reconcileDeletedThreadsFromClient } from "../lib/deletedThreadClientReconciliation";
 import { deleteProjectFromClient } from "../lib/projectDelete";
 import { persistAppStateNow, useStore } from "../store";
+import { deepEqualJson } from "../storeNormalization";
 import { useThreadIdsWithPendingDraft } from "../composerDraftStore";
 import { getThreadFromState } from "../threadDerivation";
 import {
@@ -161,10 +200,10 @@ import {
   threadJumpIndexFromCommand,
 } from "../keybindings";
 import {
+  collectSnoozedThreadIds,
   createAllThreadsSelector,
   createProjectLastActivityAtSelector,
   createSidebarDisplayThreadsSelector,
-  createSidebarTreeThreadsSelector,
   isSidebarThreadVisible,
 } from "../storeSelectors";
 import { derivePendingApprovals, derivePendingUserInputs } from "../session-logic";
@@ -201,7 +240,6 @@ import { modelQueryOptionsForProviderInstance } from "../hooks/useProviderModelC
 import {
   hasReconciledServerProviderStatuses,
   serverConfigQueryOptions,
-  serverSettingsQueryOptions,
 } from "../lib/serverReactQuery";
 import {
   onNativeApiServerCapabilitiesChange,
@@ -209,7 +247,7 @@ import {
   readNativeApiServerCapability,
 } from "../nativeApi";
 import { isHomeChatContainerProject, prewarmHomeChatProject } from "../lib/chatProjects";
-import { createGroupProject, isGroupContainerProject } from "../lib/groupProjects";
+import { createGroupProject, isGroupContainerProject, postGroupPickup } from "../lib/groupProjects";
 import { useProjectEnvironmentStore } from "../projectEnvironmentStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useLatestProjectStore } from "../latestProjectStore";
@@ -220,16 +258,16 @@ import {
 import { canForkThread, dispatchThreadFork, FORK_THREAD_TARGET_LABELS } from "../lib/threadFork";
 import { contextMenuGroup } from "../lib/contextMenuGroup";
 import { registerThreadContextMenu, type ThreadContextMenuOptions } from "../lib/threadContextMenu";
+import { popOutThreadInMiniChat } from "../miniChat/miniChatRequests";
+import { isMiniChatAvailable } from "../miniChat/miniChatWindow";
 import { gitBranchesQueryOptions } from "../lib/gitReactQuery";
 import { resolveComposerSlashRootBranch } from "../composerSlashCommands";
 import { dispatchThreadRename } from "../lib/threadRename";
 import { quotePosixShellArgument } from "../lib/shellQuote";
 import { useStableValue } from "~/hooks/useStableValue";
-import { DEFAULT_THREAD_TERMINAL_ID, type SidebarThreadSummary, type Thread } from "../types";
+import { type SidebarThreadSummary, type Thread } from "../types";
 import {
-  applyAutomationEvent,
-  automationAttentionCount,
-  automationQueryKey,
+  useAutomationList,
   formatCadence,
   groupAutomationsByContinuedThread,
 } from "../routes/-automations.shared";
@@ -254,7 +292,7 @@ import {
 } from "./SidebarCustomizeList";
 import { AppRailMoreMenu } from "./AppRailMoreMenu";
 import { AppRailUsage } from "./AppRailUsage";
-import { ProjectSidebarIcon } from "./ProjectSidebarIcon";
+import { ProjectDisclosureChevron, ProjectSidebarIcon } from "./ProjectSidebarIcon";
 import { ThreadHoverCardContent } from "./ThreadHoverCardContent";
 import { ProjectHoverCardContent } from "./ProjectHoverCardContent";
 import {
@@ -269,9 +307,16 @@ import {
 } from "./sidebarHoverCardAnchors";
 import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "./ui/preview-card";
 import {
+  type ActivityGroupMode,
   type ActivityScopeSelection,
   buildActivityViewModel,
-  hasUnreadActivity as hasUnreadActivityOutsideActiveThread,
+  collectUnreadActivityThreads,
+  findNextThreadNeedingAttention,
+  hasActivityNeedingAttention,
+  markActivityThreadsRead,
+  resolveActivityPriorityTier,
+  resolveChildThreadsTier,
+  resolveChildThreadsTone,
 } from "./SidebarActivityView.logic";
 import {
   ActivityThreadRow,
@@ -280,15 +325,14 @@ import {
 } from "./SidebarActivityView";
 import { DesktopUpdateRailButton } from "./DesktopUpdateRailButton";
 import { SidebarIconButton, sidebarIconButtonSlotClass } from "./SidebarIconButton";
-import { OneTimeCoachmark, TASKS_COACHMARK } from "./OneTimeCoachmark";
 import { SidebarLeadingIcon } from "./SidebarLeadingIcon";
+import { SidebarMarkAllReadButton } from "./SidebarMarkAllReadButton";
 import { SidebarPrimaryAction } from "./SidebarPrimaryAction";
-import { RailAutomationsPanel } from "./RailAutomationsPanel";
 import { SIDEBAR_PANEL_TITLE_CLASS_NAME, SidebarPanelTitle } from "./SidebarPanelTitle";
 import { SidebarMetaChipStack } from "./SidebarMetaChip";
 import { SidebarRowHoverActions } from "./SidebarRowHoverActions";
 import { SidebarSectionToolbar } from "./SidebarSectionToolbar";
-import { SidebarGlyph, sidebarGlyphClass, SIDEBAR_TRAILING_ICON_CLASS } from "./sidebarGlyphs";
+import { SidebarGlyph, sidebarGlyphClass } from "./sidebarGlyphs";
 import { SidebarStatusTrailingGlyph } from "./SidebarStatusTrailingGlyph";
 import { ThreadArchiveActionButton } from "./ThreadArchiveActionButton";
 import { ThreadPinToggleButton } from "./ThreadPinToggleButton";
@@ -296,7 +340,7 @@ import {
   SidebarThreadRowContent,
   type SidebarThreadTerminalStatus,
 } from "./SidebarThreadRowContent";
-import { GroupSettingsDialog } from "./chat/group/GroupSettingsDialog";
+import { resolveDraftFallbackModelSelection } from "../lib/draftFallbackModelSelection";
 import { SidebarGroupsSurface } from "./SidebarGroupsSurface";
 import {
   activateThreadWhenHydrated,
@@ -305,21 +349,62 @@ import {
 } from "./SidebarGroupsSurface.logic";
 
 import { useProjectAgentSummaries } from "./chat/project/useProjectAgentSummaries";
-import { RenameDialog } from "./RenameDialog";
-import { EditProjectDialog, type EditProjectValue } from "./EditProjectDialog";
-import { RelocateProjectDialog } from "./RelocateProjectDialog";
+import type { EditProjectValue } from "./EditProjectDialog";
 import { RenameThreadDialog } from "./RenameThreadDialog";
-import { SnoozeUntilDialog } from "./SnoozeUntilDialog";
 import { SNOOZE_PRESETS } from "../lib/threadSnooze";
-import ReleaseHistoryDialog from "./ReleaseHistoryDialog";
-import { GROUPS_ON, INBOX_ON, isBetaFeatureOn } from "../betaFeatures";
-import { WHATS_NEW_ENTRIES } from "../whatsNew/entries";
-import { sortEntriesByVersionDesc } from "../whatsNew/logic";
+import { useMateProjectIds, withoutMateHubs } from "../mates/mateHubs";
+import { useMatesLiveSync, useMatesStore } from "../mates/matesStore";
+import { useMateEditor } from "./mates/editor/mateEditorStore";
+import { useOpenMate } from "./mates/matesNav";
+import { everySidebarMate, openSidebarMate, sidebarMateLayout } from "../mates/remoteMates.logic";
+import { useMatesSidebarView } from "../mates/matesSidebarView";
+import { MatesSidebar } from "./mates/shell/MatesSidebar";
+import { matesNeedsYouCount } from "../mates/matesState.logic";
+import { useChatRecapsUnreadCount, useReadOpenChatRecap } from "../chatRecaps/useChatRecapsSidebar";
+import { GROUPS_ON, INBOX_ON, MATES_ON, isBetaFeatureOn } from "../betaFeatures";
+import { inboxChatOpens } from "../chatRecaps/chatRecapsStore";
+import { sortEntriesByVersionDesc, type WhatsNewEntry } from "../whatsNew/logic";
+
+const LazyReleaseHistoryDialog = lazy(() => import("./ReleaseHistoryDialog"));
+const loadRailAutomationsPanel = () => import("./RailAutomationsPanel");
+const loadGroupSettingsDialog = () => import("./chat/group/GroupSettingsDialog");
+const loadEditProjectDialog = () => import("./EditProjectDialog");
+const loadRelocateProjectDialog = () => import("./RelocateProjectDialog");
+const loadSnoozeUntilDialog = () => import("./SnoozeUntilDialog");
+const LazyRailAutomationsPanel = lazy(() =>
+  loadRailAutomationsPanel().then((module) => ({ default: module.RailAutomationsPanel })),
+);
+const LazyGroupSettingsDialog = lazy(() =>
+  loadGroupSettingsDialog().then((module) => ({ default: module.GroupSettingsDialog })),
+);
+const LazyEditProjectDialog = lazy(() =>
+  loadEditProjectDialog().then((module) => ({ default: module.EditProjectDialog })),
+);
+const LazyRelocateProjectDialog = lazy(() =>
+  loadRelocateProjectDialog().then((module) => ({ default: module.RelocateProjectDialog })),
+);
+const LazySnoozeUntilDialog = lazy(() =>
+  loadSnoozeUntilDialog().then((module) => ({ default: module.SnoozeUntilDialog })),
+);
+function warmSidebarChunks(): void {
+  for (const load of [
+    loadRailAutomationsPanel,
+    loadGroupSettingsDialog,
+    loadEditProjectDialog,
+    loadRelocateProjectDialog,
+    loadSnoozeUntilDialog,
+  ]) {
+    void load().catch(() => undefined);
+  }
+}
+// The palette stays in the sidebar chunk: it opens from a shortcut and takes typing at once, so it cannot wait on a fetch.
 import { SidebarSearchPalette, type SidebarSearchPaletteMode } from "./SidebarSearchPalette";
+import { useWarmAfterHydration } from "../hooks/usePreloadRouteChunks";
 import { useHandleNewChat } from "../hooks/useHandleNewChat";
 import { useHandleNewGroupChat } from "../hooks/useHandleNewGroupChat";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useProviderStatusesForLocalConfig } from "../hooks/useProviderStatusesForLocalConfig";
+import { summarizeProviderAccounts } from "../lib/providerAccountSummary";
 import { useThreadHandoff } from "../hooks/useThreadHandoff";
 import { useCreateProjectDialogStore } from "../createProjectDialogStore";
 import { useFeedbackDialogStore } from "../feedbackDialogStore";
@@ -350,6 +435,7 @@ import { Button } from "./ui/button";
 import { Popover, PopoverPopup } from "./ui/popover";
 import { StatusDot } from "./ui/status-chip";
 import { DisclosureChevron } from "./ui/DisclosureChevron";
+import { SidebarChildThreadsChip } from "./SidebarChildThreadsChip";
 import { Input } from "./ui/input";
 import {
   Dialog,
@@ -363,13 +449,12 @@ import {
 import { ShortcutKbd } from "./ui/kbd";
 import {
   Menu,
+  MenuCheckboxItem,
   MenuGroup,
   MenuItem,
   MenuRadioGroup,
   MenuRadioItem,
   MenuSeparator,
-  MenuSub,
-  MenuSubTrigger,
   MenuTrigger,
 } from "./ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
@@ -387,11 +472,12 @@ import {
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import {
   excludeHiddenProjectAgentCoordinatorThreads,
-  buildProjectThreadTree,
   derivePinnedProjectIdsForSidebar,
   deriveSidebarProjectData,
   createSidebarThreadHoverAnchorId,
   findWorkspaceRootMatch,
+  canSnoozeSidebarThread,
+  mayBelongToGroup,
   getPinnedThreadsForSidebar,
   orderPinnedProjectsForSidebar,
   pullRequestRepositoryConfigFingerprint,
@@ -407,8 +493,9 @@ import {
   pruneProjectThreadListPagingForCollapsedProjects,
   recoverExistingAddProjectTarget,
   runExclusiveProjectAddition,
-  runProjectProvisionWithCancellationRecovery,
+  resolveAutomationCountBadge,
   resolvePullRequestReviewBadge,
+  resolveSidebarRootThreadId,
   resolveSidebarThreadListPaging,
   DEBUG_FEATURE_FLAGS_MENU_STORAGE_KEY,
   resolveProjectEmptyState,
@@ -423,8 +510,15 @@ import {
   resolveThreadRowClassName,
   resolveThreadStatusPill,
   resolveThreadStatusTrailingIndicator,
-  type ThreadStatusPill,
   type SidebarDerivedProjectData,
+  type SidebarProjectEntry,
+  agentCreatedAncestorIds,
+  collectAgentCreatedDescendants,
+  collectNestedChildThreads,
+  groupAgentCreatedChildren,
+  orderAgentCreatedChildrenFirst,
+  groupSidebarThreadFamilies,
+  nestAgentCreatedThreadEntries,
   type SidebarActionBadge,
   type SidebarView,
   shouldShowDebugFeatureFlagsMenu,
@@ -444,7 +538,6 @@ import {
 import { createClientPointMenuAnchor } from "~/lib/clientPointMenuAnchor";
 import {
   canCreateThreadHandoff,
-  canContinueThreadHandoff,
   resolveAvailableHandoffTargets,
   resolveThreadHandoffAvailability,
   resolveThreadHandoffBadgeLabel,
@@ -453,9 +546,22 @@ import {
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { beginThreadDrag, endThreadDrag } from "../lib/threadDrag";
 import { useDiffRouteSearch } from "../hooks/useDiffRouteSearch";
-import { normalizeSettingsSection, type SettingsSectionId } from "../settingsNavigation";
+import {
+  normalizeSettingsSection,
+  settingsPageSearch,
+  type SettingsSectionId,
+} from "../settingsNavigation";
 import {
   sidebarHoverRevealHideClassName,
+  SIDEBAR_CHILD_CHIP_GAP_PX,
+  SIDEBAR_CHILD_CHIP_WIDTH_PX,
+  SIDEBAR_CHILD_INDENT_PX,
+  SIDEBAR_CHILD_STEM_CLASS_NAME,
+  SIDEBAR_HEADER_LEADING_ACTION_CLASS_NAME,
+  SIDEBAR_HEADER_LEADING_ACTION_REVEAL_CLASS_NAME,
+  SIDEBAR_THREAD_ROW_FIRST_LINE_CENTER_CLASS_NAME,
+  SIDEBAR_THREAD_GLYPH_CENTER_PX,
+  SIDEBAR_THREAD_ROW_PADDING_PX,
   SIDEBAR_HEADER_ROW_CLASS_NAME,
   SIDEBAR_NESTED_LIST_GAP_CLASS_NAME,
   SIDEBAR_NESTED_LIST_OFFSET_CLASS_NAME,
@@ -467,12 +573,11 @@ import {
   SIDEBAR_ROW_SNOOZE_REMINDER_CLASS_NAME,
   SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME,
   SIDEBAR_SECTION_LABEL_CLASS_NAME,
+  SIDEBAR_EMPTY_STATE_CLASS_NAME,
 } from "../sidebarRowStyles";
+import { AccountFooterControl } from "./account/AccountFooterControl";
 import { SettingsSidebarNav } from "./SettingsSidebarNav";
-import {
-  ComposerPickerMenuPopup,
-  ComposerPickerMenuSubPopup,
-} from "./chat/ComposerPickerMenuPopup";
+import { ComposerPickerMenuPopup } from "./chat/ComposerPickerMenuPopup";
 import { selectSplitView, useSplitViewStore } from "../splitViewStore";
 import { useRightDockStore } from "../rightDockStore";
 import { useTemporaryThreadStore } from "../temporaryThreadStore";
@@ -482,6 +587,10 @@ import {
   useSidebarProjectRunController,
 } from "../hooks/useSidebarProjectRunController";
 import { useSidebarThreadActions } from "../hooks/useSidebarThreadActions";
+import {
+  useHeldSidebarThreadSortKeys,
+  useIsPointerWithin,
+} from "../hooks/useSidebarThreadOrderHold";
 import { useThreadActionShortcuts } from "../hooks/useThreadActionShortcuts";
 import { usePinnedProjectAgentsStore } from "../pinnedProjectAgentsStore";
 import { usePinnedProjectsStore } from "../pinnedProjectsStore";
@@ -492,6 +601,8 @@ import { retainThreadDetailSubscription } from "../threadDetailSubscriptionReten
 import { useWorkspacePathsStore } from "../workspacePathsStore";
 import {
   areSidebarSearchThreadListsEqual,
+  workspaceSidebarSearch,
+  type SidebarSearchHost,
   type SidebarSearchAction,
   type SidebarSearchProject,
   type SidebarSearchThread,
@@ -503,6 +614,7 @@ import {
   PROJECT_CREATE_EXISTING_SYNC_ERROR,
 } from "../lib/projectCreation";
 import { useSpacesUiStore } from "../spacesUiStore";
+import { useRemoteProjectSpacesStore } from "../remoteProjectSpacesStore";
 import {
   CreateProjectDialog,
   type CreateProjectSubmitOptions,
@@ -512,6 +624,7 @@ import { SpaceEditorDialog } from "./SpaceEditorDialog";
 import { useSpacesController } from "./useSpacesController";
 import { SpaceEmptyState } from "./SpaceEmptyState";
 import { SpaceIcon } from "./SpaceIcon";
+import { MoveProjectToSpaceMenu } from "./MoveProjectToSpaceMenu";
 import { SpaceProjectPickerDialog } from "./SpaceProjectPickerDialog";
 import { PROJECT_SPACE_DRAG_MIME, SpaceSwitcher, type SpaceActivityTone } from "./SpaceSwitcher";
 import {
@@ -520,16 +633,11 @@ import {
   SIDEBAR_CONTEXT_MENU_PANEL_CLASS_NAME,
   SidebarContextMenuIcon,
 } from "./sidebarContextMenuStyles";
-import {
-  VOID_SPACE_KEY,
-  spaceDisplayIcon,
-  spaceDisplayName,
-  spaceKey,
-  resolveActiveSpaceId,
-} from "../lib/spaceGrouping";
+import { spaceDisplayIcon, spaceDisplayName, resolveActiveSpaceId } from "../lib/spaceGrouping";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
+import { t, useTranslation } from "~/i18n";
+import { isImeComposingKeyEvent } from "~/lib/keyboardEvents";
 
-// Central glyphs for the sidebar section-header buttons (expand/collapse, sort, add).
 const ExpandAllIcon = createCentralIconComponent("expand-45");
 const CollapseAllIcon = createCentralIconComponent("minimize-45");
 const SortFilterIcon = createCentralIconComponent("filter-2");
@@ -542,7 +650,6 @@ const readGitHubProvisioningCapability = () =>
   readNativeApiServerCapability(WS_GITHUB_PROJECT_PROVISIONING_CAPABILITY);
 const readGitHubProvisioningServerCapability = () => false;
 const THREAD_PREVIEW_LIMIT = 5;
-// Each "Show more" click reveals this many extra rows; "Show less" hides them again page by page.
 const THREAD_PREVIEW_PAGE_SIZE = 5;
 // Mouse clicks must not focus the paging buttons, or the focus ring lingers as a solid block
 // after the click; they should only light up on hover/press. Keyboard focus is unaffected.
@@ -562,12 +669,9 @@ const SIDEBAR_LIST_ANIMATION_OPTIONS = {
   duration: 180,
   easing: "ease-out",
 } as const;
-const EMPTY_THREAD_JUMP_LABELS = new Map<ThreadId, string>();
+const EMPTY_THREAD_JUMP_LABELS = new Map<string, string>();
 const ADD_PROJECT_SNAPSHOT_CATCH_UP_MAX_ATTEMPTS = 6;
 const ADD_PROJECT_SNAPSHOT_CATCH_UP_DELAY_MS = 50;
-const GITHUB_CANCEL_RECOVERY_MAX_ATTEMPTS = 40;
-const GITHUB_CANCEL_RECOVERY_DELAY_MS = 250;
-/** Snap the optimistic segment selection back if the navigation never lands. */
 const EMPTY_PROJECT_SIDEBAR_DATA: ReadonlyMap<ProjectId, SidebarDerivedProjectData> = new Map();
 const DebugFeatureFlagsMenu = import.meta.env.DEV
   ? lazy(() =>
@@ -598,11 +702,11 @@ type ProjectContextMenuState = {
   position: { x: number; y: number };
 };
 
-// Sidebar right-click menus (project rows, Space tabs) share one chrome; see
-// sidebarContextMenuStyles.
 const PROJECT_CONTEXT_MENU_PANEL_CLASS_NAME = SIDEBAR_CONTEXT_MENU_PANEL_CLASS_NAME;
 const PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME = SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME;
 const PROJECT_CONTEXT_MENU_ICON_CLASS_NAME = SIDEBAR_CONTEXT_MENU_ICON_CLASS_NAME;
+
+const PROJECT_ROW_CHEVRON_CLASS_NAME = "-ml-1 text-[var(--color-text-foreground-tertiary)]";
 
 function ProjectContextMenuIcon({ icon }: { icon: LucideIcon }) {
   return <SidebarContextMenuIcon icon={icon} />;
@@ -630,8 +734,8 @@ function readDebugFeatureFlagsMenuVisibility(): boolean {
 }
 
 function threadJumpLabelMapsEqual(
-  left: ReadonlyMap<ThreadId, string>,
-  right: ReadonlyMap<ThreadId, string>,
+  left: ReadonlyMap<string, string>,
+  right: ReadonlyMap<string, string>,
 ): boolean {
   if (left === right) {
     return true;
@@ -647,16 +751,15 @@ function threadJumpLabelMapsEqual(
   return true;
 }
 
-// Resolve the visible numbered-thread hints from the active keybinding config.
 function buildThreadJumpLabelMap(input: {
   keybindings: ResolvedKeybindingsConfig;
   platform: string;
   terminalOpen: boolean;
   threadJumpCommandByThreadId: ReadonlyMap<
-    ThreadId,
+    string,
     NonNullable<ReturnType<typeof threadJumpCommandForIndex>>
   >;
-}): ReadonlyMap<ThreadId, string> {
+}): ReadonlyMap<string, string> {
   if (input.threadJumpCommandByThreadId.size === 0) {
     return EMPTY_THREAD_JUMP_LABELS;
   }
@@ -668,7 +771,7 @@ function buildThreadJumpLabelMap(input: {
       terminalOpen: input.terminalOpen,
     },
   } as const;
-  const mapping = new Map<ThreadId, string>();
+  const mapping = new Map<string, string>();
   for (const [threadId, command] of input.threadJumpCommandByThreadId) {
     const label = shortcutLabelForCommand(input.keybindings, command, shortcutLabelOptions);
     if (label) {
@@ -681,34 +784,29 @@ function WorktreeBadgeGlyph({ className }: { className?: string }) {
   return <WorktreeIcon aria-hidden="true" className={sidebarGlyphClass("meta", className)} />;
 }
 
-/** Pulsing green dot shown before a project name while a dev run is live. */
 function ProjectRunIndicatorDot({ className }: { className?: string }) {
+  const { t } = useTranslation();
+
   return (
     <StatusDot
       aria-hidden="true"
-      title="Dev server running"
+      title={t("workspace:status_devServerRunning")}
       className={cn("bg-emerald-400 motion-safe:animate-pulse", className)}
     />
   );
 }
 
-/** Meta chips fade on row hover so pin/archive actions can occupy the same slot. */
 const THREAD_ROW_META_CHIP_HOVER_FADE_CLASS_NAME = cn(
   "flex shrink-0 items-center",
   sidebarHoverRevealHideClassName("thread-row"),
 );
 
-/** Status glyph slot; matches the 15px meta-chip column so trailing icons stay compact. */
-function threadRowStatusSlotClassName(isSubagentThread: boolean, toneClassName?: string): string {
+function threadRowStatusSlotClassName(toneClassName?: string): string {
   return cn(
     "flex w-[15px] shrink-0 items-center justify-center leading-none tabular-nums",
     sidebarHoverRevealHideClassName("thread-row"),
-    isSubagentThread
-      ? "text-ui-xs"
-      : // Nudge the timestamp a hair above the meta scale while still tracking the user's
-        // typography setting (the CSS var is always set; the 11px is just an SSR fallback).
-        "text-[length:calc(var(--app-font-size-ui-meta,11px)+0.5px)]",
-    toneClassName ?? (isSubagentThread ? "text-muted-foreground/26" : "text-muted-foreground/38"),
+    "text-[length:calc(var(--app-font-size-ui-meta,11px)+0.5px)]",
+    toneClassName ?? "text-[var(--color-text-foreground-tertiary)]",
   );
 }
 
@@ -721,7 +819,6 @@ function resolveWorktreeBadgeLabel(
   }).worktreeBadgeLabel;
 }
 
-/** User message the coordinator receives when a thread is handed to a group. */
 function groupPickupMessageText(sourceThread: Pick<Thread, "id" | "title">): string {
   return `A thread was handed to this hub for you to pick up: "${sourceThread.title ?? "Untitled thread"}" (thread id ${sourceThread.id}). Use synara_read_thread to read it and continue the work it was doing.`;
 }
@@ -732,19 +829,10 @@ type ThreadMetaChip = {
   icon: ReactNode;
 };
 
-/**
- * Back-to-front order: first = behind, last = in front.
- * Priority lowest -> highest: handoff -> fork -> worktree.
- */
 function resolveThreadRowMetaChips(input: {
   thread: Pick<Thread, "forkSourceThreadId" | "envMode" | "worktreePath" | "handoff">;
   includeHandoffBadge: boolean;
-  /**
-   * When the leading provider avatar already renders the source → target handoff
-   * pair, the trailing handoff chip is a redundant double icon and is dropped.
-   */
   handoffShownInAvatar?: boolean;
-  /** Heartbeat automations targeting this thread; surfaced as an at-a-glance clock chip. */
   threadAutomations?: readonly AutomationDefinition[] | undefined;
 }): ThreadMetaChip[] {
   const chips: ThreadMetaChip[] = [];
@@ -754,10 +842,13 @@ function resolveThreadRowMetaChips(input: {
     const firstAutomation = threadAutomations[0]!;
     const tooltip =
       threadAutomations.length === 1
-        ? `${firstAutomation.name} · ${
-            firstAutomation.enabled ? formatCadence(firstAutomation.schedule) : "Paused"
-          }`
-        : `${threadAutomations.length} automations`;
+        ? t("common:symbol9", {
+            value0: firstAutomation.name,
+            value1: firstAutomation.enabled
+              ? formatCadence(firstAutomation.schedule)
+              : t("automation:detail_paused"),
+          })
+        : t("workspace:automations", { value0: threadAutomations.length });
     chips.push({
       id: "automation",
       tooltip,
@@ -765,7 +856,11 @@ function resolveThreadRowMetaChips(input: {
         <SidebarGlyph
           icon={ClockIcon}
           variant="meta"
-          className={anyEnabled ? "text-muted-foreground/55" : "text-muted-foreground/40"}
+          className={
+            anyEnabled
+              ? "text-[var(--color-text-foreground-tertiary)]"
+              : "text-[var(--color-text-foreground-tertiary)]"
+          }
         />
       ),
     });
@@ -777,7 +872,11 @@ function resolveThreadRowMetaChips(input: {
       id: "handoff",
       tooltip: handoffBadgeLabel,
       icon: (
-        <SidebarGlyph icon={GitBranchIcon} variant="meta" className="text-muted-foreground/55" />
+        <SidebarGlyph
+          icon={GitBranchIcon}
+          variant="meta"
+          className="text-[var(--color-text-foreground-tertiary)]"
+        />
       ),
     });
   }
@@ -785,7 +884,7 @@ function resolveThreadRowMetaChips(input: {
   if (input.thread.forkSourceThreadId) {
     chips.push({
       id: "fork",
-      tooltip: "Forked thread",
+      tooltip: t("workspace:card_forkedThread"),
       icon: (
         <SidebarGlyph
           icon={GitBranchIcon}
@@ -801,20 +900,22 @@ function resolveThreadRowMetaChips(input: {
     chips.push({
       id: "worktree",
       tooltip: worktreeBadgeLabel,
-      icon: <WorktreeBadgeGlyph className="text-muted-foreground/55" />,
+      icon: <WorktreeBadgeGlyph className="text-[var(--color-text-foreground-tertiary)]" />,
     });
   }
 
   return chips;
 }
 
-// The thread's PR state, as a plain meta chip that closes the row (the hover card's PR
-// row is the clickable way to open it).
 function resolveThreadRowPrChip(pr: NonNullable<ThreadPullRequest>): ThreadMetaChip {
   const presentation = resolvePrStatePresentation(pr);
   return {
     id: "pr",
-    tooltip: `#${pr.number} ${presentation.label}: ${pr.title}`,
+    tooltip: t("workspace:symbol4", {
+      value0: pr.number,
+      value1: t(PR_STATE_LABEL_KEYS[presentation.label]),
+      value2: pr.title,
+    }),
     icon: (
       <SidebarGlyph
         icon={PR_STATE_PRESENTATION_ICONS[presentation.iconKind]}
@@ -861,28 +962,27 @@ type SortableProjectHandleProps = Pick<
 
 function ProjectSortMenu({
   projectSortOrder,
-  threadSortOrder,
   onProjectSortOrderChange,
-  onThreadSortOrderChange,
-}: {
+  ...threadSortMenuProps
+}: ThreadSortMenuProps & {
   projectSortOrder: SidebarProjectSortOrder;
-  threadSortOrder: SidebarThreadSortOrder;
   onProjectSortOrderChange: (sortOrder: SidebarProjectSortOrder) => void;
-  onThreadSortOrderChange: (sortOrder: SidebarThreadSortOrder) => void;
 }) {
+  const { t } = useTranslation();
+
   return (
     <Menu>
       <SidebarIconButton
         render={<MenuTrigger />}
         icon={SortFilterIcon}
-        label="Sort projects"
-        tooltip="Sort projects"
+        label={t("workspace:sort_sortProjects")}
+        tooltip={t("workspace:sort_sortProjects")}
         tooltipSide="right"
       />
       <ComposerPickerMenuPopup align="end" side="bottom" className="min-w-44">
         <MenuGroup>
           <div className="px-2 py-1 sm:text-ui leading-snug font-medium text-muted-foreground">
-            Sort projects
+            {t("workspace:sort_sortProjects")}
           </div>
           <MenuRadioGroup
             value={projectSortOrder}
@@ -905,12 +1005,9 @@ function ProjectSortMenu({
         </MenuGroup>
         <MenuGroup>
           <div className="px-2 pt-2 pb-1 sm:text-ui leading-snug font-medium text-muted-foreground">
-            Sort threads
+            {t("workspace:sort_sortThreads")}
           </div>
-          <ThreadSortMenuItems
-            threadSortOrder={threadSortOrder}
-            onThreadSortOrderChange={onThreadSortOrderChange}
-          />
+          <ThreadSortMenuItems {...threadSortMenuProps} />
         </MenuGroup>
       </ComposerPickerMenuPopup>
     </Menu>
@@ -919,12 +1016,15 @@ function ProjectSortMenu({
 
 const SYNARA_DOCS_URL = "https://trysynara.com/docs";
 
-// Latest curated releases surfaced directly in the help menu. Static data, so
-// computed once at module scope rather than per render.
-const HELP_MENU_RELEASE_ENTRIES = sortEntriesByVersionDesc(WHATS_NEW_ENTRIES).slice(0, 3);
+let cachedHelpMenuReleaseEntries: readonly WhatsNewEntry[] | null = null;
+function loadHelpMenuReleaseEntries(): Promise<readonly WhatsNewEntry[]> {
+  if (cachedHelpMenuReleaseEntries) return Promise.resolve(cachedHelpMenuReleaseEntries);
+  return import("../whatsNew/entries").then(({ WHATS_NEW_ENTRIES }) => {
+    cachedHelpMenuReleaseEntries = sortEntriesByVersionDesc(WHATS_NEW_ENTRIES).slice(0, 3);
+    return cachedHelpMenuReleaseEntries;
+  });
+}
 
-// Footer help menu; swapped out for the desktop-update pill while an update is
-// available (see SidebarFooter).
 function SidebarHelpMenu({
   onOpenShortcuts,
   onOpenFeedback,
@@ -933,15 +1033,16 @@ function SidebarHelpMenu({
 }: {
   onOpenShortcuts: () => void;
   onOpenFeedback: () => void;
-  /** Null hides the entry (e.g. on surfaces without the primary nav block). */
   onCustomizeSidebar: (() => void) | null;
-  /** Rail layout: the trigger takes the rail button look and the menu opens to the side. */
   inRail?: boolean;
 }) {
+  const { t } = useTranslation();
+
   const inRail = inRailProp ?? false;
-  // `openCount` keys the dialog so each open remounts the accordion — its rows
-  // capture `defaultOpen` in mount state, so a stale mount would ignore a
-  // newly selected version.
+  const [releaseEntries, setReleaseEntries] = useState<readonly WhatsNewEntry[]>(
+    () => cachedHelpMenuReleaseEntries ?? [],
+  );
+  // openCount keys the dialog so each open remounts the accordion, whose rows capture defaultOpen at mount.
   const [releaseHistory, setReleaseHistory] = useState<{
     readonly open: boolean;
     readonly version: string | null;
@@ -954,12 +1055,18 @@ function SidebarHelpMenu({
 
   return (
     <>
-      <Menu>
+      <Menu
+        onOpenChange={(open) => {
+          if (open && releaseEntries.length === 0) {
+            void loadHelpMenuReleaseEntries().then(setReleaseEntries);
+          }
+        }}
+      >
         <SidebarIconButton
           render={<MenuTrigger />}
           icon={CircleQuestionIcon}
-          label="Help"
-          tooltip="Help"
+          label={t("workspace:help")}
+          tooltip={t("workspace:help")}
           {...(inRail
             ? {
                 tooltipSide: "right" as const,
@@ -975,20 +1082,18 @@ function SidebarHelpMenu({
         >
           <MenuGroup>
             <div className="px-2 py-1 sm:text-ui leading-snug font-medium text-muted-foreground">
-              What’s new
+              {t("workspace:whatSNew")}
             </div>
-            {HELP_MENU_RELEASE_ENTRIES.map((entry) => (
+            {releaseEntries.map((entry) => (
               <MenuItem
                 key={entry.version}
                 className={SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME}
                 onClick={() => openReleaseHistory(entry.version)}
               >
                 <span className="min-w-0 flex-1 truncate">
-                  {entry.features[0]?.title ?? `Version ${entry.version}`}
+                  {entry.features[0]?.title ?? t("workspace:version", { value0: entry.version })}
                 </span>
-                <span className="shrink-0 text-[var(--color-text-foreground-secondary)] tabular-nums">
-                  {entry.date}
-                </span>
+                <span className="shrink-0 text-muted-foreground tabular-nums">{entry.date}</span>
               </MenuItem>
             ))}
             <MenuItem
@@ -996,7 +1101,7 @@ function SidebarHelpMenu({
               onClick={() => openReleaseHistory(null)}
             >
               <SidebarContextMenuIcon icon={GiftIcon} />
-              <span>Full changelog</span>
+              <span>{t("workspace:fullChangelog")}</span>
             </MenuItem>
           </MenuGroup>
           <MenuSeparator />
@@ -1007,97 +1112,113 @@ function SidebarHelpMenu({
                 onClick={onCustomizeSidebar}
               >
                 <SidebarContextMenuIcon icon={CustomizeIcon} />
-                <span>Customize sidebar</span>
+                <span>{t("workspace:customizeSidebar")}</span>
               </MenuItem>
             ) : null}
             <MenuItem className={SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME} onClick={onOpenShortcuts}>
               <SidebarContextMenuIcon icon={KeyboardIcon} />
-              <span>Keybindings</span>
+              <span>{t("common:advanced_keybindings")}</span>
             </MenuItem>
             <MenuItem className={SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME} onClick={onOpenFeedback}>
               <SidebarContextMenuIcon icon={FeedbackIcon} />
-              <span>Send feedback</span>
+              <span>{t("workspace:sendFeedback")}</span>
             </MenuItem>
             <MenuItem
               className={SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME}
               onClick={() => openExternalLink(SYNARA_DOCS_URL)}
             >
               <SidebarContextMenuIcon icon={BookIcon} />
-              <span>Docs</span>
+              <span>{t("workspace:docs")}</span>
             </MenuItem>
           </MenuGroup>
         </ComposerPickerMenuPopup>
       </Menu>
-      <ReleaseHistoryDialog
-        key={releaseHistory.openCount}
-        open={releaseHistory.open}
-        onOpenChange={(open) => {
-          setReleaseHistory((prev) => ({ ...prev, open }));
-        }}
-        defaultExpandedVersion={releaseHistory.version}
-      />
+      {releaseHistory.open ? (
+        <Suspense fallback={null}>
+          <LazyReleaseHistoryDialog
+            key={releaseHistory.openCount}
+            open={releaseHistory.open}
+            onOpenChange={(open) => {
+              setReleaseHistory((prev) => ({ ...prev, open }));
+            }}
+            defaultExpandedVersion={releaseHistory.version}
+          />
+        </Suspense>
+      ) : null}
     </>
   );
 }
 
+export type ThreadSortMenuProps = {
+  threadSortOrder: SidebarThreadSortOrder;
+  onThreadSortOrderChange: (sortOrder: SidebarThreadSortOrder) => void;
+  threadAttentionFirst: boolean;
+  onThreadAttentionFirstChange: (attentionFirst: boolean) => void;
+};
+
 function ThreadSortMenuItems({
   threadSortOrder,
   onThreadSortOrderChange,
-}: {
-  threadSortOrder: SidebarThreadSortOrder;
-  onThreadSortOrderChange: (sortOrder: SidebarThreadSortOrder) => void;
-}) {
+  threadAttentionFirst,
+  onThreadAttentionFirstChange,
+}: ThreadSortMenuProps) {
+  const { t } = useTranslation();
+
   return (
-    <MenuRadioGroup
-      value={threadSortOrder}
-      onValueChange={(value) => {
-        onThreadSortOrderChange(value as SidebarThreadSortOrder);
-      }}
-    >
-      {(Object.entries(SIDEBAR_THREAD_SORT_LABELS) as Array<[SidebarThreadSortOrder, string]>).map(
-        ([value, label]) => (
+    <>
+      <MenuRadioGroup
+        value={threadSortOrder}
+        onValueChange={(value) => {
+          onThreadSortOrderChange(value as SidebarThreadSortOrder);
+        }}
+      >
+        {(
+          Object.entries(SIDEBAR_THREAD_SORT_LABELS) as Array<[SidebarThreadSortOrder, string]>
+        ).map(([value, label]) => (
           <MenuRadioItem key={value} value={value} className="min-h-7 py-1 sm:text-ui leading-snug">
             {label}
           </MenuRadioItem>
-        ),
-      )}
-    </MenuRadioGroup>
+        ))}
+      </MenuRadioGroup>
+      <MenuCheckboxItem
+        variant="switch"
+        checked={threadAttentionFirst}
+        disabled={threadSortOrder === "created_at"}
+        onCheckedChange={(checked) => {
+          onThreadAttentionFirstChange(checked === true);
+        }}
+        className="min-h-7 py-1 sm:text-ui leading-snug"
+      >
+        {t("workspace:workingAndUnreadOnTop")}
+      </MenuCheckboxItem>
+    </>
   );
 }
 
-export function ChatSortMenu({
-  threadSortOrder,
-  onThreadSortOrderChange,
-}: {
-  threadSortOrder: SidebarThreadSortOrder;
-  onThreadSortOrderChange: (sortOrder: SidebarThreadSortOrder) => void;
-}) {
+export function ChatSortMenu(props: ThreadSortMenuProps) {
+  const { t } = useTranslation();
+
   return (
     <Menu>
       <SidebarIconButton
         render={<MenuTrigger />}
         icon={SortFilterIcon}
-        label="Sort chats"
-        tooltip="Sort chats"
+        label={t("workspace:sort_sortChats")}
+        tooltip={t("workspace:sort_sortChats")}
         tooltipSide="top"
       />
       <ComposerPickerMenuPopup align="end" side="bottom" className="min-w-44">
         <MenuGroup>
           <div className="px-2 py-1 sm:text-ui leading-snug font-medium text-muted-foreground">
-            Sort chats
+            {t("workspace:sort_sortChats")}
           </div>
-          <ThreadSortMenuItems
-            threadSortOrder={threadSortOrder}
-            onThreadSortOrderChange={onThreadSortOrderChange}
-          />
+          <ThreadSortMenuItems {...props} />
         </MenuGroup>
       </ComposerPickerMenuPopup>
     </Menu>
   );
 }
 
-/** Everything a primary nav row needs, keyed by `SidebarNavItemId` so persisted
- *  order/visibility settings can drive both the live rows and the customize card. */
 type SidebarNavItemDescriptor = {
   readonly icon: ComponentType<{ className?: string }>;
   readonly iconClassName?: string;
@@ -1114,11 +1235,10 @@ function SortableProjectItem({
   disabled: disabledProp,
   children,
 }: {
-  projectId: ProjectId;
+  projectId: string;
   disabled?: boolean;
   children: (handleProps: SortableProjectHandleProps) => React.ReactNode;
 }) {
-  // Default resolved in the body — see SidebarPrimaryAction.
   const disabled = disabledProp ?? false;
   const {
     attributes,
@@ -1148,10 +1268,6 @@ function SortableProjectItem({
   );
 }
 
-/**
- * Header Activity toggle: a bell that lights up in the accent tone while the
- * Activity view is on, with an unread dot when completions are waiting.
- */
 export function SidebarActivityBellButton({
   active,
   showUnreadDot,
@@ -1163,50 +1279,51 @@ export function SidebarActivityBellButton({
   shortcutLabel: string | null;
   onClick: () => void;
 }) {
+  const { t } = useTranslation();
+
   return (
-    <OneTimeCoachmark
-      storageKey="synara:activity-onboarding:v1"
-      title="Activity"
-      description="See running tasks, completed work, and anything that needs your attention."
-      tooltip={`Activity view${shortcutLabel ? ` (${shortcutLabel})` : ""}`}
-      tooltipSide="bottom"
-    >
-      <button
-        type="button"
-        aria-label={active ? "Switch to classic view" : "Switch to activity view"}
-        aria-pressed={active}
-        onClick={onClick}
-        className={cn(
-          "relative inline-flex shrink-0 cursor-pointer items-center justify-center transition-colors",
-          sidebarIconButtonSlotClass("header"),
-          SIDEBAR_ROW_FOCUS_CLASS_NAME,
-          active
-            ? "bg-[color-mix(in_srgb,var(--color-text-accent)_15%,transparent)] text-[var(--color-text-accent)]"
-            : "sidebar-icon-button text-muted-foreground/75 hover:text-foreground",
-        )}
-      >
-        <BellIcon className={sidebarGlyphClass("leading")} />
-        {showUnreadDot ? (
-          <span
-            aria-hidden
-            className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-[var(--color-text-accent)] ring-2 ring-[var(--sidebar-background,var(--background))]"
-          />
-        ) : null}
-      </button>
-    </OneTimeCoachmark>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            type="button"
+            data-app-tour="activity"
+            aria-label={
+              active ? t("workspace:switchToClassicView") : t("workspace:switchToActivityView")
+            }
+            aria-pressed={active}
+            onClick={onClick}
+            className={cn(
+              "relative inline-flex shrink-0 cursor-pointer items-center justify-center transition-colors",
+              sidebarIconButtonSlotClass("header"),
+              SIDEBAR_ROW_FOCUS_CLASS_NAME,
+              active
+                ? "bg-[color-mix(in_srgb,var(--color-text-accent)_15%,transparent)] text-[var(--color-text-accent)]"
+                : "sidebar-icon-button text-[var(--color-text-foreground-tertiary)] hover:text-foreground",
+            )}
+          >
+            <BellIcon className={sidebarGlyphClass("leading")} />
+            {showUnreadDot ? (
+              <span
+                aria-hidden
+                className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-[var(--color-text-accent)] ring-2 ring-[var(--sidebar-background,var(--background))]"
+              />
+            ) : null}
+          </button>
+        }
+      />
+      <TooltipPopup side="bottom">
+        {t("workspace:activityView", { value0: shortcutLabel ? ` (${shortcutLabel})` : "" })}
+      </TooltipPopup>
+    </Tooltip>
   );
 }
 
 const SIDEBAR_SURFACE_PICKER_COPY: Record<SidebarView, { title: string; description: string }> = {
-  threads: { title: "Synara", description: "Build, debug, and ship" },
-  groups: { title: "Hubs", description: "Coordinated work across repos" },
+  threads: { title: "Synara", description: "workspace:buildDebugShip" },
+  groups: { title: "common:hubs", description: "workspace:coordinatedAcrossRepos" },
 };
 
-/**
- * App-switcher style surface picker: a compact pill with the active surface
- * name that opens a menu of surfaces, each with a one-line description and a
- * check on the active entry.
- */
 export function SidebarSurfacePicker({
   views,
   activeView,
@@ -1218,6 +1335,8 @@ export function SidebarSurfacePicker({
   onSelectView: (view: SidebarView) => void;
   onPrewarmView?: (view: SidebarView) => void;
 }) {
+  const { t } = useTranslation();
+
   const activeCopy = SIDEBAR_SURFACE_PICKER_COPY[activeView];
 
   return (
@@ -1226,7 +1345,7 @@ export function SidebarSurfacePicker({
         render={
           <button
             type="button"
-            aria-label="Switch sidebar surface"
+            aria-label={t("workspace:switchSidebarSurface")}
             className={cn(
               "flex h-8 min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5",
               SIDEBAR_ROW_FOCUS_CLASS_NAME,
@@ -1235,8 +1354,8 @@ export function SidebarSurfacePicker({
           />
         }
       >
-        <span className={SIDEBAR_PANEL_TITLE_CLASS_NAME}>{activeCopy.title}</span>
-        <DisclosureChevron open className="text-muted-foreground/70" />
+        <span className={SIDEBAR_PANEL_TITLE_CLASS_NAME}>{t(activeCopy.title)}</span>
+        <DisclosureChevron open className="text-[var(--color-text-foreground-tertiary)]" />
       </MenuTrigger>
       <ComposerPickerMenuPopup
         align="start"
@@ -1265,10 +1384,10 @@ export function SidebarSurfacePicker({
               >
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <span className="text-ui-lg font-medium leading-none text-foreground">
-                    {copy.title}
+                    {t(copy.title)}
                   </span>
                   <span className="text-ui-sm leading-snug text-muted-foreground">
-                    {copy.description}
+                    {t(copy.description)}
                   </span>
                 </span>
               </MenuRadioItem>
@@ -1280,7 +1399,96 @@ export function SidebarSurfacePicker({
   );
 }
 
+const PINNED_ROW_PADDING_PX = 8;
+
+function renderListSectionHeader(
+  label: string,
+  toolbar: ReactNode,
+  options?: { revealOnHover?: boolean },
+) {
+  return (
+    <div className="group/project-header relative my-1">
+      <div
+        className={cn(
+          "flex h-7 w-full min-w-0 items-center px-2 py-0.5 pr-[4.75rem]",
+          SIDEBAR_SECTION_LABEL_CLASS_NAME,
+        )}
+      >
+        <span className="truncate">{label}</span>
+      </div>
+      <SidebarSectionToolbar placement="overlay" revealOnHover={options?.revealOnHover ?? true}>
+        {toolbar}
+      </SidebarSectionToolbar>
+    </div>
+  );
+}
+
+function renderChildThreadStems(
+  nesting:
+    | Pick<
+        SidebarProjectEntry,
+        "depth" | "childCount" | "childrenCollapsed" | "isLastChild" | "guideContinues"
+      >
+    | undefined,
+  rowPaddingPx: number,
+) {
+  const depth = nesting?.depth ?? 0;
+  const stemX = (level: number) =>
+    rowPaddingPx + level * SIDEBAR_CHILD_INDENT_PX + SIDEBAR_THREAD_GLYPH_CENTER_PX;
+  const stems: ReactNode[] = [];
+  for (let level = 0; level < depth - 1; level += 1) {
+    if (nesting?.guideContinues?.[level] !== true) {
+      continue;
+    }
+    stems.push(
+      <span
+        key={level}
+        aria-hidden="true"
+        className={cn(SIDEBAR_CHILD_STEM_CLASS_NAME, "-inset-y-px border-l")}
+        style={{ left: stemX(level) }}
+      />,
+    );
+  }
+  if (depth > 0) {
+    const parentX = stemX(depth - 1);
+    const isLast = nesting?.isLastChild === true;
+    const hookWidthPx = stemX(depth) - SIDEBAR_THREAD_GLYPH_CENTER_PX - 4 - parentX;
+    const parentStemStyle: CSSProperties = isLast
+      ? { left: parentX, width: hookWidthPx }
+      : { left: parentX };
+    stems.push(
+      <span
+        key="parent"
+        aria-hidden="true"
+        className={cn(
+          SIDEBAR_CHILD_STEM_CLASS_NAME,
+          isLast
+            ? "-top-px h-[calc(var(--app-density-row-height,1.75rem)/2+1px)] rounded-bl-md border-b border-l"
+            : "-inset-y-px border-l",
+        )}
+        style={parentStemStyle}
+      />,
+    );
+  }
+  if ((nesting?.childCount ?? 0) > 0 && !nesting?.childrenCollapsed) {
+    stems.push(
+      <span
+        key="own"
+        aria-hidden="true"
+        className={cn(
+          SIDEBAR_CHILD_STEM_CLASS_NAME,
+          "top-[calc(var(--app-density-row-height,1.75rem)/2+9px)] -bottom-px border-l",
+        )}
+        style={{ left: stemX(depth) }}
+      />,
+    );
+  }
+  return stems;
+}
+
 export default function Sidebar() {
+  const { t, formatLocale } = useTranslation();
+
   const githubProvisioningAvailable = useSyncExternalStore(
     subscribeGitHubProvisioningCapability,
     readGitHubProvisioningCapability,
@@ -1291,15 +1499,12 @@ export default function Sidebar() {
   );
   const projects = useStore((store) => store.projects);
   const spaces = useStore((store) => store.spaces);
-  // Selection state only; the handlers and sync effects live in useSpacesController.
   const storedActiveSpaceId = useSpacesUiStore((store) => store.activeSpaceId);
   const pendingActiveSpaceId = useSpacesUiStore(
     (store) => store.pendingActiveSpace?.spaceId ?? null,
   );
   const activeSpaceId = resolveActiveSpaceId(storedActiveSpaceId, spaces, pendingActiveSpaceId);
   const threadsHydrated = useStore((store) => store.threadsHydrated);
-  // Nav destinations live in the rail (portaled next to this panel) and the panel shows
-  // Home or Spaces.
   const isMobile = useIsMobile();
   const railActiveItem = useRailShellStore((store) => store.activeItem);
   const railPanelView = useRailShellStore((store) => store.panelView);
@@ -1353,39 +1558,31 @@ export default function Sidebar() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const pathname = useCommittedPathname();
-  const isOnSettings = pathname === "/settings";
   const isOnGroupsRoute = pathname.startsWith("/hubs") || pathname.startsWith("/groups");
-  const isOnKanban = pathname.startsWith("/kanban");
-  const isOnTasks = pathname.startsWith("/tasks");
-  const isOnAutomations = pathname.startsWith("/automations");
-  const isOnPullRequests = pathname.startsWith("/pull-requests");
-  const isOnInbox = pathname.startsWith("/inbox");
-  // Lightweight read of automations to drive the sidebar attention badge. Shares the
-  // ["automations"] query cache with the Automations route (and its live stream updates).
-  const automationListQuery = useQuery({
-    queryKey: automationQueryKey,
-    queryFn: () => ensureNativeApi().automation.list({}),
-  });
-  useEffect(() => {
-    const api = ensureNativeApi();
-    return api.automation.onEvent((event) => {
-      queryClient.setQueryData<AutomationListResult>(automationQueryKey, (prev) =>
-        applyAutomationEvent(prev, event),
-      );
-    });
-  }, [queryClient]);
-  const automationAttentionBadge = useMemo(() => {
-    const data = automationListQuery.data;
-    if (!data) return null;
-    const count = automationAttentionCount(data.runs);
-    return count > 0
-      ? {
-          text: String(count),
-          accessibleLabel: `${count} ${pluralize(count, "automation needs", "automations need")} attention`,
-        }
-      : null;
-  }, [automationListQuery.data]);
-  // Subscribe to Tasks unless the connected server has refused it.
+  const activeWorkspaceSearch = useLocation({ select: (location) => location.searchStr });
+  const workspaceSurfaceHref =
+    pathname === "/remote" ? (new URLSearchParams(activeWorkspaceSearch).get("path") ?? "") : null;
+  const workspaceSurfacePath =
+    workspaceSurfaceHref === null ? pathname : workspaceSurfaceHref.split("?")[0]!;
+  const isOnSettings = workspaceSurfacePath === "/settings";
+  const isOnKanban = workspaceSurfacePath.startsWith("/kanban");
+  const isOnTasks = workspaceSurfacePath.startsWith("/tasks");
+  const isOnAutomations = workspaceSurfacePath.startsWith("/automations");
+  const isOnPullRequests = workspaceSurfacePath.startsWith("/pull-requests");
+  const isOnCanvas =
+    workspaceSurfacePath === "/canvas" || workspaceSurfacePath.startsWith("/canvas/");
+  const isOnInbox = workspaceSurfacePath.startsWith("/inbox");
+  const isOnMates = workspaceSurfacePath.startsWith("/mates");
+  const matesNeedsYou = useMatesStore((store) => matesNeedsYouCount(store.data));
+  const matesMates = useMatesStore((store) => store.data.mates);
+  const openMate = useOpenMate();
+  const openMateCreate = useMateEditor((store) => store.openCreate);
+  useMatesLiveSync();
+  const automationListQuery = useAutomationList();
+  const automationCountBadge = useMemo(
+    () => resolveAutomationCountBadge(automationListQuery.data?.definitions.length, t),
+    [automationListQuery.data, t],
+  );
   const tasksSurfaceEnabled = useTasksSurfaceEnabled();
   useTodoEventSubscription(tasksSurfaceEnabled);
   const tasksNeedingAttentionCount = useTasksNeedingAttentionCount(tasksSurfaceEnabled);
@@ -1394,10 +1591,10 @@ export default function Sidebar() {
       tasksNeedingAttentionCount > 0
         ? {
             text: String(tasksNeedingAttentionCount),
-            accessibleLabel: `${tasksNeedingAttentionCount} ${pluralize(tasksNeedingAttentionCount, "task needs", "tasks need")} you`,
+            accessibleLabel: t("workspace:tasksNeedYou", { count: tasksNeedingAttentionCount }),
           }
         : null,
-    [tasksNeedingAttentionCount],
+    [tasksNeedingAttentionCount, t],
   );
   const pullRequestRepositoryConfig = useMemo(
     () => pullRequestRepositoryConfigFingerprint(projects),
@@ -1411,15 +1608,12 @@ export default function Sidebar() {
     void queryClient.invalidateQueries({ queryKey: pullRequestQueryKeys.all });
   }, [pullRequestRepositoryConfig, queryClient]);
   const { settings: appSettings, serverSettings, updateSettings } = useAppSettings();
-  // The badge observes the open inbox list and shares its server snapshot, so an open inbox makes
-  // it free; with the inbox closed it refreshes every 15 minutes.
+  // The badge shares the open inbox list's server snapshot, so an open inbox makes it free; closed, it refreshes every 15 minutes.
   const pullRequestsReviewingQuery = useQuery({
     ...githubInboxReviewBadgeQueryOptions(appSettings.githubInboxSort),
     enabled: projects.some((project) => project.kind === "project"),
   });
-  const pullRequestsReviewBadge = resolvePullRequestReviewBadge(pullRequestsReviewingQuery.data);
-  // Heartbeat automations grouped by their target thread, so each thread row can show a
-  // clock chip indicating an automation is attached (mirrors the Environment panel section).
+  const pullRequestsReviewBadge = resolvePullRequestReviewBadge(pullRequestsReviewingQuery.data, t);
   const automationsByThreadId = useMemo(
     () => groupAutomationsByContinuedThread(automationListQuery.data?.definitions ?? []),
     [automationListQuery.data],
@@ -1428,10 +1622,10 @@ export default function Sidebar() {
     () => getProviderInstanceOptions(appSettings),
     [appSettings],
   );
-  // Projects is always available; Groups and the standalone Chats footer can be hidden
-  // independently from Settings.
+  const newChatDefault = useNewChatDefault(appSettings);
   const chatsSectionVisible = appSettings.showChatsSection;
   const groupsSectionVisible = GROUPS_ON && appSettings.showGroupsSection;
+  const mateProjectIds = useMateProjectIds();
   const { handleNewThread } = useHandleNewThread();
   const { handleNewChat } = useHandleNewChat();
   const { handleNewGroupChat } = useHandleNewGroupChat();
@@ -1440,6 +1634,28 @@ export default function Sidebar() {
     strict: false,
     select: (params) => (params.threadId ? ThreadId.makeUnsafe(params.threadId) : null),
   });
+  const pendingThreadRowAnchorRef = useRef<{
+    threadId: ThreadId;
+    row: HTMLElement;
+    viewport: HTMLElement;
+    top: number;
+    scrollTop: number;
+  } | null>(null);
+  useLayoutEffect(() => {
+    const anchor = pendingThreadRowAnchorRef.current;
+    pendingThreadRowAnchorRef.current = null;
+    if (
+      !anchor ||
+      anchor.threadId !== routeThreadId ||
+      !anchor.row.isConnected ||
+      anchor.viewport.scrollTop !== anchor.scrollTop
+    ) {
+      return;
+    }
+    // Keep the activated row in place when navigation changes the rows above it.
+    // Native anchoring can instead hold an earlier row; scroll bounds still apply.
+    anchor.viewport.scrollTop += anchor.row.getBoundingClientRect().top - anchor.top;
+  }, [routeThreadId]);
   const routeProjectId = useParams({
     strict: false,
     select: (params) =>
@@ -1447,7 +1663,11 @@ export default function Sidebar() {
   });
   const routeSearch = useDiffRouteSearch();
   const settingsSectionSearch = useSearch({ strict: false }) as Record<string, unknown>;
-  const activeSettingsSection = normalizeSettingsSection(settingsSectionSearch.section);
+  const activeSettingsSection = normalizeSettingsSection(
+    workspaceSurfaceHref === null
+      ? settingsSectionSearch.section
+      : new URLSearchParams(workspaceSurfaceHref.split("?")[1] ?? "").get("section"),
+  );
   const activeSplitView = useSplitViewStore(
     useMemo(() => selectSplitView(routeSearch.splitViewId ?? null), [routeSearch.splitViewId]),
   );
@@ -1460,8 +1680,6 @@ export default function Sidebar() {
     }
 
     let cancelled = false;
-    // The sidebar is the visible empty-state owner. If startup hydrated empty
-    // before the desktop projection caught up, ask the lightweight shell endpoint once.
     void api.orchestration
       .getShellSnapshot()
       .then((snapshot) => {
@@ -1539,11 +1757,10 @@ export default function Sidebar() {
   });
   const serverCwd = serverCwdQuery.data ?? null;
   const providerStatuses = useProviderStatusesForLocalConfig();
-  const serverSettingsQuery = useQuery(serverSettingsQueryOptions());
-  // Declared next to `keybindings` (rather than further down) because the project-row render
-  // helpers above read these labels. A const declared after the closure that captures it
-  // widens its inferred mutable range and makes React Compiler drop the memoization of every
-  // hook that depends on it. See Sidebar.compiler.test.ts.
+  const settingsAccountSummary = isOnSettings
+    ? summarizeProviderAccounts(appSettings, providerStatuses)
+    : null;
+  // Declared before the closures that capture it: a later const widens its mutable range and React Compiler drops hook memoization.
   const newThreadShortcutLabel =
     shortcutLabelForCommand(keybindings, "chat.new") ??
     shortcutLabelForCommand(keybindings, "chat.newLatestProject");
@@ -1553,48 +1770,48 @@ export default function Sidebar() {
   const newTerminalThreadShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newTerminal");
   const searchShortcutLabel =
     shortcutLabelForCommand(keybindings, "sidebar.search") ??
-    (isMacNavigatorPlatform() ? "⌘K" : "Ctrl+K");
+    (isMacNavigatorPlatform() ? t("workspace:k") : t("workspace:ctrlK"));
   const activityShortcutLabel = shortcutLabelForCommand(keybindings, "sidebar.activity");
   const importThreadShortcutLabel =
     shortcutLabelForCommand(keybindings, "sidebar.importThread") ??
-    (isMacNavigatorPlatform() ? "⌘I" : "Ctrl+I");
+    (isMacNavigatorPlatform() ? t("workspace:i") : t("workspace:ctrlI"));
   const addProjectShortcutLabel =
     shortcutLabelForCommand(keybindings, "sidebar.addProject") ??
-    (isMacNavigatorPlatform() ? "⇧⌘O" : "Ctrl+Shift+O");
+    (isMacNavigatorPlatform() ? t("workspace:o") : t("workspace:ctrlShiftO"));
   const usageSettingsShortcutLabel = shortcutLabelForCommand(keybindings, "settings.usage");
   const { activeProjectId: focusedProjectId } = useFocusedChatContext();
   const latestProjectId = useLatestProjectStore((state) => state.latestProjectId);
-  // Shared with the composer project picker, which opens this same dialog.
   const createProjectDialogOpen = useCreateProjectDialogStore((state) => state.isOpen);
   const setCreateProjectDialogOpen = useCreateProjectDialogStore((state) => state.setOpen);
-  // The open flag lives in a module store now, so it outlives this sidebar: close the
-  // dialog with it, or a remounted sidebar would reopen a stale modal over everything.
+  // The open flag lives in a module store, so close the dialog on unmount or a remounted sidebar reopens a stale modal.
   useEffect(() => () => setCreateProjectDialogOpen(false), [setCreateProjectDialogOpen]);
+  useEffect(() => {
+    const open = () => setCreateProjectDialogOpen(true);
+    window.addEventListener(OPEN_CREATE_PROJECT_EVENT, open);
+    return () => window.removeEventListener(OPEN_CREATE_PROJECT_EVENT, open);
+  }, [setCreateProjectDialogOpen]);
   const [createProjectSpaceId, setCreateProjectSpaceId] = useState<SpaceId | null | undefined>();
   const [searchPaletteOpen, setSearchPaletteOpen] = useState(false);
   const [automationCreateOpen, setAutomationCreateOpen] = useState(false);
-  useEffect(() => {
-    // Match the dialog's previous panel-local lifetime when leaving Automations.
-    if (!isOnAutomations) setAutomationCreateOpen(false);
-  }, [isOnAutomations]);
+  if (!isOnAutomations && automationCreateOpen) setAutomationCreateOpen(false);
   const openFeedbackDialog = useFeedbackDialogStore((state) => state.openDialog);
+  const openBugReport = useFeedbackDialogStore((state) => state.openBugReport);
   const [searchPaletteMode, setSearchPaletteMode] = useState<SidebarSearchPaletteMode>("search");
   const projectAdditionLockRef = useRef(false);
   const [renameDialogThreadId, setRenameDialogThreadId] = useState<ThreadId | null>(null);
   const [snoozeDialogThreadId, setSnoozeDialogThreadId] = useState<ThreadId | null>(null);
-  const [renameProjectDialogId, setRenameProjectDialogId] = useState<ProjectId | null>(null);
+  const [snoozeDialogMounted, setSnoozeDialogMounted] = useState(false);
+  useEffect(() => {
+    if (snoozeDialogThreadId !== null) setSnoozeDialogMounted(true);
+  }, [snoozeDialogThreadId]);
+  useWarmAfterHydration(warmSidebarChunks);
   const [projectAgentDialogState, setProjectAgentDialogState] = useState<{
     projectId: ProjectId;
     mode: "onboarding" | "edit";
-    /** Posted to the coordinator as its first turn once onboarding saves. */
     firstMessage?: string;
-    /** The dialog opening also created the group — Cancel may offer discard. */
     discardable?: boolean;
   } | null>(null);
-  // A coordinator activation scheduled from onboarding outlives the dialog: its
-  // poll/timeout must not yank the user to that thread after they have moved on,
-  // so keep its cancel handle and drop it on unmount and on the first navigation
-  // after it was scheduled.
+  // Onboarding's coordinator activation outlives the dialog; cancel on unmount and first navigation so it never yanks the user away.
   const pendingCoordinatorActivationRef = useRef<{
     readonly cancel: () => void;
     readonly pathname: string;
@@ -1621,7 +1838,6 @@ export default function Sidebar() {
   const [relocateProjectDialogId, setRelocateProjectDialogId] = useState<ProjectId | null>(null);
   const [projectContextMenuState, setProjectContextMenuState] =
     useState<ProjectContextMenuState | null>(null);
-  // "Show more" paging state: extra pages of THREAD_PREVIEW_PAGE_SIZE rows per project cwd.
   const [threadListExtraPagesByProjectCwd, setThreadListExtraPagesByProjectCwd] = useState<
     ReadonlyMap<string, number>
   >(() => new Map(Object.entries(readSidebarUiState().projectThreadListExtraPagesByCwd)));
@@ -1640,10 +1856,12 @@ export default function Sidebar() {
   const [activityViewEnabled, setActivityViewEnabled] = useState(
     () => readSidebarUiState().activityViewEnabled,
   );
-  // Lives here, not in SidebarActivityView, so it survives the view unmounting
-  // (opening Settings swaps the sidebar surface) and reloads.
+  // Lives here, not in SidebarActivityView, so it survives that view unmounting when Settings swaps the surface, and reloads.
   const [activityScope, setActivityScope] = useState<ActivityScopeSelection>(
     () => readSidebarUiState().activityScope,
+  );
+  const [activityGroupMode, setActivityGroupMode] = useState<ActivityGroupMode>(
+    () => readSidebarUiState().activityGroupMode,
   );
   const [activityVisibleThreadIds, setActivityVisibleThreadIds] = useState<readonly ThreadId[]>([]);
   const [classicSnoozedVisibleThreadIds, setClassicSnoozedVisibleThreadIds] = useState<
@@ -1660,9 +1878,7 @@ export default function Sidebar() {
       return [...threadIds];
     });
   }, []);
-  // Sidebar UI state is stored as one blob. Adopt the complete external write
-  // so this tab cannot persist stale paging, dismissal, or route fields over a
-  // newer tab merely because the Activity toggle changed there.
+  // Sidebar UI state is one blob; adopt the whole external write so this tab never persists stale fields over a newer tab.
   useEffect(
     () =>
       subscribeSidebarUiState((state) => {
@@ -1675,11 +1891,10 @@ export default function Sidebar() {
         setLastThreadRoute(state.lastThreadRoute);
         setActivityViewEnabled(state.activityViewEnabled);
         setActivityScope(state.activityScope);
+        setActivityGroupMode(state.activityGroupMode);
       }),
     [],
   );
-  // The swap unmounts one full surface and mounts the other; a transition keeps
-  // the click responsive instead of blocking the main thread on large sidebars.
   const setActivityViewEnabledSmoothly = useCallback((enabled: boolean) => {
     startTransition(() => {
       setActivityViewEnabled(enabled);
@@ -1699,8 +1914,6 @@ export default function Sidebar() {
   const [optimisticPinnedStateByProjectId, setOptimisticPinnedStateByProjectId] = useState<
     ReadonlyMap<ProjectId, boolean>
   >(() => new Map());
-  // Dedupes the manual-download fallback toast so a single failure surfaced by
-  // both the click handler and the install-watchdog push only notifies once.
   const lastDesktopUpdateErrorToastSignatureRef = useRef<string | null>(null);
   const selectedThreadIds = useThreadSelectionStore((s) => s.selectedThreadIds);
   const toggleThreadSelection = useThreadSelectionStore((s) => s.toggleThread);
@@ -1709,20 +1922,35 @@ export default function Sidebar() {
   const removeFromSelection = useThreadSelectionStore((s) => s.removeFromSelection);
   const setSelectionAnchor = useThreadSelectionStore((s) => s.setAnchor);
 
-  const routeActiveSidebarThreadId = routeThreadId;
-  const activeSidebarThreadId = optimisticActiveThreadId ?? routeActiveSidebarThreadId;
-  const visualActiveSidebarThreadId = optimisticActiveThreadId ?? routeThreadId;
+  // Layout follows the route, not the pointer-down id: rebuilding the list between press and release moves the row and the click never fires.
+  const routeActiveSidebarThreadId = resolveSidebarRootThreadId(
+    routeThreadId,
+    sidebarThreadSummaryById,
+  );
+  const activeSidebarThreadId = optimisticActiveThreadId ?? routeThreadId;
+  const visualActiveSidebarThreadId =
+    pathname === "/remote" ? null : (optimisticActiveThreadId ?? routeActiveSidebarThreadId);
   const hideAutomationRunThreads = !appSettings.showAutomationRunThreads;
+  const nestChildThreads = appSettings.nestAgentCreatedThreads;
+  const [collapsedChildParentIds, setCollapsedChildParentIds] = useState<ReadonlySet<ThreadId>>(
+    () => new Set(),
+  );
+  const toggleChildParentCollapsed = useCallback((threadId: ThreadId) => {
+    setCollapsedChildParentIds((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(threadId)) next.add(threadId);
+      return next;
+    });
+  }, []);
   const selectSidebarTreeThreads = useMemo(
-    () => createSidebarTreeThreadsSelector({ hideAutomationRunThreads }),
+    () => createSidebarDisplayThreadsSelector({ hideAutomationRunThreads }),
     [hideAutomationRunThreads],
   );
   const sidebarTreeThreads = useStore(selectSidebarTreeThreads);
   const selectProjectLastActivityAt = useMemo(() => createProjectLastActivityAtSelector(), []);
   const projectLastActivityAt = useStore(selectProjectLastActivityAt);
-  const { summaryFor, summariesByProjectId, coordinatorThreadIds } = useProjectAgentSummaries();
-  // The bell and Inbox read current threads. Activity also receives snoozed rows
-  // for its separate section, so badges never point at work the user set aside.
+  const { summaryFor, summariesByProjectId, coordinatorThreadIds, membersLoaded } =
+    useProjectAgentSummaries();
   const {
     sidebarThreads,
     displaySidebarThreads,
@@ -1731,23 +1959,47 @@ export default function Sidebar() {
     visibleNonGroupThreads: visibleNonGroupSidebarThreads,
     activityNonGroupThreads: activityNonGroupSidebarThreads,
   } = useActivityThreads({ hideAutomationRunThreads });
+  const agentChildrenByThreadId = useMemo(
+    () => (nestChildThreads ? groupAgentCreatedChildren(sidebarThreads) : null),
+    [nestChildThreads, sidebarThreads],
+  );
+  const unfoldedForThreadIdRef = useRef<ThreadId | null>(null);
+  useEffect(() => {
+    const activeId = routeActiveSidebarThreadId;
+    const alreadyUnfoldedForThisThread = !activeId || unfoldedForThreadIdRef.current === activeId;
+    if (!nestChildThreads || alreadyUnfoldedForThisThread) {
+      return;
+    }
+    if (!sidebarThreads.some((thread) => thread.id === activeId)) {
+      return;
+    }
+    unfoldedForThreadIdRef.current = activeId;
+    setCollapsedChildParentIds((previous) => {
+      if (previous.size === 0) return previous;
+      const ancestors = new Set(agentCreatedAncestorIds(activeId, sidebarThreads));
+      return [...ancestors].some((id) => previous.has(id))
+        ? new Set([...previous].filter((id) => !ancestors.has(id)))
+        : previous;
+    });
+  }, [nestChildThreads, routeActiveSidebarThreadId, sidebarThreads]);
   const displaySidebarTreeThreads = useMemo(
     () => excludeHiddenProjectAgentCoordinatorThreads(sidebarTreeThreads, coordinatorThreadIds),
     [coordinatorThreadIds, sidebarTreeThreads],
   );
   const { nonGroupThreads: nonGroupSidebarTreeThreads, groupThreads: groupSidebarTreeThreads } =
     useMemo(
-      () => partitionSidebarThreadsByProjectIds(displaySidebarTreeThreads, groupProjectIdSet),
-      [displaySidebarTreeThreads, groupProjectIdSet],
+      () =>
+        partitionSidebarThreadsByProjectIds(
+          displaySidebarTreeThreads,
+          groupProjectIdSet,
+          summariesByProjectId,
+          mateProjectIds,
+        ),
+      [displaySidebarTreeThreads, groupProjectIdSet, mateProjectIds, summariesByProjectId],
     );
-  // Drives the unread dot on the header Activity bell.
-  const hasUnreadActivity = useMemo(
-    () =>
-      hasUnreadActivityOutsideActiveThread(visibleNonGroupSidebarThreads, activeSidebarThreadId),
-    [activeSidebarThreadId, visibleNonGroupSidebarThreads],
-  );
-  // Inbox is available in both Stable and Beta.
   const inboxAvailable = INBOX_ON;
+  const unreadChatRecaps = useChatRecapsUnreadCount();
+  useReadOpenChatRecap(activeSidebarThreadId);
   const inboxBadge = useMemo(() => {
     if (!inboxAvailable) return null;
     const count = countNeedsYouActions(
@@ -1755,17 +2007,29 @@ export default function Sidebar() {
       activeSidebarThreadId,
       dismissedThreadStatusKeyByThreadId,
     );
-    return count > 0
-      ? {
-          text: String(count),
-          accessibleLabel: `${count} ${pluralize(count, "thread needs", "threads need")} you`,
-        }
+    const labels = [
+      ...(count > 0
+        ? [
+            t("workspace:you", {
+              value0: count,
+              value1: pluralize(count, "thread needs", "threads need"),
+            }),
+          ]
+        : []),
+      ...(unreadChatRecaps > 0
+        ? [t("workspace:inboxChat_unreadCount", { count: unreadChatRecaps })]
+        : []),
+    ];
+    return labels.length > 0
+      ? { text: String(count + unreadChatRecaps), accessibleLabel: labels.join(", ") }
       : null;
   }, [
     activeSidebarThreadId,
     dismissedThreadStatusKeyByThreadId,
     inboxAvailable,
+    unreadChatRecaps,
     visibleNonGroupSidebarThreads,
+    t,
   ]);
   const dismissThreadStatus = useCallback(
     (threadId: ThreadId, statusKey: string | null | undefined) => {
@@ -1805,22 +2069,29 @@ export default function Sidebar() {
     (
       thread: Pick<
         SidebarThreadSummary,
-        "id" | "projectId" | "parentThreadId" | "sidechatSourceThreadId" | "sidechatContext"
+        | "id"
+        | "projectId"
+        | "creationSource"
+        | "sourceThreadId"
+        | "parentThreadId"
+        | "sidechatSourceThreadId"
+        | "sidechatContext"
       >,
     ) =>
-      !thread.parentThreadId &&
-      !groupProjectIdSet.has(thread.projectId) &&
-      !coordinatorThreadIds.has(thread.id) &&
-      !isSidechatThread(thread),
-    [groupProjectIdSet, coordinatorThreadIds],
+      canSnoozeSidebarThread({
+        thread,
+        groupProjectIds: groupProjectIdSet,
+        summariesByProjectId,
+        coordinatorThreadIds,
+        membersLoaded,
+      }),
+    [groupProjectIdSet, summariesByProjectId, coordinatorThreadIds, membersLoaded],
   );
   const resolveThreadStatusForSidebar = useCallback(
-    (thread: SidebarThreadSummary) =>
-      resolveThreadStatusPill({
-        thread: {
-          ...thread,
-          dismissedStatusKey: dismissedThreadStatusKeyByThreadId[thread.id],
-        },
+    (thread: SidebarThreadSummary) => {
+      const dismissedStatusKey = dismissedThreadStatusKeyByThreadId[thread.id];
+      return resolveThreadStatusPill({
+        thread: dismissedStatusKey === undefined ? thread : { ...thread, dismissedStatusKey },
         hasPendingApprovals: thread.hasPendingApprovals,
         hasPendingUserInput: thread.hasPendingUserInput,
         isPreparingWorktree:
@@ -1828,18 +2099,34 @@ export default function Sidebar() {
           thread.envMode === "worktree" &&
           thread.latestTurn === null &&
           thread.session === null,
-      }),
+      });
+    },
     [activeComposerSendThreadIds, dismissedThreadStatusKeyByThreadId],
+  );
+  const resolveActivityPriorityTierForSidebar = useCallback(
+    (thread: SidebarThreadSummary) =>
+      resolveActivityPriorityTier(resolveThreadStatusForSidebar(thread)),
+    [resolveThreadStatusForSidebar],
+  );
+  const hasUnreadActivity = useMemo(
+    () =>
+      hasActivityNeedingAttention(
+        visibleNonGroupSidebarThreads,
+        activeSidebarThreadId,
+        resolveActivityPriorityTierForSidebar,
+      ),
+    [activeSidebarThreadId, resolveActivityPriorityTierForSidebar, visibleNonGroupSidebarThreads],
+  );
+  const unreadSidebarThreads = useMemo(
+    () => collectUnreadActivityThreads(visibleNonGroupSidebarThreads),
+    [visibleNonGroupSidebarThreads],
   );
 
   useEffect(() => {
     if (!optimisticActiveThreadId) {
       return;
     }
-    if (routeActiveSidebarThreadId === optimisticActiveThreadId) {
-      // The route caught up; drop the optimistic override on the next tick. Async
-      // setState keeps this out of render, and activeSidebarThreadId already resolves
-      // to the same thread via `optimistic ?? route`, so the deferral is invisible.
+    if (routeThreadId === optimisticActiveThreadId) {
       const settle = window.setTimeout(() => {
         setOptimisticActiveThreadId((current) =>
           current === optimisticActiveThreadId ? null : current,
@@ -1849,12 +2136,15 @@ export default function Sidebar() {
     }
 
     const timeout = window.setTimeout(() => {
+      if (pendingThreadRowAnchorRef.current?.threadId === optimisticActiveThreadId) {
+        pendingThreadRowAnchorRef.current = null;
+      }
       setOptimisticActiveThreadId((current) =>
         current === optimisticActiveThreadId ? null : current,
       );
     }, 1_500);
     return () => window.clearTimeout(timeout);
-  }, [optimisticActiveThreadId, routeActiveSidebarThreadId]);
+  }, [optimisticActiveThreadId, routeThreadId]);
 
   const clearThreadNotification = useCallback(
     (threadId: ThreadId) => {
@@ -1896,21 +2186,21 @@ export default function Sidebar() {
     [projects],
   );
   const filterThreadsToActiveSpace = useCallback(
-    (threads: readonly SidebarThreadSummary[]) =>
-      filterSidebarThreadsBySpace({
+    (threads: readonly SidebarThreadSummary[]) => {
+      const state = useStore.getState();
+      const selection = useSpacesUiStore.getState();
+      return filterSidebarThreadsBySpace({
         threads,
-        projectById,
-        spaceId: activeSpaceId,
+        projectById: new Map(state.projects.map((project) => [project.id, project])),
+        spaceId: resolveActiveSpaceId(
+          selection.activeSpaceId,
+          state.spaces,
+          selection.pendingActiveSpace?.spaceId,
+        ),
         paths: { homeDir, chatWorkspaceRoot, studioWorkspaceRoot, groupsWorkspaceRoot },
-      }),
-    [
-      activeSpaceId,
-      chatWorkspaceRoot,
-      groupsWorkspaceRoot,
-      homeDir,
-      projectById,
-      studioWorkspaceRoot,
-    ],
+      });
+    },
+    [chatWorkspaceRoot, groupsWorkspaceRoot, homeDir, studioWorkspaceRoot],
   );
   const {
     pinnedThreadIds,
@@ -1976,6 +2266,14 @@ export default function Sidebar() {
     ],
   );
   const draftThreadIdSet = useThreadIdsWithPendingDraft();
+  const [projectRunDiscoveryReady, setProjectRunDiscoveryReady] = useState(false);
+  useEffect(() => {
+    if (!threadsHydrated || projectRunDiscoveryReady) return;
+    const timeoutId = window.setTimeout(() => {
+      setProjectRunDiscoveryReady(true);
+    }, 500);
+    return () => window.clearTimeout(timeoutId);
+  }, [projectRunDiscoveryReady, threadsHydrated]);
   const {
     projectRunsByProjectId,
     projectRunServerByProjectId,
@@ -1995,10 +2293,9 @@ export default function Sidebar() {
     projectById,
     homeDir,
     chatWorkspaceRoot,
+    deferDiscovery: !projectRunDiscoveryReady,
   });
-  // Resolve the active thread's project for real threads AND not-yet-persisted draft threads.
-  // Without the draft fallback, opening a fresh group chat (a draft at /$threadId) would drop
-  // out of the Groups surface and snap the segmented picker back to Projects.
+  // Fresh draft threads have no summary yet; without the fallback a new group chat drops out of Groups and snaps the picker to Projects.
   const activeRouteProjectId = routeThreadId
     ? (sidebarThreadSummaryById[routeThreadId]?.projectId ??
       draftThreadsByThreadId[routeThreadId]?.projectId ??
@@ -2007,15 +2304,32 @@ export default function Sidebar() {
   const activeRouteProject = activeRouteProjectId
     ? (projectById.get(activeRouteProjectId) ?? null)
     : null;
-  // Use the list's validated containers and member index: a hub worker's projectId
-  // points at its execution repo, which must not move its chat out of Hubs.
+  const workspaceSessions = useWorkspaceSessions();
+  const remoteGroupActive = useMemo(() => {
+    if (pathname !== "/remote") return false;
+    const params = new URLSearchParams(activeWorkspaceSearch);
+    const session = workspaceSessions.find(
+      (entry) => entry.host.executionScope.environmentId === params.get("environment"),
+    );
+    const remotePath = params.get("path")?.split("?")[0];
+    if (["/hubs", "/groups", "/studio"].includes(remotePath ?? "")) return true;
+    const thread = session?.summary?.threads.find((entry) => `/${entry.id}` === remotePath);
+    return (
+      session?.summary?.projects.some(
+        (project) => project.id === thread?.projectId && project.section === "studio",
+      ) ?? false
+    );
+  }, [pathname, activeWorkspaceSearch, workspaceSessions]);
+  // A hub worker's projectId points at its execution repo, so use the validated containers and member index; mate tasks open on Chats.
   const isOnGroups =
+    remoteGroupActive ||
     isOnGroupsRoute ||
     isGroupThreadRoute({
       threadId: routeThreadId,
       projectId: activeRouteProjectId,
       groupProjectIds: groupProjectIdSet,
       summariesByProjectId,
+      mateProjectIds,
     });
   useEffect(() => {
     reconcileRailShell({
@@ -2037,9 +2351,6 @@ export default function Sidebar() {
     [chatWorkspaceRoot, groupsWorkspaceRoot, homeDir, projects, studioWorkspaceRoot],
   );
 
-  // Only one segment's pinned threads are ever rendered at a time, so derive a single
-  // memo from the already-partitioned active list instead of computing both segments'
-  // pinned lists on every render (hooks can't be conditional, but the inputs can be).
   const activeSpaceNonGroupSidebarTreeThreads = useMemo(
     () =>
       filterSidebarThreadsBySpace({
@@ -2066,27 +2377,65 @@ export default function Sidebar() {
       ),
     [activeSpaceNonGroupSidebarTreeThreads, isOnGroups, pinnedThreadIds, groupSidebarTreeThreads],
   );
-  const openPrLink = useCallback((event: MouseEvent<HTMLElement>, prUrl: string) => {
-    event.preventDefault();
-    event.stopPropagation();
-
-    const api = readNativeApi();
-    if (!api) {
-      toastManager.add({
-        type: "error",
-        title: "Link opening is unavailable.",
-      });
-      return;
-    }
-
-    void api.shell.openExternal(prUrl).catch((error) => {
-      toastManager.add({
-        type: "error",
-        title: "Unable to open PR link",
-        description: error instanceof Error ? error.message : "An error occurred.",
-      });
+  const visiblePinnedEntries = useMemo<SidebarProjectEntry[]>(() => {
+    const pinnedEntry = (thread: SidebarThreadSummary): SidebarProjectEntry => ({
+      kind: "thread",
+      rowId: thread.id,
+      thread,
     });
-  }, []);
+    if (!nestChildThreads || pinnedThreads.length === 0) {
+      return pinnedThreads.map(pinnedEntry);
+    }
+    const pinned = new Set(pinnedThreadIds);
+    const families = groupSidebarThreadFamilies(
+      nestAgentCreatedThreadEntries(
+        isOnGroups ? groupSidebarTreeThreads : activeSpaceNonGroupSidebarTreeThreads,
+        collapsedChildParentIds,
+        pinned,
+      ),
+    );
+    const byRootId = new Map<ThreadId, SidebarProjectEntry[]>();
+    for (const family of families) {
+      const root = family[0];
+      if (root && pinned.has(root.rowId)) {
+        byRootId.set(root.rowId, family);
+      }
+    }
+    return pinnedThreads.flatMap((thread) => byRootId.get(thread.id) ?? [pinnedEntry(thread)]);
+  }, [
+    activeSpaceNonGroupSidebarTreeThreads,
+    collapsedChildParentIds,
+    groupSidebarTreeThreads,
+    isOnGroups,
+    nestChildThreads,
+    pinnedThreadIds,
+    pinnedThreads,
+  ]);
+  const openPrLink = useCallback(
+    (event: MouseEvent<HTMLElement>, prUrl: string) => {
+      event.preventDefault();
+      event.stopPropagation();
+
+      const api = readNativeApi();
+      if (!api) {
+        toastManager.add({
+          type: "error",
+          title: t("git:linkOpeningIsUnavailable"),
+        });
+        return;
+      }
+
+      void api.shell.openExternal(prUrl).catch((error) => {
+        toastManager.add({
+          type: "error",
+          title: t("git:toast_unableToOpenPrLink"),
+          description:
+            error instanceof Error ? error.message : t("common:proposedPlan_unknownError"),
+        });
+      });
+    },
+    [t],
+  );
   const projectCwdById = useMemo(
     () => new Map(projects.map((project) => [project.id, project.cwd] as const)),
     [projects],
@@ -2149,8 +2498,10 @@ export default function Sidebar() {
           clearOptimisticProjectPinned(projectId);
           toastManager.add({
             type: "warning",
-            title: "Project pin limit reached",
-            description: `You can pin up to ${MAX_PINNED_PROJECTS} projects.`,
+            title: t("workspace:toast_projectPinLimitReached"),
+            description: t("workspace:youCanPinUpToProjects", {
+              value0: MAX_PINNED_PROJECTS,
+            }),
           });
           return;
         }
@@ -2187,6 +2538,7 @@ export default function Sidebar() {
       pinProjectLocally,
       setOptimisticProjectPinned,
       unpinProject,
+      t,
     ],
   );
   const toggleProjectPinned = useCallback(
@@ -2202,12 +2554,14 @@ export default function Sidebar() {
         });
         toastManager.add({
           type: "error",
-          title: isPinned ? "Unable to unpin project" : "Unable to pin project",
+          title: isPinned
+            ? t("workspace:toast_unableToUnpinProject")
+            : t("workspace:toast_unableToPinProject"),
           description: error instanceof Error ? error.message : undefined,
         });
       });
     },
-    [setProjectPinned],
+    [setProjectPinned, t],
   );
   useEffect(() => {
     if (optimisticPinnedStateByProjectId.size === 0) {
@@ -2217,27 +2571,26 @@ export default function Sidebar() {
     const serverPinnedStateByProjectId = new Map(
       projects.map((project) => [project.id, project.isPinned === true] as const),
     );
-    // Reconciliation drops optimistic entries the server has confirmed while syncing
-    // the mirror ref. Deferring the setState off render (async is allowed) leaves the
-    // derived pinned lists unchanged, since a confirmed entry is redundant either way.
     const settle = window.setTimeout(() => {
-      setOptimisticPinnedStateByProjectId((current) => {
-        const reconciled = reconcileOptimisticPinState({
-          optimisticPinnedStateById: current,
-          serverPinnedStateById: serverPinnedStateByProjectId,
-        });
-        for (const projectId of reconciled.settledIds) {
-          optimisticPinnedStateByProjectIdRef.current.delete(projectId);
-        }
-        return reconciled.optimisticPinnedStateById;
-      });
+      const settledMirrorIds = reconcileOptimisticPinState({
+        optimisticPinnedStateById: optimisticPinnedStateByProjectIdRef.current,
+        serverPinnedStateById: serverPinnedStateByProjectId,
+      }).settledIds;
+      for (const projectId of settledMirrorIds) {
+        optimisticPinnedStateByProjectIdRef.current.delete(projectId);
+      }
+      setOptimisticPinnedStateByProjectId(
+        (current) =>
+          reconcileOptimisticPinState({
+            optimisticPinnedStateById: current,
+            serverPinnedStateById: serverPinnedStateByProjectId,
+          }).optimisticPinnedStateById,
+      );
     }, 0);
     return () => window.clearTimeout(settle);
   }, [optimisticPinnedStateByProjectId, projects]);
   const focusMostRecentThreadForProject = useCallback(
     (projectId: ProjectId) => {
-      // Only navigate to threads the sidebar actually shows — focusing a hidden
-      // automation-run thread would select a row the user can't see.
       const latestThread = sortThreadsForSidebar(
         displaySidebarThreads.filter(
           (thread) =>
@@ -2245,6 +2598,7 @@ export default function Sidebar() {
             isSidebarThreadVisible(thread, { hideAutomationRunThreads }),
         ),
         appSettings.sidebarThreadSortOrder,
+        { attentionFirst: appSettings.sidebarThreadAttentionFirst },
       )[0];
       if (!latestThread) return;
 
@@ -2253,28 +2607,35 @@ export default function Sidebar() {
         params: { threadId: latestThread.id },
       });
     },
-    [appSettings.sidebarThreadSortOrder, displaySidebarThreads, hideAutomationRunThreads, navigate],
+    [
+      appSettings.sidebarThreadAttentionFirst,
+      appSettings.sidebarThreadSortOrder,
+      displaySidebarThreads,
+      hideAutomationRunThreads,
+      navigate,
+    ],
   );
 
   const openOrCreateProjectThreadFromSnapshot = useCallback(
     async (projectId: ProjectId, snapshot: OrchestrationShellSnapshot): Promise<boolean> => {
+      // The store may hold events newer than this response, so rank candidates from the normalized summary, including visits.
+      const summaries = useStore.getState().sidebarThreadSummaryById;
       const latestThread = sortThreadsForSidebar(
         snapshot.threads
+          .flatMap((thread) => {
+            const summary = summaries[thread.id];
+            return summary ? [summary] : [];
+          })
           .filter(
             (thread) =>
               thread.projectId === projectId &&
+              !thread.parentThreadId &&
               (thread.archivedAt ?? null) === null &&
               thread.snoozedUntil == null &&
               !isSidechatThread(thread),
-          )
-          .map((thread) => ({
-            id: thread.id,
-            createdAt: thread.createdAt,
-            updatedAt: thread.updatedAt,
-            latestUserMessageAt: thread.latestUserMessageAt,
-            snoozeReminderAt: thread.snoozeReminderAt,
-          })),
+          ),
         appSettings.sidebarThreadSortOrder,
+        { attentionFirst: appSettings.sidebarThreadAttentionFirst },
       )[0];
       if (latestThread) {
         await navigate({
@@ -2286,7 +2647,12 @@ export default function Sidebar() {
 
       return (await handleNewThread(projectId).catch(() => null)) !== null;
     },
-    [appSettings.sidebarThreadSortOrder, handleNewThread, navigate],
+    [
+      appSettings.sidebarThreadAttentionFirst,
+      appSettings.sidebarThreadSortOrder,
+      handleNewThread,
+      navigate,
+    ],
   );
 
   const openExistingProjectFromSnapshot = useCallback(
@@ -2297,22 +2663,23 @@ export default function Sidebar() {
         return false;
       }
 
+      // The store may hold events newer than this response, so rank candidates from the normalized summary, including visits.
+      const summaries = useStore.getState().sidebarThreadSummaryById;
       const latestThread = sortThreadsForSidebar(
         snapshot.threads
+          .flatMap((thread) => {
+            const summary = summaries[thread.id];
+            return summary ? [summary] : [];
+          })
           .filter(
             (thread) =>
               thread.projectId === projectId &&
+              !thread.parentThreadId &&
               (thread.archivedAt ?? null) === null &&
               thread.snoozedUntil == null,
-          )
-          .map((thread) => ({
-            id: thread.id,
-            createdAt: thread.createdAt,
-            updatedAt: thread.updatedAt,
-            latestUserMessageAt: thread.latestUserMessageAt,
-            snoozeReminderAt: thread.snoozeReminderAt,
-          })),
+          ),
         appSettings.sidebarThreadSortOrder,
+        { attentionFirst: appSettings.sidebarThreadAttentionFirst },
       )[0];
       if (latestThread) {
         await navigate({
@@ -2325,10 +2692,15 @@ export default function Sidebar() {
       setProjectExpanded(projectId, true);
       return (await handleNewThread(projectId).catch(() => null)) !== null;
     },
-    [appSettings.sidebarThreadSortOrder, handleNewThread, navigate, setProjectExpanded],
+    [
+      appSettings.sidebarThreadAttentionFirst,
+      appSettings.sidebarThreadSortOrder,
+      handleNewThread,
+      navigate,
+      setProjectExpanded,
+    ],
   );
 
-  // Poll the server read model briefly after project.create so we only recover from fresh state.
   const waitForProjectInSnapshot = useCallback(
     async (
       api: NonNullable<ReturnType<typeof readNativeApi>>,
@@ -2344,28 +2716,6 @@ export default function Sidebar() {
         loadSnapshot: () => api.orchestration.getShellSnapshot().catch(() => null),
         maxAttempts: ADD_PROJECT_SNAPSHOT_CATCH_UP_MAX_ATTEMPTS,
         delayMs: ADD_PROJECT_SNAPSHOT_CATCH_UP_DELAY_MS,
-      }),
-    [],
-  );
-
-  // Cancellation can arrive while the server is committing project.create. Give
-  // that durable commit and its read-model projection enough time to become
-  // observable before reporting the clone as cancelled.
-  const waitForCancelledGitHubProjectInSnapshot = useCallback(
-    async (
-      api: NonNullable<ReturnType<typeof readNativeApi>>,
-      projectId: ProjectId,
-      workspaceRoot?: string,
-    ): Promise<{
-      project: OrchestrationShellSnapshot["projects"][number] | null;
-      snapshot: OrchestrationShellSnapshot | null;
-    }> =>
-      waitForRecoverableProjectInReadModel({
-        projectId,
-        ...(workspaceRoot ? { workspaceRoot } : {}),
-        loadSnapshot: () => api.orchestration.getShellSnapshot().catch(() => null),
-        maxAttempts: GITHUB_CANCEL_RECOVERY_MAX_ATTEMPTS,
-        delayMs: GITHUB_CANCEL_RECOVERY_DELAY_MS,
       }),
     [],
   );
@@ -2387,7 +2737,6 @@ export default function Sidebar() {
     [],
   );
 
-  // Keep add-project recovery on the same fresh-snapshot path for create, duplicate, and existing-project flows.
   const recoverExistingProjectFromServer = useCallback(
     async (
       api: NonNullable<ReturnType<typeof readNativeApi>>,
@@ -2431,9 +2780,6 @@ export default function Sidebar() {
   const handleOpenProjectFromSearch = useCallback(
     (projectId: string) => {
       const typedProjectId = ProjectId.makeUnsafe(projectId);
-      // Match focusMostRecentThreadForProject's visibility filter: if a project's only
-      // threads are hidden automation runs, fall through to creating a fresh thread
-      // instead of focusing nothing.
       const hasProjectThread = sidebarThreads.some(
         (thread) =>
           thread.projectId === typedProjectId &&
@@ -2449,13 +2795,32 @@ export default function Sidebar() {
     [focusMostRecentThreadForProject, handleNewThread, hideAutomationRunThreads, sidebarThreads],
   );
 
-  // Shared resolver behind resolveBackToGroupsTarget/resolveBackToThreadsTarget (and the
-  // settings-back path below) — differs only in which segment's thread list and draft ids are
-  // passed in.
+  useEffect(() => {
+    if (!threadsHydrated) return;
+    const open = (ref: CheckoutRef | null) => {
+      if (!ref || ref.environmentId !== readExecutionContext()?.execution.environmentId) return;
+      if (!projects.some((project) => project.id === ref.projectId)) {
+        toastManager.add({
+          type: "error",
+          title: "This checkout is no longer available on this computer",
+        });
+        return;
+      }
+      handleOpenProjectFromSearch(ref.projectId);
+    };
+    const listener = (event: Event) => open((event as CustomEvent<CheckoutRef>).detail);
+    window.addEventListener(CATALOG_OPEN_EVENT, listener);
+    return () => {
+      window.removeEventListener(CATALOG_OPEN_EVENT, listener);
+    };
+  }, [threadsHydrated, projects, handleOpenProjectFromSearch]);
+
   const resolveBackTargetForThreads = useCallback(
     (threads: readonly SidebarThreadSummary[], extraAvailableThreadIds?: ReadonlySet<string>) => {
       const latestThread =
-        sortThreadsForSidebar(threads, appSettings.sidebarThreadSortOrder)[0] ?? null;
+        sortThreadsForSidebar(threads, appSettings.sidebarThreadSortOrder, {
+          attentionFirst: appSettings.sidebarThreadAttentionFirst,
+        })[0] ?? null;
       const availableThreadIds = new Set<string>(threads.map((thread) => thread.id));
       if (extraAvailableThreadIds) {
         for (const threadId of extraAvailableThreadIds) {
@@ -2471,12 +2836,14 @@ export default function Sidebar() {
         latestThreadId: latestThread?.id ?? null,
       });
     },
-    [appSettings.sidebarThreadSortOrder, lastThreadRoute, splitViewsById],
+    [
+      appSettings.sidebarThreadAttentionFirst,
+      appSettings.sidebarThreadSortOrder,
+      lastThreadRoute,
+      splitViewsById,
+    ],
   );
 
-  // Fresh unsent chats have a route id but no persisted sidebar summary yet. Keep those draft
-  // routes valid return targets — scoped to whichever segment the draft's project belongs to —
-  // for both the settings back button and the segment switcher.
   const groupDraftThreadIds = useMemo(() => {
     const draftThreadIds = new Set<string>();
     for (const [threadId, draft] of Object.entries(draftThreadsByThreadId)) {
@@ -2496,12 +2863,6 @@ export default function Sidebar() {
     return draftThreadIds;
   }, [draftThreadsByThreadId, groupProjectIdSet]);
 
-  // Where the Groups segment lands, resolved directly (remembered Groups route, else the latest
-  // group chat) instead of bouncing through the "/hubs" splash route — that extra hop +
-  // async redirect is what made the segment switch feel sluggish. Mirrors
-  // resolveBackToThreadsTarget so both segments restore the thread you were last on.
-  // Archived chats are excluded, matching the /hubs landing: the sidebar hides them, so
-  // neither the segment switch nor settings back may resurrect one.
   const activeGroupSidebarThreads = useMemo(
     () => groupSidebarThreads.filter((thread) => (thread.archivedAt ?? null) === null),
     [groupSidebarThreads],
@@ -2516,17 +2877,11 @@ export default function Sidebar() {
     [nonGroupDraftThreadIds, resolveBackTargetForThreads, visibleNonGroupSidebarThreads],
   );
 
-  // Navigates to a resolved settings-back / segment-switch target. Returns whether it navigated
-  // to a thread so callers can fall back to creating a fresh chat/home route otherwise.
   const navigateToBackTarget = useCallback(
     (target: SettingsBackTarget) => {
       if (target.kind !== "thread") {
         return false;
       }
-      // The route swap re-renders the whole sidebar surface plus the destination
-      // ChatView in one go; run it as a transition so urgent click feedback (the
-      // segmented picker's optimistic thumb) paints first instead of freezing
-      // until the heavy render commits.
       startTransition(() => {
         void navigate({
           to: "/$threadId",
@@ -2541,13 +2896,7 @@ export default function Sidebar() {
     [navigate],
   );
 
-  // Settings is reachable from either segment (Threads or Groups) and from routes outside the
-  // sidebar entirely (see EnvironmentPanel, __root, etc.), so we can't infer "which segment was
-  // active" from the route once we're already on /settings. Instead we remember the last active
-  // segment continuously (mirrors the lastThreadRoute tracking below) and use that on the way
-  // back. This keeps the back button from bouncing across segments when the remembered thread
-  // route is stale (e.g. its thread was deleted): the segment-scoped resolver falls back to that
-  // *same* segment's latest thread instead of the globally most-recent thread.
+  // Settings can be reached from any segment or route, so remember the last active segment to keep back from bouncing across segments.
   const lastActiveSidebarSegmentRef = useRef<"groups" | "threads">("threads");
   useEffect(() => {
     if (isOnSettings) {
@@ -2556,8 +2905,6 @@ export default function Sidebar() {
     lastActiveSidebarSegmentRef.current = isOnGroups ? "groups" : "threads";
   }, [isOnSettings, isOnGroups]);
 
-  // Shared Groups fallback: the /hubs index route restores the last group thread or shows
-  // the Groups empty state, so landing there is the no-implicit-creation fallback.
   const openGroupChatFallback = useCallback(() => {
     void navigate({ to: "/hubs" });
   }, [navigate]);
@@ -2565,9 +2912,6 @@ export default function Sidebar() {
   const handleSidebarViewChange = useCallback(
     (view: SidebarView) => {
       if (view === "groups") {
-        // Remembered route first — it already treats stored group drafts as valid targets
-        // (resolveBackToGroupsTarget includes groupDraftThreadIds), so switching back to Groups
-        // returns to the thread you were on, not an old empty draft.
         if (navigateToBackTarget(resolveBackToGroupsTarget())) {
           return;
         }
@@ -2579,9 +2923,6 @@ export default function Sidebar() {
         return;
       }
 
-      // Reuse the stored home-chat draft when one exists (same as the "New chat"
-      // button) so switching back to the Chats view never destroys an in-progress
-      // draft; only mint a fresh draft when there is nothing to resume.
       void handleNewChat();
     },
     [
@@ -2593,24 +2934,14 @@ export default function Sidebar() {
     ],
   );
 
-  // The `/hubs` route owns the hidden-section redirect (a hidden Groups tab
-  // also hides the section surface only) — the sidebar must not bounce group
-  // threads opened from search, split view, or a link while the tab is hidden.
+  // The /hubs route owns the hidden-section redirect; the sidebar must not bounce group threads opened from search, split view or a link.
   useEffect(() => {
-    // Persisted paths make homeDir truthy
-    // immediately on reload, well before the first shell snapshot arrives.
     if (!threadsHydrated || !homeDir) {
       return;
     }
     prewarmHomeChatProject({ homeDir, chatWorkspaceRoot });
   }, [chatWorkspaceRoot, homeDir, threadsHydrated]);
-  // Opens a fresh home-chat draft directly on the draft thread route so the first send
-  // does not need a second route swap from "/" to "/$threadId".
   const handleCreateHomeChat = useCallback(async () => {
-    // Reuse the stored home-chat draft thread when one exists (matching the
-    // project "New thread" button), so a draft typed in a new chat survives
-    // switching to another thread and back. Only mint a fresh draft when there
-    // is no stored draft to resume.
     await handleNewChat();
   }, [handleNewChat]);
 
@@ -2618,6 +2949,7 @@ export default function Sidebar() {
     async (
       rawCwd: string,
       options: {
+        name?: string;
         createIfMissing?: boolean;
         spaceId?: SpaceId | null;
         additionalFolders?: ReadonlyArray<string>;
@@ -2632,12 +2964,7 @@ export default function Sidebar() {
         throw new Error("The app server is unavailable.");
       }
 
-      // The flow lives in a nested function that the exclusive lock helper merely awaits: React
-      // Compiler's BuildHIR cannot lower a `throw` or a value block (`?.`, `??`, ternary,
-      // conditional spread) that sits directly inside a try block, and a single one of them
-      // makes the entire Sidebar bail out of compilation — silently, since `panicThreshold`
-      // is unset. Nested function bodies are lowered separately and are unaffected, and the
-      // catch below still sees every rejection. See Sidebar.compiler.test.ts.
+      // Nested function because React Compiler cannot lower a throw or value block inside try, and one makes the whole Sidebar bail out.
       const additionalFolders = options.additionalFolders ?? [];
       const runAddProject = async () => {
         const existing = findWorkspaceRootMatch(projects, cwd, (project) => project.cwd);
@@ -2654,19 +2981,19 @@ export default function Sidebar() {
           return;
         }
         if (existing) {
-          // Local project state can briefly outlive a server-side project.deleted event.
-          // Continue to project.create so re-adding the folder revives it instead of opening a dead shell.
+          // Local project state can briefly outlive project.deleted; continue to project.create so re-adding the folder revives it.
         }
 
         const creationResult = await createOrRecoverProjectFromPath({
           api,
           workspaceRoot: cwd,
+          ...(options.name ? { name: options.name } : {}),
           ...(additionalFolders.length > 0 ? { additionalFolders } : {}),
           ...(options.createIfMissing === undefined
             ? {}
             : { createIfMissing: options.createIfMissing }),
           ...(options.spaceId === undefined ? {} : { spaceId: options.spaceId }),
-          defaultProvider: appSettings.defaultProvider,
+          newChatDefault,
           loadSnapshot: () => api.orchestration.getShellSnapshot().catch(() => null),
           maxAttempts: ADD_PROJECT_SNAPSHOT_CATCH_UP_MAX_ATTEMPTS,
           delayMs: ADD_PROJECT_SNAPSHOT_CATCH_UP_DELAY_MS,
@@ -2688,8 +3015,6 @@ export default function Sidebar() {
             return;
           }
           if (creationResult.created) {
-            // The opener's draft navigation was superseded; retrying here
-            // would override the user's newer route.
             throw new Error("Project creation was superseded before its chat opened.");
           }
         }
@@ -2702,9 +3027,7 @@ export default function Sidebar() {
           throw new Error(PROJECT_CREATE_EXISTING_SYNC_ERROR);
         }
 
-        // The command already committed successfully at this point. If the projection
-        // snapshot is just slow to catch up, continue with the local new-thread flow
-        // instead of surfacing a false-negative sidebar sync error.
+        // The command already committed; if the projection snapshot is slow, continue locally instead of showing a false sync error.
         setProjectExpanded(creationResult.projectId, true);
         const threadId = await handleNewThread(creationResult.projectId).catch(() => null);
         if (!threadId) {
@@ -2715,8 +3038,8 @@ export default function Sidebar() {
       await runExclusiveProjectAddition(projectAdditionLockRef, runAddProject);
     },
     [
-      appSettings.defaultProvider,
       handleNewThread,
+      newChatDefault,
       projects,
       recoverExistingProjectFromServer,
       recoverExistingProjectByWorkspaceRootFromServer,
@@ -2757,10 +3080,8 @@ export default function Sidebar() {
     [currentProjectShortcutTargetId, latestUsableProjectId],
   );
 
-  // Warm model discovery before ChatView mounts so new-thread composers skip
-  // the "Loading models" skeleton when React Query already has a fresh cache hit.
   const prefetchModelsForProjectNewThread = useCallback(
-    (projectId: ProjectId, options?: { includeDroid?: boolean }) => {
+    (projectId: ProjectId, options?: { includeDroid?: boolean; passive?: boolean }) => {
       const project = projects.find((candidate) => candidate.id === projectId);
       if (!project) {
         return;
@@ -2773,6 +3094,7 @@ export default function Sidebar() {
         : null;
       prefetchModelsForNewThread(queryClient, {
         settings: appSettings,
+        newChatDefault,
         serverSettings: serverSettings ?? null,
         hiddenProviders: appSettings.hiddenProviders,
         draftActiveProvider: draftComposer?.activeProvider ?? null,
@@ -2781,8 +3103,6 @@ export default function Sidebar() {
         projectCwd: project.cwd,
         draftWorktreePath: draftThread?.worktreePath ?? null,
         serverCwd,
-        // Match new-thread bootstrap: preserve existing drafts and apply project
-        // preferences only when creating a fresh one.
         envMode:
           draftThread?.envMode ??
           useProjectEnvironmentStore.getState().envModeByProjectId[projectId] ??
@@ -2791,46 +3111,91 @@ export default function Sidebar() {
         statusesReconciled: hasReconciledServerProviderStatuses(queryClient),
         providerOrder: appSettings.providerOrder,
         includeDroid: options?.includeDroid === true,
+        passive: options?.passive === true,
       });
     },
-    [appSettings, projects, providerStatuses, queryClient, serverCwd, serverSettings],
+    [
+      appSettings,
+      newChatDefault,
+      projects,
+      providerStatuses,
+      queryClient,
+      serverCwd,
+      serverSettings,
+    ],
   );
 
   const prefetchModelsForPrimaryNewThread = useCallback(() => {
     if (!primaryNewThreadTarget) {
       return;
     }
-    // Idle hover/focus must not spin Droid's expensive per-model ACP discovery;
-    // only explicit new-thread intent (the click path below) warms Droid.
-    prefetchModelsForProjectNewThread(primaryNewThreadTarget.projectId);
+    // Idle hover or focus must not trigger Droid's expensive per-model ACP discovery; only the click path warms Droid.
+    prefetchModelsForProjectNewThread(primaryNewThreadTarget.projectId, {
+      passive: true,
+    });
   }, [prefetchModelsForProjectNewThread, primaryNewThreadTarget]);
 
   useEffect(() => {
     if (!primaryNewThreadTarget) {
       return;
     }
-    prefetchModelsForProjectNewThread(primaryNewThreadTarget.projectId);
+    prefetchModelsForProjectNewThread(primaryNewThreadTarget.projectId, {
+      passive: true,
+    });
   }, [prefetchModelsForProjectNewThread, primaryNewThreadTarget]);
 
   const handlePrimaryNewThread = useCallback(() => {
-    if (primaryNewThreadTarget) {
-      prefetchModelsForProjectNewThread(primaryNewThreadTarget.projectId, { includeDroid: true });
-      void handleNewThread(primaryNewThreadTarget.projectId);
+    if (pathname === "/remote") {
+      const environmentId = new URLSearchParams(activeWorkspaceSearch).get("environment");
+      const session = workspaceSessions.find(
+        (entry) => entry.host.executionScope.environmentId === environmentId,
+      );
+      const navigation = session && readAvailableWorkspaceNavigation(session);
+      if (!session || !navigation) {
+        toastManager.add({
+          type: "error",
+          title: "Could not create chat",
+          description: "Reconnect this computer before creating a chat.",
+        });
+        return;
+      }
+      void navigation
+        .newChat(session.summary?.activeProjectId)
+        .then((path) => openWorkspacePath(session, path))
+        .catch((error: unknown) =>
+          toastManager.add({
+            type: "error",
+            title: "Could not create chat",
+            description: error instanceof Error ? error.message : "Try again.",
+          }),
+        );
+      return;
+    }
+    const liveState = useStore.getState();
+    // Hydration can change between rendering this button and its click; wait before warming models or treating an empty snapshot as no projects.
+    if (!liveState.threadsHydrated) {
+      return;
+    }
+    const liveTarget =
+      primaryNewThreadTarget &&
+      liveState.projects.some((project) => project.id === primaryNewThreadTarget.projectId)
+        ? primaryNewThreadTarget
+        : null;
+    if (liveTarget) {
+      prefetchModelsForProjectNewThread(liveTarget.projectId, { includeDroid: true });
+      void handleNewThread(liveTarget.projectId);
       return;
     }
 
-    // The projects snapshot can be temporarily empty during startup. Wait for hydration
-    // before treating a missing target as a genuine no-project state.
-    if (!threadsHydrated) {
-      return;
-    }
     handleStartAddProject();
   }, [
+    pathname,
+    activeWorkspaceSearch,
+    workspaceSessions,
     handleNewThread,
     handleStartAddProject,
     prefetchModelsForProjectNewThread,
     primaryNewThreadTarget,
-    threadsHydrated,
   ]);
 
   const handleImportThread = useCallback(
@@ -2838,6 +3203,11 @@ export default function Sidebar() {
       const api = readNativeApi();
       if (!api) {
         throw new Error("The app server is unavailable.");
+      }
+
+      const { provider, instanceId } = target;
+      if (provider === "codex" || provider === "claudeAgent") {
+        throw new Error("Codex and Claude Code chats are imported through project import.");
       }
 
       if (!currentProjectShortcutTargetId) {
@@ -2851,7 +3221,6 @@ export default function Sidebar() {
         throw new Error("The target project could not be resolved.");
       }
 
-      const { provider, instanceId } = target;
       const providerDefaultModel = getDefaultModel(provider);
       let modelSelection =
         activeProject.defaultModelSelection?.provider === provider &&
@@ -2865,9 +3234,7 @@ export default function Sidebar() {
               }
             : null;
       if (!modelSelection && provider === "omp") {
-        // OMP has no static default model; the imported session's own last-used
-        // model wins server-side during import. The thread record still needs a
-        // catalog-valid placeholder selection.
+        // OMP has no static default model and the session's last-used one wins server-side, but the thread record needs a catalog-valid placeholder.
         const catalog = await queryClient
           .fetchQuery(
             providerModelsQueryOptions({
@@ -2898,17 +3265,13 @@ export default function Sidebar() {
       const trimmedExternalId = externalId.trim();
       const suffix = trimmedExternalId.slice(-8);
       const title =
-        provider === "claudeAgent"
-          ? `Imported Claude session${suffix ? ` ${suffix}` : ""}`
-          : provider === "cursor"
-            ? `Imported Cursor session${suffix ? ` ${suffix}` : ""}`
-            : provider === "droid"
-              ? `Imported Droid session${suffix ? ` ${suffix}` : ""}`
-              : provider === "opencode"
-                ? `Imported OpenCode session${suffix ? ` ${suffix}` : ""}`
-                : provider === "omp"
-                  ? `Imported Oh My Pi session${suffix ? ` ${suffix}` : ""}`
-                  : `Imported Codex thread${suffix ? ` ${suffix}` : ""}`;
+        provider === "cursor"
+          ? t("workspace:importedCursorSession", { value0: suffix ? ` ${suffix}` : "" })
+          : provider === "droid"
+            ? t("workspace:importedDroidSession", { value0: suffix ? ` ${suffix}` : "" })
+            : provider === "opencode"
+              ? t("workspace:importedOpenCodeSession", { value0: suffix ? ` ${suffix}` : "" })
+              : t("workspace:importedOhMyPiSession", { value0: suffix ? ` ${suffix}` : "" });
       let createdThread = false;
 
       try {
@@ -2958,6 +3321,7 @@ export default function Sidebar() {
       navigate,
       projects,
       queryClient,
+      t,
     ],
   );
 
@@ -2970,8 +3334,9 @@ export default function Sidebar() {
       }).catch((error) => {
         toastManager.add({
           type: "error",
-          title: "Failed to rename thread",
-          description: error instanceof Error ? error.message : "An error occurred.",
+          title: t("chat:toast_failedToRenameThread"),
+          description:
+            error instanceof Error ? error.message : t("common:proposedPlan_unknownError"),
         });
         return null;
       });
@@ -2979,16 +3344,19 @@ export default function Sidebar() {
       if (outcome === "empty") {
         toastManager.add({
           type: "warning",
-          title: "Thread title cannot be empty",
+          title: t("chat:toast_threadTitleCannotBeEmpty"),
         });
       }
     },
-    [],
+    [t],
   );
 
-  const openRenameThreadDialog = useCallback((threadId: ThreadId) => {
-    setRenameDialogThreadId(threadId);
-  }, []);
+  const openRenameThreadDialog = useCallback(
+    (threadId: ThreadId) => {
+      setRenameDialogThreadId(threadId);
+    },
+    [setRenameDialogThreadId],
+  );
 
   const handleThreadRenamePointerUp = useCallback(
     (event: ReactPointerEvent<HTMLElement>, threadId: ThreadId) => {
@@ -3018,23 +3386,53 @@ export default function Sidebar() {
     [openRenameThreadDialog],
   );
 
-  const { prewarmThreadDetail: prewarmThreadDetailForIntent } = useThreadDetailPrewarm();
+  const { prewarmThreadDetail: prewarmThreadDetailForIntent, prewarmThreadDetailForActivation } =
+    useThreadDetailPrewarm();
+  const hoverPrewarmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelHoverPrewarm = useCallback(() => {
+    if (hoverPrewarmTimerRef.current !== null) {
+      clearTimeout(hoverPrewarmTimerRef.current);
+      hoverPrewarmTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => cancelHoverPrewarm, [cancelHoverPrewarm]);
+
+  const scheduleThreadHoverPrewarm = useCallback(
+    (threadId: ThreadId) => {
+      cancelHoverPrewarm();
+      if (threadId === activeSidebarThreadId) {
+        return;
+      }
+      if (hasThreadDetailResumeCursor(threadId)) {
+        prewarmThreadDetailForIntent(threadId);
+        return;
+      }
+      // Dwell guard so rapid mouse sweeps fire no requests while a brief pause before clicking warms the cold thread.
+      hoverPrewarmTimerRef.current = setTimeout(() => {
+        hoverPrewarmTimerRef.current = null;
+        prewarmThreadDetailForActivation(threadId);
+      }, 120);
+    },
+    [
+      activeSidebarThreadId,
+      cancelHoverPrewarm,
+      prewarmThreadDetailForActivation,
+      prewarmThreadDetailForIntent,
+    ],
+  );
 
   const primeThreadActivation = useCallback(
     (event: ReactPointerEvent<HTMLElement>, threadId: ThreadId) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
         return;
       }
-      prewarmThreadDetailForIntent(threadId);
+      cancelHoverPrewarm();
+      prewarmThreadDetailForActivation(threadId);
       setOptimisticActiveThreadId(threadId);
     },
-    [prewarmThreadDetailForIntent],
+    [cancelHoverPrewarm, prewarmThreadDetailForActivation, setOptimisticActiveThreadId],
   );
 
-  // Segment-switch counterpart of primeThreadActivation: hovering/clicking a
-  // segment resolves the thread the switch will land on and opens its detail
-  // subscription early, so the destination transcript is warm instead of popping
-  // in after a subscribe round-trip once the route has already swapped.
   const prewarmSidebarViewTarget = useCallback(
     (view: SidebarView) => {
       if (view !== "groups" && view !== "threads") {
@@ -3042,10 +3440,10 @@ export default function Sidebar() {
       }
       const target = view === "groups" ? resolveBackToGroupsTarget() : resolveBackToThreadsTarget();
       if (target.kind === "thread") {
-        prewarmThreadDetailForIntent(ThreadId.makeUnsafe(target.threadId));
+        prewarmThreadDetailForActivation(ThreadId.makeUnsafe(target.threadId));
       }
     },
-    [prewarmThreadDetailForIntent, resolveBackToGroupsTarget, resolveBackToThreadsTarget],
+    [prewarmThreadDetailForActivation, resolveBackToGroupsTarget, resolveBackToThreadsTarget],
   );
 
   const copyThreadIdToClipboard = useCopyThreadIdToClipboard();
@@ -3057,15 +3455,15 @@ export default function Sidebar() {
       } catch (error) {
         toastManager.add({
           type: "error",
-          title: "Could not create handoff thread",
+          title: t("chat:toast_couldNotCreateHandoffThread"),
           description:
             error instanceof Error
               ? error.message
-              : "An error occurred while creating the handoff thread.",
+              : t("chat:toast_couldNotCreateHandoffThreadDescription"),
         });
       }
     },
-    [createThreadHandoff],
+    [createThreadHandoff, t],
   );
 
   const continueHandoffInThread = useCallback(
@@ -3075,15 +3473,15 @@ export default function Sidebar() {
       } catch (error) {
         toastManager.add({
           type: "error",
-          title: "Could not hand off this thread",
+          title: t("chat:couldNotHandOffThisThread"),
           description:
             error instanceof Error
               ? error.message
-              : "An error occurred while handing off the thread.",
+              : t("chat:anErrorOccurredWhileHandingOffTheThread"),
         });
       }
     },
-    [continueThreadHandoff],
+    [continueThreadHandoff, t],
   );
 
   const forkThread = useCallback(
@@ -3091,10 +3489,8 @@ export default function Sidebar() {
       const api = readNativeApi();
       if (!api) return;
       const projectCwd = projectCwdById.get(thread.projectId) ?? null;
-      // Only a thread without its own branch needs the root checkout's branch.
       const needsRootBranch = !thread.branch && projectCwd !== null;
-      // Promise chains rather than try/catch: React Compiler bails out on value
-      // blocks inside a try statement, and this file has a zero-bailout budget.
+      // Promise chains, not try/catch: React Compiler bails out on value blocks inside a try statement.
       await (
         needsRootBranch
           ? queryClient
@@ -3125,125 +3521,147 @@ export default function Sidebar() {
         .catch((error: unknown) => {
           toastManager.add({
             type: "error",
-            title: "Could not fork thread",
+            title: t("workspace:couldNotForkThread"),
             description:
               error instanceof Error
                 ? error.message
-                : "An error occurred while creating the forked thread.",
+                : t("workspace:anErrorOccurredWhileCreatingTheForkedThread"),
           });
         });
     },
-    [navigate, projectCwdById, queryClient, syncServerShellSnapshot],
+    [navigate, projectCwdById, queryClient, syncServerShellSnapshot, t],
   );
 
-  // Posts the "pick this thread up" user message to a group's coordinator once
-  // its coordinator thread exists (right after onboarding save, or immediately
-  // when moving a thread into a configured group).
   const postGroupPickupMessage = useCallback(
     async (coordinatorThreadId: ThreadId, text: string): Promise<boolean> => {
-      const api = readNativeApi();
-      if (!api) return false;
-      // Run the coordinator under its configured runtime mode — never a
-      // blanket full-access turn.
-      const runtimeMode =
-        useStore.getState().threadShellById?.[coordinatorThreadId]?.runtimeMode ??
-        "approval-required";
-      try {
-        await api.orchestration.dispatchCommand({
-          type: "thread.turn.start",
-          commandId: newCommandId(),
-          threadId: coordinatorThreadId,
-          message: {
-            messageId: newMessageId(),
-            role: "user",
-            text,
-            attachments: [],
-          },
-          runtimeMode,
-          interactionMode: "default",
-          createdAt: new Date().toISOString(),
-        });
-        return true;
-      } catch (error) {
-        toastManager.add({
-          type: "error",
-          title: "Could not notify the coordinator",
-          description: error instanceof Error ? error.message : "An error occurred.",
-        });
-        return false;
-      }
+      return postGroupPickup(
+        coordinatorThreadId,
+        text,
+        t("workspace:hubVerifyPickup"),
+        (error, retry) => {
+          toastManager.add({
+            type: "error",
+            title: t("workspace:couldNotNotifyTheCoordinator"),
+            description:
+              error instanceof Error ? error.message : t("common:proposedPlan_unknownError"),
+            actionProps: { children: t("workspace:hubCheckRetry"), onClick: () => void retry() },
+          });
+        },
+      );
     },
-    [],
+    [t],
   );
 
-  const continueThreadAsGroup = useCallback(async (thread: Thread) => {
-    const api = readNativeApi();
-    if (!api?.projectAgent) return;
-    const groupId = await createGroupProject({ title: thread.title ?? "New hub" }).catch(
-      () => null,
-    );
-    if (!groupId) {
-      toastManager.add({
-        type: "error",
-        title: "Unable to create hub",
-        description: "The Hubs workspace is not ready yet — try again in a moment.",
-      });
-      return;
-    }
-    const overview = await api.projectAgent
-      .linkProject({
-        requestId: randomUUID(),
-        projectId: groupId,
-        linkedProjectId: thread.projectId,
-      })
-      .catch(() => null);
-    if (!overview) {
-      toastManager.add({
-        type: "error",
-        title: "Hub created, but the project could not be linked",
-        description: "Link the repository from the hub's settings instead.",
-      });
-    }
-    setProjectAgentDialogState({
-      projectId: groupId,
-      mode: "onboarding",
-      firstMessage: groupPickupMessageText(thread),
-      discardable: true,
-    });
-  }, []);
-  const moveThreadToGroup = useCallback(
-    async (thread: Thread, targetGroupProjectId: ProjectId) => {
+  const continueThreadAsGroup = useCallback(
+    async (thread: Thread) => {
       const api = readNativeApi();
       if (!api?.projectAgent) return;
+      const repo = useStore.getState().projects.find((project) => project.id === thread.projectId);
+      if (
+        !repo ||
+        !(await api.dialogs.confirm(
+          t("workspace:confirmNewHubHandoff", {
+            repo: repo.name,
+            hub: thread.title ?? t("workspace:newHub"),
+          }),
+        )) ||
+        api !== readNativeApi()
+      )
+        return;
+      const requestedId = newProjectId();
+      const groupId = await createGroupProject({
+        projectId: requestedId,
+        title: thread.title ?? t("workspace:newHub"),
+      }).catch(() => null);
+      if (groupId && groupId !== requestedId) {
+        toastManager.add({ type: "error", title: t("workspace:hubDuplicate") });
+        return;
+      }
+      if (!groupId) {
+        toastManager.add({
+          type: "error",
+          title: t("workspace:unableToCreateHub"),
+          description: t("workspace:theHubsWorkspaceIsNotReadyYetTryAgain"),
+        });
+        return;
+      }
+      if (api !== readNativeApi()) return;
       const overview = await api.projectAgent
         .linkProject({
           requestId: randomUUID(),
-          projectId: targetGroupProjectId,
+          projectId: groupId,
           linkedProjectId: thread.projectId,
         })
         .catch(() => null);
       if (!overview) {
         toastManager.add({
           type: "error",
-          title: "Could not move the thread to the hub",
-          description: "The project may already be linked to that hub.",
+          title: t("workspace:hubCreatedButTheProjectCouldNotBeLinked"),
+          description: t("workspace:linkTheRepositoryFromTheHubSSettingsInstead"),
+        });
+      }
+      setProjectAgentDialogState({
+        projectId: groupId,
+        mode: "onboarding",
+        ...(overview ? { firstMessage: groupPickupMessageText(thread) } : {}),
+        discardable: true,
+      });
+    },
+    [t, setProjectAgentDialogState],
+  );
+  const moveThreadToGroup = useCallback(
+    async (thread: Thread, targetGroupProjectId: ProjectId) => {
+      const api = readNativeApi();
+      if (!api?.projectAgent) return;
+      const projects = useStore.getState().projects;
+      const hub = projects.find((project) => project.id === targetGroupProjectId);
+      const repo = projects.find((project) => project.id === thread.projectId);
+      if (
+        !hub ||
+        !repo ||
+        !(await api.dialogs.confirm(
+          t("workspace:confirmHubHandoff", { hub: hub.name, repo: repo.name }),
+        )) ||
+        api !== readNativeApi()
+      )
+        return;
+      const current = await api.projectAgent
+        .getOverview({ projectId: targetGroupProjectId })
+        .catch(() => null);
+      if (api !== readNativeApi()) return;
+      const overview = current?.linkedProjectIds.includes(thread.projectId)
+        ? current
+        : await api.projectAgent
+            .linkProject({
+              requestId: randomUUID(),
+              projectId: targetGroupProjectId,
+              linkedProjectId: thread.projectId,
+            })
+            .catch(() => null);
+      if (!overview) {
+        toastManager.add({
+          type: "error",
+          title: t("workspace:couldNotMoveTheThreadToTheHub"),
+          description: t("workspace:theProjectMayAlreadyBeLinkedToThatHub"),
         });
         return;
       }
+      if (api !== readNativeApi()) return;
       const coordinatorThreadId = overview.config?.coordinatorThreadId;
       if (coordinatorThreadId) {
         await postGroupPickupMessage(coordinatorThreadId, groupPickupMessageText(thread));
       } else {
         toastManager.add({
           type: "info",
-          title: "Project linked",
-          description: "Set up the hub's coordinator to hand the thread over.",
+          title: t("workspace:projectLinked"),
+          description: t("workspace:setUpTheHubSCoordinatorToHandThe"),
         });
       }
     },
-    [postGroupPickupMessage],
+    [postGroupPickupMessage, t],
   );
 
+  const readRemoteHandoffChoices = useRemoteThreadHandoffMenu();
   const handleThreadContextMenu = useCallback(
     async (
       threadId: ThreadId,
@@ -3255,12 +3673,16 @@ export default function Sidebar() {
       const thread = getThreadFromState(useStore.getState(), threadId);
       if (!thread) return;
       const extraItems = options?.extraItems ?? [];
-      // Only leaf rows resolve the menu; a parent row just opens its submenu.
       const extraItemIds = new Set(
         extraItems.flatMap((item) => item.children?.map((child) => child.id) ?? [item.id]),
       );
       const threadSummary = sidebarThreadSummaryById[threadId];
       const isPinned = pinnedThreadIdSet.has(threadId);
+      const nestedChildThreadIds = nestChildThreads
+        ? collectNestedChildThreads(threadId, sidebarThreads, pinnedThreadIdSet).map(
+            (child) => child.id,
+          )
+        : [];
       const hasPendingApprovals =
         threadSummary?.hasPendingApprovals ??
         derivePendingApprovals(thread.activities, thread.pendingInteractions, {
@@ -3273,6 +3695,25 @@ export default function Sidebar() {
           authoritativeHasPending: thread.hasPendingUserInput,
           latestTurnId: thread.latestTurn?.turnId,
         }).length > 0;
+      const remoteHandoffChoices = readRemoteHandoffChoices({
+        ...thread,
+        hasPendingApprovals,
+        hasPendingUserInput,
+      });
+      const remoteHandoffLabel = t("chat:remoteHandoff_title");
+      const remoteHandoffItems = contextMenuGroup(
+        {
+          id: "remote-handoff",
+          label: remoteHandoffLabel,
+          icon: THREAD_CONTEXT_MENU_ICONS.handoff,
+        },
+        remoteHandoffChoices.map((choice, index) => ({
+          id: `remote-handoff:${index}`,
+          label: choice.label,
+          standaloneLabel: remoteHandoffLabel,
+          icon: THREAD_CONTEXT_MENU_ICONS.handoff,
+        })),
+      );
       const handoffAvailability = resolveThreadHandoffAvailability({
         isGroupContainer: groupProjectIdSet.has(thread.projectId),
         isCoordinatorThread: coordinatorThreadIds.has(threadId),
@@ -3295,52 +3736,47 @@ export default function Sidebar() {
             providerStatuses,
           })
         : [];
-      const continueHandoffTargets = handoffTargets.filter((target) =>
-        canContinueThreadHandoff({
-          sourceProvider: thread.modelSelection.provider,
-          targetProvider: target.provider,
-        }),
-      );
       const handoffTargetById = new Map(
         handoffTargets.map((target) => [`handoff:${target.instanceId}`, target]),
       );
       const continueHandoffTargetById = new Map(
-        continueHandoffTargets.map((target) => [`handoff-here:${target.instanceId}`, target]),
+        handoffTargets.map((target) => [`handoff-here:${target.instanceId}`, target]),
       );
       const handoffItems = contextMenuGroup(
-        { id: "handoff", label: "Handoff", icon: THREAD_CONTEXT_MENU_ICONS.handoff },
+        { id: "handoff", label: t("workspace:handoff"), icon: THREAD_CONTEXT_MENU_ICONS.handoff },
         [
-          ...continueHandoffTargets.map((target) => ({
+          ...handoffTargets.map((target) => ({
             id: `handoff-here:${target.instanceId}`,
-            label: `${target.label} in this thread`,
-            standaloneLabel: `Handoff to ${target.label} in this thread`,
+            label: t("workspace:inThisThread", { value0: target.label }),
+            standaloneLabel: t("workspace:handoffToInThisThread", { value0: target.label }),
             icon: THREAD_CONTEXT_MENU_ICONS.handoff,
           })),
           ...handoffTargets.map((target, index) => ({
             id: `handoff:${target.instanceId}`,
-            label:
-              continueHandoffTargets.length > 0 ? `${target.label} in a new thread` : target.label,
-            standaloneLabel: `Handoff to ${target.label}`,
+            label: t("workspace:inANewThread", { value0: target.label }),
+            standaloneLabel: t("workspace:handoffTo", { value0: target.label }),
             icon: THREAD_CONTEXT_MENU_ICONS.handoff,
-            ...(index === 0 && continueHandoffTargets.length > 0 ? { separatorBefore: true } : {}),
+            ...(index === 0 ? { separatorBefore: true } : {}),
           })),
         ],
       );
-      // Same action as `/fork`.
       const canFork = canForkThread({ thread, handoffAvailability });
       const forkItems = canFork
-        ? contextMenuGroup({ id: "fork", label: "Fork", icon: THREAD_CONTEXT_MENU_ICONS.fork }, [
-            {
-              id: "fork:local",
-              label: FORK_THREAD_TARGET_LABELS.local,
-              icon: THREAD_CONTEXT_MENU_ICONS.forkLocal,
-            },
-            {
-              id: "fork:worktree",
-              label: FORK_THREAD_TARGET_LABELS.worktree,
-              icon: THREAD_CONTEXT_MENU_ICONS.forkWorktree,
-            },
-          ])
+        ? contextMenuGroup(
+            { id: "fork", label: t("workspace:fork"), icon: THREAD_CONTEXT_MENU_ICONS.fork },
+            [
+              {
+                id: "fork:local",
+                label: FORK_THREAD_TARGET_LABELS.local,
+                icon: THREAD_CONTEXT_MENU_ICONS.forkLocal,
+              },
+              {
+                id: "fork:worktree",
+                label: FORK_THREAD_TARGET_LABELS.worktree,
+                icon: THREAD_CONTEXT_MENU_ICONS.forkWorktree,
+              },
+            ],
+          )
         : [];
       if (forkItems[0] && handoffItems.length === 0) {
         forkItems[0] = { ...forkItems[0], separatorBefore: true };
@@ -3353,14 +3789,21 @@ export default function Sidebar() {
         envMode: thread.envMode,
         worktreePath: thread.worktreePath,
       });
-      // Group actions only make sense for threads in ordinary (non-group)
-      // projects; group threads already belong to a group.
       const canUseHubActions =
-        GROUPS_ON && !groupProjectIdSet.has(thread.projectId) && !thread.parentThreadId;
-      // Paused and archived groups can't run a coordinator turn, so they
-      // aren't move targets — the server refuses the turn either way.
+        GROUPS_ON &&
+        !mayBelongToGroup({
+          threadId,
+          projectId: thread.projectId,
+          creationSource: thread.creationSource,
+          sourceThreadId: thread.sourceThreadId,
+          groupProjectIds: groupProjectIdSet,
+          summariesByProjectId,
+          coordinatorThreadIds,
+          membersLoaded,
+        }) &&
+        !thread.parentThreadId;
       const eligibleGroups = canUseHubActions
-        ? projects.filter((project) => {
+        ? withoutMateHubs(projects, mateProjectIds).filter((project) => {
             const summary = summaryFor(project.id);
             return (
               groupProjectIdSet.has(project.id) &&
@@ -3373,20 +3816,20 @@ export default function Sidebar() {
         ? contextMenuGroup(
             {
               id: "hub",
-              label: "Hub",
+              label: t("workspace:hub"),
               icon: THREAD_CONTEXT_MENU_ICONS.group,
               separatorBefore: true,
             },
             [
               {
                 id: "continue-as-group",
-                label: "Continue as a New Hub",
-                standaloneLabel: "Continue as a hub",
+                label: t("workspace:continueAsANewHub"),
+                standaloneLabel: t("workspace:continueAsAHub"),
                 icon: THREAD_CONTEXT_MENU_ICONS.group,
               },
               ...eligibleGroups.map((project, index) => ({
                 id: `move-to-group:${project.id}`,
-                label: `Move to ${project.name}`,
+                label: t("workspace:continueInHubNamed", { name: project.name }),
                 icon: THREAD_CONTEXT_MENU_ICONS.group,
                 separatorBefore: index === 0,
               })),
@@ -3395,7 +3838,11 @@ export default function Sidebar() {
         : [];
       const clicked = await api.contextMenu.show(
         [
-          { id: "rename", label: "Rename thread", icon: THREAD_CONTEXT_MENU_ICONS.rename },
+          {
+            id: "rename",
+            label: t("workspace:contextMenu_renameThread"),
+            icon: THREAD_CONTEXT_MENU_ICONS.rename,
+          },
           {
             id: "toggle-pin",
             label: pinActionLabel("thread", isPinned),
@@ -3405,19 +3852,23 @@ export default function Sidebar() {
             ? [
                 {
                   id: "clear-notification",
-                  label: "Clear notification",
+                  label: t("workspace:contextMenu_clearNotification"),
                   icon: THREAD_CONTEXT_MENU_ICONS.clearNotification,
                 },
               ]
             : []),
-          { id: "mark-unread", label: "Mark unread", icon: THREAD_CONTEXT_MENU_ICONS.markUnread },
+          {
+            id: "mark-unread",
+            label: t("workspace:markUnread"),
+            icon: THREAD_CONTEXT_MENU_ICONS.markUnread,
+          },
           ...(canSnooze
             ? [
                 ...(threadSummary?.snoozedUntil != null
                   ? [
                       {
                         id: "snooze-cancel",
-                        label: "Return now",
+                        label: t("workspace:returnNow"),
                         icon: THREAD_CONTEXT_MENU_ICONS.snooze,
                         separatorBefore: true,
                       },
@@ -3426,19 +3877,22 @@ export default function Sidebar() {
                 ...contextMenuGroup(
                   {
                     id: "snooze",
-                    label: threadSummary?.snoozedUntil != null ? "Reschedule" : "Snooze",
+                    label:
+                      threadSummary?.snoozedUntil != null
+                        ? t("workspace:reschedule")
+                        : t("workspace:snooze"),
                     icon: THREAD_CONTEXT_MENU_ICONS.snooze,
                     separatorBefore: threadSummary?.snoozedUntil == null,
                   },
                   [
                     ...SNOOZE_PRESETS.map((preset) => ({
                       id: preset.id,
-                      label: preset.label,
+                      label: t(preset.labelKey),
                       icon: THREAD_CONTEXT_MENU_ICONS.snooze,
                     })),
                     {
                       id: "snooze-custom",
-                      label: "Pick date & time…",
+                      label: t("workspace:pickDateTime"),
                       icon: THREAD_CONTEXT_MENU_ICONS.snooze,
                     },
                   ],
@@ -3446,25 +3900,26 @@ export default function Sidebar() {
               ]
             : []),
           ...handoffItems,
+          ...remoteHandoffItems,
           ...forkItems,
           ...contextMenuGroup(
             {
               id: "copy",
-              label: "Copy",
+              label: t("workspace:share_copy"),
               icon: THREAD_CONTEXT_MENU_ICONS.copy,
               separatorBefore: true,
             },
             [
               {
                 id: "copy-path",
-                label: "Path",
-                standaloneLabel: "Copy Path",
+                label: t("workspace:path"),
+                standaloneLabel: t("workspace:copyPath"),
                 icon: THREAD_CONTEXT_MENU_ICONS.copy,
               },
               {
                 id: "copy-thread-id",
-                label: "Thread ID",
-                standaloneLabel: "Copy Thread ID",
+                label: t("workspace:searchPalette_threadId"),
+                standaloneLabel: t("workspace:copyThreadID"),
                 icon: THREAD_CONTEXT_MENU_ICONS.copy,
               },
             ],
@@ -3473,33 +3928,64 @@ export default function Sidebar() {
             ? [
                 {
                   id: "open-path-in-terminal",
-                  label: "Open Path in Terminal",
+                  label: t("workspace:openPathInTerminal"),
                   icon: THREAD_CONTEXT_MENU_ICONS.openInTerminal,
+                },
+              ]
+            : []),
+          // The mini chat window (macOS desktop): this chat on its own, over other apps.
+          ...(isMiniChatAvailable()
+            ? [
+                {
+                  id: "pop-out-mini-chat",
+                  label: t("workspace:popOutInNewWindow"),
+                  icon: THREAD_CONTEXT_MENU_ICONS.popOut,
                 },
               ]
             : []),
           ...extraItems,
           ...hubItems,
-          // Subagent threads are archived and restored through their parent
-          // (thread.archive cascades); archiving one alone would strand it with
-          // no sidebar or Archived-panel row to restore it from.
+          // Subagent threads archive and restore through their parent (thread.archive cascades); archiving one alone strands it with no restore row.
           ...(thread.parentThreadId
             ? []
             : [
                 {
                   id: "archive",
-                  label: "Archive",
+                  label: t("workspace:detail_archive"),
                   icon: THREAD_CONTEXT_MENU_ICONS.archive,
                   separatorBefore: true,
                 },
               ]),
-          {
-            id: "delete",
-            label: "Delete",
-            icon: THREAD_CONTEXT_MENU_ICONS.delete,
-            destructive: true,
-            ...(thread.parentThreadId ? { separatorBefore: true } : {}),
-          },
+          ...contextMenuGroup(
+            {
+              id: "delete-menu",
+              label: t("computer:detail_delete"),
+              icon: THREAD_CONTEXT_MENU_ICONS.delete,
+              destructive: true,
+              ...(thread.parentThreadId ? { separatorBefore: true } : {}),
+            },
+            [
+              {
+                id: "delete",
+                label: t("workspace:deleteOnlyThisThread"),
+                standaloneLabel: t("computer:detail_delete"),
+                icon: THREAD_CONTEXT_MENU_ICONS.delete,
+                destructive: true,
+              },
+              ...(nestedChildThreadIds.length > 0
+                ? [
+                    {
+                      id: "delete-with-children",
+                      label: t("workspace:deleteWithChildThreads", {
+                        count: nestedChildThreadIds.length,
+                      }),
+                      icon: THREAD_CONTEXT_MENU_ICONS.delete,
+                      destructive: true,
+                    },
+                  ]
+                : []),
+            ],
+          ),
         ],
         position,
       );
@@ -3552,24 +4038,32 @@ export default function Sidebar() {
         }
         return;
       }
+      if (typeof clicked === "string" && clicked.startsWith("remote-handoff:")) {
+        remoteHandoffChoices[Number(clicked.slice("remote-handoff:".length))]?.select();
+        return;
+      }
       if (clicked === "copy-path") {
         if (!threadWorkspacePath) {
           toastManager.add({
             type: "error",
-            title: "Path unavailable",
-            description: "This thread does not have a workspace path to copy.",
+            title: t("workspace:toast_pathUnavailable"),
+            description: t("workspace:thisThreadDoesNotHaveAWorkspacePathTo"),
           });
           return;
         }
         copyPathToClipboard(threadWorkspacePath);
         return;
       }
+      if (clicked === "pop-out-mini-chat") {
+        popOutThreadInMiniChat(threadId);
+        return;
+      }
       if (clicked === "open-path-in-terminal") {
         if (!threadWorkspacePath) {
           toastManager.add({
             type: "error",
-            title: "Path unavailable",
-            description: "This thread does not have a workspace path to open.",
+            title: t("workspace:toast_pathUnavailable"),
+            description: t("workspace:thisThreadDoesNotHaveAWorkspacePathTo2"),
           });
           return;
         }
@@ -3584,8 +4078,8 @@ export default function Sidebar() {
         if (currentTerminalState.runningTerminalIds.includes(targetTerminalId)) {
           toastManager.add({
             type: "error",
-            title: "Terminal is busy",
-            description: "Stop its command before opening another path.",
+            title: t("workspace:terminalIsBusy"),
+            description: t("workspace:stopItsCommandBeforeOpeningAnotherPath"),
           });
           return;
         }
@@ -3602,19 +4096,14 @@ export default function Sidebar() {
         const cdCommand = `cd ${quotePosixShellArgument(threadWorkspacePath)}\r`;
         try {
           if (shouldCreateNewTerminal) {
-            // A brand new PTY needs an explicit cwd so that the shell's first
-            // prompt already shows the workspace path. The follow-up `cd` write
-            // makes the navigation visible in the scrollback (it's effectively
-            // a no-op since the shell is already there, but it matches the
-            // user-typed-it experience).
+            // A new PTY needs an explicit cwd so the first prompt shows the path; the follow-up cd write makes the navigation visible in scrollback.
             await api.terminal.open({
               threadId,
               terminalId: targetTerminalId,
               cwd: threadWorkspacePath,
             });
           }
-          // Existing PTYs keep their launch cwd/env on reattach; writing `cd`
-          // navigates in place without replacing shell state.
+          // Existing PTYs keep their launch cwd and env on reattach, so writing cd navigates in place without replacing shell state.
           await api.terminal.write({
             threadId,
             terminalId: targetTerminalId,
@@ -3622,8 +4111,6 @@ export default function Sidebar() {
             onlyIfIdle: true,
           });
         } catch (error) {
-          // Open may already have created a PTY, even if navigation or its
-          // acknowledgement failed. Keep its identity available for reattach.
           terminalStore.setTerminalPresentationMode(threadId, previousPresentationMode);
           terminalStore.setTerminalOpen(threadId, previousTerminalOpen);
           if (previousActiveTerminalId) {
@@ -3631,9 +4118,9 @@ export default function Sidebar() {
           }
           toastManager.add({
             type: "error",
-            title: "Unable to open terminal",
+            title: t("workspace:toast_unableToOpenTerminal"),
             description:
-              error instanceof Error ? error.message : "The terminal could not be opened.",
+              error instanceof Error ? error.message : t("workspace:theTerminalCouldNotBeOpened"),
           });
         }
         return;
@@ -3662,6 +4149,10 @@ export default function Sidebar() {
         await confirmAndArchiveThread(threadId);
         return;
       }
+      if (clicked === "delete-with-children") {
+        await confirmAndDeleteThread(threadId, { childThreadIds: nestedChildThreadIds });
+        return;
+      }
       if (clicked !== "delete") return;
       await confirmAndDeleteThread(threadId);
     },
@@ -3675,28 +4166,34 @@ export default function Sidebar() {
       copyThreadIdToClipboard,
       clearThreadNotification,
       continueHandoffInThread,
+      mateProjectIds,
       continueThreadAsGroup,
       forkThread,
       groupProjectIdSet,
       handoffThread,
+      membersLoaded,
       moveThreadToGroup,
       handleMarkThreadUnread,
       navigate,
+      nestChildThreads,
       openRenameThreadDialog,
       pinnedThreadIdSet,
       projectCwdById,
       projects,
       providerStatuses,
+      readRemoteHandoffChoices,
       resolveThreadStatusForSidebar,
-      serverSettingsQuery.data?.providers,
+      sidebarThreads,
       sidebarThreadSummaryById,
       setThreadSnoozedUntil,
       snoozeThread,
+      summariesByProjectId,
       summaryFor,
       toggleThreadPinned,
+      t,
+      setSnoozeDialogThreadId,
     ],
   );
-  // The open-thread tabs open this same menu for their thread, with their close rows added.
   useEffect(() => registerThreadContextMenu(handleThreadContextMenu), [handleThreadContextMenu]);
   const handleMultiSelectContextMenu = useCallback(
     async (position: { x: number; y: number }) => {
@@ -3710,13 +4207,17 @@ export default function Sidebar() {
         [
           {
             id: "mark-unread",
-            label: `Mark unread (${count})`,
+            label: t("workspace:markUnread2", { value0: count }),
             icon: THREAD_CONTEXT_MENU_ICONS.markUnread,
           },
-          { id: "archive", label: `Archive (${count})`, icon: THREAD_CONTEXT_MENU_ICONS.archive },
+          {
+            id: "archive",
+            label: t("workspace:archive", { value0: count }),
+            icon: THREAD_CONTEXT_MENU_ICONS.archive,
+          },
           {
             id: "delete",
-            label: `Delete (${count})`,
+            label: t("workspace:delete", { value0: count }),
             icon: THREAD_CONTEXT_MENU_ICONS.delete,
             destructive: true,
           },
@@ -3733,9 +4234,7 @@ export default function Sidebar() {
       }
 
       if (clicked === "archive") {
-        // Subagent threads follow their parent's archive cascade. Archiving one
-        // directly would strand it, and archiving it after its parent in this
-        // loop would fail the not-archived invariant.
+        // Subagent threads follow their parent's archive cascade; archiving one directly would strand it or fail the not-archived invariant.
         const archiveIds = ids.filter(
           (id) => (getThreadFromState(useStore.getState(), id)?.parentThreadId ?? null) === null,
         );
@@ -3754,7 +4253,7 @@ export default function Sidebar() {
         }
 
         const excludedThreadIds = new Set<ThreadId>(ids);
-        for (const id of archiveIds) {
+        for (const id of orderAgentCreatedChildrenFirst(archiveIds, sidebarThreads)) {
           await archiveThread(id, { excludedThreadIds });
         }
         removeFromSelection(ids);
@@ -3801,6 +4300,8 @@ export default function Sidebar() {
       handleMarkThreadUnread,
       removeFromSelection,
       selectedThreadIds,
+      sidebarThreads,
+      t,
     ],
   );
 
@@ -3815,10 +4316,12 @@ export default function Sidebar() {
         lastThreadRoute: nextLastThreadRoute,
         activityViewEnabled,
         activityScope,
+        activityGroupMode,
       });
     },
     [
       activityScope,
+      activityGroupMode,
       activityViewEnabled,
       chatSectionExpanded,
       chatThreadListExtraPages,
@@ -3837,7 +4340,7 @@ export default function Sidebar() {
         threadId: sidechatThreadId,
       }),
     openTerminalThreadPage,
-    prewarmThreadDetailForIntent,
+    prewarmThreadDetailForIntent: prewarmThreadDetailForActivation,
     rememberLastThreadRouteNow,
     routeSplitViewId: routeSearch.splitViewId,
     routeThreadId,
@@ -3849,8 +4352,23 @@ export default function Sidebar() {
     splitViewsById,
     terminalStateByThreadId,
   });
-  // PR chip on a thread row behaves like a link: a plain click opens the PR in the thread's
-  // right dock, while cmd/ctrl/middle-click (or a non-GitHub URL) opens it on GitHub.
+  const activateThreadRow = useCallback(
+    (threadId: ThreadId, row: HTMLElement) => {
+      const viewport = row.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
+      pendingThreadRowAnchorRef.current =
+        viewport && threadId !== routeThreadId
+          ? {
+              threadId,
+              row,
+              viewport,
+              top: row.getBoundingClientRect().top,
+              scrollTop: viewport.scrollTop,
+            }
+          : null;
+      activateThreadFromSidebarIntent(threadId);
+    },
+    [activateThreadFromSidebarIntent, routeThreadId],
+  );
   const openThreadPullRequest = useCallback(
     (
       event: MouseEvent<HTMLElement>,
@@ -3877,7 +4395,10 @@ export default function Sidebar() {
     [activateThreadFromSidebarIntent, openPrLink, openRightDockPane],
   );
 
-  const handleCloseProjectContextMenu = useCallback(() => setProjectContextMenuState(null), []);
+  const handleCloseProjectContextMenu = useCallback(
+    () => setProjectContextMenuState(null),
+    [setProjectContextMenuState],
+  );
   const {
     activeSpace,
     voidSpace,
@@ -3907,9 +4428,10 @@ export default function Sidebar() {
     projectById,
     sidebarThreads: displaySidebarThreads,
     sidebarThreadSortOrder: appSettings.sidebarThreadSortOrder,
+    sidebarThreadAttentionFirst: appSettings.sidebarThreadAttentionFirst,
     routeThreadId,
     routeProjectId,
-    isOnKanban,
+    isOnKanban: pathname.startsWith("/kanban"),
     activeRouteProject,
     activeRouteProjectId,
     activateThreadFromSidebarIntent,
@@ -3922,8 +4444,6 @@ export default function Sidebar() {
         value.source === "local"
           ? findWorkspaceRootMatch(projects, value.workspaceRoot, (project) => project.cwd)
           : null;
-      // Reopening an existing project must follow the Space where that project
-      // actually lives. New projects use the destination selected in the dialog.
       const destinationSpaceId = existingProject
         ? (existingProject.spaceId ?? null)
         : value.spaceId;
@@ -3943,43 +4463,32 @@ export default function Sidebar() {
               }
               if (!project || !snapshot) return false;
 
+              if (options.signal.aborted) return true;
               handleSelectSpaceForIncomingProject(project.spaceId ?? null);
               return openExistingProjectFromSnapshot(project.id, snapshot);
             };
-            const requestedProjectId = newProjectId();
-            const requestedWorkspaceRoot = joinProjectPath(
-              expandProjectHomePath(value.destinationParent, homeDir),
-              value.directoryName,
+            const request = buildGitHubProjectProvisionRequest(
+              {
+                operationId: value.operationId,
+                repository: value.repository,
+                destinationParent: value.destinationParent,
+                directoryName: value.directoryName,
+              },
+              value.spaceId,
             );
             const provision = await runProjectProvisionWithCancellationRecovery({
               signal: options.signal,
               provision: () =>
-                api.projects.provisionFromGitHub(
-                  {
-                    operationId: value.operationId,
-                    repository: value.repository,
-                    destinationParent: value.destinationParent,
-                    directoryName: value.directoryName,
-                    commandId: newCommandId(),
-                    projectId: requestedProjectId,
-                    newProjectSpaceId: value.spaceId,
-                    defaultModelSelection: {
-                      provider: "codex",
-                      model: getDefaultModel("codex"),
-                    },
-                    createdAt: new Date().toISOString(),
-                  },
-                  { signal: options.signal },
-                ),
-              // Cancellation can race the server's project.create commit. If that
-              // commit won, recover the durable project and report success instead
-              // of telling the user a registered project was cancelled.
-              recoverCommittedProject: () =>
-                openProvisionedProject(
-                  requestedProjectId,
-                  requestedWorkspaceRoot,
-                  waitForCancelledGitHubProjectInSnapshot,
-                ),
+                api.projects.provisionFromGitHub(request, { signal: options.signal }),
+              // Cancellation can race the server's project.create commit; if that commit won, recover the project and report success.
+              recoverCommittedProject: async () => {
+                const { project, snapshot } = await recoverGitHubProjectRegistration(
+                  request.projectId,
+                  () => api.orchestration.getShellSnapshot().catch(() => null),
+                );
+                if (snapshot) syncServerShellSnapshot(snapshot);
+                return Boolean(project);
+              },
             });
             if (provision.status === "recovered") return;
             if (
@@ -3997,6 +4506,7 @@ export default function Sidebar() {
         } else {
           handleSelectSpaceForIncomingProject(destinationSpaceId);
           await addProjectFromPath(value.workspaceRoot, {
+            name: value.name,
             createIfMissing: value.createIfMissing,
             spaceId: value.spaceId,
             additionalFolders: value.additionalFolders,
@@ -4004,14 +4514,10 @@ export default function Sidebar() {
         }
       };
 
-      // Keep the compiler-sensitive try block free of value/throw statements.
-      // Land on the destination space before creating so the sidebar follows the
-      // new project's thread instead of bouncing back to the previous space.
+      // Keep the compiler-sensitive try block free of value and throw statements.
       try {
         await runCreateProject();
       } catch (error) {
-        // Project creation is one UI transaction: a failed command must not
-        // strand the sidebar in a Space unrelated to the current route.
         handleSelectSpaceForIncomingProject(previousSpaceId);
         throw error;
       }
@@ -4020,17 +4526,13 @@ export default function Sidebar() {
       activeSpaceId,
       addProjectFromPath,
       handleSelectSpaceForIncomingProject,
-      homeDir,
       openExistingProjectFromSnapshot,
       projects,
       syncServerShellSnapshot,
-      waitForCancelledGitHubProjectInSnapshot,
       waitForProjectInSnapshot,
     ],
   );
 
-  // Tab index 0 is Void, then spaces in strip order — the same mapping the
-  // space.jump.N dispatch below uses, surfaced in each tab's tooltip.
   const jumpShortcutLabelForSpaceTab = useCallback(
     (tabIndex: number) => {
       const command = spaceJumpCommandForIndex(tabIndex);
@@ -4053,11 +4555,11 @@ export default function Sidebar() {
         } catch (error) {
           toastManager.add({
             type: "error",
-            title: "Unable to open in Finder",
+            title: t("workspace:toast_unableToOpenInFinder"),
             description:
               error instanceof Error
                 ? error.message
-                : "An unknown error occurred opening the folder.",
+                : t("workspace:anUnknownErrorOccurredOpeningTheFolder"),
           });
         }
         return;
@@ -4125,12 +4627,11 @@ export default function Sidebar() {
               `Remove project "${project.name}"?`,
               `This will delete ${projectThreads.length} ${pluralize(projectThreads.length, "thread")} in this folder and remove the project.`,
             ].join("\n")
-          : `Remove project "${project.name}"?`,
+          : t("workspace:removeProject", { value0: project.name }),
       );
       if (!confirmed) return;
 
-      // Nested function so the `try` body stays free of value blocks — see the comment on
-      // `runAddProject` above for why React Compiler requires this shape.
+      // Nested because React Compiler cannot lower a value block (optional chaining, nullish, ternary) inside a try.
       const runRemoveProject = async () => {
         // `project.delete` refuses non-empty folders, so `Remove` clears threads first.
         const deletionResult = await deleteProjectThreads(projectId, {
@@ -4145,8 +4646,12 @@ export default function Sidebar() {
         if (deletionResult.failureCount > 0) {
           toastManager.add({
             type: "error",
-            title: `Failed to remove "${project.name}"`,
-            description: `Could not delete ${deletionResult.failureCount} ${pluralize(deletionResult.failureCount, "thread")} in "${project.name}".`,
+            title: t("workspace:failedToRemove", { value0: project.name }),
+            description: t("workspace:couldNotDeleteIn", {
+              value0: deletionResult.failureCount,
+              value1: pluralize(deletionResult.failureCount, "thread"),
+              value2: project.name,
+            }),
           });
           return;
         }
@@ -4159,22 +4664,26 @@ export default function Sidebar() {
         clearProjectDraftThreads(projectId);
         toastManager.add({
           type: "success",
-          title: `Removed "${project.name}"`,
+          title: t("workspace:removed", { value0: project.name }),
           description:
             deletionResult.deletedCount > 0
-              ? `Deleted ${deletionResult.deletedCount} ${pluralize(deletionResult.deletedCount, "thread")} and removed the project.`
-              : "Project removed.",
+              ? t("workspace:deletedAndRemovedTheProject", {
+                  value0: deletionResult.deletedCount,
+                  value1: pluralize(deletionResult.deletedCount, "thread"),
+                })
+              : t("workspace:projectRemoved"),
         });
       };
 
       try {
         await runRemoveProject();
       } catch (error) {
-        const message = error instanceof Error ? error.message : "Unknown error removing project.";
+        const message =
+          error instanceof Error ? error.message : t("workspace:unknownErrorRemovingProject");
         console.error("Failed to remove project", { projectId, error });
         toastManager.add({
           type: "error",
-          title: `Failed to remove "${project.name}"`,
+          title: t("workspace:failedToRemove", { value0: project.name }),
           description: message,
         });
       }
@@ -4195,6 +4704,11 @@ export default function Sidebar() {
       summaryFor,
       toggleProjectAgentPinned,
       toggleProjectPinned,
+      t,
+      setRelocateProjectDialogId,
+      setEditProjectDialog,
+      setProjectAgentDialogState,
+      setProjectContextMenuState,
     ],
   );
 
@@ -4204,7 +4718,7 @@ export default function Sidebar() {
       if (!projectById.has(projectId)) return;
       setProjectContextMenuState({ projectId, position });
     },
-    [projectById],
+    [projectById, setProjectContextMenuState],
   );
 
   const projectDnDSensors = useSensors(
@@ -4220,23 +4734,6 @@ export default function Sidebar() {
 
     return closestCorners(args);
   }, []);
-
-  const handleProjectDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      if (appSettings.sidebarProjectSortOrder !== "manual") {
-        dragInProgressRef.current = false;
-        return;
-      }
-      dragInProgressRef.current = false;
-      const { active, over } = event;
-      if (!over || active.id === over.id) return;
-      const activeProject = projects.find((project) => project.id === active.id);
-      const overProject = projects.find((project) => project.id === over.id);
-      if (!activeProject || !overProject) return;
-      reorderProjects(activeProject.id, overProject.id);
-    },
-    [appSettings.sidebarProjectSortOrder, projects, reorderProjects],
-  );
 
   const handleProjectDragStart = useCallback(
     (_event: DragStartEvent) => {
@@ -4262,11 +4759,8 @@ export default function Sidebar() {
     animatedProjectListsRef.current.add(node);
   }, []);
 
-  // --- Rail customization: the editor opens as a popover beside the rail. ---
   const [isCustomizingNav, setIsCustomizingNav] = useState(false);
   const railSlot = useAppRailSlot();
-  // Phones have no shell slot: the rail rides inside the sidebar sheet, so its own wrapper
-  // anchors the editor there.
   const [mobileRailElement, setMobileRailElement] = useState<HTMLDivElement | null>(null);
   const railCustomizeAnchor = railSlot ?? mobileRailElement;
   const [navCustomizeMenuPosition, setNavCustomizeMenuPosition] = useState<{
@@ -4282,25 +4776,34 @@ export default function Sidebar() {
       newThread: {
         icon: NewThreadIcon,
         iconClassName: "size-3.5",
-        label: "New thread",
+        label: t("chat:sections_newThread"),
         active: false,
         badge: null,
         onClick: handlePrimaryNewThread,
         onMouseEnter: prefetchModelsForPrimaryNewThread,
         onFocus: prefetchModelsForPrimaryNewThread,
       },
+      canvas: {
+        icon: CanvasIcon,
+        label: t("workspace:canvasTitle"),
+        active: isOnCanvas,
+        badge: null,
+        onClick: () => {
+          void navigate({ to: "/canvas" });
+        },
+      },
       inbox: {
         icon: InboxIcon,
-        label: "Inbox",
+        label: t("workspace:inbox"),
         active: isOnInbox,
         badge: inboxBadge,
         onClick: () => {
-          void navigate({ to: "/inbox" });
+          void navigate({ to: inboxChatOpens() ? "/inbox/chat" : "/inbox" });
         },
       },
       kanban: {
         icon: KanbanIcon,
-        label: "Kanban",
+        label: t("workspace:view_kanban"),
         active: isOnKanban,
         badge: null,
         onClick: () => {
@@ -4309,8 +4812,7 @@ export default function Sidebar() {
       },
       tasks: {
         icon: TasksIcon,
-        label: "Tasks",
-        // The Tasks entry stands for both views: the list and the Kanban board.
+        label: t("chat:tasks"),
         active: isOnTasks || isOnKanban,
         badge: tasksAttentionBadge,
         onClick: () => {
@@ -4319,29 +4821,29 @@ export default function Sidebar() {
       },
       pullRequests: {
         icon: CodeReviewIcon,
-        label: "Code review",
+        label: t("workspace:codeReview"),
         active: isOnPullRequests,
         badge: pullRequestsReviewBadge,
         onClick: () => {
-          // No search: the inbox reopens with the filters the user last chose.
           void navigate({ to: "/pull-requests" });
         },
       },
       automations: {
         icon: ClockIcon,
-        label: "Automations",
+        label: t("automation:detail_breadcrumb"),
         active: isOnAutomations,
-        badge: automationAttentionBadge,
+        badge: automationCountBadge,
         onClick: () => {
           void navigate({ to: "/automations" });
         },
       },
     }),
     [
-      automationAttentionBadge,
+      automationCountBadge,
       handlePrimaryNewThread,
       inboxBadge,
       isOnAutomations,
+      isOnCanvas,
       isOnInbox,
       isOnKanban,
       isOnPullRequests,
@@ -4351,13 +4853,17 @@ export default function Sidebar() {
       prefetchModelsForPrimaryNewThread,
       pullRequestsReviewBadge,
       tasksAttentionBadge,
+      t,
     ],
   );
-  const handleNavContextMenu = useCallback((event: MouseEvent) => {
-    if (!readNativeApi()) return;
-    event.preventDefault();
-    setNavCustomizeMenuPosition({ x: event.clientX, y: event.clientY });
-  }, []);
+  const handleNavContextMenu = useCallback(
+    (event: MouseEvent) => {
+      if (!readNativeApi()) return;
+      event.preventDefault();
+      setNavCustomizeMenuPosition({ x: event.clientX, y: event.clientY });
+    },
+    [setNavCustomizeMenuPosition],
+  );
   useEffect(() => {
     if (!isCustomizingNav) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -4367,28 +4873,76 @@ export default function Sidebar() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isCustomizingNav]);
 
-  // Trees need child (subagent) threads too; the flat display list stays
-  // root-only for pinned rows and other non-tree consumers.
   const sidebarThreadsByProjectId = useMemo(
     () => groupSidebarThreadsByProjectId(displaySidebarTreeThreads),
     [displaySidebarTreeThreads],
+  );
+  // Rows hold still while the pointer is over the list so an unread chat or one starting work never moves the row about to be clicked.
+  const [sidebarContentElement, setSidebarContentElement] = useState<HTMLDivElement | null>(null);
+  const isPointerOverSidebarContent = useIsPointerWithin(sidebarContentElement);
+  const sidebarThreadAttentionFirst = appSettings.sidebarThreadAttentionFirst;
+  const heldSidebarThreadSortKeys = useHeldSidebarThreadSortKeys({
+    threads: displaySidebarTreeThreads,
+    sortOrder: appSettings.sidebarThreadSortOrder,
+    attentionFirst: sidebarThreadAttentionFirst,
+    hold: isPointerOverSidebarContent,
+  });
+  const threadSortMenuProps = useMemo<ThreadSortMenuProps>(
+    () => ({
+      threadSortOrder: appSettings.sidebarThreadSortOrder,
+      onThreadSortOrderChange: (sortOrder) => {
+        updateSettings({ sidebarThreadSortOrder: sortOrder });
+      },
+      threadAttentionFirst: sidebarThreadAttentionFirst,
+      onThreadAttentionFirstChange: (attentionFirst) => {
+        updateSettings({ sidebarThreadAttentionFirst: attentionFirst });
+      },
+    }),
+    [appSettings.sidebarThreadSortOrder, sidebarThreadAttentionFirst, updateSettings],
   );
   const sortedSidebarThreadsByProjectId = useMemo(() => {
     const byProjectId = new Map<ProjectId, SidebarThreadSummary[]>();
     for (const [projectId, projectThreads] of sidebarThreadsByProjectId) {
       byProjectId.set(
         projectId,
-        sortThreadsForSidebar(projectThreads, appSettings.sidebarThreadSortOrder),
+        sortThreadsForSidebar(projectThreads, appSettings.sidebarThreadSortOrder, {
+          attentionFirst: sidebarThreadAttentionFirst,
+          heldKeys: heldSidebarThreadSortKeys,
+        }),
       );
     }
     return byProjectId;
-  }, [appSettings.sidebarThreadSortOrder, sidebarThreadsByProjectId]);
+  }, [
+    appSettings.sidebarThreadSortOrder,
+    heldSidebarThreadSortKeys,
+    sidebarThreadAttentionFirst,
+    sidebarThreadsByProjectId,
+  ]);
   const handleProjectTitlePointerDownCapture = useCallback(() => {
     suppressProjectClickAfterDragRef.current = false;
   }, []);
 
   const handleEditProjectSave = useCallback(
-    (projectId: ProjectId, next: EditProjectValue, previousLocalName: string | null) => {
+    async (
+      projectId: ProjectId,
+      next: EditProjectValue,
+      previous: {
+        readonly localName: string | null;
+        readonly additionalFolders: ReadonlyArray<string>;
+      },
+    ) => {
+      const nextFolders = next.additionalFolders;
+      if (nextFolders !== undefined && !deepEqualJson(nextFolders, previous.additionalFolders)) {
+        const api = readNativeApi();
+        if (!api) throw new Error(t("workspace:theAppServerIsUnavailable"));
+        await api.orchestration.dispatchCommand({
+          type: "project.meta.update",
+          commandId: newCommandId(),
+          projectId,
+          additionalFolders: [...nextFolders],
+        });
+      }
+      const previousLocalName = previous.localName;
       setProjectAppearanceLocally(projectId, next.appearance);
       const trimmed = next.name.trim();
       const normalizedPrevious = previousLocalName?.trim() ?? "";
@@ -4397,9 +4951,86 @@ export default function Sidebar() {
       }
       renameProjectLocally(projectId, trimmed.length > 0 ? trimmed : null);
     },
-    [renameProjectLocally, setProjectAppearanceLocally],
+    [renameProjectLocally, setProjectAppearanceLocally, t],
   );
 
+  const savedRemoteProjectSpaces = useRemoteProjectSpacesStore((state) => state.spaceByCheckout);
+  const remoteProjectSpaces = useMemo(() => {
+    const spaceIds = new Set(spaces.map((space) => space.id));
+    return new Map(
+      Object.entries(savedRemoteProjectSpaces).map(
+        ([key, spaceId]) =>
+          [key, spaceId !== null && spaceIds.has(spaceId) ? spaceId : null] as const,
+      ),
+    );
+  }, [spaces, savedRemoteProjectSpaces]);
+  const remotePinnedThreads = useMemo<WorkspaceThreadEntry[]>(() => {
+    return workspaceSessions.flatMap((session) => {
+      const environmentId = session.host.executionScope.environmentId;
+      const sectionByProjectId = new Map(
+        session.summary?.projects.map((project) => [project.id, project.section] as const),
+      );
+      return (session.summary?.threads ?? []).flatMap((thread) => {
+        const section = sectionByProjectId.get(thread.projectId);
+        if (
+          thread.archivedAt ||
+          thread.parentThreadId ||
+          !thread.isPinned ||
+          (isOnGroups
+            ? section !== "studio"
+            : section === undefined ||
+              section === "studio" ||
+              (remoteProjectSpaces.get(
+                checkoutKey({ environmentId, projectId: thread.projectId }),
+              ) ?? null) !== activeSpaceId)
+        )
+          return [];
+        return [
+          {
+            key: workspaceThreadKey(session.host.executionScope.environmentId, thread.id),
+            thread,
+            session,
+          },
+        ];
+      });
+    });
+  }, [activeSpaceId, isOnGroups, remoteProjectSpaces, workspaceSessions]);
+  const localEnvironmentId = readExecutionContext()?.controller.environmentId ?? "local";
+  const [workspaceProjectOrder, setWorkspaceProjectOrder] = useLocalStorage(
+    executionKey("sidebar-project-order:v1"),
+    [] as readonly string[],
+    Schema.Array(Schema.String),
+  );
+  const [collapsedWorkspaceProjects, setCollapsedWorkspaceProjects] = useLocalStorage(
+    executionKey("sidebar-collapsed-projects:v1"),
+    [] as readonly string[],
+    Schema.Array(Schema.String),
+  );
+  const collapsedWorkspaceProjectKeys = useMemo(
+    () => new Set(collapsedWorkspaceProjects),
+    [collapsedWorkspaceProjects],
+  );
+  const [workspaceProjectExtraPages, setWorkspaceProjectExtraPages] = useState<
+    ReadonlyMap<string, number>
+  >(() => new Map());
+  const remoteProjects = useMemo(
+    () => remoteSidebarProjects(workspaceSessions, "projects", remoteProjectSpaces),
+    [remoteProjectSpaces, workspaceSessions],
+  );
+  const remoteProjectsBySpace = useMemo(() => {
+    const projectsBySpace = new Map<SpaceId | null, WorkspaceProjectEntry[]>();
+    for (const entry of remoteProjects) {
+      const spaceId = remoteProjectSpaces.get(entry.key) ?? null;
+      const entries = projectsBySpace.get(spaceId);
+      if (entries) entries.push(entry);
+      else projectsBySpace.set(spaceId, [entry]);
+    }
+    return projectsBySpace;
+  }, [remoteProjects, remoteProjectSpaces]);
+  const remoteGroupProjects = useMemo(
+    () => remoteSidebarProjects(workspaceSessions, "studio"),
+    [workspaceSessions],
+  );
   const sortedProjects = useMemo(
     () =>
       sortProjectsForSidebar(projects, displaySidebarThreads, appSettings.sidebarProjectSortOrder),
@@ -4414,78 +5045,249 @@ export default function Sidebar() {
   );
   const groupProjects = useMemo(
     () =>
-      sortedProjects.filter((project) =>
-        isGroupContainerProject(project, {
-          homeDir,
-          chatWorkspaceRoot,
-          studioWorkspaceRoot,
-          groupsWorkspaceRoot,
-        }),
+      withoutMateHubs(
+        sortedProjects.filter((project) =>
+          isGroupContainerProject(project, {
+            homeDir,
+            chatWorkspaceRoot,
+            studioWorkspaceRoot,
+            groupsWorkspaceRoot,
+          }),
+        ),
+        mateProjectIds,
       ),
-    [chatWorkspaceRoot, groupsWorkspaceRoot, homeDir, sortedProjects, studioWorkspaceRoot],
+    [
+      mateProjectIds,
+      chatWorkspaceRoot,
+      groupsWorkspaceRoot,
+      homeDir,
+      sortedProjects,
+      studioWorkspaceRoot,
+    ],
   );
-  const visibleChatThreadRows = useMemo(() => {
-    if (!chatSectionExpanded) {
+  const showRailAutomationsPanel = isOnAutomations;
+  const showRailMatesPanel = isOnMates;
+  const showRailSpacesPanel =
+    railPanelView === "spaces" && !isOnGroups && !isOnSettings && !activityViewEnabled;
+  const showProjectTree =
+    !isOnSettings &&
+    !showRailAutomationsPanel &&
+    !showRailMatesPanel &&
+    !isOnGroups &&
+    !activityViewEnabled &&
+    !showRailSpacesPanel;
+  const visibleChatThreads = useMemo(() => {
+    if (!showProjectTree || !chatsSectionVisible || !chatSectionExpanded) {
       return [];
     }
-    return buildProjectThreadTree({
-      threads: sortThreadsForSidebar(
-        chatProjects.flatMap((project) => sortedSidebarThreadsByProjectId.get(project.id) ?? []),
-        appSettings.sidebarThreadSortOrder,
-      ),
-      forceVisibleThreadId: activeSidebarThreadId ?? undefined,
-    });
+    if (chatProjects.length === 1) {
+      return sortedSidebarThreadsByProjectId.get(chatProjects[0]!.id) ?? [];
+    }
+    return sortThreadsForSidebar(
+      chatProjects.flatMap((project) => sortedSidebarThreadsByProjectId.get(project.id) ?? []),
+      appSettings.sidebarThreadSortOrder,
+      { attentionFirst: sidebarThreadAttentionFirst, heldKeys: heldSidebarThreadSortKeys },
+    );
   }, [
-    activeSidebarThreadId,
     appSettings.sidebarThreadSortOrder,
     chatSectionExpanded,
+    showProjectTree,
+    chatsSectionVisible,
     chatProjects,
+    heldSidebarThreadSortKeys,
+    sidebarThreadAttentionFirst,
     sortedSidebarThreadsByProjectId,
   ]);
   const visibleChatThreadIds = useMemo(
-    () => visibleChatThreadRows.map((row) => row.thread.id),
-    [visibleChatThreadRows],
+    () => visibleChatThreads.map((thread) => thread.id),
+    [visibleChatThreads],
+  );
+  const selectedByEnvironment = useMemo(() => {
+    const selected = new Map<string, ThreadId>();
+    const params = new URLSearchParams(activeWorkspaceSearch);
+    const environmentId = params.get("environment");
+    const remotePath = params.get("path")?.split("?")[0];
+    if (
+      pathname === "/remote" &&
+      environmentId &&
+      remotePath?.startsWith("/") &&
+      remotePath.length > 1
+    ) {
+      const hostThreads =
+        workspaceSessions.find(
+          (session) => session.host.executionScope.environmentId === environmentId,
+        )?.summary?.threads ?? [];
+      const rootId = resolveSidebarRootThreadId(
+        ThreadId.makeUnsafe(remotePath.slice(1)),
+        Object.fromEntries(hostThreads.map((thread) => [thread.id, thread])),
+      );
+      if (rootId) selected.set(environmentId, rootId);
+    } else if (routeActiveSidebarThreadId) {
+      selected.set(localEnvironmentId, routeActiveSidebarThreadId);
+    }
+    return selected;
+  }, [
+    activeWorkspaceSearch,
+    pathname,
+    routeActiveSidebarThreadId,
+    localEnvironmentId,
+    workspaceSessions,
+  ]);
+  const mergedChatRows = useMemo(
+    () =>
+      mergeSidebarChats({
+        localEnvironmentId,
+        threads: visibleChatThreads,
+        sessions: workspaceSessions,
+        section: "chats",
+        sortOrder: appSettings.sidebarThreadSortOrder,
+        sortOptions: {
+          attentionFirst: sidebarThreadAttentionFirst,
+          heldKeys: heldSidebarThreadSortKeys,
+        },
+      }),
+    [
+      localEnvironmentId,
+      visibleChatThreads,
+      workspaceSessions,
+      appSettings.sidebarThreadSortOrder,
+      sidebarThreadAttentionFirst,
+      heldSidebarThreadSortKeys,
+    ],
   );
   const visibleChatPreviewEntries = useMemo(
     () =>
-      visibleChatThreadRows.map((row) => ({
-        rowId: row.thread.id,
-        rootRowId: row.rootThreadId,
-        row,
+      mergedChatRows.map((entry) => ({
+        rowId: entry.key,
+        row: {
+          thread: entry.thread,
+          workspaceEntry: entry,
+        },
       })),
-    [visibleChatThreadRows],
+    [mergedChatRows],
   );
-  const activeChatPreviewEntry =
-    activeSidebarThreadId === undefined
-      ? null
-      : (visibleChatPreviewEntries.find((entry) => entry.rowId === activeSidebarThreadId) ?? null);
-  const {
-    canShowLessChatThreads,
-    canShowMoreChatThreads,
-    chatThreadListEffectiveExtraPages,
-    renderedChatEntries,
-  } = useMemo(() => {
-    const paging = resolveSidebarThreadListPaging({
-      totalCount: visibleChatPreviewEntries.length,
-      baseLimit: THREAD_PREVIEW_LIMIT,
-      pageSize: THREAD_PREVIEW_PAGE_SIZE,
-      requestedExtraPages: chatThreadListExtraPages,
-    });
-    const { visibleEntries } = getVisibleSidebarEntriesForPreview({
-      entries: visibleChatPreviewEntries,
-      activeEntryId: activeChatPreviewEntry?.rowId,
-      previewLimit: paging.previewLimit,
-    });
-    return {
-      // Mirror deriveSidebarProjectData: the active-chat reveal can force rows past the page
-      // cap, so only offer "Show more" while rows are genuinely hidden.
-      canShowMoreChatThreads:
-        paging.canShowMore && visibleEntries.length < visibleChatPreviewEntries.length,
-      canShowLessChatThreads: paging.canShowLess,
-      chatThreadListEffectiveExtraPages: paging.effectiveExtraPages,
-      renderedChatEntries: visibleEntries,
-    };
-  }, [activeChatPreviewEntry?.rowId, chatThreadListExtraPages, visibleChatPreviewEntries]);
+  const remoteActiveThreadKey = useMemo(() => {
+    if (pathname !== "/remote") return undefined;
+    const environmentId = new URLSearchParams(activeWorkspaceSearch).get("environment");
+    const threadId = environmentId ? selectedByEnvironment.get(environmentId) : undefined;
+    return environmentId && threadId ? workspaceThreadKey(environmentId, threadId) : undefined;
+  }, [pathname, activeWorkspaceSearch, selectedByEnvironment]);
+  const activeChatPreviewEntryId =
+    pathname === "/remote"
+      ? remoteActiveThreadKey
+      : routeActiveSidebarThreadId
+        ? workspaceThreadKey(localEnvironmentId, routeActiveSidebarThreadId)
+        : undefined;
+  const chatPaging = resolveSidebarThreadListPaging({
+    totalCount: visibleChatPreviewEntries.length,
+    baseLimit: THREAD_PREVIEW_LIMIT,
+    pageSize: THREAD_PREVIEW_PAGE_SIZE,
+    requestedExtraPages: chatThreadListExtraPages,
+  });
+  const { visibleEntries: renderedChatEntries } = useMemo(
+    () =>
+      getVisibleSidebarEntriesForPreview({
+        entries: visibleChatPreviewEntries,
+        activeEntryId: activeChatPreviewEntryId,
+        previewLimit: chatPaging.previewLimit,
+      }),
+    [visibleChatPreviewEntries, activeChatPreviewEntryId, chatPaging.previewLimit],
+  );
+  const canShowMoreChatThreads =
+    chatPaging.canShowMore && renderedChatEntries.length < visibleChatPreviewEntries.length;
+  const canShowLessChatThreads = chatPaging.canShowLess;
+  const chatThreadListEffectiveExtraPages = chatPaging.effectiveExtraPages;
+  const workspaceActivity = useMemo(
+    () => workspaceActivityRows(workspaceSessions),
+    [workspaceSessions],
+  );
+  const activitySettledOverrideByThreadId = useMemo(
+    () =>
+      workspaceActivity.settledOverrideByThreadId.size === 0
+        ? settledOverrideByThreadId
+        : new Map([...settledOverrideByThreadId, ...workspaceActivity.settledOverrideByThreadId]),
+    [settledOverrideByThreadId, workspaceActivity],
+  );
+  const activityPinnedThreadIdSet = useMemo(
+    () =>
+      new Set([
+        ...pinnedThreadIdSet,
+        ...[...workspaceActivity.remoteById]
+          .filter(([, entry]) => entry.thread.isPinned)
+          .map(([id]) => id),
+      ]),
+    [pinnedThreadIdSet, workspaceActivity],
+  );
+  const activityThreads = useMemo(
+    () => [
+      ...activityNonGroupSidebarThreads,
+      ...workspaceActivity.threads.filter((thread) =>
+        isSidebarThreadVisible(thread, { hideAutomationRunThreads, includeSnoozed: true }),
+      ),
+    ],
+    [activityNonGroupSidebarThreads, workspaceActivity, hideAutomationRunThreads],
+  );
+  const activityProjectById = useMemo(
+    () => new Map([...projectById, ...workspaceActivity.projectById]),
+    [projectById, workspaceActivity],
+  );
+  const workspaceActivityThreadById = useMemo(
+    () =>
+      Object.fromEntries(workspaceActivity.threads.map((thread) => [thread.id, thread] as const)),
+    [workspaceActivity],
+  );
+  const renderRemoteThreadHoverCard = (entry: WorkspaceThreadEntry) => {
+    if (!entry.session) return undefined;
+    const summary =
+      workspaceActivityThreadById[
+        `workspace:${workspaceThreadKey(entry.session.host.executionScope.environmentId, entry.thread.id)}`
+      ];
+    return summary
+      ? (anchorId: string) => renderThreadHoverCardPopup(summary, anchorId, false)
+      : undefined;
+  };
+  const externalActivityRows = useMemo(
+    () =>
+      new Map(
+        [...workspaceActivity.remoteById].map(([id, entry]) => [
+          id,
+          {
+            entry,
+            hostName: entry.session!.host.hostName,
+            status: entry.thread.status,
+            onOpen: () => openWorkspacePath(entry.session!, `/${entry.thread.id}`),
+          },
+        ]),
+      ),
+    [workspaceActivity],
+  );
+  const handleWorkspaceActivityVisibleThreadIdsChange = useCallback(
+    (ids: readonly ThreadId[]) => handleActivityVisibleThreadIdsChange(ids),
+    [handleActivityVisibleThreadIdsChange],
+  );
+  const activityActiveThreadId = useMemo(() => {
+    if (pathname !== "/remote") return activeSidebarThreadId;
+    const params = new URLSearchParams(activeWorkspaceSearch);
+    const environment = params.get("environment");
+    const path = params.get("path")?.split("?")[0];
+    if (!environment || !path?.startsWith("/")) return null;
+    const id = ThreadId.makeUnsafe(`workspace:${workspaceThreadKey(environment, path.slice(1))}`);
+    return workspaceActivity.remoteById.has(id) ? id : null;
+  }, [pathname, activeSidebarThreadId, activeWorkspaceSearch, workspaceActivity]);
+  const activityChildThreadNesting = useMemo(
+    () =>
+      nestChildThreads
+        ? {
+            collapsedParentIds: collapsedChildParentIds,
+            onToggleCollapsed: toggleChildParentCollapsed,
+          }
+        : null,
+    [collapsedChildParentIds, nestChildThreads, toggleChildParentCollapsed],
+  );
+  const activityVisualActiveThreadId = resolveSidebarRootThreadId(
+    activityActiveThreadId,
+    pathname === "/remote" ? workspaceActivityThreadById : sidebarThreadSummaryById,
+  );
   const allStandardProjectsBase = useMemo(
     () =>
       sortedProjects.filter((project) =>
@@ -4498,7 +5300,19 @@ export default function Sidebar() {
       ),
     [chatWorkspaceRoot, groupsWorkspaceRoot, homeDir, sortedProjects, studioWorkspaceRoot],
   );
+  const statusThreadsByProjectId = useMemo(() => {
+    const snoozedIds = collectSnoozedThreadIds(displaySidebarThreads);
+    return groupSidebarThreadsByProjectId(
+      displaySidebarThreads.filter(
+        (thread) =>
+          thread.archivedAt == null &&
+          !snoozedIds.has(thread.id) &&
+          isSidebarThreadVisible(thread, { hideAutomationRunThreads, includeSubagents: true }),
+      ),
+    );
+  }, [displaySidebarThreads, hideAutomationRunThreads]);
   const spaceActivityById = useMemo(() => {
+    if (!showProjectTree) return new Map<SpaceId | null, SpaceActivityTone>();
     const priority: Record<SpaceActivityTone, number> = {
       attention: 3,
       running: 2,
@@ -4507,7 +5321,7 @@ export default function Sidebar() {
     const activity = new Map<SpaceId | null, SpaceActivityTone>();
     for (const project of allStandardProjectsBase) {
       const status = resolveProjectStatusIndicator(
-        (sidebarThreadsByProjectId.get(project.id) ?? []).map(resolveThreadStatusForSidebar),
+        (statusThreadsByProjectId.get(project.id) ?? []).map(resolveThreadStatusForSidebar),
       );
       if (!status) continue;
       const tone: SpaceActivityTone =
@@ -4526,7 +5340,12 @@ export default function Sidebar() {
       }
     }
     return activity;
-  }, [allStandardProjectsBase, resolveThreadStatusForSidebar, sidebarThreadsByProjectId]);
+  }, [
+    showProjectTree,
+    allStandardProjectsBase,
+    resolveThreadStatusForSidebar,
+    statusThreadsByProjectId,
+  ]);
   const standardProjectsBase = useMemo(
     () => allStandardProjectsBase.filter((project) => (project.spaceId ?? null) === activeSpaceId),
     [activeSpaceId, allStandardProjectsBase],
@@ -4549,33 +5368,98 @@ export default function Sidebar() {
     () => orderPinnedProjectsForSidebar(standardProjectsBase, pinnedProjectIds),
     [pinnedProjectIds, standardProjectsBase],
   );
+  const projectSortThreads =
+    appSettings.sidebarProjectSortOrder === "manual" ? null : sidebarThreads;
+  const workspaceProjects = useMemo(
+    () =>
+      mergeSidebarProjects({
+        localEnvironmentId,
+        projects: standardProjects.map((project) => ({
+          ...project,
+          isPinned: pinnedProjectIdSet.has(project.id),
+        })),
+        threads: projectSortThreads ?? [],
+        remote: remoteProjectsBySpace.get(activeSpaceId) ?? [],
+        sortOrder: appSettings.sidebarProjectSortOrder,
+        preferredOrder: workspaceProjectOrder,
+      }),
+    [
+      localEnvironmentId,
+      standardProjects,
+      pinnedProjectIdSet,
+      projectSortThreads,
+      activeSpaceId,
+      remoteProjectsBySpace,
+      appSettings.sidebarProjectSortOrder,
+      workspaceProjectOrder,
+    ],
+  );
+  const handleProjectDragEnd = useCallback(
+    (event: DragEndEvent) => {
+      dragInProgressRef.current = false;
+      if (
+        appSettings.sidebarProjectSortOrder !== "manual" ||
+        !event.over ||
+        event.active.id === event.over.id
+      )
+        return;
+      const keys = workspaceProjects.map((entry) => entry.key);
+      const from = keys.indexOf(String(event.active.id));
+      const to = keys.indexOf(String(event.over.id));
+      if (from < 0 || to < 0) return;
+      const [key] = keys.splice(from, 1);
+      keys.splice(to, 0, key!);
+      setWorkspaceProjectOrder(keys);
+      const source = workspaceProjects[from]!;
+      const target = workspaceProjects[to]!;
+      if (!source.session && !target.session) reorderProjects(source.project.id, target.project.id);
+    },
+    [
+      appSettings.sidebarProjectSortOrder,
+      workspaceProjects,
+      setWorkspaceProjectOrder,
+      reorderProjects,
+    ],
+  );
+  const toggleWorkspaceProject = (key: string) =>
+    setCollapsedWorkspaceProjects((previous) =>
+      previous.includes(key) ? previous.filter((item) => item !== key) : [...previous, key],
+    );
   const projectEmptyState = resolveProjectEmptyState({
-    projectCount: standardProjects.length,
+    projectCount: workspaceProjects.length,
     shouldShowProjectPathEntry: createProjectDialogOpen,
     threadsHydrated,
   });
-  const standardProjectSidebarDataById = useMemo<ReadonlyMap<ProjectId, SidebarDerivedProjectData>>(
-    () =>
-      deriveSidebarProjectData({
-        projects: standardProjects,
-        sortedSidebarThreadsByProjectId,
-        pinnedThreadIds,
-        threadListExtraPagesByProjectCwd,
-        normalizeProjectCwd: normalizeSidebarProjectThreadListCwd,
-        activeSidebarThreadId: activeSidebarThreadId ?? undefined,
-        previewLimit: THREAD_PREVIEW_LIMIT,
-        previewPageSize: THREAD_PREVIEW_PAGE_SIZE,
-        resolveThreadStatus: resolveThreadStatusForSidebar,
-      }),
-    [
-      activeSidebarThreadId,
-      threadListExtraPagesByProjectCwd,
-      pinnedThreadIds,
+  const standardProjectSidebarDataById = useMemo<
+    ReadonlyMap<ProjectId, SidebarDerivedProjectData>
+  >(() => {
+    if (!showProjectTree) return new Map<ProjectId, SidebarDerivedProjectData>();
+    return deriveSidebarProjectData({
+      projects: standardProjects,
       sortedSidebarThreadsByProjectId,
-      standardProjects,
-      resolveThreadStatusForSidebar,
-    ],
-  );
+      pinnedThreadIds,
+      threadListExtraPagesByProjectCwd,
+      normalizeProjectCwd: normalizeSidebarProjectThreadListCwd,
+      activeSidebarThreadId: routeActiveSidebarThreadId ?? undefined,
+      previewLimit: THREAD_PREVIEW_LIMIT,
+      previewPageSize: THREAD_PREVIEW_PAGE_SIZE,
+      statusThreadsByProjectId,
+      resolveThreadStatus: resolveThreadStatusForSidebar,
+      nestChildThreads,
+      collapsedChildParentIds,
+    });
+  }, [
+    showProjectTree,
+    nestChildThreads,
+    collapsedChildParentIds,
+    routeActiveSidebarThreadId,
+    threadListExtraPagesByProjectCwd,
+    pinnedThreadIds,
+    sortedSidebarThreadsByProjectId,
+    standardProjects,
+    resolveThreadStatusForSidebar,
+    statusThreadsByProjectId,
+  ]);
   const handleCreateGroupChat = useCallback(
     async (groupProjectId?: ProjectId) => {
       const targetProjectId =
@@ -4593,11 +5477,28 @@ export default function Sidebar() {
     [activeRouteProject, groupProjects, handleNewGroupChat, navigate],
   );
 
-  const sidebarThreadSortOrder = appSettings.sidebarThreadSortOrder;
-  const groupScopedSortedSidebarThreadsByProjectId = useMemo(() => {
-    if (!isOnGroups) {
-      return sortedSidebarThreadsByProjectId;
+  const handleCreatePaletteChat = useCallback(async () => {
+    try {
+      if (
+        await dispatchSelectedWorkspaceChatCreation(
+          "chat.newChat",
+          `${pathname}${activeWorkspaceSearch}`,
+        )
+      )
+        return;
+      if (isOnGroups) await handleCreateGroupChat();
+      else await handleCreateHomeChat();
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: "Could not create chat",
+        description: error instanceof Error ? error.message : "Try again.",
+      });
     }
+  }, [pathname, activeWorkspaceSearch, isOnGroups, handleCreateGroupChat, handleCreateHomeChat]);
+
+  const sidebarThreadSortOrder = appSettings.sidebarThreadSortOrder;
+  const groupMemberThreadIdsByProjectId = useMemo(() => {
     const memberThreadIdsByProjectId = new Map<ProjectId, ReadonlySet<ThreadId>>();
     for (const project of groupProjects) {
       const memberIds = summariesByProjectId.get(project.id)?.memberThreadIds;
@@ -4605,26 +5506,43 @@ export default function Sidebar() {
         memberThreadIdsByProjectId.set(project.id, new Set(memberIds));
       }
     }
+    return memberThreadIdsByProjectId;
+  }, [groupProjects, summariesByProjectId]);
+  const groupScopedStatusThreadsByProjectId = useMemo(() => {
+    if (!isOnGroups) return statusThreadsByProjectId;
+    const statusThreads = [...statusThreadsByProjectId.values()].flat();
+    return mergeGroupMemberThreadsIntoProjectBuckets({
+      sortedSidebarThreadsByProjectId: statusThreadsByProjectId,
+      threads: statusThreads,
+      memberThreadIdsByProjectId: groupMemberThreadIdsByProjectId,
+      includeSubagentDescendants: true,
+      sortThreads: (threads) => threads,
+    });
+  }, [groupMemberThreadIdsByProjectId, isOnGroups, statusThreadsByProjectId]);
+  const groupScopedSortedSidebarThreadsByProjectId = useMemo(() => {
+    if (!isOnGroups) return sortedSidebarThreadsByProjectId;
     return mergeGroupMemberThreadsIntoProjectBuckets({
       sortedSidebarThreadsByProjectId,
       threads: displaySidebarTreeThreads,
-      memberThreadIdsByProjectId,
-      sortThreads: (threads) => sortThreadsForSidebar(threads, sidebarThreadSortOrder),
+      memberThreadIdsByProjectId: groupMemberThreadIdsByProjectId,
+      sortThreads: (threads) =>
+        sortThreadsForSidebar(threads, sidebarThreadSortOrder, {
+          attentionFirst: sidebarThreadAttentionFirst,
+          heldKeys: heldSidebarThreadSortKeys,
+        }),
     });
   }, [
     displaySidebarTreeThreads,
-    groupProjects,
+    groupMemberThreadIdsByProjectId,
+    heldSidebarThreadSortKeys,
     isOnGroups,
+    sidebarThreadAttentionFirst,
     sidebarThreadSortOrder,
     sortedSidebarThreadsByProjectId,
-    summariesByProjectId,
   ]);
   const groupProjectSidebarDataById = useMemo<
     ReadonlyMap<ProjectId, SidebarDerivedProjectData>
   >(() => {
-    // Off-Groups this map is unused (surfaceProjectSidebarDataById picks the
-    // standard one), so skip the derivation instead of recomputing it on every
-    // Projects-side store change.
     if (!isOnGroups) {
       return EMPTY_PROJECT_SIDEBAR_DATA;
     }
@@ -4634,43 +5552,67 @@ export default function Sidebar() {
       pinnedThreadIds,
       threadListExtraPagesByProjectCwd,
       normalizeProjectCwd: normalizeSidebarProjectThreadListCwd,
-      activeSidebarThreadId: activeSidebarThreadId ?? undefined,
+      activeSidebarThreadId: routeActiveSidebarThreadId ?? undefined,
       previewLimit: THREAD_PREVIEW_LIMIT,
       previewPageSize: THREAD_PREVIEW_PAGE_SIZE,
+      statusThreadsByProjectId: groupScopedStatusThreadsByProjectId,
       resolveThreadStatus: resolveThreadStatusForSidebar,
+      nestChildThreads,
+      collapsedChildParentIds,
     });
   }, [
-    activeSidebarThreadId,
+    nestChildThreads,
+    collapsedChildParentIds,
+    routeActiveSidebarThreadId,
     isOnGroups,
     threadListExtraPagesByProjectCwd,
     pinnedThreadIds,
     groupScopedSortedSidebarThreadsByProjectId,
     groupProjects,
     resolveThreadStatusForSidebar,
+    groupScopedStatusThreadsByProjectId,
   ]);
-  const surfaceProjects = isOnGroups ? groupProjects : standardProjects;
   const surfaceProjectSidebarDataById = isOnGroups
     ? groupProjectSidebarDataById
     : standardProjectSidebarDataById;
   const allProjectsExpanded = useMemo(
-    () => standardProjects.length > 0 && standardProjects.every((project) => project.expanded),
-    [standardProjects],
+    () =>
+      workspaceProjects.length > 0 &&
+      workspaceProjects.every((entry) =>
+        entry.session
+          ? !collapsedWorkspaceProjectKeys.has(entry.key)
+          : projectById.get(entry.project.id)?.expanded,
+      ),
+    [workspaceProjects, collapsedWorkspaceProjectKeys, projectById],
   );
-  // Rail layout Spaces panel: every ordinary project grouped by Space (level 1), and the
-  // drill-in project's rows (level 2). The drill-in always lists the project's threads,
-  // whatever its folder state in the Home tree, so it derives as expanded.
   const railSpacesSections = useMemo(
     () =>
-      buildRailSpacesSections({
-        items: allStandardProjectsBase,
-        spaces,
-        activeSpaceId,
-        spaceIdOf: (project) => project.spaceId ?? null,
-        voidSpace,
-      }),
-    [activeSpaceId, allStandardProjectsBase, spaces, voidSpace],
+      buildRailSpacesSections(
+        {
+          items: [
+            ...allStandardProjectsBase.map((project) => ({ kind: "local" as const, project })),
+            ...remoteProjects.map((entry) => ({ kind: "remote" as const, entry })),
+          ],
+          spaces,
+          activeSpaceId,
+          spaceIdOf: (item) =>
+            item.kind === "local"
+              ? (item.project.spaceId ?? null)
+              : (remoteProjectSpaces.get(item.entry.key) ?? null),
+          voidSpace,
+        },
+        t,
+      ),
+    [
+      activeSpaceId,
+      allStandardProjectsBase,
+      remoteProjects,
+      remoteProjectSpaces,
+      spaces,
+      voidSpace,
+      t,
+    ],
   );
-  // Rail layout: Spaces and single projects the user added to the rail from its "…" menu.
   const railShortcuts = useMemo(
     () =>
       resolveRailShortcuts({
@@ -4693,24 +5635,24 @@ export default function Sidebar() {
         pinnedThreadIds,
         threadListExtraPagesByProjectCwd,
         normalizeProjectCwd: normalizeSidebarProjectThreadListCwd,
-        activeSidebarThreadId: activeSidebarThreadId ?? undefined,
+        activeSidebarThreadId: routeActiveSidebarThreadId ?? undefined,
         previewLimit: THREAD_PREVIEW_LIMIT,
         previewPageSize: THREAD_PREVIEW_PAGE_SIZE,
+        statusThreadsByProjectId,
         resolveThreadStatus: resolveThreadStatusForSidebar,
       }).get(railSpacesProject.id) ?? null
     );
   }, [
-    activeSidebarThreadId,
     pinnedThreadIds,
     railSpacesProject,
+    routeActiveSidebarThreadId,
     resolveThreadStatusForSidebar,
+    statusThreadsByProjectId,
     sortedSidebarThreadsByProjectId,
     threadListExtraPagesByProjectCwd,
   ]);
   const railSpacesPagedProjectId = railSpacesProject?.id ?? null;
 
-  // Reset per-project preview paging when a folder closes so reopening starts at five rows again.
-  // The Spaces drill-in shows its project as open whatever the tree says, so its paging stays.
   useEffect(() => {
     const settle = window.setTimeout(() => {
       setThreadListExtraPagesByProjectCwd((current) =>
@@ -4742,11 +5684,10 @@ export default function Sidebar() {
   ]);
 
   useEffect(() => {
-    const retainedThreadIds = new Set(sidebarThreads.map((thread) => thread.id));
     const settle = window.setTimeout(() => {
       setDismissedThreadStatusKeyByThreadId((current) => {
         const nextEntries = Object.entries(current).filter(([threadId]) =>
-          retainedThreadIds.has(ThreadId.makeUnsafe(threadId)),
+          Object.hasOwn(sidebarThreadSummaryById, threadId),
         );
         if (nextEntries.length === Object.keys(current).length) {
           return current;
@@ -4755,7 +5696,7 @@ export default function Sidebar() {
       });
     }, 0);
     return () => window.clearTimeout(settle);
-  }, [sidebarThreads]);
+  }, [sidebarThreadSummaryById]);
 
   useEffect(() => {
     persistSidebarUiState({
@@ -4766,9 +5707,11 @@ export default function Sidebar() {
       lastThreadRoute,
       activityViewEnabled,
       activityScope,
+      activityGroupMode,
     });
   }, [
     activityScope,
+    activityGroupMode,
     activityViewEnabled,
     chatSectionExpanded,
     chatThreadListExtraPages,
@@ -4801,7 +5744,11 @@ export default function Sidebar() {
   }, [isOnSettings, routeSearch.splitViewId, routeThreadId]);
 
   const handleThreadClick = useCallback(
-    (event: MouseEvent, threadId: ThreadId, orderedProjectThreadIds: readonly ThreadId[]) => {
+    (
+      event: MouseEvent<HTMLElement>,
+      threadId: ThreadId,
+      orderedProjectThreadIds: readonly ThreadId[],
+    ) => {
       const isMac = isMacNavigatorPlatform();
       const isModClick = isMac ? event.metaKey : event.ctrlKey;
       const isShiftClick = event.shiftKey;
@@ -4818,72 +5765,196 @@ export default function Sidebar() {
         return;
       }
 
-      activateThreadFromSidebarIntent(threadId);
+      activateThreadRow(threadId, event.currentTarget);
     },
-    [activateThreadFromSidebarIntent, rangeSelectTo, toggleThreadSelection],
+    [activateThreadRow, rangeSelectTo, toggleThreadSelection],
   );
 
-  const classicVisibleSidebarThreadIds = useMemo(() => {
-    const visibleThreadIdSet = new Set<ThreadId>();
-    const addVisibleThreadId = (threadId: ThreadId) => {
-      visibleThreadIdSet.add(threadId);
-    };
-
-    for (const thread of pinnedThreads) {
-      addVisibleThreadId(thread.id);
-    }
-
-    for (const project of surfaceProjects) {
-      const projectSidebarData = surfaceProjectSidebarDataById.get(project.id);
-      if (!projectSidebarData) {
-        continue;
-      }
-
-      if (!project.expanded) {
-        if (projectSidebarData.activeEntryId) {
-          addVisibleThreadId(projectSidebarData.activeEntryId);
-        }
-        continue;
-      }
-
-      for (const entry of projectSidebarData.visibleEntries) {
-        addVisibleThreadId(entry.rowId);
-      }
-    }
-
-    for (const threadId of classicSnoozedVisibleThreadIds) addVisibleThreadId(threadId);
-    return [...visibleThreadIdSet];
-  }, [
-    classicSnoozedVisibleThreadIds,
-    pinnedThreads,
-    surfaceProjectSidebarDataById,
-    surfaceProjects,
-  ]);
-  const visibleSidebarThreadIds =
-    activityViewEnabled && !isOnGroups ? activityVisibleThreadIds : classicVisibleSidebarThreadIds;
-  const visibleSidebarThreadIdSet = useMemo(
+  const workspaceProjectThreadData = useMemo(
     () =>
-      new Set(
-        activityViewEnabled && !isOnGroups
-          ? visibleSidebarThreadIds
-          : [...visibleSidebarThreadIds, ...visibleChatThreadIds],
+      new Map(
+        (showRailSpacesPanel
+          ? remoteProjects
+          : [...workspaceProjects, ...remoteGroupProjects]
+        ).flatMap((entry) =>
+          entry.session
+            ? [
+                [
+                  entry.key,
+                  deriveWorkspaceProjectThreadRows({
+                    entry,
+                    sortOrder: appSettings.sidebarThreadSortOrder,
+                    activeThreadId: selectedByEnvironment.get(
+                      entry.session.host.executionScope.environmentId,
+                    ),
+                    extraPages: workspaceProjectExtraPages.get(entry.key) ?? 0,
+                    includePinned: showRailSpacesPanel,
+                  }),
+                ] as const,
+              ]
+            : [],
+        ),
       ),
-    [activityViewEnabled, isOnGroups, visibleChatThreadIds, visibleSidebarThreadIds],
+    [
+      showRailSpacesPanel,
+      remoteProjects,
+      workspaceProjects,
+      remoteGroupProjects,
+      appSettings.sidebarThreadSortOrder,
+      selectedByEnvironment,
+      workspaceProjectExtraPages,
+    ],
+  );
+  const visibleWorkspaceThreads = useMemo(() => {
+    const rows = new Map<
+      string,
+      { threadId: ThreadId; session: WorkspaceThreadEntry["session"] }
+    >();
+    const add = (threadId: ThreadId, session: WorkspaceThreadEntry["session"]) => {
+      if (session && (session.error || session.summary?.state !== "open" || !session.navigation))
+        return;
+      rows.set(
+        workspaceThreadKey(
+          session?.host.executionScope.environmentId ?? localEnvironmentId,
+          threadId,
+        ),
+        { threadId, session },
+      );
+    };
+    if (isOnSettings || showRailAutomationsPanel || showRailMatesPanel) return rows;
+    if (activityViewEnabled && !isOnGroups) {
+      const localActivityThreadIds = new Set(
+        activityNonGroupSidebarThreads.map((thread) => thread.id),
+      );
+      for (const id of activityVisibleThreadIds) {
+        const remote = workspaceActivity.remoteById.get(id);
+        if (remote) add(remote.thread.id, remote.session);
+        else if (localActivityThreadIds.has(id)) add(id, null);
+      }
+      return rows;
+    }
+    if (showRailSpacesPanel) {
+      if (railSpacesProjectSidebarData) {
+        for (const entry of railSpacesProjectSidebarData.visibleEntries) add(entry.rowId, null);
+      } else {
+        for (const section of railSpacesSections) {
+          for (const item of section.items) {
+            if (item.kind !== "remote" || collapsedWorkspaceProjectKeys.has(item.entry.key))
+              continue;
+            for (const child of workspaceProjectThreadData.get(item.entry.key)?.visibleEntries ??
+              [])
+              add(child.row.thread.id, item.entry.session);
+          }
+        }
+      }
+      return rows;
+    }
+    for (const entry of visiblePinnedEntries) add(entry.rowId, null);
+    for (const entry of remotePinnedThreads) add(entry.thread.id, entry.session);
+    if (isOnGroups) {
+      for (const entry of remoteGroupProjects) {
+        if (collapsedWorkspaceProjectKeys.has(entry.key)) continue;
+        for (const child of workspaceProjectThreadData.get(entry.key)?.visibleEntries ?? [])
+          add(child.row.thread.id, entry.session);
+      }
+      for (const project of groupProjects) {
+        const data = groupProjectSidebarDataById.get(project.id);
+        if (!data) continue;
+        if (!project.expanded) {
+          if (data.activeEntryId) add(data.activeEntryId, null);
+        } else {
+          for (const entry of data.visibleEntries) add(entry.rowId, null);
+        }
+      }
+      return rows;
+    }
+    for (const entry of workspaceProjects) {
+      if (entry.session) {
+        if (collapsedWorkspaceProjectKeys.has(entry.key)) continue;
+        for (const child of workspaceProjectThreadData.get(entry.key)?.visibleEntries ?? [])
+          add(child.row.thread.id, entry.session);
+      } else {
+        const data = standardProjectSidebarDataById.get(entry.project.id);
+        if (!data) continue;
+        if (!projectById.get(entry.project.id)?.expanded) {
+          if (data.activeEntryId) add(data.activeEntryId, null);
+        } else {
+          for (const child of data.visibleEntries) add(child.rowId, null);
+        }
+      }
+    }
+    for (const threadId of classicSnoozedVisibleThreadIds) add(threadId, null);
+    if (chatsSectionVisible && chatSectionExpanded) {
+      for (const entry of renderedChatEntries)
+        add(entry.row.thread.id, entry.row.workspaceEntry.session);
+    }
+    return rows;
+  }, [
+    localEnvironmentId,
+    classicSnoozedVisibleThreadIds,
+    isOnSettings,
+    showRailAutomationsPanel,
+    showRailMatesPanel,
+    activityViewEnabled,
+    isOnGroups,
+    activityVisibleThreadIds,
+    activityNonGroupSidebarThreads,
+    workspaceActivity,
+    showRailSpacesPanel,
+    railSpacesProjectSidebarData,
+    railSpacesSections,
+    visiblePinnedEntries,
+    remotePinnedThreads,
+    groupProjectSidebarDataById,
+    groupProjects,
+    remoteGroupProjects,
+    workspaceProjects,
+    collapsedWorkspaceProjectKeys,
+    workspaceProjectThreadData,
+    standardProjectSidebarDataById,
+    projectById,
+    chatsSectionVisible,
+    chatSectionExpanded,
+    renderedChatEntries,
+  ]);
+  const visibleWorkspaceThreadKeys = useMemo(
+    () => [...visibleWorkspaceThreads.keys()],
+    [visibleWorkspaceThreads],
+  );
+  const activeWorkspaceThreadKey =
+    pathname === "/remote"
+      ? remoteActiveThreadKey
+      : visualActiveSidebarThreadId
+        ? workspaceThreadKey(localEnvironmentId, visualActiveSidebarThreadId)
+        : undefined;
+  const activateWorkspaceThread = useCallback(
+    (key: string) => {
+      const target = visibleWorkspaceThreads.get(key);
+      if (!target) return;
+      if (target.session) openWorkspacePath(target.session, `/${target.threadId}`);
+      else activateThreadFromSidebarIntent(target.threadId);
+    },
+    [visibleWorkspaceThreads, activateThreadFromSidebarIntent],
+  );
+  const visibleSidebarThreadIds = useMemo(
+    () =>
+      [...visibleWorkspaceThreads.values()]
+        .filter((entry) => !entry.session)
+        .map((entry) => entry.threadId),
+    [visibleWorkspaceThreads],
   );
   const visibleSidebarThreads = useMemo(
-    // Tree source so an active subagent row also gets PR badges and git targets.
-    () => sidebarThreads.filter((thread) => visibleSidebarThreadIdSet.has(thread.id)),
-    [sidebarThreads, visibleSidebarThreadIdSet],
+    () => visibleSidebarThreadIds.flatMap((id) => sidebarThreadSummaryById[id] ?? []),
+    [sidebarThreadSummaryById, visibleSidebarThreadIds],
   );
-  // PR badges only render on visible rows, so keep git/PR query setup off hidden project history.
   const prByThreadId = useThreadPullRequests({
     threads: visibleSidebarThreads,
     projectCwdById,
   });
   const isManualProjectSorting = appSettings.sidebarProjectSortOrder === "manual";
   const threadJumpCommandByThreadId = useMemo(() => {
-    const mapping = new Map<ThreadId, NonNullable<ReturnType<typeof threadJumpCommandForIndex>>>();
-    for (const [visibleThreadIndex, threadId] of visibleSidebarThreadIds.entries()) {
+    const mapping = new Map<string, NonNullable<ReturnType<typeof threadJumpCommandForIndex>>>();
+    for (const [visibleThreadIndex, threadId] of visibleWorkspaceThreadKeys.entries()) {
       const jumpCommand = threadJumpCommandForIndex(visibleThreadIndex);
       if (!jumpCommand) {
         break;
@@ -4892,7 +5963,7 @@ export default function Sidebar() {
     }
 
     return mapping;
-  }, [visibleSidebarThreadIds]);
+  }, [visibleWorkspaceThreadKeys]);
   const threadJumpThreadIds = useMemo(
     () => [...threadJumpCommandByThreadId.keys()],
     [threadJumpCommandByThreadId],
@@ -4906,8 +5977,8 @@ export default function Sidebar() {
     [terminalOpen, terminalWorkspaceOpen],
   );
   const [threadJumpLabelByThreadId, setThreadJumpLabelByThreadId] =
-    useState<ReadonlyMap<ThreadId, string>>(EMPTY_THREAD_JUMP_LABELS);
-  const threadJumpLabelsRef = useRef<ReadonlyMap<ThreadId, string>>(EMPTY_THREAD_JUMP_LABELS);
+    useState<ReadonlyMap<string, string>>(EMPTY_THREAD_JUMP_LABELS);
+  const threadJumpLabelsRef = useRef<ReadonlyMap<string, string>>(EMPTY_THREAD_JUMP_LABELS);
   useEffect(() => {
     threadJumpLabelsRef.current = threadJumpLabelByThreadId;
   }, [threadJumpLabelByThreadId]);
@@ -4916,18 +5987,40 @@ export default function Sidebar() {
   useEffect(() => {
     showThreadJumpHintsRef.current = showThreadJumpHints;
   }, [showThreadJumpHints]);
-  const visibleThreadJumpLabelByThreadId = showThreadJumpHints
+  const visibleThreadJumpLabelByKey = showThreadJumpHints
     ? threadJumpLabelByThreadId
     : EMPTY_THREAD_JUMP_LABELS;
+  const visibleThreadJumpLabelByThreadId = useMemo(() => {
+    const labels = new Map<ThreadId, string>();
+    for (const [key, label] of visibleThreadJumpLabelByKey) {
+      const target = visibleWorkspaceThreads.get(key);
+      if (target && !target.session) labels.set(target.threadId, label);
+    }
+    return labels;
+  }, [visibleWorkspaceThreads, visibleThreadJumpLabelByKey]);
+  const activityThreadJumpLabelByThreadId = useMemo(() => {
+    if (!activityViewEnabled || !visibleThreadJumpLabelByKey.size)
+      return visibleThreadJumpLabelByThreadId;
+    const labels = new Map(visibleThreadJumpLabelByThreadId);
+    for (const [key, label] of visibleThreadJumpLabelByKey) {
+      if (visibleWorkspaceThreads.get(key)?.session) {
+        labels.set(ThreadId.makeUnsafe(`workspace:${key}`), label);
+      }
+    }
+    return labels;
+  }, [
+    activityViewEnabled,
+    visibleWorkspaceThreads,
+    visibleThreadJumpLabelByKey,
+    visibleThreadJumpLabelByThreadId,
+  ]);
 
   useEffect(() => {
     const threadIdsToPrewarm = getSidebarThreadIdsToPrewarm({
       visibleThreadIds: visibleSidebarThreadIds,
       activeThreadId: activeSidebarThreadId,
     });
-    // Retaining a thread without cached detail would open a full-history
-    // snapshot stream speculatively; only cursor-resumable threads are cheap
-    // enough to keep warm from scroll position alone.
+    // Retaining a thread without cached detail opens a full-history snapshot stream; only cursor-resumable threads are cheap to keep warm.
     const releaseCallbacks = threadIdsToPrewarm
       .filter((threadId) => hasThreadDetailResumeCursor(threadId))
       .map((threadId) => retainThreadDetailSubscription(threadId));
@@ -4939,25 +6032,15 @@ export default function Sidebar() {
     };
   }, [activeSidebarThreadId, visibleSidebarThreadIds]);
 
-  // Pinned rows share the thread-container label rule (project name, or
-  // "Synara" for project-less chats) with the hover cards and Activity rows.
   function resolvePinnedThreadProjectLabel(projectId: ProjectId): string {
     return resolveThreadProjectLabel(projectById.get(projectId));
   }
 
-  // Keep hover actions in the same trailing slot used by the timestamp they replace.
-  function renderThreadArchiveAction(
-    threadId: ThreadId,
-    toneClassName: string,
-    options?: {
-      compact?: boolean;
-    },
-  ) {
+  function renderThreadArchiveAction(threadId: ThreadId, toneClassName: string) {
     return (
       <ThreadArchiveActionButton
         threadId={threadId}
         toneClassName={toneClassName}
-        compact={options?.compact === true}
         onArchive={() => void archiveThreadWithUndo(threadId)}
       />
     );
@@ -4968,9 +6051,7 @@ export default function Sidebar() {
     toneClassName: string;
     isPinned: boolean;
     includePinToggle?: boolean;
-    compact?: boolean;
   }) {
-    const compact = input.compact === true;
     const includePinToggle = input.includePinToggle !== false;
 
     return (
@@ -4988,16 +6069,13 @@ export default function Sidebar() {
               }}
             />
           ) : null}
-          {renderThreadArchiveAction(input.threadId, input.toneClassName, {
-            compact,
-          })}
+          {renderThreadArchiveAction(input.threadId, input.toneClassName)}
         </div>
       </SidebarRowHoverActions>
     );
   }
 
   function renderThreadRowTrailingCluster(input: {
-    isSubagentThread: boolean;
     threadJumpLabel: string | null;
     rightMetaChips: ThreadMetaChip[];
     prChip: ThreadMetaChip | null;
@@ -5005,8 +6083,6 @@ export default function Sidebar() {
     timestampToneClassName?: string;
     hoverActions: ReactNode;
   }) {
-    // The jump shortcut owns the slot while it is visible; otherwise the shared
-    // rule decides which status glyph shows here.
     const trailingStatus = resolveThreadStatusTrailingIndicator({
       status: input.threadStatus,
       slotOccupied: Boolean(input.threadJumpLabel),
@@ -5026,15 +6102,9 @@ export default function Sidebar() {
           />
         ) : null}
         {trailingStatus ? (
-          // The relative time now lives in the row hover card, so the trailing
-          // slot only carries the live status/loader glyph; when idle it
-          // collapses and the hover action icons sit flush at the end.
           <span
             title={trailingStatus.label}
-            className={threadRowStatusSlotClassName(
-              input.isSubagentThread,
-              input.timestampToneClassName,
-            )}
+            className={threadRowStatusSlotClassName(input.timestampToneClassName)}
           >
             <SidebarStatusTrailingGlyph status={trailingStatus} />
           </span>
@@ -5049,38 +6119,26 @@ export default function Sidebar() {
     );
   }
 
-  // Section header (label + hover-revealed toolbar) shared by the Threads and Groups surfaces,
-  // so spacing/typography stay in lockstep; only the label and toolbar contents vary.
-  function renderListSectionHeader(label: string, toolbar: ReactNode) {
-    return (
-      <div className="group/project-header relative my-1">
-        <div
-          className={cn(
-            "flex h-7 w-full min-w-0 items-center px-2 py-0.5 pr-[4.75rem]",
-            SIDEBAR_SECTION_LABEL_CLASS_NAME,
-          )}
-        >
-          <span className="truncate">{label}</span>
-        </div>
-        <SidebarSectionToolbar placement="overlay" revealOnHover>
-          {toolbar}
-        </SidebarSectionToolbar>
-      </div>
-    );
-  }
-  // Identical "Pinned" header + rows block shared by the Threads and Groups surfaces.
-  // `pinnedThreads` is already the surface-appropriate list, so a single helper keeps both in sync.
   function renderPinnedThreadsSection() {
-    if (pinnedThreads.length === 0) {
+    if (visiblePinnedEntries.length === 0 && remotePinnedThreads.length === 0) {
       return null;
     }
     return (
       <div className="mb-3">
         <div className="my-1 flex items-center justify-between px-2 py-1">
-          <span className={SIDEBAR_SECTION_LABEL_CLASS_NAME}>Pinned</span>
+          <span className={SIDEBAR_SECTION_LABEL_CLASS_NAME}>{t("common:app_pinned")}</span>
         </div>
         <div className="flex flex-col gap-0.5">
-          {pinnedThreads.map((thread) => renderPinnedThreadRow(thread))}
+          {visiblePinnedEntries.map((entry) => renderPinnedThreadRow(entry.thread, entry))}
+          {remotePinnedThreads.map((entry) => (
+            <WorkspaceThreadRow
+              key={entry.key}
+              entry={entry}
+              topLevel
+              threadJumpLabel={visibleThreadJumpLabelByKey.get(entry.key) ?? null}
+              renderHoverCard={renderRemoteThreadHoverCard(entry)}
+            />
+          ))}
         </div>
       </div>
     );
@@ -5093,6 +6151,7 @@ export default function Sidebar() {
         thread={thread}
         project={projectById.get(thread.projectId)}
         isActive={visualActiveSidebarThreadId === thread.id}
+        isOpen={activeSidebarThreadId === thread.id}
         isSettled={false}
         isPinned={pinnedThreadIdSet.has(thread.id)}
         threadJumpLabel={visibleThreadJumpLabelByThreadId.get(thread.id) ?? null}
@@ -5104,6 +6163,7 @@ export default function Sidebar() {
                 branch: thread.branch,
                 hasDedicatedWorktree: thread.worktreePath !== null,
                 lastKnownPr: thread.lastKnownPr ?? null,
+                pullRequests: thread.pullRequests,
               })
         }
         status={resolveThreadStatusForSidebar(thread)}
@@ -5119,34 +6179,32 @@ export default function Sidebar() {
           void handleThreadContextMenu(threadId, position);
         }}
         renderHoverCard={(anchorId) =>
-          renderThreadHoverCardPopup(thread, anchorId, visualActiveSidebarThreadId === thread.id)
+          renderThreadHoverCardPopup(thread, anchorId, activeSidebarThreadId === thread.id)
         }
       />
     );
   }
 
-  // Shared rich hover card for thread/chat rows. Worktree metadata is resolved
-  // once here so pinned and nested rows stay visually and semantically identical.
   function renderThreadHoverCardPopup(
     thread: SidebarThreadSummary,
     hoverAnchorId: string,
     isActive: boolean,
   ) {
-    const hoverProject = projectById.get(thread.projectId) ?? null;
+    // Activity lists chats from connected computers too; they carry the host's project, status and name.
+    const remote = externalActivityRows.get(thread.id);
+    const hoverProject = activityProjectById.get(thread.projectId) ?? null;
     const hoverMetadata = resolveThreadHoverCardMetadata({
       thread,
       project: hoverProject,
     });
     const hoverStatus = resolveThreadStatusTrailingIndicator({
-      status: resolveThreadStatusForSidebar(thread),
+      status: remote ? remote.status : resolveThreadStatusForSidebar(thread),
       isActive,
     });
     return (
       <TooltipPopup
         {...SIDEBAR_HOVER_CARD_POPUP_PROPS}
-        // Zero the viewport's px-2 py-1 inset so the card's own padding matches
-        // the project PreviewCard (which has no viewport). The var also drives
-        // the viewport width calc, so setting it to 0 keeps the content full-width.
+        // Zero the viewport inset to match the project PreviewCard; the var also drives the viewport width calc.
         viewportClassName="[--viewport-inline-padding:0px] py-0"
         anchor={createThreadHoverCardAnchor(hoverAnchorId)}
         className={cn(SIDEBAR_HOVER_CARD_SURFACE_CLASS_NAME, "whitespace-normal leading-tight")}
@@ -5154,9 +6212,13 @@ export default function Sidebar() {
         <ThreadHoverCardContent
           threadId={thread.id}
           title={thread.title}
-          timeLabel={formatRelativeTime(thread.updatedAt ?? thread.createdAt)}
+          timeLabel={formatRelativeTime(
+            thread.updatedAt ?? thread.createdAt,
+            undefined,
+            formatLocale,
+          )}
           projectName={hoverMetadata.projectName}
-          projectCwd={hoverMetadata.projectCwd}
+          projectCwd={remote ? null : hoverMetadata.projectCwd}
           projectAppearance={hoverProject?.appearance ?? null}
           sourceProjectName={hoverMetadata.sourceProjectName}
           branch={hoverMetadata.branch}
@@ -5176,14 +6238,13 @@ export default function Sidebar() {
             }),
           })}
           status={hoverStatus}
+          hostName={remote?.hostName ?? null}
+          childThreadCount={agentChildrenByThreadId?.get(thread.id)?.length ?? 0}
         />
       </TooltipPopup>
     );
   }
 
-  // Interactive hover card for project/folder rows: name + pin toggle, chat
-  // count, path, and an "Edit project" action. Rendered inside a PreviewCard so
-  // its controls stay reachable when the pointer moves into the card.
   function renderProjectHoverCardPopup(
     project: (typeof sortedProjects)[number],
     chatCount: number,
@@ -5208,7 +6269,16 @@ export default function Sidebar() {
     );
   }
 
-  function renderPinnedThreadRow(thread: SidebarThreadSummary) {
+  function renderPinnedThreadRow(
+    thread: SidebarThreadSummary,
+    nesting?: Pick<
+      SidebarProjectEntry,
+      "depth" | "childCount" | "childrenCollapsed" | "isLastChild" | "guideContinues"
+    >,
+  ) {
+    const nestDepth = nesting?.depth ?? 0;
+    const childCount = nesting?.childCount ?? 0;
+    const childrenCollapsed = nesting?.childrenCollapsed === true;
     const threadTerminalState = selectThreadTerminalState(terminalStateByThreadId, thread.id);
     const threadEntryPoint = threadTerminalState.entryPoint;
     const terminalStatus = terminalStatusFromThreadState({
@@ -5228,10 +6298,8 @@ export default function Sidebar() {
       threadAutomations: automationsByThreadId.get(thread.id),
     });
     const threadStatus = resolveThreadStatusForSidebar(thread);
-    const isSubagentThread = Boolean(thread.parentThreadId);
     const pr = prByThreadId.get(thread.id) ?? null;
-    const prChip =
-      !isSubagentThread && !thread.forkSourceThreadId && pr ? resolveThreadRowPrChip(pr) : null;
+    const prChip = !thread.forkSourceThreadId && pr ? resolveThreadRowPrChip(pr) : null;
     const threadJumpLabel = visibleThreadJumpLabelByThreadId.get(thread.id) ?? null;
     const hoverAnchorId = createSidebarThreadHoverAnchorId({
       scope: "pinned",
@@ -5248,6 +6316,16 @@ export default function Sidebar() {
             />
           }
         >
+          {renderChildThreadStems(nesting, PINNED_ROW_PADDING_PX)}
+          {childCount > 0
+            ? renderChildThreadsChip({
+                threadId: thread.id,
+                count: childCount,
+                collapsed: childrenCollapsed,
+                glyphLeftPx: PINNED_ROW_PADDING_PX + nestDepth * SIDEBAR_CHILD_INDENT_PX,
+                overlaysGlyph: true,
+              })
+            : null}
           <div
             role="button"
             tabIndex={0}
@@ -5256,7 +6334,6 @@ export default function Sidebar() {
             aria-description={prChip?.tooltip}
             className={cn(
               SIDEBAR_HEADER_ROW_CLASS_NAME,
-              // Metadata and shortcut hints occupy their actual width in the flex row.
               "relative gap-1.5 pr-2 transition-colors",
               isActive
                 ? SIDEBAR_ROW_ACTIVE_CLASS_NAME
@@ -5266,8 +6343,15 @@ export default function Sidebar() {
                     threadStatus?.label === "Reminder" && SIDEBAR_ROW_SNOOZE_REMINDER_CLASS_NAME,
                   ),
             )}
+            style={
+              nestDepth > 0
+                ? { paddingLeft: PINNED_ROW_PADDING_PX + nestDepth * SIDEBAR_CHILD_INDENT_PX }
+                : undefined
+            }
+            onMouseEnter={() => scheduleThreadHoverPrewarm(thread.id)}
+            onMouseLeave={cancelHoverPrewarm}
             onPointerDown={(event) => primeThreadActivation(event, thread.id)}
-            onClick={() => activateThreadFromSidebarIntent(thread.id)}
+            onClick={(event) => activateThreadRow(thread.id, event.currentTarget)}
             onDoubleClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
@@ -5277,7 +6361,7 @@ export default function Sidebar() {
             onKeyDown={(event) => {
               if (event.key === "Enter" || event.key === " ") {
                 event.preventDefault();
-                activateThreadFromSidebarIntent(thread.id);
+                activateThreadRow(thread.id, event.currentTarget);
               }
             }}
             onContextMenu={(event) => {
@@ -5295,15 +6379,15 @@ export default function Sidebar() {
               terminalCount={terminalCount}
               isActive={isActive}
               variant="pinned"
+              hideLeadingGlyph={childCount > 0}
               pendingStatusColorClass={
                 threadStatus?.label === "Pending Approval" ? threadStatus.colorClass : null
               }
               suffix={
                 projectLabel ? (
-                  // While shortcut hints show, the project name yields width before the title.
                   <span
                     className={cn(
-                      "min-w-0 max-w-[40%] truncate text-right text-ui-meta text-muted-foreground/38",
+                      "min-w-0 max-w-[40%] truncate text-right text-ui-meta text-[var(--color-text-foreground-tertiary)]",
                       threadJumpLabel ? "shrink-[2]" : "shrink-0",
                     )}
                   >
@@ -5314,39 +6398,66 @@ export default function Sidebar() {
             />
             <div className="flex min-w-0 items-center">
               {renderThreadRowTrailingCluster({
-                isSubagentThread,
                 threadJumpLabel,
                 rightMetaChips,
                 prChip,
                 threadStatus,
-                timestampToneClassName: "text-muted-foreground/38",
+                timestampToneClassName: "text-[var(--color-text-foreground-tertiary)]",
                 hoverActions: renderThreadHoverActions({
                   threadId: thread.id,
-                  toneClassName: "text-muted-foreground/42",
+                  toneClassName: "text-[var(--color-text-foreground-tertiary)]",
                   isPinned: true,
-                  compact: isSubagentThread,
                 }),
               })}
             </div>
           </div>
         </TooltipTrigger>
-        {renderThreadHoverCardPopup(thread, hoverAnchorId, isActive)}
+        {renderThreadHoverCardPopup(thread, hoverAnchorId, activeSidebarThreadId === thread.id)}
       </Tooltip>
+    );
+  }
+
+  function renderChildThreadsChip(input: {
+    threadId: ThreadId;
+    count: number;
+    collapsed: boolean;
+    glyphLeftPx: number;
+    overlaysGlyph: boolean;
+  }) {
+    const tone = input.collapsed
+      ? resolveChildThreadsTone(
+          resolveChildThreadsTier(
+            collectAgentCreatedDescendants(input.threadId, agentChildrenByThreadId),
+            (thread) => resolveActivityPriorityTier(resolveThreadStatusForSidebar(thread)),
+          ),
+        )
+      : "quiet";
+    const left = input.overlaysGlyph
+      ? input.glyphLeftPx + SIDEBAR_THREAD_GLYPH_CENTER_PX - SIDEBAR_CHILD_CHIP_WIDTH_PX / 2
+      : input.glyphLeftPx - SIDEBAR_CHILD_CHIP_GAP_PX - SIDEBAR_CHILD_CHIP_WIDTH_PX;
+    return (
+      <SidebarChildThreadsChip
+        count={input.count}
+        collapsed={input.collapsed}
+        tone={tone}
+        onToggle={() => toggleChildParentCollapsed(input.threadId)}
+        className={cn("absolute -translate-y-1/2", SIDEBAR_THREAD_ROW_FIRST_LINE_CENTER_CLASS_NAME)}
+        style={{ left }}
+      />
     );
   }
 
   function renderThreadRow(
     thread: SidebarThreadSummary,
     orderedProjectThreadIds: readonly ThreadId[],
-    depth = 0,
-    // Chat rows sit directly under the "Chats" header (no project nesting), so
-    // their top-level rows align flush like pinned rows instead of the indented
-    // column used for project-nested threads.
     topLevel = false,
-    // A group member thread dispatched into a linked repo shows where it runs —
-    // same small-label treatment as pinned rows' project name.
     projectContextLabel?: string,
+    nesting?: Pick<
+      SidebarProjectEntry,
+      "depth" | "childCount" | "childrenCollapsed" | "isLastChild" | "guideContinues"
+    >,
   ) {
+    const nestDepth = nesting?.depth ?? 0;
     const threadTerminalState = selectThreadTerminalState(terminalStateByThreadId, thread.id);
     const threadEntryPoint = threadTerminalState.entryPoint;
     const isActive = visualActiveSidebarThreadId === thread.id;
@@ -5364,8 +6475,8 @@ export default function Sidebar() {
       temporaryThreadIds[thread.id] === true ||
       draftThreadsByThreadId[thread.id]?.isTemporary === true;
     const secondaryMetaClass = isHighlighted
-      ? "text-foreground/54 dark:text-foreground/64"
-      : "text-muted-foreground/34";
+      ? "text-muted-foreground dark:text-muted-foreground"
+      : "text-[var(--color-text-foreground-tertiary)]";
     const rightMetaChips = resolveThreadRowMetaChips({
       thread,
       includeHandoffBadge: !isTemporaryThread,
@@ -5375,18 +6486,15 @@ export default function Sidebar() {
         Boolean(thread.handoff?.sourceProvider),
       threadAutomations: automationsByThreadId.get(thread.id),
     });
-    const isSubagentThread = Boolean(thread.parentThreadId);
-    const prChip =
-      !isSubagentThread && !thread.forkSourceThreadId && pr ? resolveThreadRowPrChip(pr) : null;
-    const subagentIndentPx = Math.max(0, Math.min(depth - 1, 3) * 10);
-    const showCompactMeta = !isSubagentThread;
-    const showTemporaryThreadIcon = showCompactMeta && isTemporaryThread;
+    const prChip = !thread.forkSourceThreadId && pr ? resolveThreadRowPrChip(pr) : null;
     const threadJumpLabel = visibleThreadJumpLabelByThreadId.get(thread.id) ?? null;
     const hoverAnchorId = createSidebarThreadHoverAnchorId({
       scope: topLevel ? "chat" : "project",
       threadId: thread.id,
     });
 
+    const childCount = nesting?.childCount ?? 0;
+    const childrenCollapsed = nesting?.childrenCollapsed === true;
     return (
       <SidebarMenuSubItem
         key={thread.id}
@@ -5394,6 +6502,16 @@ export default function Sidebar() {
         className="group/thread-row w-full"
         data-thread-item
       >
+        {renderChildThreadStems(nesting, SIDEBAR_THREAD_ROW_PADDING_PX)}
+        {childCount > 0
+          ? renderChildThreadsChip({
+              threadId: thread.id,
+              count: childCount,
+              collapsed: childrenCollapsed,
+              glyphLeftPx: SIDEBAR_THREAD_ROW_PADDING_PX + nestDepth * SIDEBAR_CHILD_INDENT_PX,
+              overlaysGlyph: false,
+            })
+          : null}
         <Tooltip>
           <TooltipTrigger
             {...SIDEBAR_HOVER_CARD_TRIGGER_PROPS}
@@ -5411,15 +6529,25 @@ export default function Sidebar() {
                     isSelected,
                     isSnoozeReminder: threadStatus?.label === "Reminder",
                   }),
-                  topLevel && !isSubagentThread ? "pl-2" : null,
+                  topLevel ? "pl-2" : null,
                   "pr-2",
                 )}
+                style={
+                  nestDepth > 0
+                    ? {
+                        paddingLeft:
+                          SIDEBAR_THREAD_ROW_PADDING_PX + nestDepth * SIDEBAR_CHILD_INDENT_PX,
+                      }
+                    : undefined
+                }
                 draggable
                 onDragStart={(event) => beginThreadDrag(event, thread.id)}
                 onDragEnd={endThreadDrag}
                 onClick={(event) => {
                   handleThreadClick(event, thread.id, orderedProjectThreadIds);
                 }}
+                onMouseEnter={() => scheduleThreadHoverPrewarm(thread.id)}
+                onMouseLeave={cancelHoverPrewarm}
                 onPointerDown={(event) => primeThreadActivation(event, thread.id)}
                 onDoubleClick={(event) => {
                   event.preventDefault();
@@ -5430,12 +6558,10 @@ export default function Sidebar() {
                 onKeyDown={(event) => {
                   if (event.key !== "Enter" && event.key !== " ") return;
                   event.preventDefault();
-                  activateThreadFromSidebarIntent(thread.id);
+                  activateThreadRow(thread.id, event.currentTarget);
                 }}
                 onContextMenu={(event) => {
                   event.preventDefault();
-                  // A right-click inside an active multi-selection acts on the whole
-                  // selection; anywhere else it drops the selection and targets the row.
                   if (selectedThreadIds.size > 0 && selectedThreadIds.has(thread.id)) {
                     void handleMultiSelectContextMenu({
                       x: event.clientX,
@@ -5461,26 +6587,25 @@ export default function Sidebar() {
               terminalCount={terminalCount}
               isActive={isActive}
               variant="standard"
-              subagentIndentPx={subagentIndentPx}
               pendingStatusColorClass={
                 threadStatus?.label === "Pending Approval" ? threadStatus.colorClass : null
               }
               suffix={
-                showTemporaryThreadIcon ? (
+                isTemporaryThread ? (
                   <div className="ml-auto flex shrink-0 items-center gap-1.5 pr-1">
                     <Tooltip>
                       <TooltipTrigger
                         render={
-                          <span className="inline-flex shrink-0 items-center text-muted-foreground/55">
+                          <span className="inline-flex shrink-0 items-center text-[var(--color-text-foreground-tertiary)]">
                             <TemporaryThreadIcon />
                           </span>
                         }
                       />
-                      <TooltipPopup side="top">Temporary chat</TooltipPopup>
+                      <TooltipPopup side="top">{t("chat:temporaryChat_ariaLabel")}</TooltipPopup>
                     </Tooltip>
                   </div>
                 ) : projectContextLabel ? (
-                  <span className="min-w-0 max-w-[40%] shrink truncate pl-1 pr-1 text-ui-meta text-muted-foreground/38">
+                  <span className="min-w-0 max-w-[40%] shrink truncate pl-1 pr-1 text-ui-meta text-[var(--color-text-foreground-tertiary)]">
                     {projectContextLabel}
                   </span>
                 ) : undefined
@@ -5488,56 +6613,46 @@ export default function Sidebar() {
             />
             <div className="flex min-w-0 items-center">
               {renderThreadRowTrailingCluster({
-                isSubagentThread,
                 threadJumpLabel,
-                rightMetaChips: showCompactMeta ? rightMetaChips : [],
+                rightMetaChips,
                 prChip,
                 threadStatus,
-                timestampToneClassName: isSubagentThread
-                  ? isHighlighted
-                    ? "text-foreground/38 dark:text-foreground/46"
-                    : "text-muted-foreground/24"
-                  : secondaryMetaClass,
+                timestampToneClassName: secondaryMetaClass,
                 hoverActions: renderThreadHoverActions({
                   threadId: thread.id,
                   toneClassName: secondaryMetaClass,
                   isPinned,
-                  compact: isSubagentThread,
                 }),
               })}
             </div>
           </TooltipTrigger>
-          {renderThreadHoverCardPopup(thread, hoverAnchorId, isActive)}
+          {renderThreadHoverCardPopup(thread, hoverAnchorId, activeSidebarThreadId === thread.id)}
         </Tooltip>
       </SidebarMenuSubItem>
     );
   }
 
-  // Inbox / new terminal thread / new thread for one project. Shared by the tree's
-  // hover toolbar and the rail layout's Spaces drill-in header.
   function renderProjectThreadActions(project: (typeof sortedProjects)[number]) {
     return (
       <>
         <SidebarIconButton
           icon={CodeReviewIcon}
-          label={`Open code review for ${project.name}`}
-          tooltip="Code review"
+          label={t("workspace:openCodeReviewFor", { value0: project.name })}
+          tooltip={t("workspace:codeReview")}
           tooltipSide="top"
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
-            // Opens the in-app inbox scoped to this project for this visit (the URL
-            // override leaves the saved project filter alone) instead of leaving for GitHub.
             void navigate({ to: "/pull-requests", search: { projectId: project.id } });
           }}
         />
         <SidebarIconButton
           icon={TerminalIcon}
-          label={`Create new terminal thread in ${project.name}`}
+          label={t("workspace:createNewTerminalThreadIn", { value0: project.name })}
           tooltip={
             newTerminalThreadShortcutLabel
-              ? `New terminal thread (${newTerminalThreadShortcutLabel})`
-              : "New terminal thread"
+              ? t("workspace:newTerminalThread", { value0: newTerminalThreadShortcutLabel })
+              : t("workspace:sections_newTerminalThread")
           }
           tooltipSide="top"
           onClick={(event) => {
@@ -5548,15 +6663,19 @@ export default function Sidebar() {
         />
         <SidebarIconButton
           icon={NewThreadIcon}
-          label={`Create new thread in ${project.name}`}
-          tooltip={newThreadShortcutLabel ? `New thread (${newThreadShortcutLabel})` : "New thread"}
+          label={t("workspace:createNewThreadIn", { value0: project.name })}
+          tooltip={
+            newThreadShortcutLabel
+              ? t("workspace:newThread", { value0: String(newThreadShortcutLabel) })
+              : t("chat:sections_newThread")
+          }
           tooltipSide="top"
           data-testid="new-thread-button"
           onMouseEnter={() => {
-            prefetchModelsForProjectNewThread(project.id);
+            prefetchModelsForProjectNewThread(project.id, { passive: true });
           }}
           onFocus={() => {
-            prefetchModelsForProjectNewThread(project.id);
+            prefetchModelsForProjectNewThread(project.id, { passive: true });
           }}
           onClick={(event) => {
             event.preventDefault();
@@ -5569,8 +6688,6 @@ export default function Sidebar() {
     );
   }
 
-  // A project's thread rows plus its show more/less paging. Shared by the tree's folder
-  // disclosure and the rail layout's Spaces drill-in.
   function renderProjectThreadList(
     project: (typeof sortedProjects)[number],
     projectSidebarData: SidebarDerivedProjectData,
@@ -5585,7 +6702,7 @@ export default function Sidebar() {
     return (
       <>
         {visibleEntries.map((entry) =>
-          renderThreadRow(entry.thread, orderedProjectThreadIds, entry.depth),
+          renderThreadRow(entry.thread, orderedProjectThreadIds, false, undefined, entry),
         )}
 
         {(canShowMoreThreads || canShowLessThreads) && (
@@ -5596,13 +6713,13 @@ export default function Sidebar() {
                   render={<button type="button" />}
                   data-thread-selection-safe
                   size="sm"
-                  className="h-7 flex-1 translate-x-0 justify-start rounded-lg pr-2 pl-8 text-left text-ui text-muted-foreground/79 hover:bg-transparent hover:text-foreground active:bg-transparent active:text-foreground"
+                  className="h-7 flex-1 translate-x-0 justify-start rounded-lg pr-2 pl-8 text-left text-ui text-muted-foreground hover:bg-transparent hover:text-foreground active:bg-transparent active:text-foreground"
                   onMouseDown={preventFocusOnMouseDown}
                   onClick={() => {
                     showMoreThreadsForProject(project.cwd, threadListExtraPages);
                   }}
                 >
-                  <span>Show more</span>
+                  <span>{t("workspace:timeline_showMore")}</span>
                 </SidebarMenuSubButton>
               )}
               {canShowLessThreads && (
@@ -5611,8 +6728,7 @@ export default function Sidebar() {
                   data-thread-selection-safe
                   size="sm"
                   className={cn(
-                    "h-7 translate-x-0 justify-start rounded-lg text-left text-ui text-muted-foreground/79 hover:bg-transparent hover:text-foreground active:bg-transparent active:text-foreground",
-                    // Keep the left indent when "Show less" is the only affordance left.
+                    "h-7 translate-x-0 justify-start rounded-lg text-left text-ui text-muted-foreground hover:bg-transparent hover:text-foreground active:bg-transparent active:text-foreground",
                     canShowMoreThreads ? "w-auto flex-none px-2" : "flex-1 pr-2 pl-8",
                   )}
                   onMouseDown={preventFocusOnMouseDown}
@@ -5620,7 +6736,7 @@ export default function Sidebar() {
                     showLessThreadsForProject(project.cwd, threadListExtraPages);
                   }}
                 >
-                  <span>Show less</span>
+                  <span>{t("workspace:timeline_showLess")}</span>
                 </SidebarMenuSubButton>
               )}
             </div>
@@ -5630,9 +6746,6 @@ export default function Sidebar() {
     );
   }
 
-  // A project reads as "running" when Synara tracks a run for it or when a local server
-  // (possibly started outside Synara) is attributed by cwd. Shared by the tree's project
-  // header and the rail layout's Spaces rows.
   function isSidebarProjectRunning(projectId: ProjectId): boolean {
     return (
       (projectRunsByProjectId[projectId] ?? null) !== null ||
@@ -5655,15 +6768,9 @@ export default function Sidebar() {
       : sidebarHoverRevealHideClassName("project-header");
     const isProjectRunning = isSidebarProjectRunning(project.id);
     const collapsedProjectStatus = project.expanded ? null : projectStatus;
-    // The "open dev server" affordance now lives in the project context menu, so
-    // the hover toolbar always reserves space for the three thread actions. The
-    // reserve lives on the *name* container (not the button) so only the truncating
-    // name yields to the overlay toolbar; the trailing run dot stays put and fades
-    // in place instead of sliding left. Focus is read from the group because the
-    // name container itself is not focusable — the row's button is.
+    // The reserve sits on the name container, not the button, so only the truncating name yields; focus is read from the group.
     const projectToolbarReserveClassName =
-      "group-hover/project-header:pr-[4.75rem] group-has-[:focus-visible]/project-header:pr-[4.75rem]";
-    // Configured display name only — folder identity lives in the hover card (#1000).
+      "group-hover/project-header:pr-[4.75rem] project-header-focus:pr-[4.75rem]";
     const projectRowLabel = resolveSidebarProjectRowLabel(project);
 
     return (
@@ -5690,9 +6797,7 @@ export default function Sidebar() {
               {...(isManualProjectSorting && dragHandleProps ? dragHandleProps.listeners : {})}
               {...(!isManualProjectSorting && spaces.length > 0
                 ? {
-                    // Native drag-to-file: drop the row on a space tab to move the
-                    // project. Manual sort mode is excluded because dnd-kit owns the
-                    // drag gesture there for reordering.
+                    // Manual sort mode is excluded because dnd-kit owns the drag gesture there for reordering.
                     draggable: true,
                     onDragStart: (event: ReactDragEvent<HTMLButtonElement>) => {
                       event.dataTransfer.effectAllowed = "move";
@@ -5714,46 +6819,60 @@ export default function Sidebar() {
                 });
               }}
             >
-              <SidebarLeadingIcon
-                size="sm"
-                tone={SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME}
-                className={projectFolderIconClassName}
-              >
-                <ProjectSidebarIcon
-                  cwd={project.cwd}
-                  expanded={project.expanded}
-                  appearance={project.appearance}
-                />
-              </SidebarLeadingIcon>
-              <div
-                className={cn(
-                  "flex min-w-0 flex-1 items-center gap-2 overflow-hidden transition-[padding] duration-150 ease-out",
-                  projectToolbarReserveClassName,
-                )}
-              >
-                <span className={SIDEBAR_PROJECT_NAME_CLASS_NAME}>{projectRowLabel}</span>
-              </div>
-              {/* Closed folders surface child-chat status on the project row; open
-                  folders leave that signal to their visible child thread rows. */}
-              {isProjectRunning || collapsedProjectStatus ? (
-                <span
-                  aria-label={
-                    collapsedProjectStatus
-                      ? `Project status: ${collapsedProjectStatus.label}`
-                      : undefined
-                  }
-                  title={collapsedProjectStatus?.label}
-                  className={cn(
-                    "ml-auto flex min-w-[1.625rem] shrink-0 items-center justify-end gap-2 self-center",
-                    sidebarHoverRevealHideClassName("project-header"),
-                  )}
-                >
-                  {isProjectRunning ? <ProjectRunIndicatorDot /> : null}
-                  {collapsedProjectStatus ? (
-                    <SidebarStatusTrailingGlyph status={collapsedProjectStatus} />
-                  ) : null}
-                </span>
-              ) : null}
+              <SidebarProjectRowContent
+                icon={
+                  <ProjectSidebarIcon
+                    cwd={project.cwd}
+                    expanded={project.expanded}
+                    appearance={project.appearance}
+                  />
+                }
+                label={projectRowLabel}
+                labelAccessory={
+                  isProjectPinned ? (
+                    <DisclosureChevron
+                      open={project.expanded}
+                      className={PROJECT_ROW_CHEVRON_CLASS_NAME}
+                    />
+                  ) : (
+                    <ProjectDisclosureChevron
+                      cwd={project.cwd}
+                      expanded={project.expanded}
+                      appearance={project.appearance}
+                      className={PROJECT_ROW_CHEVRON_CLASS_NAME}
+                    />
+                  )
+                }
+                iconClassName={projectFolderIconClassName}
+                reserveClassName={projectToolbarReserveClassName}
+                trailing={
+                  isProjectRunning || collapsedProjectStatus ? (
+                    <span
+                      aria-label={
+                        collapsedProjectStatus
+                          ? t("workspace:projectStatus", {
+                              value0: t(THREAD_STATUS_LABEL_KEYS[collapsedProjectStatus.label]),
+                            })
+                          : undefined
+                      }
+                      title={
+                        collapsedProjectStatus
+                          ? t(THREAD_STATUS_LABEL_KEYS[collapsedProjectStatus.label])
+                          : undefined
+                      }
+                      className={cn(
+                        "ml-auto flex min-w-[1.625rem] shrink-0 items-center justify-end gap-2 self-center",
+                        sidebarHoverRevealHideClassName("project-header"),
+                      )}
+                    >
+                      {isProjectRunning ? <ProjectRunIndicatorDot /> : null}
+                      {collapsedProjectStatus ? (
+                        <SidebarStatusTrailingGlyph status={collapsedProjectStatus} />
+                      ) : null}
+                    </span>
+                  ) : null
+                }
+              />
             </SidebarMenuButton>
             <button
               type="button"
@@ -5761,11 +6880,11 @@ export default function Sidebar() {
               aria-pressed={isProjectPinned}
               title={pinActionLabel(project.name, isProjectPinned)}
               className={cn(
-                "sidebar-icon-button absolute left-2 top-1/2 z-20 inline-flex size-4 -translate-y-1/2 cursor-pointer items-center justify-center rounded-sm transition-opacity hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring",
+                SIDEBAR_HEADER_LEADING_ACTION_CLASS_NAME,
                 SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME,
                 isProjectPinned
                   ? "pointer-events-auto opacity-100"
-                  : "pointer-events-none opacity-0 md:group-hover/project-header:pointer-events-auto md:group-hover/project-header:opacity-100 md:group-has-[:focus-visible]/project-header:pointer-events-auto md:group-has-[:focus-visible]/project-header:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100",
+                  : SIDEBAR_HEADER_LEADING_ACTION_REVEAL_CLASS_NAME,
               )}
               onMouseDown={(event) => {
                 event.preventDefault();
@@ -5808,8 +6927,56 @@ export default function Sidebar() {
     );
   }
 
-  // Rail layout Spaces panel, level 1 row: opens the project's drill-in on click and keeps
-  // the tree's project context menu.
+  function renderWorkspaceProject(
+    entry: WorkspaceProjectEntry,
+    dragHandleProps: SortableProjectHandleProps | null,
+  ) {
+    if (!entry.session) {
+      const project = projectById.get(entry.project.id);
+      return project ? renderProjectItem(project, dragHandleProps) : null;
+    }
+    const threadRows = workspaceProjectThreadData.get(entry.key);
+    if (!threadRows) return null;
+    const environmentId = entry.session.host.executionScope.environmentId;
+    return (
+      <WorkspaceProjectItem
+        entry={entry}
+        threadRows={threadRows}
+        spaceMenu={
+          entry.project.section === "projects" ? (
+            <MoveProjectToSpaceMenu
+              spaceId={remoteProjectSpaces.get(entry.key) ?? null}
+              spaces={spaces}
+              voidSpace={voidSpace}
+              onMove={(spaceId) => {
+                useRemoteProjectSpacesStore
+                  .getState()
+                  .assignSpace({ environmentId, projectId: entry.project.id }, spaceId);
+              }}
+            />
+          ) : null
+        }
+        renderThreadHoverCard={renderRemoteThreadHoverCard}
+        expanded={!collapsedWorkspaceProjectKeys.has(entry.key)}
+        onToggle={() => {
+          if (dragInProgressRef.current) return;
+          if (suppressProjectClickAfterDragRef.current) {
+            suppressProjectClickAfterDragRef.current = false;
+            return;
+          }
+          clearSelection();
+          toggleWorkspaceProject(entry.key);
+        }}
+        onExtraPagesChange={(extraPages) =>
+          setWorkspaceProjectExtraPages((current) => new Map(current).set(entry.key, extraPages))
+        }
+        threadJumpLabels={visibleThreadJumpLabelByKey}
+        dragHandleProps={dragHandleProps}
+        manualSorting={isManualProjectSorting}
+      />
+    );
+  }
+
   function renderRailSpacesProjectRow(project: (typeof sortedProjects)[number]) {
     const isProjectRunning = isSidebarProjectRunning(project.id);
     return (
@@ -5846,8 +7013,6 @@ export default function Sidebar() {
     );
   }
 
-  // Rail layout Spaces panel: level 1 lists every Space with its projects; level 2 is one
-  // project's threads, opened from level 1 without leaving the current route.
   function renderRailSpacesPanel() {
     if (railSpacesProject && railSpacesProjectSidebarData) {
       return (
@@ -5855,8 +7020,8 @@ export default function Sidebar() {
           <div className="my-1 flex h-7 min-w-0 items-center gap-1.5 ps-1 pe-1.5">
             <SidebarIconButton
               icon={BackArrowIcon}
-              label="Back to spaces"
-              tooltip="Back to spaces"
+              label={t("workspace:backToSpaces")}
+              tooltip={t("workspace:backToSpaces")}
               tooltipSide="bottom"
               onClick={closeRailSpacesProject}
             />
@@ -5880,9 +7045,7 @@ export default function Sidebar() {
             </SidebarMenuItem>
           </SidebarMenu>
           {railSpacesProjectSidebarData.visibleEntries.length === 0 ? (
-            <div className="px-2 pt-4 text-center text-ui text-muted-foreground/58">
-              No threads yet
-            </div>
+            <div className={SIDEBAR_EMPTY_STATE_CLASS_NAME}>{t("workspace:noThreadsYet")}</div>
           ) : null}
         </SidebarGroup>
       );
@@ -5896,18 +7059,26 @@ export default function Sidebar() {
                   section.name,
                   <SidebarIconButton
                     icon={AddPlusIcon}
-                    label="Add project"
+                    label={t("workspace:sections_addProject")}
                     onClick={() => {
                       setCreateProjectSpaceId(section.spaceId);
                       setCreateProjectDialogOpen(true);
                     }}
-                    tooltip="Add project"
+                    tooltip={t("workspace:sections_addProject")}
                     tooltipSide="right"
                   />,
                 )}
                 {section.items.length > 0 ? (
                   <SidebarMenu className="gap-0.5">
-                    {section.items.map((project) => renderRailSpacesProjectRow(project))}
+                    {section.items.map((item) =>
+                      item.kind === "local" ? (
+                        renderRailSpacesProjectRow(item.project)
+                      ) : (
+                        <SidebarMenuItem key={item.entry.key}>
+                          {renderWorkspaceProject(item.entry, null)}
+                        </SidebarMenuItem>
+                      ),
+                    )}
                   </SidebarMenu>
                 ) : (
                   <SpaceEmptyState
@@ -5973,6 +7144,16 @@ export default function Sidebar() {
     };
   }, [clearSelection, selectedThreadIds.size]);
 
+  // Reads the latest threads at key time so the shortcut listener is not re-subscribed on every thread update.
+  const openNextThreadNeedingAttention = useEffectEvent(() => {
+    const nextThreadId = findNextThreadNeedingAttention(
+      visibleNonGroupSidebarThreads,
+      activeSidebarThreadId,
+      resolveActivityPriorityTierForSidebar,
+    );
+    if (nextThreadId) activateThreadFromSidebarIntent(nextThreadId);
+  });
+
   useEffect(() => {
     const clearThreadJumpHints = () => {
       setThreadJumpLabelByThreadId((current) =>
@@ -5995,7 +7176,9 @@ export default function Sidebar() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
 
-      const shortcutContext = getCurrentSidebarShortcutContext();
+      const shortcutContext =
+        (event as WorkspaceSidebarKeyboardEvent).workspaceShortcutContext ??
+        getCurrentSidebarShortcutContext();
       if (!shouldIgnoreThreadJumpHintUpdate(event)) {
         const shouldShowHints = shouldShowThreadJumpHints(event, keybindings, {
           platform: navigator.platform,
@@ -6060,7 +7243,7 @@ export default function Sidebar() {
         event.stopPropagation();
         void navigate({
           to: "/settings",
-          search: { section: "usage" },
+          search: { section: "usage", computer: "local" },
         });
         return;
       }
@@ -6081,7 +7264,6 @@ export default function Sidebar() {
       const spaceJumpIndex = spaceJumpIndexFromCommand(command ?? "");
       if (spaceJumpIndex !== null) {
         if (!isProjectsSidebarSurface({ isOnSettings, isOnGroups })) return;
-        // Index 0 is Void, then spaces in strip order — the chord addresses what you see.
         const orderedSpaceIds: ReadonlyArray<SpaceId | null> = [
           null,
           ...spaces.map((space) => space.id),
@@ -6097,14 +7279,29 @@ export default function Sidebar() {
       }
       const jumpIndex = threadJumpIndexFromCommand(command ?? "");
       if (jumpIndex !== null) {
-        // The open model picker addresses its rows with the same mod+digit chord.
         if (isModelPickerShortcutScopeActive()) return;
         event.preventDefault();
         event.stopPropagation();
+        // On SynMate the digits pick mates in the order the Mates sidebar shows them.
+        if (isOnMates) {
+          const target = sidebarMateLayout(
+            matesMates,
+            readWorkspaceSessions(),
+            useMatesSidebarView.getState(),
+          ).order[jumpIndex];
+          if (target) openSidebarMate(target, openMate);
+          return;
+        }
         const threadJumpTargetId = threadJumpThreadIds[jumpIndex];
         if (threadJumpTargetId) {
-          activateThreadFromSidebarIntent(threadJumpTargetId);
+          activateWorkspaceThread(threadJumpTargetId);
         }
+        return;
+      }
+      if (command === "chat.attention.next") {
+        event.preventDefault();
+        event.stopPropagation();
+        openNextThreadNeedingAttention();
         return;
       }
       if (command !== "chat.visible.next" && command !== "chat.visible.previous") {
@@ -6114,19 +7311,21 @@ export default function Sidebar() {
       event.preventDefault();
       event.stopPropagation();
       const nextThreadId = getNextVisibleSidebarThreadId({
-        visibleThreadIds: visibleSidebarThreadIds,
-        activeThreadId: activeSidebarThreadId ?? undefined,
+        visibleThreadIds: visibleWorkspaceThreadKeys,
+        activeThreadId: activeWorkspaceThreadKey,
         direction: command === "chat.visible.previous" ? "backward" : "forward",
       });
-      if (nextThreadId && nextThreadId !== activeSidebarThreadId) {
-        activateThreadFromSidebarIntent(nextThreadId);
+      if (nextThreadId && nextThreadId !== activeWorkspaceThreadKey) {
+        activateWorkspaceThread(nextThreadId);
       }
     };
     const onKeyUp = (event: KeyboardEvent) => {
       if (shouldIgnoreThreadJumpHintUpdate(event)) {
         return;
       }
-      const shortcutContext = getCurrentSidebarShortcutContext();
+      const shortcutContext =
+        (event as WorkspaceSidebarKeyboardEvent).workspaceShortcutContext ??
+        getCurrentSidebarShortcutContext();
       const shouldShowHints = shouldShowThreadJumpHints(event, keybindings, {
         platform: navigator.platform,
         context: shortcutContext,
@@ -6161,6 +7360,7 @@ export default function Sidebar() {
   }, [
     activateThreadFromSidebarIntent,
     activeSidebarThreadId,
+    visualActiveSidebarThreadId,
     activeSpaceId,
     activityViewEnabled,
     handleSelectSpace,
@@ -6173,10 +7373,16 @@ export default function Sidebar() {
     navigate,
     searchPaletteMode,
     setActivityViewEnabledSmoothly,
+    setCreateProjectDialogOpen,
     spaces,
     threadJumpCommandByThreadId,
     threadJumpThreadIds,
-    visibleSidebarThreadIds,
+    visibleWorkspaceThreadKeys,
+    activeWorkspaceThreadKey,
+    activateWorkspaceThread,
+    isOnMates,
+    matesMates,
+    openMate,
   ]);
 
   useEffect(() => {
@@ -6212,9 +7418,6 @@ export default function Sidebar() {
     };
   }, []);
 
-  // Single entry point for update error toasts. Attaches the manual-download
-  // fallback (copy link + "Download manually") whenever a release URL is known,
-  // and dedupes by error signature so the same failure is not toasted twice.
   const surfaceDesktopUpdateError = useCallback(
     (input: { title: string; description: string; state: DesktopUpdateState | null }) => {
       const signature = getDesktopUpdateErrorSignature(input.state) ?? `adhoc:${input.description}`;
@@ -6237,24 +7440,22 @@ export default function Sidebar() {
         : {};
       toastManager.add({
         type: "error",
-        title: recommendManualDownload ? "Download the update manually" : input.title,
+        title: recommendManualDownload ? t("workspace:downloadTheUpdateManually") : input.title,
         description: recommendManualDownload
-          ? `Automatic installation has failed ${input.state?.installFailureCount ?? 0} times. Download ${input.state?.availableVersion ?? "the update"} manually to finish updating.`
+          ? t("workspace:automaticInstallationHasFailedTimesDownloadManuallyToFinish", {
+              value0: input.state?.installFailureCount ?? 0,
+              value1: input.state?.availableVersion ?? t("workspace:theUpdate"),
+            })
           : input.description,
         ...fallbackProps,
       });
     },
-    [],
+    [t],
   );
 
-  // The install watchdog (and any background-pushed failure) flips the update
-  // state to a download/install error without going through a click handler, so
-  // the fallback must also be surfaced reactively here. Dedup keeps it from
-  // doubling up with the click-handler toast for user-initiated failures.
+  // The install watchdog and background failures flip update state without a click handler, so surface the fallback here; dedup avoids doubles.
   useEffect(() => {
     if (!getDesktopUpdateErrorSignature(desktopUpdateState)) {
-      // Returning to any non-error state (new download, success, up-to-date)
-      // clears the dedup key so the next distinct failure notifies again.
       lastDesktopUpdateErrorToastSignatureRef.current = null;
       return;
     }
@@ -6264,17 +7465,15 @@ export default function Sidebar() {
     surfaceDesktopUpdateError({
       title:
         desktopUpdateState.errorContext === "install"
-          ? "Couldn’t finish updating"
-          : "Couldn’t download the update",
+          ? t("workspace:couldnTFinishUpdating")
+          : t("workspace:couldnTDownloadTheUpdate"),
       description:
-        desktopUpdateState.message ??
-        "The in-app update could not complete. You can download it manually.",
+        desktopUpdateState.message ?? t("workspace:theInAppUpdateCouldNotCompleteYouCan"),
       state: desktopUpdateState,
     });
-  }, [desktopUpdateState, surfaceDesktopUpdateError]);
+  }, [desktopUpdateState, surfaceDesktopUpdateError, t]);
 
-  // Install failures deliberately preserve "downloaded" so the same artifact
-  // can be retried. Watch the error as well as the status to release the latch.
+  // Install failures deliberately keep "downloaded" so the artifact can be retried; watch the error too to release the latch.
   useEffect(() => {
     if (
       desktopUpdateState?.status !== "downloaded" ||
@@ -6285,7 +7484,6 @@ export default function Sidebar() {
   }, [desktopUpdateState?.status, desktopUpdateState?.errorContext]);
 
   const showDesktopUpdateButton = isElectron && shouldShowDesktopUpdateButton(desktopUpdateState);
-  const isBetaDesktopFlavor = desktopUpdateState?.flavor === "beta";
 
   const desktopUpdateButtonDisabled =
     isDesktopUpdateButtonDisabled(desktopUpdateState) || installingDesktopUpdate;
@@ -6308,53 +7506,52 @@ export default function Sidebar() {
         localName: project.localName,
         appearance: project.appearance ?? null,
         cwd: project.cwd,
-        // Containers (Chats, Groups) are reachable from every Space, so they search as "Global".
         spaceName: isOrdinarySpaceProject(project, {
           homeDir,
           chatWorkspaceRoot,
           studioWorkspaceRoot,
         })
-          ? spaceDisplayName(project.spaceId, spaces, voidSpace)
+          ? spaceDisplayName(project.spaceId, spaces, voidSpace, t)
           : "Global",
         createdAt: project.createdAt,
         updatedAt: project.updatedAt,
       })),
-    [chatWorkspaceRoot, homeDir, projects, spaces, studioWorkspaceRoot, voidSpace],
+    [chatWorkspaceRoot, homeDir, projects, spaces, studioWorkspaceRoot, voidSpace, t],
   );
   const searchPaletteActions = useMemo<SidebarSearchAction[]>(
     () => [
       {
         id: "new-chat",
-        label: "New chat",
-        description: "Open the new chat landing screen.",
+        label: t("workspace:sections_newChat"),
+        description: t("workspace:openTheNewChatLandingScreen"),
         keywords: ["chat", "new", "home"],
         shortcutLabel: newChatShortcutLabel,
       },
       {
         id: "new-thread",
-        label: "New thread",
-        description: "Start a fresh thread in the current or most recently used project.",
+        label: t("chat:sections_newThread"),
+        description: t("workspace:startAFreshThreadInTheCurrentOrMost"),
         keywords: ["thread", "new", "project"],
         shortcutLabel: newThreadShortcutLabel,
       },
       {
         id: "add-project",
-        label: "Add project",
-        description: "Open a repository or folder in the sidebar.",
+        label: t("workspace:sections_addProject"),
+        description: t("workspace:searchPalette_addProjectDescription"),
         keywords: ["folder", "repo", "repository", "open"],
         shortcutLabel: addProjectShortcutLabel,
         run: handleStartAddProject,
       },
       {
         id: "import-projects",
-        label: "Import projects from…",
-        description: "Bring Codex and Claude Code projects and conversations into Synara.",
+        label: t("workspace:importProjectsFrom"),
+        description: t("workspace:bringCodexAndClaudeCodeProjectsAndConversationsInto"),
         keywords: ["import", "projects", "codex", "claude", "conversations", "folders"],
       },
       {
         id: "import-thread",
-        label: "Import thread from...",
-        description: "Attach a local thread to an existing provider session.",
+        label: t("workspace:importThreadFrom"),
+        description: t("workspace:searchPalette_importThreadDescription"),
         keywords: [
           "import",
           "resume",
@@ -6368,34 +7565,40 @@ export default function Sidebar() {
         shortcutLabel: importThreadShortcutLabel,
       },
       {
+        id: "report-bug",
+        label: t("workspace:reportABug"),
+        description: t("common:bugReportDisclosure"),
+        keywords: ["bug", "issue", "problem", "report"],
+        requiresQuery: true,
+        run: openBugReport,
+        icon: BugReportIcon,
+      },
+      {
         id: "feedback",
-        label: "Feedback Synara",
-        description: "Send feedback or report an issue to the Synara team.",
-        keywords: ["feedback", "bug", "issue", "problem", "report", "support", "synara"],
+        label: t("workspace:feedbackSynara"),
+        description: t("workspace:sendFeedback"),
+        keywords: ["feedback", "support", "synara"],
       },
       {
         id: "settings",
-        label: "Settings",
-        description: "Open app settings.",
+        label: t("workspace:toast_settings"),
+        description: t("workspace:searchPalette_settingsDescription"),
         keywords: ["preferences", "config"],
       },
       {
         id: "usage-settings",
-        label: "Usage settings",
-        description: "Open provider usage and remaining credits.",
+        label: t("workspace:searchPalette_usageSettings"),
+        description: t("workspace:searchPalette_usageSettingsDescription"),
         keywords: ["usage", "limits", "credits", "quota", "providers"],
         shortcutLabel: usageSettingsShortcutLabel,
       },
-      // Space jumps ride the palette so keyboard users can reach any space by name
-      // without learning the previous/next-space chords.
       ...(spaces.length > 0
         ? [
             {
               id: "switch-space-void",
-              label: `Switch to ${voidSpace.name}`,
-              description: "Jump to unassigned projects.",
-              // "void" stays a keyword after a rename: it is what the palette answered to
-              // before, and it is still the only word for this group in the docs.
+              label: t("workspace:switchTo", { value0: voidSpace.name }),
+              description: t("workspace:jumpToUnassignedProjects"),
+              // "void" stays a keyword after a rename: the palette answered to it before and the docs still use it.
               keywords: ["space", "switch", "void", "unassigned", voidSpace.name],
               requiresQuery: true,
               run: () => handleSelectSpace(null),
@@ -6409,8 +7612,8 @@ export default function Sidebar() {
         (space) =>
           ({
             id: `switch-space-${space.id}`,
-            label: `Switch to ${space.name}`,
-            description: "Jump to this space and restore its last context.",
+            label: t("workspace:switchTo", { value0: space.name }),
+            description: t("workspace:jumpToThisSpaceAndRestoreItsLastContext"),
             keywords: ["space", "switch", space.name],
             requiresQuery: true,
             run: () => handleSelectSpace(space.id),
@@ -6421,8 +7624,8 @@ export default function Sidebar() {
       ),
       {
         id: "new-space",
-        label: "New space",
-        description: "Group projects into a focused work context.",
+        label: t("workspace:newSpace"),
+        description: t("workspace:groupProjectsIntoAFocusedWorkContext"),
         keywords: ["space", "create", "new", "group", "workspace"],
         run: () => openSpaceCreator(),
         icon: AddPlusIcon,
@@ -6435,10 +7638,12 @@ export default function Sidebar() {
       importThreadShortcutLabel,
       newChatShortcutLabel,
       newThreadShortcutLabel,
+      openBugReport,
       openSpaceCreator,
       spaces,
       usageSettingsShortcutLabel,
       voidSpace,
+      t,
     ],
   );
 
@@ -6447,7 +7652,6 @@ export default function Sidebar() {
     if (!bridge || !desktopUpdateState) return;
     if (desktopUpdateButtonDisabled || desktopUpdateButtonAction === "none") return;
 
-    // Keep the sidebar action as the single visible entry point for manual checks.
     if (desktopUpdateButtonAction === "check") {
       void bridge
         .checkForUpdates()
@@ -6457,8 +7661,10 @@ export default function Sidebar() {
           if (nextState.status === "available") {
             toastManager.add({
               type: "info",
-              title: "Preparing update",
-              description: `Synara is preparing version ${nextState.availableVersion ?? "available"} in the background.`,
+              title: t("workspace:desktopUpdate_preparingUpdate"),
+              description: t("workspace:synaraIsPreparingVersionInTheBackground", {
+                value0: nextState.availableVersion ?? t("chat:available2"),
+              }),
             });
             return;
           }
@@ -6466,8 +7672,8 @@ export default function Sidebar() {
           if (nextState.status === "downloading") {
             toastManager.add({
               type: "info",
-              title: "Preparing update",
-              description: "Synara is downloading the update in the background.",
+              title: t("workspace:desktopUpdate_preparingUpdate"),
+              description: t("workspace:desktopUpdate_downloadingUpdateDescription"),
             });
             return;
           }
@@ -6475,8 +7681,8 @@ export default function Sidebar() {
           if (nextState.status === "downloaded") {
             toastManager.add({
               type: "success",
-              title: "Update ready",
-              description: "Click Update when you’re ready to restart and install it.",
+              title: t("workspace:desktopUpdate_updateReady"),
+              description: t("workspace:clickUpdateWhenYouReReadyToRestartAnd"),
             });
             return;
           }
@@ -6484,24 +7690,27 @@ export default function Sidebar() {
           if (nextState.status === "up-to-date") {
             toastManager.add({
               type: "info",
-              title: "You're up to date",
-              description: `Synara ${nextState.currentVersion} is already the newest version.`,
+              title: t("workspace:youReUpToDate"),
+              description: t("workspace:synaraIsAlreadyTheNewestVersion", {
+                value0: nextState.currentVersion,
+              }),
             });
             return;
           }
 
           if (nextState.status === "error") {
             surfaceDesktopUpdateError({
-              title: "Could not check for updates",
-              description: nextState.message ?? "An unexpected error occurred.",
+              title: t("workspace:desktopUpdate_couldNotCheckForUpdates"),
+              description: nextState.message ?? t("workspace:desktopUpdate_unexpectedError"),
               state: nextState,
             });
           }
         })
         .catch((error) => {
           surfaceDesktopUpdateError({
-            title: "Could not check for updates",
-            description: error instanceof Error ? error.message : "An unexpected error occurred.",
+            title: t("workspace:desktopUpdate_couldNotCheckForUpdates"),
+            description:
+              error instanceof Error ? error.message : t("workspace:desktopUpdate_unexpectedError"),
             state: desktopUpdateState,
           });
         });
@@ -6517,15 +7726,15 @@ export default function Sidebar() {
           if (result.completed) {
             toastManager.add({
               type: "success",
-              title: "Update ready",
-              description: "Click Update when you’re ready to restart and install it.",
+              title: t("workspace:desktopUpdate_updateReady"),
+              description: t("workspace:clickUpdateWhenYouReReadyToRestartAnd"),
             });
           }
           const alreadyCurrentNotice = getDesktopUpdateAlreadyCurrentNotice(result);
           if (alreadyCurrentNotice) {
             toastManager.add({
               type: "info",
-              title: "Already up to date",
+              title: t("git:providerUpdates_unchanged"),
               description: alreadyCurrentNotice,
             });
             return;
@@ -6534,15 +7743,16 @@ export default function Sidebar() {
           const actionError = getDesktopUpdateActionError(result);
           if (!actionError) return;
           surfaceDesktopUpdateError({
-            title: "Could not download update",
+            title: t("workspace:desktopUpdate_couldNotDownloadUpdate"),
             description: actionError,
             state: result.state,
           });
         })
         .catch((error) => {
           surfaceDesktopUpdateError({
-            title: "Could not start update download",
-            description: error instanceof Error ? error.message : "An unexpected error occurred.",
+            title: t("workspace:couldNotStartUpdateDownload"),
+            description:
+              error instanceof Error ? error.message : t("workspace:desktopUpdate_unexpectedError"),
             state: desktopUpdateState,
           });
         });
@@ -6552,6 +7762,13 @@ export default function Sidebar() {
     if (desktopUpdateButtonAction === "install") {
       setInstallingDesktopUpdate(true);
       persistAppStateNow();
+      const preparationToastId = isMacNavigatorPlatform()
+        ? toastManager.add({
+            type: "loading",
+            title: `${t("workspace:desktopUpdate_preparingUpdate")}…`,
+            timeout: 0,
+          })
+        : null;
       void bridge
         .installUpdate()
         .then((result) => {
@@ -6563,7 +7780,7 @@ export default function Sidebar() {
           if (alreadyCurrentNotice) {
             toastManager.add({
               type: "info",
-              title: "Already up to date",
+              title: t("git:providerUpdates_unchanged"),
               description: alreadyCurrentNotice,
             });
             return;
@@ -6572,7 +7789,7 @@ export default function Sidebar() {
           const actionError = getDesktopUpdateActionError(result);
           if (!actionError) return;
           surfaceDesktopUpdateError({
-            title: "Could not install update",
+            title: t("workspace:desktopUpdate_couldNotInstallUpdate"),
             description: actionError,
             state: result.state,
           });
@@ -6580,10 +7797,14 @@ export default function Sidebar() {
         .catch((error) => {
           setInstallingDesktopUpdate(false);
           surfaceDesktopUpdateError({
-            title: "Could not install update",
-            description: error instanceof Error ? error.message : "An unexpected error occurred.",
+            title: t("workspace:desktopUpdate_couldNotInstallUpdate"),
+            description:
+              error instanceof Error ? error.message : t("workspace:desktopUpdate_unexpectedError"),
             state: desktopUpdateState,
           });
+        })
+        .finally(() => {
+          if (preparationToastId !== null) toastManager.close(preparationToastId);
         });
     }
   }, [
@@ -6591,10 +7812,10 @@ export default function Sidebar() {
     desktopUpdateButtonDisabled,
     desktopUpdateState,
     surfaceDesktopUpdateError,
+    t,
   ]);
 
-  // Both handlers step from the *effective* (clamped) page count reported by the derived
-  // project data, so stale/oversized stored paging self-heals on the very next click.
+  // Both handlers step from the effective clamped page count, so stale oversized stored paging self-heals on the next click.
   const setThreadListExtraPagesForProject = useCallback(
     (projectCwd: string, nextExtraPages: number) => {
       const cwdKey = normalizeSidebarProjectThreadListCwd(projectCwd);
@@ -6631,22 +7852,20 @@ export default function Sidebar() {
   const handleToggleProjects = useCallback(() => {
     if (allProjectsExpanded) {
       collapseProjectsExcept(focusedProjectId);
+      setCollapsedWorkspaceProjects(remoteProjects.map((entry) => entry.key));
       return;
     }
     setAllProjectsExpanded(true);
-  }, [allProjectsExpanded, collapseProjectsExcept, focusedProjectId, setAllProjectsExpanded]);
+    setCollapsedWorkspaceProjects([]);
+  }, [
+    allProjectsExpanded,
+    collapseProjectsExcept,
+    focusedProjectId,
+    setAllProjectsExpanded,
+    remoteProjects,
+    setCollapsedWorkspaceProjects,
+  ]);
 
-  const betaBadge = isBetaDesktopFlavor ? (
-    <span
-      aria-label="Synara Beta"
-      className="inline-flex shrink-0 items-center rounded-full bg-[var(--beta-pill)] px-1.5 py-0.5 text-ui-xs font-semibold leading-none text-[var(--beta-pill-ink)]"
-    >
-      Beta
-    </span>
-  ) : null;
-
-  // Home and Spaces switch the panel; route items navigate (prewarm included). The store's
-  // active item keeps one item selected.
   const isOnThreadsSection =
     !isOnSettings &&
     !isOnGroups &&
@@ -6654,21 +7873,20 @@ export default function Sidebar() {
     !isOnTasks &&
     !isOnPullRequests &&
     !isOnAutomations &&
-    !isOnInbox;
+    !isOnInbox &&
+    !isOnMates &&
+    !isOnCanvas;
   const sidebarHelpMenuProps = {
     onOpenShortcuts: () => void navigate({ to: "/settings", search: { section: "shortcuts" } }),
     onOpenFeedback: () => openFeedbackDialog(),
-    // The rail customizes from its "…" menu.
     onCustomizeSidebar: null,
   };
-  // A pinned Space or project stands for what the panel shows, so Home/Spaces step back.
   const activeRailShortcutKey = resolveActiveRailShortcutKey({
     activeItem: railActiveItem,
     activeSpaceId,
     spacesProjectId: railSpacesProjectId,
     shortcuts: railShortcuts,
   });
-  // Groups sits in the "…" menu and, when the user adds it from Customize, in the rail too.
   // The rail item keeps its stored id "studio" so saved rail orders stay valid.
   const openRailStudio = groupsSectionVisible
     ? () => {
@@ -6676,11 +7894,8 @@ export default function Sidebar() {
         handleSidebarViewChange("groups");
       }
     : null;
-  // Where Tasks takes Kanban's slot it also stands for the board it switches to, so the
-  // Kanban route selects (and keeps visible, even if hidden) the Tasks item.
   const railSlotActiveItem =
     tasksSurfaceEnabled && railActiveItem === "kanban" ? "tasks" : railActiveItem;
-  // The rail's top items, in the user's Customize order (hidden ones drop out unless active).
   const railItemOrder = resolveTasksSurfaceSlot(
     normalizeRailItemOrder(appSettings.railItemOrder),
     tasksSurfaceEnabled,
@@ -6691,12 +7906,7 @@ export default function Sidebar() {
       tasksSurfaceEnabled,
     ),
   );
-  const railItemLabel = (id: RailOrderableItemId): string =>
-    id === "home" || id === "spaces"
-      ? RAIL_PANEL_ITEM_LABELS[id]
-      : id === "studio"
-        ? "Hubs"
-        : sidebarNavDescriptors[id].label;
+  const railItemLabel = (id: RailOrderableItemId): string => t(APP_RAIL_LABEL_KEYS[id]);
   const railItemFor = (id: RailOrderableItemId): AppRailItem => {
     const base = { id, glyphs: railItemGlyphs(id), label: railItemLabel(id) };
     if (id === "home" || id === "spaces") {
@@ -6705,12 +7915,8 @@ export default function Sidebar() {
         badge: null,
         active: railActiveItem === id && activeRailShortcutKey === null,
         onSelect: () => {
-          // Home is the threads panel, so it keeps the Activity view the user chose;
-          // only the Spaces drill-in replaces it.
           if (id === "spaces") setActivityViewEnabledSmoothly(false);
           selectRailPanelItem(id);
-          // Projects live next to the threads only: from another section, Home and
-          // Spaces go back to the thread view instead of opening over that section.
           if (!isOnThreadsSection) handleSidebarViewChange("threads");
         },
       };
@@ -6721,6 +7927,23 @@ export default function Sidebar() {
         badge: null,
         active: railActiveItem === "studio",
         onSelect: () => openRailStudio?.(),
+      };
+    }
+    if (id === "mates") {
+      return {
+        ...base,
+        badge:
+          matesNeedsYou > 0
+            ? {
+                text: String(matesNeedsYou),
+                accessibleLabel: t("mates:railBadge", { count: matesNeedsYou }),
+              }
+            : null,
+        active: railActiveItem === "mates",
+        onSelect: () => {
+          selectRailRouteItem("mates");
+          void navigate({ to: "/mates" });
+        },
       };
     }
     const item = sidebarNavDescriptors[id];
@@ -6736,7 +7959,11 @@ export default function Sidebar() {
       onFocus: item.onFocus,
     };
   };
-  const railAvailability = { studioAvailable: openRailStudio !== null, inboxAvailable };
+  const railAvailability = {
+    studioAvailable: openRailStudio !== null,
+    inboxAvailable,
+    matesAvailable: MATES_ON,
+  };
   const railVisibleItemIds = buildRailItemOrder({
     order: railItemOrder,
     hidden: hiddenRailItems,
@@ -6745,25 +7972,55 @@ export default function Sidebar() {
   });
   const railItems: AppRailItem[] = railVisibleItemIds.map(railItemFor);
   const searchPaletteNavigationActions: SidebarSearchAction[] = (
-    ["inbox", "kanban", "studio", "automations"] as const
+    ["inbox", "mates", "kanban", "studio", "automations"] as const
   )
     .filter((id) => isRailItemAvailable(id, railAvailability))
     .map((id) => {
       const item = railItemFor(id);
       return {
         id: `go-${id}`,
-        label: `Go to ${item.label}`,
-        description: `Open ${item.label}.`,
+        label: t("workspace:goTo", { value0: item.label }),
+        description: t("workspace:open2", { value0: item.label }),
         keywords: [item.label, "go", "navigate"],
         run: item.onSelect,
         icon: item.glyphs.idle,
       };
     });
+  if (isRailItemAvailable("mates", railAvailability)) {
+    const matesItem = railItemFor("mates");
+    for (const entry of everySidebarMate(matesMates, workspaceSessions)) {
+      const { mate } = entry;
+      const host = entry.where === "remote" ? entry.host : null;
+      searchPaletteNavigationActions.push({
+        id:
+          entry.where === "remote"
+            ? `mate-${entry.session.host.hostId}-${mate.id}`
+            : `mate-${mate.id}`,
+        label: mate.name,
+        description: [host, mate.role || t("mates:mateSearchHint")].filter(Boolean).join(" · "),
+        keywords: [mate.name, mate.role, ...(host ? [host] : []), "mate", "mates"],
+        icon: matesItem.glyphs.idle,
+        run: () => openSidebarMate(entry, openMate),
+        requiresQuery: true,
+      });
+    }
+    searchPaletteNavigationActions.push({
+      id: "new-mate",
+      label: t("mates:newMate"),
+      description: t("mates:newMateSearchHint"),
+      keywords: ["mate", "mates", "create", "new"],
+      icon: AddPlusIcon,
+      run: () => {
+        matesItem.onSelect();
+        openMateCreate();
+      },
+    });
+  }
   if (projects.length > 0) {
     searchPaletteNavigationActions.push({
       id: "new-automation",
-      label: "New automation",
-      description: "Schedule a recurring task.",
+      label: t("automation:list_newAutomation"),
+      description: t("workspace:scheduleARecurringTask"),
       keywords: ["automation", "create", "new", "schedule"],
       icon: AddPlusIcon,
       run: () => {
@@ -6778,14 +8035,12 @@ export default function Sidebar() {
         {
           id: shortcut.key,
           glyphs: railCentralGlyphs(spaceDisplayIcon(shortcut.spaceId, spaces, voidSpace)),
-          label: spaceDisplayName(shortcut.spaceId, spaces, voidSpace),
+          label: spaceDisplayName(shortcut.spaceId, spaces, voidSpace, t),
           badge: null,
           active: activeRailShortcutKey === shortcut.key,
           onSelect: () => {
             setActivityViewEnabledSmoothly(false);
             selectRailPanelItem("home");
-            // Switching Space already lands on its last thread; the same Space only needs
-            // the thread view back when another section is open.
             if (shortcut.spaceId !== activeSpaceId) handleSelectSpace(shortcut.spaceId);
             else if (!isOnThreadsSection) handleSidebarViewChange("threads");
           },
@@ -6814,7 +8069,7 @@ export default function Sidebar() {
     <AppRailMoreMenu
       spaces={[null, ...spaces.map((space) => space.id)].map((spaceId) => ({
         key: railSpaceShortcutKey(spaceId),
-        label: spaceDisplayName(spaceId, spaces, voidSpace),
+        label: spaceDisplayName(spaceId, spaces, voidSpace, t),
       }))}
       projects={allStandardProjectsBase.map((project) => ({
         key: railProjectShortcutKey(project.id),
@@ -6828,12 +8083,9 @@ export default function Sidebar() {
       }
       onOpenStudio={openRailStudio}
       onCustomize={() => setIsCustomizingNav(true)}
-      // "…" stands for Groups while it is open, unless Groups has its own rail button.
       active={railActiveItem === "studio" && !railVisibleItemIds.includes("studio")}
     />
   );
-  // Customize rows: the rail popover lists the rail's own items (Groups only while its
-  // section is enabled, Inbox only where it ships), then its Space/project shortcuts.
   const railCustomizeItems: SidebarCustomizeItem[] = railItemOrder
     .filter((id) => isRailItemAvailable(id, railAvailability))
     .map((id) => ({
@@ -6844,8 +8096,6 @@ export default function Sidebar() {
       locked: !railItemCanHide(id),
     }));
   const handleRailItemReorder = (activeId: string, overId: string) => {
-    // Same rule as the nav: an unshipped item (Inbox on Stable) stays out of the saved order.
-    // Groups keeps its slot, since it is only switched off, not missing from the build.
     const order = railItemOrder.filter((id) => id !== "inbox" || inboxAvailable);
     const fromIndex = order.indexOf(activeId as RailOrderableItemId);
     const toIndex = order.indexOf(overId as RailOrderableItemId);
@@ -6853,7 +8103,6 @@ export default function Sidebar() {
     updateSettings({ railItemOrder: arrayMove(order, fromIndex, toIndex) });
   };
   const handleRailItemVisibleChange = (id: string, visible: boolean) => {
-    // Ids come from the rail customize rows, which list RailOrderableItemIds only.
     const railId = id as RailOrderableItemId;
     const hidden = [...hiddenRailItems].filter((entry) => entry !== railId);
     updateSettings({ hiddenRailItems: visible ? hidden : [...hidden, railId] });
@@ -6871,32 +8120,11 @@ export default function Sidebar() {
     if (fromIndex < 0 || toIndex < 0) return;
     updateSettings({ railShortcuts: arrayMove(keys, fromIndex, toIndex) });
   };
-  // Unchecking a shortcut removes it from the rail; the "…" menu adds it back.
   const handleRailShortcutVisibleChange = (key: string, visible: boolean) => {
     if (visible) return;
     updateSettings({ railShortcuts: toggleRailShortcutKey(appSettings.railShortcuts, key) });
   };
-  const railBottomItems: AppRailItem[] = [
-    {
-      id: "settings",
-      glyphs: railItemGlyphs("settings"),
-      label: "Settings",
-      badge: null,
-      active: railActiveItem === "settings",
-      onSelect: () => {
-        selectRailRouteItem("settings");
-        void navigate({ to: "/settings" });
-      },
-    },
-  ];
-  // The rail owns the route destinations, so the panel keeps only "New thread": always
-  // there, since the rail's Customize has no New thread row to bring it back.
   const panelSidebarNavIds: readonly SidebarNavItemId[] = ["newThread"];
-  // Automations owns its panel (its list), like Settings and Groups do.
-  const showRailAutomationsPanel = isOnAutomations;
-  const showRailSpacesPanel =
-    railPanelView === "spaces" && !isOnGroups && !isOnSettings && !activityViewEnabled;
-  // Switching Home/Spaces or the Spaces level replays the surface enter animation.
   const sidebarSurfaceKey = showRailSpacesPanel
     ? `spaces:${railSpacesProject?.id ?? ""}`
     : isOnGroups
@@ -6910,6 +8138,30 @@ export default function Sidebar() {
   const editProjectDialogProject = editProjectDialog
     ? (projectById.get(editProjectDialog.projectId) ?? null)
     : null;
+  const openNewCoordinator = (coordinatorThreadId: ThreadId) => {
+    pendingCoordinatorActivationRef.current?.cancel();
+    pendingCoordinatorActivationRef.current = {
+      pathname,
+      cancel: activateThreadWhenHydrated({
+        hasThread: () =>
+          useStore.getState().sidebarThreadSummaryById[coordinatorThreadId] !== undefined,
+        subscribe: (listener) => useStore.subscribe(listener),
+        // The intent path resolves against the summary map captured at render; a thread this dialog creates hydrates later, so wait for its row.
+        activate: () => {
+          prewarmThreadDetailForIntent(coordinatorThreadId);
+          setOptimisticActiveThreadId(coordinatorThreadId);
+          setSelectionAnchor(coordinatorThreadId);
+          openChatThreadPage(coordinatorThreadId);
+          rememberLastThreadRouteNow({ threadId: coordinatorThreadId });
+          void navigate({
+            to: "/$threadId",
+            params: { threadId: coordinatorThreadId },
+            search: (previous) => ({ ...previous, splitViewId: undefined }),
+          });
+        },
+      }),
+    };
+  };
   const projectAgentDialogProject = projectAgentDialogState
     ? (projectById.get(projectAgentDialogState.projectId) ?? null)
     : null;
@@ -6952,13 +8204,23 @@ export default function Sidebar() {
     items: railItems,
     shortcuts: railShortcutItems,
     moreSlot: railMoreMenu,
-    bottomItems: railBottomItems,
+    bottomItems: [],
     bottomSlot: (
       <>
         <AppRailUsage
+          deferUsage={!projectRunDiscoveryReady}
           onOpenUsageSettings={() => {
-            void navigate({ to: "/settings", search: { section: "usage" } });
+            void navigate({ to: "/settings", search: { section: "usage", computer: "local" } });
           }}
+        />
+        <SidebarIconButton
+          icon={BugReportIcon}
+          iconClassName={APP_RAIL_GLYPH_CLASS_NAME}
+          className={appRailButtonClassName(false)}
+          label={t("workspace:reportABug")}
+          tooltip={t("workspace:reportABug")}
+          tooltipSide="right"
+          onClick={openBugReport}
         />
         <SidebarHelpMenu inRail {...sidebarHelpMenuProps} />
         {showDesktopUpdateButton && desktopUpdateState ? (
@@ -6968,6 +8230,7 @@ export default function Sidebar() {
             onClick={handleDesktopUpdateButtonClick}
           />
         ) : null}
+        <AccountFooterControl />
       </>
     ),
     onContextMenu: handleNavContextMenu,
@@ -7000,7 +8263,7 @@ export default function Sidebar() {
             {railShortcutCustomizeItems.length > 0 ? (
               <>
                 <div className={cn(SIDEBAR_SECTION_LABEL_CLASS_NAME, "ps-2 pt-2.5 pb-1")}>
-                  Shortcuts
+                  {t("workspace:shortcuts")}
                 </div>
                 <SidebarCustomizeList
                   items={railShortcutCustomizeItems}
@@ -7012,9 +8275,6 @@ export default function Sidebar() {
           </PopoverPopup>
         </Popover>
       ) : null}
-      {/* Phones show the sidebar as a sheet over the shell, so the rail rides inside it,
-          beside the panel. On desktop both wrappers vanish (`contents`) and the rail is
-          portaled into the shell instead. */}
       <div className={isMobile ? "flex min-h-0 flex-1" : "contents"}>
         {isMobile ? (
           <div ref={setMobileRailElement} className="flex shrink-0">
@@ -7022,12 +8282,15 @@ export default function Sidebar() {
           </div>
         ) : null}
         <div className={isMobile ? "flex min-h-0 min-w-0 flex-1 flex-col" : "contents"}>
-          <SidebarContent className="gap-0 font-system-ui">
+          <SidebarContent
+            ref={setSidebarContentElement}
+            className={cn("gap-0 font-system-ui", showRailMatesPanel && "h-full")}
+          >
             {showArm64IntelBuildWarning && arm64IntelBuildWarningDescription ? (
               <SidebarGroup className="px-2 pt-2 pb-0">
                 <Alert variant="warning" className="rounded-2xl border-warning/40 bg-warning/8">
                   <TriangleAlertIcon />
-                  <AlertTitle>Intel build on Apple Silicon</AlertTitle>
+                  <AlertTitle>{t("workspace:arm_intelBuildTitle")}</AlertTitle>
                   <AlertDescription>{arm64IntelBuildWarningDescription}</AlertDescription>
                   {desktopUpdateButtonAction !== "none" ? (
                     <AlertAction>
@@ -7038,10 +8301,10 @@ export default function Sidebar() {
                         onClick={handleDesktopUpdateButtonClick}
                       >
                         {desktopUpdateButtonAction === "download"
-                          ? "Preparing ARM build"
+                          ? t("workspace:arm_preparingBuild")
                           : desktopUpdateButtonAction === "install"
-                            ? "Update ARM build"
-                            : "Check for ARM build update"}
+                            ? t("workspace:arm_updateBuild")
+                            : t("workspace:arm_checkForUpdate")}
                       </Button>
                     </AlertAction>
                   ) : null}
@@ -7050,35 +8313,36 @@ export default function Sidebar() {
             ) : null}
             {isOnSettings ? (
               <SidebarGroup className="p-0">
-                {/* The rail is the way back, so the panel opens on its title like every section. */}
-                <SidebarPanelTitle title="Settings" />
+                <SidebarPanelTitle title={t("workspace:toast_settings")} />
                 <SettingsSidebarNav
                   activeSection={activeSettingsSection}
+                  accountsNeedingSignIn={settingsAccountSummary?.needingSignIn}
+                  searchContext={{ accounts: settingsAccountSummary?.searchAccounts }}
                   onSelectSection={(section, options) => {
                     void navigate({
                       to: "/settings",
                       search: (previous) => ({
-                        ...previous,
-                        section: section === "general" ? undefined : section,
-                        target: options?.target,
+                        ...(workspaceSurfaceHref === null
+                          ? previous
+                          : { computer: settingsSectionSearch.environment }),
+                        ...settingsPageSearch(section, options?.target),
                       }),
                     });
                   }}
                 />
               </SidebarGroup>
             ) : showRailAutomationsPanel ? (
-              <RailAutomationsPanel
-                createOpen={automationCreateOpen}
-                onCreateOpenChange={setAutomationCreateOpen}
-              />
+              <Suspense fallback={null}>
+                <LazyRailAutomationsPanel
+                  createOpen={automationCreateOpen}
+                  onCreateOpenChange={setAutomationCreateOpen}
+                />
+              </Suspense>
+            ) : showRailMatesPanel ? (
+              <MatesSidebar />
             ) : (
               <>
-                <div
-                  // The panel has no header above it, so the title row gets breathing room from
-                  // the panel's top edge. pt-1.5 puts the title's cap height as far from the top
-                  // edge as its first letter is from the side.
-                  className="flex items-center gap-1 pt-1.5 pb-1 pr-2.5 pl-1.5"
-                >
+                <div className="flex items-center gap-1 pt-1.5 pb-1 pr-2.5 pl-1.5">
                   <SidebarSurfacePicker
                     views={["threads", ...(groupsSectionVisible ? (["groups"] as const) : [])]}
                     activeView={isOnGroups ? "groups" : "threads"}
@@ -7088,10 +8352,14 @@ export default function Sidebar() {
                   <div className="ml-auto flex items-center gap-1.5">
                     <SidebarIconButton
                       icon={SearchIcon}
-                      label="Search"
+                      label={t("workspace:primaryActions_search")}
                       glyph="leading"
                       size="header"
-                      tooltip={searchShortcutLabel ? `Search (${searchShortcutLabel})` : "Search"}
+                      tooltip={
+                        searchShortcutLabel
+                          ? t("workspace:search", { value0: searchShortcutLabel })
+                          : t("workspace:primaryActions_search")
+                      }
                       tooltipSide="bottom"
                       onClick={() => {
                         setSearchPaletteOpen(true);
@@ -7105,13 +8373,9 @@ export default function Sidebar() {
                         onClick={() => setActivityViewEnabledSmoothly(!activityViewEnabled)}
                       />
                     ) : null}
-                    {betaBadge}
                   </div>
                 </div>
-                {/* The keyed content remounts with a short enter animation while the picker
-                stays mounted so its thumb can glide between Projects and Groups. */}
                 <div key={sidebarSurfaceKey} className="sidebar-surface-enter">
-                  {/* Primary sidebar actions stay limited to features we currently ship. */}
                   {!isOnGroups ? (
                     <SidebarGroup
                       className="px-1.5 pt-1 pb-1.5"
@@ -7123,7 +8387,7 @@ export default function Sidebar() {
                           return (
                             <SidebarPrimaryAction
                               key={id}
-                              {...(id === "tasks" ? { coachmark: TASKS_COACHMARK } : {})}
+                              tourAnchor={id}
                               icon={item.icon}
                               {...(item.iconClassName ? { iconClassName: item.iconClassName } : {})}
                               label={item.label}
@@ -7141,14 +8405,21 @@ export default function Sidebar() {
 
                   {isOnGroups ? (
                     <SidebarGroupsSurface
+                      defaultModelSelection={resolveDraftFallbackModelSelection({
+                        projectDefault: null,
+                        newChatDefault,
+                      })}
+                      onCreated={openNewCoordinator}
                       groupProjects={groupProjects}
+                      remoteProjects={remoteGroupProjects.map((entry) => (
+                        <SidebarMenuItem key={entry.key}>
+                          {renderWorkspaceProject(entry, null)}
+                        </SidebarMenuItem>
+                      ))}
                       projectSidebarDataById={groupProjectSidebarDataById}
                       threadsHydrated={threadsHydrated}
                       visualActiveThreadId={visualActiveSidebarThreadId}
-                      threadSortOrder={appSettings.sidebarThreadSortOrder}
-                      onThreadSortOrderChange={(sortOrder) => {
-                        updateSettings({ sidebarThreadSortOrder: sortOrder });
-                      }}
+                      threadSortMenuProps={threadSortMenuProps}
                       renderThreadRow={renderThreadRow}
                       renderListSectionHeader={renderListSectionHeader}
                       renderPinnedThreadsSection={renderPinnedThreadsSection}
@@ -7161,14 +8432,19 @@ export default function Sidebar() {
                   ) : activityViewEnabled ? (
                     <SidebarGroup className="px-1.5 py-1.5">
                       <SidebarActivityView
-                        threads={activityNonGroupSidebarThreads}
-                        projectById={projectById}
-                        activeThreadId={visualActiveSidebarThreadId}
-                        pinnedThreadIdSet={pinnedThreadIdSet}
-                        settledOverrideByThreadId={settledOverrideByThreadId}
+                        threads={activityThreads}
+                        projectById={activityProjectById}
+                        externalRows={externalActivityRows}
+                        activeThreadId={activityActiveThreadId}
+                        pinnedThreadIdSet={activityPinnedThreadIdSet}
+                        visualActiveThreadId={activityVisualActiveThreadId}
+                        settledOverrideByThreadId={activitySettledOverrideByThreadId}
+                        childThreadNesting={activityChildThreadNesting}
                         threadsHydrated={threadsHydrated}
                         scopeSelection={activityScope}
                         onScopeSelectionChange={setActivityScope}
+                        groupMode={activityGroupMode}
+                        onChangeGroupMode={setActivityGroupMode}
                         resolveThreadStatus={resolveThreadStatusForSidebar}
                         onOpenThread={activateThreadFromSidebarIntent}
                         onOpenThreadPullRequest={openThreadPullRequest}
@@ -7184,13 +8460,13 @@ export default function Sidebar() {
                         }}
                         onProjectContextMenu={handleProjectContextMenu}
                         prByThreadId={prByThreadId}
-                        threadJumpLabelByThreadId={visibleThreadJumpLabelByThreadId}
-                        onVisibleThreadIdsChange={handleActivityVisibleThreadIdsChange}
+                        threadJumpLabelByThreadId={activityThreadJumpLabelByThreadId}
+                        onVisibleThreadIdsChange={handleWorkspaceActivityVisibleThreadIdsChange}
                         renderThreadHoverCard={(thread, anchorId) =>
                           renderThreadHoverCardPopup(
                             thread,
                             anchorId,
-                            visualActiveSidebarThreadId === thread.id,
+                            activityActiveThreadId === thread.id,
                           )
                         }
                         onCreateChat={handlePrimaryNewThread}
@@ -7222,48 +8498,52 @@ export default function Sidebar() {
                       />
                       {renderPinnedThreadsSection()}
                       {renderListSectionHeader(
-                        "Projects",
+                        t("workspace:sections_projects"),
                         <>
-                          {standardProjects.length > 0 ? (
+                          {workspaceProjects.length > 0 ? (
                             <SidebarIconButton
                               icon={allProjectsExpanded ? CollapseAllIcon : ExpandAllIcon}
                               label={
                                 allProjectsExpanded
                                   ? focusedProjectId
-                                    ? "Collapse all projects except the active project"
-                                    : "Collapse all projects"
-                                  : "Expand all projects"
+                                    ? t("workspace:collapseAllProjectsExceptTheActiveProject")
+                                    : t("workspace:collapse_collapseAllProjects")
+                                  : t("workspace:collapse_expandAllProjects")
                               }
                               className="disabled:cursor-default disabled:opacity-45"
                               onClick={handleToggleProjects}
                               tooltip={
                                 allProjectsExpanded
                                   ? focusedProjectId
-                                    ? "Collapse all projects except the active chat's project"
-                                    : "Collapse all projects"
-                                  : "Expand all projects"
+                                    ? t("workspace:collapseAllProjectsExceptTheActiveChatSProject")
+                                    : t("workspace:collapse_collapseAllProjects")
+                                  : t("workspace:collapse_expandAllProjects")
                               }
                               tooltipSide="bottom"
                             />
                           ) : null}
+                          <SidebarMarkAllReadButton
+                            disabled={unreadSidebarThreads.length === 0}
+                            onMarkAllRead={() =>
+                              markActivityThreadsRead(unreadSidebarThreads, markThreadVisited)
+                            }
+                          />
                           <ProjectSortMenu
                             projectSortOrder={appSettings.sidebarProjectSortOrder}
-                            threadSortOrder={appSettings.sidebarThreadSortOrder}
                             onProjectSortOrderChange={(sortOrder) => {
                               updateSettings({ sidebarProjectSortOrder: sortOrder });
                             }}
-                            onThreadSortOrderChange={(sortOrder) => {
-                              updateSettings({ sidebarThreadSortOrder: sortOrder });
-                            }}
+                            {...threadSortMenuProps}
                           />
                           <SidebarIconButton
                             icon={AddPlusIcon}
-                            label="Add project"
+                            label={t("workspace:sections_addProject")}
                             onClick={handleStartAddProject}
-                            tooltip="Add project"
+                            tooltip={t("workspace:sections_addProject")}
                             tooltipSide="right"
                           />
                         </>,
+                        { revealOnHover: false },
                       )}
 
                       {isManualProjectSorting ? (
@@ -7275,24 +8555,30 @@ export default function Sidebar() {
                           onDragEnd={handleProjectDragEnd}
                           onDragCancel={handleProjectDragCancel}
                         >
-                          <SidebarMenu className="gap-3">
+                          <SidebarMenu data-testid="workspace-project-list" className="gap-3">
                             <SortableContext
-                              items={standardProjects.map((project) => project.id)}
+                              items={workspaceProjects.map((entry) => entry.key)}
                               strategy={verticalListSortingStrategy}
                             >
-                              {standardProjects.map((project) => (
-                                <SortableProjectItem key={project.id} projectId={project.id}>
-                                  {(dragHandleProps) => renderProjectItem(project, dragHandleProps)}
+                              {workspaceProjects.map((entry) => (
+                                <SortableProjectItem key={entry.key} projectId={entry.key}>
+                                  {(dragHandleProps) =>
+                                    renderWorkspaceProject(entry, dragHandleProps)
+                                  }
                                 </SortableProjectItem>
                               ))}
                             </SortableContext>
                           </SidebarMenu>
                         </DndContext>
                       ) : (
-                        <SidebarMenu ref={attachProjectListAutoAnimateRef} className="gap-3">
-                          {standardProjects.map((project) => (
-                            <SidebarMenuItem key={project.id} className="rounded-md">
-                              {renderProjectItem(project, null)}
+                        <SidebarMenu
+                          data-testid="workspace-project-list"
+                          ref={attachProjectListAutoAnimateRef}
+                          className="gap-3"
+                        >
+                          {workspaceProjects.map((entry) => (
+                            <SidebarMenuItem key={entry.key} className="rounded-md">
+                              {renderWorkspaceProject(entry, null)}
                             </SidebarMenuItem>
                           ))}
                         </SidebarMenu>
@@ -7302,10 +8588,10 @@ export default function Sidebar() {
                         <div
                           className="space-y-2 px-2 pt-4"
                           aria-live="polite"
-                          aria-label="Loading projects"
+                          aria-label={t("workspace:emptyStates_loadingProjectsAriaLabel")}
                         >
-                          <div className="text-center text-ui text-muted-foreground/58">
-                            Loading projects...
+                          <div className="text-center text-ui text-muted-foreground">
+                            {t("workspace:emptyStates_loadingProjects")}
                           </div>
                           <div className="mx-auto grid w-full max-w-42 gap-1.5 opacity-70">
                             <div className="h-2 rounded-full bg-muted/55 animate-pulse" />
@@ -7329,12 +8615,7 @@ export default function Sidebar() {
                 </div>
               </>
             )}
-            {!isOnSettings &&
-            !isOnGroups &&
-            !activityViewEnabled &&
-            !showRailSpacesPanel &&
-            !showRailAutomationsPanel &&
-            snoozedSidebarThreads.length > 0 ? (
+            {showProjectTree && snoozedSidebarThreads.length > 0 ? (
               <SidebarGroup className="px-1.5 pt-1 pb-2">
                 <SidebarSnoozedThreadsSection
                   threads={snoozedSidebarThreads}
@@ -7343,14 +8624,7 @@ export default function Sidebar() {
                 />
               </SidebarGroup>
             ) : null}
-            {!isOnSettings &&
-            !isOnGroups &&
-            !activityViewEnabled &&
-            !showRailSpacesPanel &&
-            !showRailAutomationsPanel &&
-            chatsSectionVisible ? (
-              // sidebar-surface-enter: mounts on the Groups -> Projects switch, so it
-              // animates in step with the keyed surface wrapper above.
+            {showProjectTree && chatsSectionVisible ? (
               <SidebarGroup className="sidebar-surface-enter px-1.5 pt-1 pb-2">
                 <div className="group/collapsible">
                   <div className="group/project-header relative">
@@ -7371,32 +8645,29 @@ export default function Sidebar() {
                       }}
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
-                        <span className="truncate font-system-ui text-ui font-normal text-muted-foreground/79">
-                          Chats
+                        <span className="truncate font-system-ui text-ui font-normal text-muted-foreground">
+                          {t("workspace:general_chats")}
                         </span>
                         <DisclosureChevron
                           open={chatSectionExpanded}
-                          className="text-muted-foreground/79"
+                          className="text-[var(--color-text-foreground-tertiary)]"
                         />
                       </div>
                     </SidebarMenuButton>
                     <SidebarSectionToolbar placement="overlay" revealOnHover>
-                      <ChatSortMenu
-                        threadSortOrder={appSettings.sidebarThreadSortOrder}
-                        onThreadSortOrderChange={(sortOrder) => {
-                          updateSettings({ sidebarThreadSortOrder: sortOrder });
-                        }}
-                      />
+                      <ChatSortMenu {...threadSortMenuProps} />
                       <SidebarIconButton
                         icon={NewThreadIcon}
-                        label="Open new chat home"
+                        label={t("workspace:newChatHome_openNewChatHome")}
                         onClick={(event) => {
                           event.preventDefault();
                           event.stopPropagation();
                           void handleCreateHomeChat();
                         }}
                         tooltip={
-                          newChatShortcutLabel ? `New chat (${newChatShortcutLabel})` : "New chat"
+                          newChatShortcutLabel
+                            ? t("workspace:newChat", { value0: newChatShortcutLabel })
+                            : t("workspace:sections_newChat")
                         }
                         tooltipSide="top"
                       />
@@ -7408,18 +8679,28 @@ export default function Sidebar() {
                       <SidebarMenu
                         className={cn("gap-1", disclosureContentClassName(chatSectionExpanded))}
                       >
-                        {visibleChatThreadRows.length > 0 ? (
+                        {mergedChatRows.length > 0 ? (
                           renderedChatEntries.map((entry) =>
-                            renderThreadRow(
-                              entry.row.thread,
-                              visibleChatThreadIds,
-                              entry.row.depth,
-                              true,
+                            entry.row.workspaceEntry.session ? (
+                              <SidebarMenuItem key={entry.rowId}>
+                                <WorkspaceThreadRow
+                                  entry={entry.row.workspaceEntry}
+                                  threadJumpLabel={
+                                    visibleThreadJumpLabelByKey.get(entry.rowId) ?? null
+                                  }
+                                  topLevel
+                                  renderHoverCard={renderRemoteThreadHoverCard(
+                                    entry.row.workspaceEntry,
+                                  )}
+                                />
+                              </SidebarMenuItem>
+                            ) : (
+                              renderThreadRow(entry.row.thread, visibleChatThreadIds, true)
                             ),
                           )
                         ) : (
-                          <div className="px-2 py-2 text-ui text-muted-foreground/48">
-                            No chats yet
+                          <div className="px-2 py-2 text-ui text-[var(--color-text-foreground-tertiary)]">
+                            {t("workspace:emptyStates_noChats")}
                           </div>
                         )}
                         {canShowMoreChatThreads || canShowLessChatThreads ? (
@@ -7428,7 +8709,7 @@ export default function Sidebar() {
                               {canShowMoreChatThreads ? (
                                 <SidebarMenuButton
                                   size="sm"
-                                  className="h-7 flex-1 justify-start rounded-lg pr-2 pl-8 text-left text-ui font-normal text-muted-foreground/79 hover:bg-transparent hover:text-foreground active:bg-transparent active:text-foreground"
+                                  className="h-7 flex-1 justify-start rounded-lg pr-2 pl-8 text-left text-ui font-normal text-muted-foreground hover:bg-transparent hover:text-foreground active:bg-transparent active:text-foreground"
                                   onMouseDown={preventFocusOnMouseDown}
                                   onClick={() =>
                                     setChatThreadListExtraPages(
@@ -7436,15 +8717,14 @@ export default function Sidebar() {
                                     )
                                   }
                                 >
-                                  <span>Show more</span>
+                                  <span>{t("workspace:timeline_showMore")}</span>
                                 </SidebarMenuButton>
                               ) : null}
                               {canShowLessChatThreads ? (
                                 <SidebarMenuButton
                                   size="sm"
                                   className={cn(
-                                    "h-7 justify-start rounded-lg text-left text-ui font-normal text-muted-foreground/79 hover:bg-transparent hover:text-foreground active:bg-transparent active:text-foreground",
-                                    // Keep the left indent when "Show less" is the only affordance left.
+                                    "h-7 justify-start rounded-lg text-left text-ui font-normal text-muted-foreground hover:bg-transparent hover:text-foreground active:bg-transparent active:text-foreground",
                                     canShowMoreChatThreads
                                       ? "w-auto flex-none px-2"
                                       : "flex-1 pr-2 pl-8",
@@ -7456,7 +8736,7 @@ export default function Sidebar() {
                                     )
                                   }
                                 >
-                                  <span>Show less</span>
+                                  <span>{t("workspace:timeline_showLess")}</span>
                                 </SidebarMenuButton>
                               ) : null}
                             </div>
@@ -7470,10 +8750,7 @@ export default function Sidebar() {
             ) : null}
           </SidebarContent>
 
-          <SidebarFooter
-            // Help and the update button live in the rail; the footer only carries debug tools.
-            className="gap-2 border-sidebar-border border-t-0 p-2 pt-0 font-system-ui"
-          >
+          <SidebarFooter className="gap-2 border-sidebar-border border-t-0 p-2 pt-0 font-system-ui">
             <SidebarMenu>
               <SidebarMenuItem>
                 <div className="flex flex-col gap-1">
@@ -7555,7 +8832,7 @@ export default function Sidebar() {
                 }
               >
                 <ProjectContextMenuIcon icon={FolderOpenIcon} />
-                <span>Open in Finder</span>
+                <span>{t("workspace:project_openInFinder")}</span>
               </MenuItem>
               <MenuItem
                 className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
@@ -7567,7 +8844,7 @@ export default function Sidebar() {
                 }
               >
                 <ProjectContextMenuIcon icon={KanbanIcon} />
-                <span>Open in Kanban</span>
+                <span>{t("workspace:project_openInKanban")}</span>
               </MenuItem>
               <MenuItem
                 className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
@@ -7579,7 +8856,7 @@ export default function Sidebar() {
                 }
               >
                 <ProjectContextMenuIcon icon={CopyIcon} />
-                <span>Copy Path</span>
+                <span>{t("workspace:copyPath")}</span>
               </MenuItem>
               <MenuSeparator />
               {projectContextMenuIsRunning ? (
@@ -7593,7 +8870,7 @@ export default function Sidebar() {
                   }
                 >
                   <ProjectContextMenuIcon icon={StopFilledIcon} />
-                  <span>Stop dev</span>
+                  <span>{t("workspace:project_stopDev")}</span>
                 </MenuItem>
               ) : (
                 <MenuItem
@@ -7606,7 +8883,7 @@ export default function Sidebar() {
                   }
                 >
                   <ProjectContextMenuIcon icon={PlayIcon} />
-                  <span>Start dev</span>
+                  <span>{t("workspace:runDialog_startDev")}</span>
                 </MenuItem>
               )}
               {projectContextMenuHasOpenServer ? (
@@ -7620,58 +8897,32 @@ export default function Sidebar() {
                   }
                 >
                   <ProjectContextMenuIcon icon={ExternalLinkIcon} />
-                  <span>Open dev server</span>
+                  <span>{t("workspace:project_openDevServer")}</span>
                 </MenuItem>
               ) : null}
-              <MenuSub keepOpenOnFocusOut>
-                <MenuSubTrigger className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}>
-                  {/* The glyph is the project's current space, so the row doubles as a
-                      read-out of where it lives today. It wears the same secondary tone
-                      as every other leading glyph in this menu. */}
+              <MoveProjectToSpaceMenu
+                spaceId={projectContextMenuProject.spaceId ?? null}
+                spaces={spaces}
+                voidSpace={voidSpace}
+                onMove={(spaceId) =>
+                  void handleMoveProjectToSpace(projectContextMenuProject.id, spaceId)
+                }
+              >
+                <MenuSeparator />
+                <MenuItem
+                  className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
+                  onClick={() => {
+                    const projectId = projectContextMenuProject.id;
+                    handleCloseProjectContextMenu();
+                    openSpaceCreator(projectId);
+                  }}
+                >
                   <span className={PROJECT_CONTEXT_MENU_ICON_CLASS_NAME}>
-                    <SpaceIcon
-                      icon={spaceDisplayIcon(projectContextMenuProject.spaceId, spaces, voidSpace)}
-                    />
+                    <AddPlusIcon />
                   </span>
-                  <span>Move to space</span>
-                </MenuSubTrigger>
-                <ComposerPickerMenuSubPopup className="min-w-48">
-                  <MenuRadioGroup
-                    value={spaceKey(projectContextMenuProject.spaceId ?? null)}
-                    onValueChange={(value) => {
-                      void handleMoveProjectToSpace(
-                        projectContextMenuProject.id,
-                        value === VOID_SPACE_KEY ? null : SpaceId.makeUnsafe(value),
-                      );
-                    }}
-                  >
-                    <MenuRadioItem value={VOID_SPACE_KEY}>
-                      <SpaceIcon icon={voidSpace.icon} className="size-3.5" />
-                      <span className="min-w-0 truncate">{voidSpace.name}</span>
-                    </MenuRadioItem>
-                    {spaces.map((space) => (
-                      <MenuRadioItem key={space.id} value={space.id}>
-                        <SpaceIcon icon={space.icon} className="size-3.5" />
-                        <span className="min-w-0 truncate">{space.name}</span>
-                      </MenuRadioItem>
-                    ))}
-                  </MenuRadioGroup>
-                  <MenuSeparator />
-                  <MenuItem
-                    className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
-                    onClick={() => {
-                      const projectId = projectContextMenuProject.id;
-                      setProjectContextMenuState(null);
-                      openSpaceCreator(projectId);
-                    }}
-                  >
-                    <span className={PROJECT_CONTEXT_MENU_ICON_CLASS_NAME}>
-                      <AddPlusIcon />
-                    </span>
-                    <span>New space…</span>
-                  </MenuItem>
-                </ComposerPickerMenuSubPopup>
-              </MenuSub>
+                  <span>{t("workspace:newSpace2")}</span>
+                </MenuItem>
+              </MoveProjectToSpaceMenu>
               <MenuSeparator />
               <MenuItem
                 className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
@@ -7680,7 +8931,7 @@ export default function Sidebar() {
                 }
               >
                 <ProjectContextMenuIcon icon={PencilIcon} />
-                <span>Edit project</span>
+                <span>{t("workspace:editProject")}</span>
               </MenuItem>
               {isGroupContainerProject(projectContextMenuProject, {
                 homeDir,
@@ -7699,7 +8950,7 @@ export default function Sidebar() {
                     }
                   >
                     <ProjectContextMenuIcon icon={BotIcon} />
-                    <span>Edit coordinator</span>
+                    <span>{t("workspace:editCoordinator")}</span>
                   </MenuItem>
                   <MenuItem
                     className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
@@ -7727,7 +8978,7 @@ export default function Sidebar() {
                 }
               >
                 <ProjectContextMenuIcon icon={FolderOpenIcon} />
-                <span>Change project path…</span>
+                <span>{t("workspace:changeProjectPath2")}</span>
               </MenuItem>
               <MenuItem
                 className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
@@ -7755,7 +9006,7 @@ export default function Sidebar() {
                   }
                 >
                   <ProjectContextMenuIcon icon={ArchiveIcon} />
-                  <span>Archive threads</span>
+                  <span>{t("workspace:project_archiveThreads")}</span>
                 </MenuItem>
               ) : null}
               {projectContextMenuHasAnyThreads ? (
@@ -7769,7 +9020,7 @@ export default function Sidebar() {
                   }
                 >
                   <ProjectContextMenuIcon icon={Trash2} />
-                  <span>Delete threads</span>
+                  <span>{t("workspace:project_deleteThreads")}</span>
                 </MenuItem>
               ) : null}
               <MenuSeparator />
@@ -7780,7 +9031,7 @@ export default function Sidebar() {
                 }
               >
                 <ProjectContextMenuIcon icon={XIcon} />
-                <span>Remove</span>
+                <span>{t("workspace:edit_remove")}</span>
               </MenuItem>
             </MenuGroup>
           </ComposerPickerMenuPopup>
@@ -7812,7 +9063,7 @@ export default function Sidebar() {
                 }}
               >
                 <SidebarContextMenuIcon icon={CustomizeIcon} />
-                <span>Customize</span>
+                <span>{t("workspace:customize")}</span>
               </MenuItem>
             </MenuGroup>
           </ComposerPickerMenuPopup>
@@ -7831,18 +9082,18 @@ export default function Sidebar() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base">
               <PlayIcon className="size-4 text-emerald-500" />
-              Start dev
+              {t("workspace:runDialog_startDev")}
             </DialogTitle>
             <DialogDescription>
-              {projectRunDialogProject ? projectRunDialogProject.name : "Project"}
+              {projectRunDialogProject ? projectRunDialogProject.name : t("chat:detail_project")}
             </DialogDescription>
           </DialogHeader>
           <DialogPanel className="space-y-2">
             <label
               htmlFor="project-run-command-input"
-              className="block text-ui-xs font-medium text-[var(--color-text-foreground-secondary)]"
+              className="block text-ui-xs font-medium text-muted-foreground"
             >
-              Command
+              {t("workspace:scripts_command")}
             </label>
             <Input
               id="project-run-command-input"
@@ -7851,50 +9102,54 @@ export default function Sidebar() {
               autoComplete="off"
               autoCapitalize="off"
               autoCorrect="off"
-              placeholder="e.g. npm run dev"
+              placeholder={t("workspace:runDialog_commandPlaceholder")}
               value={projectRunDialogCommandDraft}
               aria-invalid={projectRunDialogCommandIsValid ? undefined : true}
               onChange={(event) => setProjectRunDialogCommandDraft(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter") {
+                if (event.key === "Enter" && !isImeComposingKeyEvent(event.nativeEvent)) {
                   event.preventDefault();
                   handleConfirmProjectRun();
                 }
               }}
             />
             {projectRunDialogCommandIsValid ? null : (
-              <p className="text-ui-sm text-destructive">Enter a command to run.</p>
+              <p className="text-ui-sm text-destructive">{t("workspace:runDialog_enterCommand")}</p>
             )}
           </DialogPanel>
           <DialogFooter>
             <Button variant="outline" onClick={closeProjectRunDialog}>
-              Cancel
+              {t("common:form_cancel")}
             </Button>
             <Button
               onClick={handleConfirmProjectRun}
               disabled={!projectRunDialogCommandIsValid || Boolean(projectRunDialogExistingRun)}
             >
               <PlayIcon className="size-4" />
-              Run
+              {t("workspace:runDialog_run")}
             </Button>
           </DialogFooter>
         </DialogPopup>
       </Dialog>
 
-      <SnoozeUntilDialog
-        open={snoozeDialogThreadId !== null}
-        currentSnoozedUntil={
-          snoozeDialogThreadId
-            ? (sidebarThreadSummaryById[snoozeDialogThreadId]?.snoozedUntil ?? null)
-            : null
-        }
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) setSnoozeDialogThreadId(null);
-        }}
-        onSnooze={(deadline) => {
-          if (snoozeDialogThreadId !== null) snoozeThread(snoozeDialogThreadId, deadline);
-        }}
-      />
+      {snoozeDialogThreadId !== null || snoozeDialogMounted ? (
+        <Suspense fallback={null}>
+          <LazySnoozeUntilDialog
+            open={snoozeDialogThreadId !== null}
+            currentSnoozedUntil={
+              snoozeDialogThreadId
+                ? (sidebarThreadSummaryById[snoozeDialogThreadId]?.snoozedUntil ?? null)
+                : null
+            }
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) setSnoozeDialogThreadId(null);
+            }}
+            onSnooze={(deadline) => {
+              if (snoozeDialogThreadId !== null) snoozeThread(snoozeDialogThreadId, deadline);
+            }}
+          />
+        </Suspense>
+      ) : null}
       <RenameThreadDialog
         open={renameDialogThreadId !== null}
         currentTitle={
@@ -7912,88 +9167,72 @@ export default function Sidebar() {
       />
 
       {relocateProjectDialogProject ? (
-        <RelocateProjectDialog
-          projectId={relocateProjectDialogProject.id}
-          workspaceRoot={relocateProjectDialogProject.cwd}
-          onOpenChange={(open) => {
-            if (!open) setRelocateProjectDialogId(null);
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazyRelocateProjectDialog
+            projectId={relocateProjectDialogProject.id}
+            workspaceRoot={relocateProjectDialogProject.cwd}
+            onOpenChange={(open) => {
+              if (!open) setRelocateProjectDialogId(null);
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {editProjectDialogProject ? (
-        <EditProjectDialog
-          open={editProjectDialog?.open ?? false}
-          cwd={editProjectDialogProject.cwd}
-          folderName={editProjectDialogProject.folderName}
-          initialValue={{
-            name: editProjectDialogProject.localName ?? "",
-            appearance: editProjectDialogProject.appearance ?? null,
-          }}
-          onOpenChange={(nextOpen) => {
-            if (!nextOpen)
-              setEditProjectDialog((current) => current && { ...current, open: false });
-          }}
-          onSave={(next) =>
-            handleEditProjectSave(
-              editProjectDialogProject.id,
-              next,
-              editProjectDialogProject.localName,
-            )
-          }
-        />
+        <Suspense fallback={null}>
+          <LazyEditProjectDialog
+            open={editProjectDialog?.open ?? false}
+            cwd={editProjectDialogProject.cwd}
+            folderName={editProjectDialogProject.folderName}
+            initialValue={{
+              name: editProjectDialogProject.localName ?? "",
+              appearance: editProjectDialogProject.appearance ?? null,
+              additionalFolders: editProjectDialogProject.additionalFolders ?? [],
+            }}
+            editFolders={editProjectDialogProject.kind === "project"}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen)
+                setEditProjectDialog((current) => current && { ...current, open: false });
+            }}
+            onSave={(next) =>
+              handleEditProjectSave(editProjectDialogProject.id, next, {
+                localName: editProjectDialogProject.localName,
+                additionalFolders: editProjectDialogProject.additionalFolders ?? [],
+              })
+            }
+          />
+        </Suspense>
       ) : null}
 
       {projectAgentDialogProject ? (
-        <GroupSettingsDialog
-          key={projectAgentDialogProject.id}
-          open={projectAgentDialogState !== null}
-          mode={projectAgentDialogState?.mode ?? "onboarding"}
-          projectId={projectAgentDialogProject.id}
-          projectName={projectAgentDialogProject.name}
-          workspacePath={projectAgentDialogProject.cwd}
-          defaultModelSelection={projectAgentDialogProject.defaultModelSelection ?? null}
-          allowDiscard={projectAgentDialogState?.discardable === true}
-          onOpenChange={(open) => {
-            if (!open) {
-              setProjectAgentDialogState(null);
-            }
-          }}
-          onSaved={(overview) => {
-            if (projectAgentDialogState?.mode !== "onboarding") return;
-            const coordinatorThreadId = overview.config?.coordinatorThreadId;
-            const firstMessage = projectAgentDialogState.firstMessage;
-            if (coordinatorThreadId && firstMessage) {
-              void postGroupPickupMessage(coordinatorThreadId, firstMessage);
-            }
-            if (coordinatorThreadId) {
-              pendingCoordinatorActivationRef.current?.cancel();
-              pendingCoordinatorActivationRef.current = {
-                pathname,
-                cancel: activateThreadWhenHydrated({
-                  hasThread: () =>
-                    useStore.getState().sidebarThreadSummaryById[coordinatorThreadId] !== undefined,
-                  subscribe: (listener) => useStore.subscribe(listener),
-                  // The sidebar intent path resolves against the summary map captured at
-                  // render time; a thread created by this dialog hydrates later, so wait
-                  // for its row and then open it directly.
-                  activate: () => {
-                    prewarmThreadDetailForIntent(coordinatorThreadId);
-                    setOptimisticActiveThreadId(coordinatorThreadId);
-                    setSelectionAnchor(coordinatorThreadId);
-                    openChatThreadPage(coordinatorThreadId);
-                    rememberLastThreadRouteNow({ threadId: coordinatorThreadId });
-                    void navigate({
-                      to: "/$threadId",
-                      params: { threadId: coordinatorThreadId },
-                      search: (previous) => ({ ...previous, splitViewId: undefined }),
-                    });
-                  },
-                }),
-              };
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazyGroupSettingsDialog
+            key={projectAgentDialogProject.id}
+            open={projectAgentDialogState !== null}
+            mode={projectAgentDialogState?.mode ?? "onboarding"}
+            projectId={projectAgentDialogProject.id}
+            projectName={projectAgentDialogProject.name}
+            workspacePath={projectAgentDialogProject.cwd}
+            defaultModelSelection={projectAgentDialogProject.defaultModelSelection ?? null}
+            allowDiscard={projectAgentDialogState?.discardable === true}
+            onOpenChange={(open) => {
+              if (!open) {
+                setProjectAgentDialogState(null);
+              }
+            }}
+            onSaved={(overview) => {
+              if (projectAgentDialogState?.mode !== "onboarding") return;
+              const coordinatorThreadId = overview.config?.coordinatorThreadId;
+              const firstMessage = projectAgentDialogState.firstMessage;
+              if (coordinatorThreadId && firstMessage) {
+                void postGroupPickupMessage(coordinatorThreadId, firstMessage);
+              }
+              if (coordinatorThreadId) {
+                openNewCoordinator(coordinatorThreadId);
+              }
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {searchPaletteOpen ? (
@@ -8010,11 +9249,7 @@ export default function Sidebar() {
           actions={[...searchPaletteActions, ...searchPaletteNavigationActions]}
           projects={searchPaletteProjects}
           projectById={projectById}
-          onCreateChat={() =>
-            // Segment-aware, matching the sidebar's + action: "New chat" from the palette while
-            // on the Groups segment opens a group chat, not a home draft.
-            void (isOnGroups ? handleCreateGroupChat() : handleCreateHomeChat())
-          }
+          onCreateChat={() => void handleCreatePaletteChat()}
           onCreateThread={handlePrimaryNewThread}
           onAddProjectPath={addProjectFromPath}
           homeDir={homeDir}
@@ -8023,8 +9258,8 @@ export default function Sidebar() {
               to: "/settings",
               search: (previous) => ({
                 ...previous,
-                section: section === "general" ? undefined : section,
-                target: options?.target,
+                ...(section === "usage" ? { computer: "local" } : {}),
+                ...settingsPageSearch(section, options?.target),
               }),
             });
           }}
@@ -8032,14 +9267,49 @@ export default function Sidebar() {
           onOpenUsageSettings={() => {
             void navigate({
               to: "/settings",
-              search: { section: "usage" },
+              search: { section: "usage", computer: "local" },
             });
           }}
-          onOpenProject={handleOpenProjectFromSearch}
+          onOpenProject={(projectId, host, session) => {
+            if (!host) {
+              handleOpenProjectFromSearch(projectId);
+              return;
+            }
+            const navigation = session && readAvailableWorkspaceNavigation(session);
+            if (
+              !session ||
+              !navigation ||
+              !session.summary?.projects.some((project) => project.id === projectId)
+            )
+              return;
+            void navigation
+              .openProject(projectId)
+              .then((path) => openWorkspacePath(session, path))
+              .catch((error: unknown) => {
+                toastManager.add({
+                  type: "error",
+                  title: "Could not open project",
+                  description:
+                    error instanceof Error ? error.message : "Try again after reconnecting.",
+                });
+              });
+          }}
           providerInstances={sidebarProviderInstances}
           onImportThread={handleImportThread}
-          onOpenThread={(threadId) => {
-            activateThreadFromSidebarIntent(ThreadId.makeUnsafe(threadId));
+          onOpenImportedThread={(threadId) => {
+            void navigate({ to: "/$threadId", params: { threadId } });
+          }}
+          onOpenThread={(threadId, host, session) => {
+            if (!host) {
+              activateThreadFromSidebarIntent(ThreadId.makeUnsafe(threadId));
+              return;
+            }
+            if (
+              session?.summary?.threads.some(
+                (thread) => thread.id === threadId && !thread.archivedAt,
+              )
+            )
+              openWorkspacePath(session, `/${threadId}`);
           }}
         />
       ) : null}
@@ -8047,8 +9317,7 @@ export default function Sidebar() {
   );
 }
 
-// Message text projections keyed by the thread's message array, which the
-// store keeps reference-stable while that thread's messages are unchanged.
+// Keyed by the thread's message array, which the store keeps reference-stable while that thread's messages are unchanged.
 const searchPaletteMessagesByThreadMessages = new WeakMap<
   Thread["messages"],
   SidebarSearchThread["messages"]
@@ -8079,14 +9348,34 @@ function SidebarSearchPaletteController(props: {
   onOpenSettings: (section?: SettingsSectionId, options?: { target?: string }) => void;
   onOpenFeedback: () => void;
   onOpenUsageSettings: () => void;
-  onOpenProject: (projectId: string) => void;
+  onOpenProject: (projectId: string, host?: SidebarSearchHost, session?: WorkspaceSession) => void;
   providerInstances: readonly ProviderInstanceOption[];
   onImportThread: (target: ThreadImportTarget, externalId: string) => Promise<void>;
-  onOpenThread: (threadId: string) => void;
+  onOpenImportedThread: (threadId: ThreadId) => void;
+  onOpenThread: (threadId: string, host?: SidebarSearchHost, session?: WorkspaceSession) => void;
 }) {
+  const sessions = useWorkspaceSessions();
+  const remoteSearch = useMemo(() => {
+    const search = workspaceSidebarSearch(sessions);
+    const sessionBySearchHost = new Map<SidebarSearchHost, WorkspaceSession>();
+    const sessionByEnvironmentId = new Map<string, WorkspaceSession>();
+    for (const entry of sessions) {
+      const environmentId = entry.host.executionScope.environmentId;
+      if (!sessionByEnvironmentId.has(environmentId))
+        sessionByEnvironmentId.set(environmentId, entry);
+    }
+    for (const result of [...search.projects, ...search.threads]) {
+      if (!result.host) continue;
+      const session = sessionByEnvironmentId.get(result.host.environmentId);
+      if (session) sessionBySearchHost.set(result.host, session);
+    }
+    return { ...search, sessionBySearchHost };
+  }, [sessions]);
+  const searchProjects = useMemo(
+    () => [...props.projects, ...remoteSearch.projects],
+    [props.projects, remoteSearch.projects],
+  );
   const selectAllThreads = useMemo(() => createAllThreadsSelector(), []);
-  // Search keeps automation-run threads as an intent-driven escape hatch, while
-  // structurally nested side chats stay out of standalone thread results.
   const selectSidebarDisplayThreads = useMemo(
     () => createSidebarDisplayThreadsSelector({ includeSnoozed: true }),
     [],
@@ -8106,10 +9395,7 @@ function SidebarSearchPaletteController(props: {
     importCandidates,
     importProviderCapabilityQueries.map((query) => query.data),
   ).filter((target) => isBetaFeatureOn(target.provider));
-  // `threads` is rebuilt on every streamed store flush, so this projection is
-  // cheap by construction (message text is cached per thread-messages array
-  // below) and its result keeps the previous identity while nothing the
-  // palette shows has changed, sparing the palette a full rescore per token.
+  // Threads rebuild on every streamed flush; the result keeps its identity while nothing shown changes, sparing a palette rescore per token.
   const rebuiltSearchPaletteThreads = useMemo<SidebarSearchThread[]>(() => {
     const threadById = new Map(threads.map((thread) => [thread.id, thread] as const));
     const searchProjectById = new Map(
@@ -8138,9 +9424,25 @@ function SidebarSearchPaletteController(props: {
       ];
     });
   }, [props.projectById, props.projects, sidebarDisplayThreads, threads]);
-  const searchPaletteThreads = useStableValue(
-    rebuiltSearchPaletteThreads,
-    areSidebarSearchThreadListsEqual,
+  const searchPaletteThreadData = useStableValue(
+    {
+      threads: [...rebuiltSearchPaletteThreads, ...remoteSearch.threads],
+      sessionBySearchHost: remoteSearch.sessionBySearchHost,
+    },
+    (previous, next) =>
+      areSidebarSearchThreadListsEqual(previous.threads, next.threads) &&
+      previous.threads.every((thread, index) => {
+        const previousSession = thread.host
+          ? previous.sessionBySearchHost.get(thread.host)
+          : undefined;
+        const nextHost = next.threads[index]?.host;
+        const nextSession = nextHost ? next.sessionBySearchHost.get(nextHost) : undefined;
+        if (!previousSession || !nextSession) return previousSession === nextSession;
+        return (
+          previousSession.host === nextSession.host &&
+          previousSession.navigation === nextSession.navigation
+        );
+      }),
   );
 
   return (
@@ -8150,8 +9452,8 @@ function SidebarSearchPaletteController(props: {
       onModeChange={props.onModeChange}
       onOpenChange={props.onOpenChange}
       actions={props.actions}
-      projects={props.projects}
-      threads={searchPaletteThreads}
+      projects={searchProjects}
+      threads={searchPaletteThreadData.threads}
       onCreateChat={props.onCreateChat}
       onCreateThread={props.onCreateThread}
       onAddProjectPath={props.onAddProjectPath}
@@ -8159,11 +9461,28 @@ function SidebarSearchPaletteController(props: {
       onOpenSettings={props.onOpenSettings}
       onOpenFeedback={props.onOpenFeedback}
       onOpenUsageSettings={props.onOpenUsageSettings}
-      onOpenProject={props.onOpenProject}
+      onOpenProject={(id, host) => {
+        if (!host) {
+          props.onOpenProject(id);
+          return;
+        }
+        const session = remoteSearch.sessionBySearchHost.get(host);
+        if (session && readAvailableWorkspaceNavigation(session))
+          props.onOpenProject(id, host, session);
+      }}
       importTargets={importTargets}
       onImportThread={props.onImportThread}
+      onOpenImportedThread={props.onOpenImportedThread}
       onImportProjects={(providers) => useProjectImportDialogStore.getState().openDialog(providers)}
-      onOpenThread={props.onOpenThread}
+      onOpenThread={(id, host) => {
+        if (!host) {
+          props.onOpenThread(id);
+          return;
+        }
+        const session = searchPaletteThreadData.sessionBySearchHost.get(host);
+        if (session && readAvailableWorkspaceNavigation(session))
+          props.onOpenThread(id, host, session);
+      }}
     />
   );
 }

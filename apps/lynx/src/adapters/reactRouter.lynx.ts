@@ -127,9 +127,19 @@ function useResolvedLocation(): ResolvedLocation {
 /** Identity only: upstream keys per-router caches on the router object. */
 export interface LynxRouter {
   readonly navigate: (options: LynxNavigateOptions) => Promise<void>;
+  /**
+   * inert: the memory history has no load phase, so no router event ever fires.
+   * Upstream's `EventRouter` listens to "onBeforeLoad" to subscribe a thread's
+   * detail a frame early; on Lynx that subscription starts from its layout
+   * effect, as it did before upstream added the listener.
+   */
+  readonly subscribe: (event: string, listener: (event: never) => void) => () => void;
 }
 
-const lynxRouter: LynxRouter = { navigate: (options) => navigate(options) };
+const lynxRouter: LynxRouter = {
+  navigate: (options) => navigate(options),
+  subscribe: () => () => {},
+};
 
 /** One router for the app's one history; stable across renders. */
 export function useRouter(): LynxRouter {

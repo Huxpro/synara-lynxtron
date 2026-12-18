@@ -1,22 +1,15 @@
-// FILE: PastedTextChip.tsx
-// Purpose: Attachment-style "pasted text" cards for the collapsed big-paste feature
-//   - the composer card (insert-into-field / remove) and the transcript card
-//   (click-to-expand echo of a sent paste).
-// Layer: Chat composer/transcript presentation
-
 import { type ButtonHTMLAttributes, type ReactNode, useState } from "react";
 
-import { ChevronRightIcon, FileIcon } from "~/lib/icons";
+import { ChevronRightIcon, AttachedFileIcon } from "~/lib/icons";
 import { formatPastedTextCountLabel, pastedTextTitle } from "~/lib/composerPastedText";
 import { AttachmentCard } from "./AttachmentCard";
+import { useTranslation } from "~/i18n";
 
 interface PastedTextCardMetrics {
   lineCount: number;
   charCount: number;
 }
 
-// Shared underlined affordance under the card title ("Show in text field" /
-// "Show text"). Callers supply the content and behavior; the treatment is fixed.
 function PastedTextCardAction({ children, ...props }: ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button
@@ -42,15 +35,17 @@ function PastedTextCardShell({
   onRemove?: () => void;
   className?: string;
 }) {
+  const { t, formatLocale } = useTranslation();
   return (
     <AttachmentCard
-      size="sm"
       className={className}
-      icon={<FileIcon className="size-3" />}
-      title={pastedTextTitle(text)}
+      icon={<AttachedFileIcon />}
+      title={pastedTextTitle(text, t("chat:pastedText"))}
       subtitle={action}
       onRemove={onRemove}
-      removeLabel={`Remove pasted text (${formatPastedTextCountLabel(metrics)})`}
+      removeLabel={t("chat:removePastedText", {
+        countLabel: formatPastedTextCountLabel(metrics, t, formatLocale),
+      })}
     />
   );
 }
@@ -62,14 +57,14 @@ interface ComposerPastedTextCardProps {
   onRemove: () => void;
 }
 
-// Composer attachment card: a document tile, the first line of the paste, and a
-// "Show in text field" action that drops the full text back into the editor.
 export function ComposerPastedTextCard({
   text,
   metrics,
   onShowInTextField,
   onRemove,
 }: ComposerPastedTextCardProps) {
+  const { t } = useTranslation();
+
   return (
     <PastedTextCardShell
       text={text}
@@ -80,7 +75,7 @@ export function ComposerPastedTextCard({
           onMouseDown={(event) => event.preventDefault()}
           onClick={onShowInTextField}
         >
-          Show in text field
+          {t("chat:showInTextField")}
           <ChevronRightIcon className="size-2.5" />
         </PastedTextCardAction>
       }
@@ -93,9 +88,9 @@ interface UserMessagePastedTextCardProps {
   metrics: PastedTextCardMetrics;
 }
 
-// Transcript echo: the same card, but the action expands the full pasted content
-// in place (read-only) instead of editing.
 export function UserMessagePastedTextCard({ text, metrics }: UserMessagePastedTextCardProps) {
+  const { t, formatLocale } = useTranslation();
+
   const [expanded, setExpanded] = useState(false);
 
   return (
@@ -108,8 +103,10 @@ export function UserMessagePastedTextCard({ text, metrics }: UserMessagePastedTe
             aria-expanded={expanded}
             onClick={() => setExpanded((value) => !value)}
           >
-            {expanded ? "Hide text" : "Show text"}
-            <span className="opacity-65">· {formatPastedTextCountLabel(metrics)}</span>
+            {expanded ? t("chat:hideText") : t("chat:showText")}
+            <span className="opacity-65">
+              · {formatPastedTextCountLabel(metrics, t, formatLocale)}
+            </span>
           </PastedTextCardAction>
         }
       />

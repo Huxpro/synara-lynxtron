@@ -8,7 +8,7 @@ describe("SettingsPanelHeaderComposition", () => {
   it("uses the canonical settings taxonomy copy", () => {
     expect(resolveSettingsPanelHeader("general")).toEqual({
       title: "General",
-      description: "Choose defaults for new chats, navigation, and the Environment panel.",
+      description: "Defaults for new chats, power, time, and getting started.",
     });
     expect(resolveSettingsPanelHeader("appearance").title).toBe("Appearance");
   });

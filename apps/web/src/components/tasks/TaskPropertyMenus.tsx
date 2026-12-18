@@ -1,9 +1,3 @@
-// FILE: TaskPropertyMenus.tsx
-// Purpose: The to-do property pickers (priority, project, due date) shared by the task
-//          row and the task inspector — each surface supplies its own trigger chrome.
-// Layer: Tasks UI component
-// Exports: TaskPriorityMenu, TaskProjectMenu, TaskDueMenu
-
 import type { ProjectId, TodoDueDate, TodoPriority } from "@synara/contracts";
 import type { ReactElement, ReactNode } from "react";
 
@@ -12,11 +6,10 @@ import { ComposerPickerMenuPopup } from "~/components/chat/ComposerPickerMenuPop
 import { Menu, MenuItem, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "~/components/ui/menu";
 import { TaskPriorityGlyph } from "./TaskGlyphs";
 import { DUE_PRESET_OPTIONS, resolveDuePreset, TODO_PRIORITY_OPTIONS } from "./tasks.logic";
+import { useTranslation } from "~/i18n";
 
-/** What every property picker takes besides its own value: the trigger it opens from. */
 interface TaskPropertyMenuProps {
   trigger: ReactElement;
-  /** What the trigger shows — the property's current value. */
   children: ReactNode;
   align?: "start" | "end" | undefined;
 }
@@ -54,6 +47,7 @@ export function TaskPriorityMenu({
   priority: TodoPriority;
   onChange: (priority: TodoPriority) => void;
 }) {
+  const { t } = useTranslation();
   return (
     <TaskPropertyMenu
       trigger={trigger}
@@ -66,7 +60,7 @@ export function TaskPriorityMenu({
           <MenuRadioItem key={option.value} value={option.value} closeOnClick>
             <span className="flex items-center gap-2">
               <TaskPriorityGlyph priority={option.value} />
-              {option.label}
+              {t(option.labelKey)}
             </span>
           </MenuRadioItem>
         ))}
@@ -87,12 +81,14 @@ export function TaskProjectMenu({
   projectOptions: ReadonlyArray<{ id: ProjectId; name: string }>;
   onChange: (projectId: ProjectId | null) => void;
 }) {
+  const { t } = useTranslation();
+
   return (
     <ProjectMenuPicker
       projectOptions={projectOptions}
       selectedProjectId={projectId}
       onProjectIdChange={onChange}
-      noneOption={{ label: "No project", onSelect: () => onChange(null) }}
+      noneOption={{ label: t("workspace:kanban_noProject"), onSelect: () => onChange(null) }}
       closeOnSelect
       align={align ?? "start"}
       trigger={trigger}
@@ -114,6 +110,8 @@ export function TaskDueMenu({
   now: Date;
   onChange: (dueDate: TodoDueDate | null) => void;
 }) {
+  const { t } = useTranslation();
+
   return (
     <TaskPropertyMenu
       trigger={trigger}
@@ -123,10 +121,10 @@ export function TaskDueMenu({
     >
       {DUE_PRESET_OPTIONS.map((option) => (
         <MenuItem key={option.value} onClick={() => onChange(resolveDuePreset(option.value, now))}>
-          {option.label}
+          {t(option.labelKey)}
         </MenuItem>
       ))}
-      {dueDate ? <MenuItem onClick={() => onChange(null)}>No due date</MenuItem> : null}
+      {dueDate ? <MenuItem onClick={() => onChange(null)}>{t("common:noDueDate")}</MenuItem> : null}
     </TaskPropertyMenu>
   );
 }

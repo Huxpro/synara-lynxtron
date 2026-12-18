@@ -13,11 +13,11 @@ import {
 
 import { PROVIDER_DISPLAY_NAMES } from "@synara/contracts";
 import { isProviderKind } from "@synara-web/providerOrdering";
+import { t } from "~/i18n";
 import type { ContextMenuItem, ServerProviderStatus, ServerSettingsView } from "@synara/contracts";
 import { contextMenuGroup } from "@synara-web/lib/contextMenuGroup";
 import {
   resolveThreadHandoffAvailability,
-  canContinueThreadHandoff,
   canCreateThreadHandoff,
   resolveAvailableHandoffTargets,
   type ThreadHandoffTarget,
@@ -100,24 +100,6 @@ export function resolveNativeThreadHandoffTargets(
   });
 }
 
-/**
- * The targets that can take over the same thread (upstream's
- * `continueHandoffTargets` in `ChatView.tsx` and `Sidebar.tsx`): every other
- * provider, never another account of the thread's own.
- */
-export function resolveNativeContinueHandoffTargets(
-  thread: Pick<ThreadHeaderSummary, "modelSelection"> | undefined,
-  targets: readonly ThreadHandoffTarget[],
-): readonly ThreadHandoffTarget[] {
-  if (!thread) return [];
-  return targets.filter((target) =>
-    canContinueThreadHandoff({
-      sourceProvider: thread.modelSelection.provider,
-      targetProvider: target.provider,
-    }),
-  );
-}
-
 export interface NativeThreadHandoffMenuAction {
   readonly destination: "this-thread" | "new-thread";
   readonly target: ThreadHandoffTarget;
@@ -125,37 +107,39 @@ export interface NativeThreadHandoffMenuAction {
 
 /**
  * The thread menu's Handoff rows, as upstream's `Sidebar.tsx` builds them: one
- * "Handoff" row whose submenu lists "<provider> in this thread" and
- * "<provider> in a new thread", or a single plain row when there is one choice.
+ * "Handoff" row whose submenu lists "<target> in this thread" and
+ * "<target> in a new thread" for every target (since v1.6.8 another account of the
+ * thread's own provider can take over in place too).
  * Upstream's `contextMenuGroup` returns the submenu as `children`; the Lynx
  * host menu reads `submenu`.
  */
 export function buildNativeThreadHandoffMenuItems(
   handoffTargets: readonly ThreadHandoffTarget[],
-  continueHandoffTargets: readonly ThreadHandoffTarget[],
 ): ContextMenuItem<string>[] {
-  return contextMenuGroup<string>({ id: "handoff", label: "Handoff", separatorBefore: true }, [
-    ...continueHandoffTargets.map((target) => ({
-      id: `handoff-here:${target.instanceId}`,
-      label: `${target.label} in this thread`,
-      standaloneLabel: `Handoff to ${target.label} in this thread`,
-    })),
-    ...handoffTargets.map((target, index) => ({
-      id: `handoff:${target.instanceId}`,
-      label: continueHandoffTargets.length > 0 ? `${target.label} in a new thread` : target.label,
-      standaloneLabel: `Handoff to ${target.label}`,
-      ...(index === 0 && continueHandoffTargets.length > 0 ? { separatorBefore: true } : {}),
-    })),
-  ]).map(({ children, ...item }) => (children ? { ...item, submenu: children } : item));
+  return contextMenuGroup<string>(
+    { id: "handoff", label: t("workspace:handoff"), separatorBefore: true },
+    [
+      ...handoffTargets.map((target) => ({
+        id: `handoff-here:${target.instanceId}`,
+        label: t("workspace:inThisThread", { value0: target.label }),
+        standaloneLabel: t("workspace:handoffToInThisThread", { value0: target.label }),
+      })),
+      ...handoffTargets.map((target, index) => ({
+        id: `handoff:${target.instanceId}`,
+        label: t("workspace:inANewThread", { value0: target.label }),
+        standaloneLabel: t("workspace:handoffTo", { value0: target.label }),
+        ...(index === 0 ? { separatorBefore: true } : {}),
+      })),
+    ],
+  ).map(({ children, ...item }) => (children ? { ...item, submenu: children } : item));
 }
 
 /** The handoff a thread-menu action id names, or `null` for any other action. */
 export function resolveNativeThreadHandoffMenuAction(
   action: string,
   handoffTargets: readonly ThreadHandoffTarget[],
-  continueHandoffTargets: readonly ThreadHandoffTarget[],
 ): NativeThreadHandoffMenuAction | null {
-  const continueTarget = continueHandoffTargets.find(
+  const continueTarget = handoffTargets.find(
     (target) => action === `handoff-here:${target.instanceId}`,
   );
   if (continueTarget) return { destination: "this-thread", target: continueTarget };

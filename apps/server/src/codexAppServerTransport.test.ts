@@ -47,8 +47,6 @@ describe("Codex app-server transport", () => {
   });
 
   it("drops an invalid UTF-8 line without ending the stream", () => {
-    // Subprocess output can leak onto app-server stdout; one undecodable line
-    // must not take the session down with it.
     const framer = new CodexJsonlFramer(64);
     expect(
       framer.push(Buffer.concat([Buffer.from([0xff, 0x0a]), Buffer.from('{"id":3}\n')])),
@@ -148,16 +146,5 @@ describe("Codex app-server transport", () => {
     await expect(writer.write({ payload: "x".repeat(32) })).rejects.toBeInstanceOf(
       CodexAppServerTransportError,
     );
-  });
-
-  it("uses the Codex-specific message in the error stack header", () => {
-    const error = new CodexAppServerTransportError({
-      reason: "frame-too-large",
-      maxBytes: 16,
-      observedBytes: 17,
-    });
-
-    expect(error.message).toBe("Codex app-server JSONL frame exceeded its byte limit (17/16).");
-    expect(error.stack?.split("\n", 1)[0]).toContain(error.message);
   });
 });

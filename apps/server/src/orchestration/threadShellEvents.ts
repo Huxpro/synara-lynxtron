@@ -1,4 +1,5 @@
 import type { OrchestrationEvent } from "@synara/contracts";
+import { isBackgroundTaskActivity } from "@synara/shared/backgroundTasks";
 
 const THREAD_SHELL_SUMMARY_ACTIVITY_KINDS = new Set([
   "approval.requested",
@@ -20,6 +21,8 @@ export const THREAD_PROJECTION_EVENT_TYPES = new Set<OrchestrationEvent["type"]>
   "thread.runtime-mode-set",
   "thread.interaction-mode-set",
   "thread.turn-start-requested",
+  "thread.turn-interrupt-requested",
+  "thread.session-stop-requested",
   "thread.session-set",
   "thread.turn-diff-completed",
   "thread.deleted",
@@ -52,13 +55,7 @@ export function shouldApplyThreadsProjection(event: OrchestrationEvent): boolean
   return THREAD_PROJECTION_EVENT_TYPES.has(event.type);
 }
 
-/**
- * Events handled by the deferred shell-summary projector.
- *
- * Interaction counts are maintained atomically by the pending-interaction
- * projector, which already owns the before/after settlement state. Keeping
- * them out of the deferred projector avoids rescanning activity history.
- */
+/** The pending-interaction projector owns settlement state and keeps counts atomically; keeping them out avoids rescanning activity history. */
 export function shouldApplyDeferredThreadShellSummary(event: OrchestrationEvent): boolean {
   if (!DEFERRED_THREAD_SHELL_SUMMARY_EVENT_TYPES.has(event.type)) {
     return false;
@@ -66,7 +63,6 @@ export function shouldApplyDeferredThreadShellSummary(event: OrchestrationEvent)
   return event.type !== "thread.message-sent" || event.payload.role === "user";
 }
 
-/** True only when an event can change the persisted thread shell sent to sidebar clients. */
 export function shouldPublishThreadShellForEvent(event: OrchestrationEvent): boolean {
   if (shouldApplyThreadsProjection(event) || OTHER_THREAD_SHELL_EVENT_TYPES.has(event.type)) {
     return true;
@@ -75,7 +71,10 @@ export function shouldPublishThreadShellForEvent(event: OrchestrationEvent): boo
     return event.payload.role === "user" || event.payload.streaming === false;
   }
   if (event.type === "thread.activity-appended") {
-    return THREAD_SHELL_SUMMARY_ACTIVITY_KINDS.has(event.payload.activity.kind);
+    const { activity } = event.payload;
+    return (
+      THREAD_SHELL_SUMMARY_ACTIVITY_KINDS.has(activity.kind) || isBackgroundTaskActivity(activity)
+    );
   }
   return false;
 }

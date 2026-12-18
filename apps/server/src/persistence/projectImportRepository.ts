@@ -15,6 +15,7 @@ export const ProjectImportHistoryState = Schema.Struct({
   provider: ProjectImportProvider,
   providerInstanceId: ProviderInstanceId,
   nativeId: Schema.String,
+  codexImportGeneration: Schema.optional(Schema.String),
   sourceHome: Schema.String,
   sourceCwd: Schema.String,
   sourceCreatedAt: IsoDateTime,
@@ -90,8 +91,6 @@ export const makeProjectImportRepository = Effect.gen(function* () {
           : Effect.succeed(undefined),
       ),
     );
-  // The previous importer committed oldest-first batches before a history ledger
-  // existed. Only an accepted legacy receipt identifies that upgrade case.
   const getLegacyMessages = (threadId: ThreadId) =>
     sql<{ messageId: string; createdAt: string }>`
       SELECT message_id AS "messageId", created_at AS "createdAt"
@@ -112,6 +111,23 @@ export const makeProjectImportRepository = Effect.gen(function* () {
     sql<{ status: string }>`
     SELECT status FROM project_import_origins WHERE thread_id = ${threadId}
   `.pipe(Effect.map((rows) => rows[0]?.status === "completed"));
+  const listCopies = () =>
+    sql<{ readonly provider: unknown; readonly nativeId: unknown }>`
+    SELECT json_extract(state_json, '$.provider') AS provider,
+      json_extract(state_json, '$.nativeId') AS "nativeId"
+    FROM project_import_history
+    WHERE revision = 0 AND json_valid(state_json)
+  `.pipe(
+      Effect.map((rows) =>
+        rows.flatMap((row) =>
+          (row.provider === "codex" || row.provider === "claudeAgent") &&
+          typeof row.nativeId === "string" &&
+          row.nativeId.length > 0
+            ? [{ provider: row.provider as ProjectImportProvider, nativeId: row.nativeId }]
+            : [],
+        ),
+      ),
+    );
   const listNativeBindings = () => sql<{
     readonly threadId: ThreadId;
     readonly projectId: ProjectId;
@@ -122,12 +138,19 @@ export const makeProjectImportRepository = Effect.gen(function* () {
       r.provider_name AS provider, r.resume_cursor_json AS cursor
     FROM provider_session_runtime r JOIN projection_threads t ON t.thread_id = r.thread_id
   `;
+  const findNativeBinding = (threadId: ThreadId) =>
+    sql<{ readonly provider: string; readonly providerInstanceId: string | null }>`
+    SELECT provider_name AS provider, provider_instance_id AS "providerInstanceId"
+    FROM provider_session_runtime WHERE thread_id = ${threadId}
+  `.pipe(Effect.map((rows) => rows[0]));
   return {
     list,
     find,
     reserve,
     complete,
+    listCopies,
     listNativeBindings,
+    findNativeBinding,
     getHistory,
     getLegacyMessages,
     saveHistory,

@@ -21,6 +21,8 @@ import "./editor-surface-tab.css";
 /** The `--content` chip's shrink floor (upstream `min-w-[12em]` of its 12px font) and strip gap. */
 const CONTENT_TAB_FLOOR_PX = 144;
 const CONTENT_TAB_GAP_PX = 4;
+/** A 28px action after the last tab (upstream's `trailing` slot) and the gap before it. */
+export const CONTENT_TAB_TRAILING_ACTION_PX = 28 + CONTENT_TAB_GAP_PX;
 /** The `--content` chip's box as editor-surface-tab.css lays it out, for slot arithmetic. */
 export const CONTENT_TAB_METRICS = {
   basisPx: 216,
@@ -34,14 +36,17 @@ export const CONTENT_TAB_METRICS = {
  * together from their 216px basis, and it stops narrowing at the tabs' floor, where the
  * strip scrolls instead. Without it the row takes its content width and no tab shrinks.
  */
-export function contentTabListStyle(tabCount: number): {
+export function contentTabListStyle(
+  tabCount: number,
+  trailingPx = 0,
+): {
   readonly width: string;
   readonly minWidth: string;
 } {
   const count = Math.max(0, tabCount);
   return {
     width: "100%",
-    minWidth: `${count * CONTENT_TAB_FLOOR_PX + Math.max(0, count - 1) * CONTENT_TAB_GAP_PX}px`,
+    minWidth: `${count * CONTENT_TAB_FLOOR_PX + Math.max(0, count - 1) * CONTENT_TAB_GAP_PX + trailingPx}px`,
   };
 }
 

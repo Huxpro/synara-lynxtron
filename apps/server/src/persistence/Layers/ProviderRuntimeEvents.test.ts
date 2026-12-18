@@ -20,6 +20,7 @@ import {
 import {
   ProviderRuntimeEventRepositoryLive,
   truncateUtf8ToBytes,
+  shrinkRuntimeEventStrings,
 } from "./ProviderRuntimeEvents.ts";
 import { SqlitePersistenceMemory } from "./Sqlite.ts";
 import { assignDerivedProviderRuntimeEventIds } from "../../provider/providerRuntimeEventIdentity.ts";
@@ -295,8 +296,6 @@ it.effect(
         (query) => /^\s*SELECT/.test(query) && query.includes("FROM provider_runtime_events"),
       );
       assert.isAbove(checkpointReads.length, 0);
-      // Checkpoint ACK has no per-row bookkeeping: validate one stored target,
-      // rather than materializing metadata for the entire settled prefix.
       const after =
         yield* sql`SELECT sequence FROM provider_runtime_events WHERE sequence = ${terminal.sequence}`;
       assert.deepEqual(
@@ -369,7 +368,6 @@ it.effect(
       assert.isAbove(deleted, 0);
       assert.isAtMost(deleted, 1024);
       assert.isAbove(remaining[0]!.count, 0);
-      // Use the already-owned maintenance cadence; no private busy drain loop.
       yield* repository.pruneSettledOpenTurns;
       const settled =
         yield* sql`SELECT sequence FROM provider_runtime_events WHERE event_type = 'turn.completed'`;
@@ -436,6 +434,7 @@ layer("ProviderRuntimeEventRepository", (it) => {
       const repository = yield* ProviderRuntimeEventRepository;
       const first = yield* repository.append(runtimeEvent("runtime-event-1", "hello"));
       const duplicate = yield* repository.append(runtimeEvent("runtime-event-1", "hello"));
+      const initialReadBound = yield* repository.getHighWaterSequence;
       const second = yield* repository.append(runtimeEvent("runtime-event-2", " world"));
 
       assert.strictEqual(duplicate.sequence, first.sequence);
@@ -474,13 +473,67 @@ layer("ProviderRuntimeEventRepository", (it) => {
       assert.deepStrictEqual(
         (yield* repository.readThreadEvents({
           threadId: "thread-runtime-journal",
-          throughSequenceInclusive: second.sequence,
+          throughSequenceInclusive: initialReadBound,
           beforeSequenceExclusive: second.sequence,
           turnId: "turn-runtime-journal",
           eventTypes: ["content.delta"],
           limit: 10,
         })).map((row) => row.event.eventId),
         ["runtime-event-1"],
+      );
+
+      assert.deepStrictEqual(
+        (yield* repository.readThreadEvents({
+          threadId: "thread-runtime-journal",
+          turnId: "turn-runtime-journal",
+          throughSequenceInclusive: second.sequence,
+          afterSequenceExclusive: first.sequence,
+          limit: 10,
+        })).map((row) => row.event.eventId),
+        ["runtime-event-2"],
+      );
+      assert.lengthOf(
+        yield* repository.readThreadEvents({
+          threadId: "thread-runtime-journal",
+          turnId: "turn-runtime-journal",
+          throughSequenceInclusive: second.sequence,
+          afterSequenceExclusive: second.sequence,
+          limit: 10,
+        }),
+        0,
+      );
+
+      const exactRevision = yield* repository.readThreadEvents({
+        threadId: "thread-runtime-journal",
+        turnId: "turn-runtime-journal",
+        eventId: "runtime-event-1",
+        eventTypes: ["content.delta"],
+        throughSequenceInclusive: second.sequence,
+        limit: 1,
+      });
+      assert.deepStrictEqual(
+        exactRevision.map((row) => row.event.eventId),
+        ["runtime-event-1"],
+      );
+      assert.lengthOf(
+        yield* repository.readThreadEvents({
+          threadId: "other-thread",
+          turnId: "turn-runtime-journal",
+          eventId: "runtime-event-1",
+          throughSequenceInclusive: second.sequence,
+          limit: 1,
+        }),
+        0,
+      );
+      assert.lengthOf(
+        yield* repository.readThreadEvents({
+          threadId: "thread-runtime-journal",
+          turnId: "other-turn",
+          eventId: "runtime-event-1",
+          throughSequenceInclusive: second.sequence,
+          limit: 1,
+        }),
+        0,
       );
 
       const skipped = yield* repository.advanceConsumerCursor({
@@ -632,11 +685,9 @@ layer("ProviderRuntimeEventRepository", (it) => {
       );
       assert.strictEqual(yield* readOpenTurnReplayCount(orphanThreadId), 1);
 
-      // No projection thread row at all (hard-purged): the open turn is dead.
       yield* repository.pruneSettledOpenTurns;
       assert.strictEqual(yield* readOpenTurnReplayCount(orphanThreadId), 0);
 
-      // Re-open the turn under a live thread: the replay row must survive.
       const reopened = yield* repository.append({
         ...runtimeEvent("runtime-event-orphaned-turn-2", "live replay"),
         threadId: orphanThreadId,
@@ -653,8 +704,6 @@ layer("ProviderRuntimeEventRepository", (it) => {
       yield* repository.pruneSettledOpenTurns;
       assert.strictEqual(yield* readOpenTurnReplayCount(orphanThreadId), 1);
 
-      // Archiving does not interrupt a turn the projection still considers
-      // running, so that replay row must survive the archive.
       yield* sql`
         INSERT INTO projection_turns (
           thread_id, turn_id, state, requested_at, checkpoint_files_json
@@ -670,8 +719,6 @@ layer("ProviderRuntimeEventRepository", (it) => {
       yield* repository.pruneSettledOpenTurns;
       assert.strictEqual(yield* readOpenTurnReplayCount(orphanThreadId), 1);
 
-      // An archived thread whose turn the projection never tracked (or has
-      // settled) has nothing left to replay.
       yield* sql`
         DELETE FROM projection_turns
         WHERE thread_id = ${orphanThreadId} AND turn_id = ${orphanTurnId}
@@ -685,7 +732,7 @@ layer("ProviderRuntimeEventRepository", (it) => {
     Effect.gen(function* () {
       const repository = yield* ProviderRuntimeEventRepository;
       const oversized = {
-        ...runtimeEvent("runtime-event-oversized-raw", "terminal-safe"),
+        ...runtimeEvent("runtime-event-oversized-raw", "é".repeat(40_000)),
         raw: {
           source: "codex.eventmsg" as const,
           method: "codex/event/task_complete",
@@ -704,6 +751,7 @@ layer("ProviderRuntimeEventRepository", (it) => {
 
       assert.strictEqual(persisted.event.eventId, oversized.eventId);
       assert.deepStrictEqual(persisted.event.payload, oversized.payload);
+      assert.deepStrictEqual(rows[0]?.event.payload, oversized.payload);
       const compactedRaw = rows[0]?.event.raw?.payload as
         | {
             readonly synaraTruncated?: unknown;
@@ -800,6 +848,88 @@ layer("ProviderRuntimeEventRepository", (it) => {
     }),
   );
 
+  it.effect("preserves compacted optional details in journal order and on duplicate append", () =>
+    Effect.gen(function* () {
+      const repository = yield* ProviderRuntimeEventRepository;
+      const compactedDetail = "é".repeat(32_767);
+      const detail = compactedDetail + "  " + "x".repeat(PROVIDER_RUNTIME_EVENT_MAX_BYTES);
+      const request = {
+        ...runtimeEvent("runtime-event-large-approval", ""),
+        type: "request.opened",
+        payload: {
+          requestType: "command_execution_approval",
+          detail,
+          args: { command: "  printf 'ready'  \n" },
+        },
+      } satisfies ProviderRuntimeEvent;
+      const unmapped = {
+        ...runtimeEvent("runtime-event-large-unmapped", ""),
+        type: "event.unmapped",
+        payload: { nativeType: "item/future", detail },
+      } satisfies ProviderRuntimeEvent;
+      const normal = {
+        ...unmapped,
+        eventId: EventId.makeUnsafe("runtime-event-later-unmapped"),
+        payload: { ...unmapped.payload, detail: "normal-sized detail" },
+      };
+
+      const first = yield* repository.append(request);
+      const second = yield* repository.append(unmapped);
+      const third = yield* repository.append(normal);
+      const duplicate = yield* repository.append(request);
+      assert.deepStrictEqual(duplicate, first);
+
+      const rows = yield* repository.readAfter({
+        sequenceExclusive: first.sequence - 1,
+        throughSequenceInclusive: third.sequence,
+        limit: 4,
+      });
+      assert.deepStrictEqual(rows, [
+        {
+          sequence: first.sequence,
+          event: { ...request, payload: { ...request.payload, detail: compactedDetail } },
+        },
+        {
+          sequence: second.sequence,
+          event: { ...unmapped, payload: { ...unmapped.payload, detail: compactedDetail } },
+        },
+        third,
+      ]);
+      assert.deepStrictEqual(third.event, normal);
+    }),
+  );
+
+  it.effect("truncates an oversized approval instead of quarantining it", () =>
+    Effect.gen(function* () {
+      const repository = yield* ProviderRuntimeEventRepository;
+      const content = "x".repeat(PROVIDER_RUNTIME_EVENT_MAX_BYTES + 1);
+      const request = {
+        ...runtimeEvent("runtime-event-oversized-approval", ""),
+        type: "request.opened",
+        payload: {
+          requestType: "command_execution_approval",
+          detail: "Write the generated file",
+          args: { input: { content } },
+        },
+      } satisfies ProviderRuntimeEvent;
+
+      const appended = yield* repository.append(request);
+      const rows = yield* repository.readAfter({
+        sequenceExclusive: appended.sequence - 1,
+        throughSequenceInclusive: appended.sequence,
+        limit: 1,
+      });
+
+      assert.strictEqual(rows.length, 1);
+      const persisted = rows[0]!.event as Extract<ProviderRuntimeEvent, { type: "request.opened" }>;
+      assert.strictEqual(persisted.payload.detail, "Write the generated file");
+      const persistedContent = (persisted.payload.args as { input: { content: string } }).input
+        .content;
+      assert.isBelow(persistedContent.length, content.length);
+      assert.strictEqual(persistedContent, content.slice(0, persistedContent.length));
+    }),
+  );
+
   it.effect("still rejects an event whose oversized bulk is not string leaves", () =>
     Effect.gen(function* () {
       const repository = yield* ProviderRuntimeEventRepository;
@@ -821,6 +951,29 @@ layer("ProviderRuntimeEventRepository", (it) => {
       } satisfies ProviderRuntimeEvent;
 
       const failure = yield* Effect.flip(repository.append(oversizedEvent));
+      assert.strictEqual(failure._tag, "PersistenceDecodeError");
+    }),
+  );
+
+  it("keeps special JSON keys as data when compacting provider arguments", () => {
+    const args = { ["__proto__"]: { inherited: true }, nested: "x".repeat(100_000) };
+    const compacted = shrinkRuntimeEventStrings(args) as Record<string, unknown>;
+    assert.isTrue(Object.hasOwn(compacted, "__proto__"));
+    assert.isUndefined(compacted.inherited);
+    assert.deepStrictEqual(Object.getOwnPropertyDescriptor(compacted, "__proto__")?.value, {
+      inherited: true,
+    });
+  });
+
+  it.effect("rejects a malformed detail through the journal schema without a defect", () =>
+    Effect.gen(function* () {
+      const repository = yield* ProviderRuntimeEventRepository;
+      const malformed = {
+        ...runtimeEvent("invalid-detail", ""),
+        type: "event.unmapped",
+        payload: { nativeType: "future", detail: 42 },
+      } as unknown as ProviderRuntimeEvent;
+      const failure = yield* Effect.flip(repository.append(malformed));
       assert.strictEqual(failure._tag, "PersistenceDecodeError");
     }),
   );
@@ -868,8 +1021,6 @@ layer("ProviderRuntimeEventRepository", (it) => {
   );
 });
 
-// Fresh (isolated in-memory) database: retention behaviour is asserted through
-// exact row counts, which only hold when no other test shares the journal.
 const retentionLayer = it.layer(
   Layer.fresh(ProviderRuntimeEventRepositoryLive.pipe(Layer.provideMerge(SqlitePersistenceMemory))),
 );
@@ -922,8 +1073,6 @@ retentionLayer("ProviderRuntimeEventRepository retention", (it) => {
           assert.isTrue(accepted);
         });
 
-      // A long open turn: every accepted event must stay replayable, including
-      // the ones that crossed a throttled scan boundary.
       const openTurnEvents = PROVIDER_RUNTIME_EVENT_RETAIN_ACCEPTED + 88;
       for (let index = 0; index < openTurnEvents; index += 1) {
         yield* acceptEvent(deltaEvent("a", index));
@@ -931,14 +1080,10 @@ retentionLayer("ProviderRuntimeEventRepository retention", (it) => {
       assert.strictEqual(yield* replayable, openTurnEvents);
       assert.strictEqual(yield* journalSize, openTurnEvents);
 
-      // The terminal event settles the turn and forces a scan, leaving exactly
-      // the bounded diagnostic tail behind.
       yield* acceptEvent(terminalEvent("a"));
       assert.strictEqual(yield* replayable, 0);
       assert.strictEqual(yield* journalSize, PROVIDER_RUNTIME_EVENT_RETAIN_ACCEPTED);
 
-      // A shorter follow-up turn stays below the scan interval: no scan runs,
-      // which is exactly the quadratic-delete behaviour this throttle removes.
       const followUpEvents = 300;
       for (let index = 0; index < followUpEvents; index += 1) {
         yield* acceptEvent(deltaEvent("b", index));
@@ -949,7 +1094,6 @@ retentionLayer("ProviderRuntimeEventRepository retention", (it) => {
         PROVIDER_RUNTIME_EVENT_RETAIN_ACCEPTED + followUpEvents,
       );
 
-      // Settling the follow-up turn releases the deferred backlog immediately.
       yield* acceptEvent(terminalEvent("b"));
       assert.strictEqual(yield* replayable, 0);
       assert.strictEqual(yield* journalSize, PROVIDER_RUNTIME_EVENT_RETAIN_ACCEPTED);
@@ -973,7 +1117,6 @@ retentionLayer("ProviderRuntimeEventRepository retention", (it) => {
       );
       const cursorBefore = yield* repository.getConsumerCursor(PROVIDER_RUNTIME_INGESTION_CONSUMER);
 
-      // One page: a turn that settles inside it, then an open follow-up turn.
       const settledEvents = 40;
       const openEvents = 25;
       let last = cursorBefore;
@@ -986,7 +1129,6 @@ retentionLayer("ProviderRuntimeEventRepository retention", (it) => {
       }
       const sizeBeforeAck = yield* journalSize;
 
-      // The target must be a stored row the cursor can reach contiguously.
       assert.isFalse(
         yield* repository.advanceConsumerCursorThrough({
           consumerName: PROVIDER_RUNTIME_INGESTION_CONSUMER,
@@ -1011,21 +1153,14 @@ retentionLayer("ProviderRuntimeEventRepository retention", (it) => {
         yield* repository.getConsumerCursor(PROVIDER_RUNTIME_INGESTION_CONSUMER),
         last,
       );
-      // Same outcome as row-by-row acknowledgement: the settled turn released
-      // its replay backlog (the terminal forced a scan) while every event of
-      // the still-open turn stays replayable.
       const replayable = yield* replayableTurns;
       assert.strictEqual(replayable.length, openEvents);
       assert.isTrue(replayable.every((turn) => turn === "turn-retention-d"));
-      // The scan ran once, at the end of the page: the bounded diagnostic tail
-      // may already include the open turn's rows, so the journal holds between
-      // the tail and tail-plus-open-turn rows, never fewer.
       const sizeAfterAck = yield* journalSize;
       assert.isAtLeast(sizeAfterAck, PROVIDER_RUNTIME_EVENT_RETAIN_ACCEPTED);
       assert.isAtMost(sizeAfterAck, PROVIDER_RUNTIME_EVENT_RETAIN_ACCEPTED + openEvents);
       assert.isBelow(sizeAfterAck, sizeBeforeAck);
 
-      // Idempotent once the cursor is already there.
       assert.isTrue(
         yield* repository.advanceConsumerCursorThrough({
           consumerName: PROVIDER_RUNTIME_INGESTION_CONSUMER,
@@ -1113,12 +1248,134 @@ it.effect("releases superseded file notifications behind a stalled checkpoint cu
     const retained = yield* sql<{ readonly eventId: string }>`
         SELECT json_extract(event_json, '$.eventId') AS "eventId" FROM provider_runtime_events
         WHERE thread_id = 'thread-runtime-journal' ORDER BY sequence`;
-    // The checkpoint cursor never moved: only the superseded notification is
-    // released; each turn's newest file row and its terminal stay replayable.
     assert.deepEqual(
       retained.map((row) => row.eventId),
       ["newest-file-before-terminal", "superseded-terminal", "file-after-terminal"],
     );
+  }).pipe(
+    Effect.provide(
+      ProviderRuntimeEventRepositoryLive.pipe(Layer.provideMerge(SqlitePersistenceMemory)),
+    ),
+  ),
+);
+
+const captureSweepLowerBounds = (bounds: number[]) =>
+  Effect.provideService(Statement.CurrentTransformer, (statement) =>
+    Effect.sync(() => {
+      const [query, params] = statement.compile();
+      if (/DELETE FROM provider_runtime_events AS event\s+WHERE event\.sequence >/.test(query)) {
+        bounds.push(Number(params[0]));
+      }
+      return statement;
+    }),
+  );
+
+it.effect("does not rescan a still-open turn's accepted rows on the next retention sweep", () =>
+  Effect.gen(function* () {
+    const repository = yield* ProviderRuntimeEventRepository;
+    const sql = yield* SqlClient.SqlClient;
+    const interval = PROVIDER_RUNTIME_EVENT_RETAIN_ACCEPTED;
+    const appendDeltas = (from: number, count: number) =>
+      Effect.gen(function* () {
+        let last = 0;
+        for (let index = from; index < from + count; index++)
+          last = (yield* repository.append(runtimeEvent(`open-turn-sweep-${index}`, "x"))).sequence;
+        return last;
+      });
+    const ack = (throughSequence: number) =>
+      repository.advanceConsumerCursorThrough({
+        consumerName: PROVIDER_RUNTIME_INGESTION_CONSUMER,
+        throughSequence,
+        updatedAt: "2026-10-07T00:00:01.000Z",
+      });
+    const bounds: number[] = [];
+
+    const firstThrough = yield* appendDeltas(0, interval * 2);
+    assert.isTrue(yield* ack(firstThrough).pipe(captureSweepLowerBounds(bounds)));
+    const secondThrough = yield* appendDeltas(interval * 2, interval);
+    assert.isTrue(yield* ack(secondThrough).pipe(captureSweepLowerBounds(bounds)));
+
+    assert.deepEqual(bounds, [0, firstThrough - interval]);
+    const [retainedRow] = yield* sql<{ readonly retained: number }>`
+      SELECT COUNT(*) AS retained FROM provider_runtime_events`;
+    assert.strictEqual(retainedRow?.retained, interval * 3);
+
+    const terminal = yield* repository.append({
+      ...runtimeEvent("open-turn-sweep-terminal", ""),
+      type: "turn.completed",
+      payload: { state: "completed" },
+    });
+    assert.isTrue(yield* ack(terminal.sequence).pipe(captureSweepLowerBounds(bounds)));
+    assert.strictEqual(bounds.at(-1), 0);
+    const [remainingRow] = yield* sql<{ readonly remaining: number }>`
+      SELECT COUNT(*) AS remaining FROM provider_runtime_events`;
+    assert.strictEqual(remainingRow?.remaining, interval);
+  }).pipe(
+    Effect.provide(
+      ProviderRuntimeEventRepositoryLive.pipe(Layer.provideMerge(SqlitePersistenceMemory)),
+    ),
+  ),
+);
+
+it.effect("rescans rows a checkpoint ACK or open-turn pruning may have released", () =>
+  Effect.gen(function* () {
+    const repository = yield* ProviderRuntimeEventRepository;
+    const sql = yield* SqlClient.SqlClient;
+    yield* registerCheckpointConsumer;
+    const interval = PROVIDER_RUNTIME_EVENT_RETAIN_ACCEPTED;
+    const bounds: number[] = [];
+    const ackIngestion = (throughSequence: number) =>
+      repository
+        .advanceConsumerCursorThrough({
+          consumerName: PROVIDER_RUNTIME_INGESTION_CONSUMER,
+          throughSequence,
+          updatedAt: "2026-10-07T00:00:01.000Z",
+        })
+        .pipe(captureSweepLowerBounds(bounds));
+    const appendWarnings = (from: number, count: number) =>
+      Effect.gen(function* () {
+        let last = 0;
+        for (let index = from; index < from + count; index++)
+          last = (yield* repository.append(checkpointWarning(index))).sequence;
+        return last;
+      });
+
+    const terminal = yield* repository.append({
+      type: "turn.completed",
+      eventId: EventId.makeUnsafe("floor-checkpoint-terminal"),
+      provider: "codex",
+      threadId: ThreadId.makeUnsafe("checkpoint-journal-thread"),
+      createdAt: "2026-10-07T00:00:00.000Z",
+      payload: { state: "completed" },
+    });
+    let through = yield* appendWarnings(0, interval * 2);
+    assert.isTrue(yield* ackIngestion(through));
+    through = yield* appendWarnings(interval * 2, interval);
+    assert.isTrue(yield* ackIngestion(through));
+    assert.isAbove(bounds.at(-1)!, terminal.sequence);
+    const terminalRows = () =>
+      sql`SELECT sequence FROM provider_runtime_events WHERE sequence = ${terminal.sequence}`;
+    assert.lengthOf(yield* terminalRows(), 1);
+
+    assert.isTrue(
+      yield* repository.advanceConsumerCursorThrough({
+        consumerName: checkpointConsumer,
+        throughSequence: terminal.sequence,
+        updatedAt: "2026-10-07T00:00:02.000Z",
+      }),
+    );
+    through = yield* appendWarnings(interval * 3, interval);
+    assert.isTrue(yield* ackIngestion(through));
+    assert.strictEqual(bounds.at(-1), 0);
+    assert.lengthOf(yield* terminalRows(), 0);
+
+    through = yield* appendWarnings(interval * 4, interval);
+    assert.isTrue(yield* ackIngestion(through));
+    assert.isAbove(bounds.at(-1)!, 0);
+    yield* repository.pruneSettledOpenTurns;
+    through = yield* appendWarnings(interval * 5, interval);
+    assert.isTrue(yield* ackIngestion(through));
+    assert.strictEqual(bounds.at(-1), 0);
   }).pipe(
     Effect.provide(
       ProviderRuntimeEventRepositoryLive.pipe(Layer.provideMerge(SqlitePersistenceMemory)),

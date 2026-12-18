@@ -11,19 +11,30 @@ describe("SettingsNavigationComposition", () => {
       availableSections: ["general", "appearance"],
     });
 
+    // Upstream's settings redesign (v1.5.4): a pinned group without a heading, then five.
     expect(groups.map((group) => group.label)).toEqual([
-      "Personal",
-      "Integrations",
-      "Coding",
+      "You",
+      "Synara",
+      "Agents",
+      "Connections",
+      "Workspace",
       "System",
-      "Archived",
     ]);
-    expect(groups[0]?.items.slice(0, 3).map((item) => item.id)).toEqual([
+    expect(groups.map((group) => group.hideLabel)).toEqual([
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(groups[0]?.items.map((item) => item.id)).toEqual(["profile", "accounts"]);
+    expect(groups[1]?.items.slice(0, 3).map((item) => item.id)).toEqual([
       "general",
-      "profile",
       "appearance",
+      "layout",
     ]);
-    expect(groups[0]?.items.find((item) => item.id === "appearance")).toMatchObject({
+    expect(groups[1]?.items.find((item) => item.id === "appearance")).toMatchObject({
       active: true,
       available: true,
     });
@@ -47,7 +58,9 @@ describe("SettingsNavigationComposition", () => {
     expect(markup).toContain('aria-label="Appearance"');
     expect(markup).toContain("General");
     expect(markup).toContain("Appearance");
-    expect(markup).toContain("Agent providers");
+    expect(markup).toContain("Providers");
+    // The pinned group has no visible heading.
+    expect(markup).not.toContain(">You<");
     expect(markup).toContain("disabled");
   });
 });

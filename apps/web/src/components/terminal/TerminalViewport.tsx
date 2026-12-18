@@ -1,8 +1,3 @@
-// FILE: TerminalViewport.tsx
-// Purpose: Shared interactive terminal viewport for chat and provider authentication.
-// Layer: Chat terminal workspace UI
-// Depends on: xterm addons, native terminal APIs, and terminal workspace state from ChatView.
-
 import "@xterm/xterm/css/xterm.css";
 import { SearchAddon } from "@xterm/addon-search";
 import { TriangleAlertIcon } from "~/lib/icons";
@@ -26,8 +21,10 @@ import type {
   TerminalRuntimeViewState,
 } from "./terminalRuntimeTypes";
 import { matchesFixedShortcut } from "~/fixedShortcuts";
+import { hasOpenDismissibleOverlay } from "~/lib/editableEventTarget";
 import { TerminalSearch } from "../TerminalSearch";
 import { TerminalScrollToBottom } from "../TerminalScrollToBottom";
+import { useTranslation } from "~/i18n";
 
 function serializeRuntimeEnv(runtimeEnv: Record<string, string> | undefined): string {
   if (!runtimeEnv) return "";
@@ -71,19 +68,20 @@ function getTerminalSelectionRect(mountElement: HTMLElement): DOMRect | null {
 }
 
 function TerminalRuntimeStatusOverlay({ status }: { status: TerminalRuntimeStatus }) {
+  const { t } = useTranslation();
+
   if (status !== "error") return null;
 
   return (
     <div
       className={cn(
         "pointer-events-none absolute left-1 top-1 z-10 inline-flex h-6 max-w-[calc(100%-0.5rem)] items-center gap-1.5 rounded border px-2 text-ui-sm leading-none shadow-sm",
-        // Dense fill: the pill floats over terminal text, and a blur cannot hide it on a
-        // translucent window.
+        // Dense fill: the pill floats over terminal text, and a blur cannot hide it on a translucent window.
         "border-destructive/30 bg-[color-mix(in_srgb,var(--destructive)_10%,var(--popover))] text-destructive",
       )}
     >
       <TriangleAlertIcon className="size-3" />
-      <span className="truncate">Error</span>
+      <span className="truncate">{t("chat:providerUsage_error")}</span>
     </div>
   );
 }
@@ -269,9 +267,17 @@ export default function TerminalViewport({
   }, [runtimeCwdReady, runtimeKey, runtimeViewState]);
 
   useEffect(() => {
-    if (!autoFocus || !runtimeCwdReady) return;
+    if (
+      !autoFocus ||
+      !isVisible ||
+      !runtimeCwdReady ||
+      !document.hasFocus() ||
+      hasOpenDismissibleOverlay(containerRef.current)
+    ) {
+      return;
+    }
     terminalRuntimeRegistry.focus(runtimeKey);
-  }, [autoFocus, focusRequestId, runtimeCwdReady, runtimeKey]);
+  }, [autoFocus, focusRequestId, isVisible, runtimeCwdReady, runtimeKey]);
 
   useEffect(() => {
     const mount = containerRef.current;
@@ -363,8 +369,6 @@ export default function TerminalViewport({
     if (!api) return;
     const requestId = ++selectionActionRequestIdRef.current;
     selectionActionOpenRef.current = true;
-    // Promise chain instead of async/try-finally: React Compiler does not yet
-    // support try/finally, and it would skip optimizing this whole component.
     void api.contextMenu
       .show(contextMenuItems, nextAction.position)
       .then((clicked) => {
@@ -389,6 +393,7 @@ export default function TerminalViewport({
     const mount = containerRef.current;
     if (!terminal || !mount) return;
 
+    let selectionActionFrameId: number | null = null;
     const selectionDisposable = terminal.onSelectionChange(() => {
       if (terminal.hasSelection()) {
         return;
@@ -407,9 +412,14 @@ export default function TerminalViewport({
       }
       selectionPointerRef.current = { x: event.clientX, y: event.clientY };
       const delay = terminalSelectionActionDelayForClickCount(event.detail);
+      if (selectionActionTimerRef.current !== null) {
+        window.clearTimeout(selectionActionTimerRef.current);
+      }
       selectionActionTimerRef.current = window.setTimeout(() => {
         selectionActionTimerRef.current = null;
-        window.requestAnimationFrame(() => {
+        if (selectionActionFrameId !== null) window.cancelAnimationFrame(selectionActionFrameId);
+        selectionActionFrameId = window.requestAnimationFrame(() => {
+          selectionActionFrameId = null;
           void showSelectionAction();
         });
       }, delay);
@@ -426,6 +436,11 @@ export default function TerminalViewport({
       selectionDisposable.dispose();
       window.removeEventListener("mouseup", handleMouseUp);
       mount.removeEventListener("pointerdown", handlePointerDown);
+      if (selectionActionTimerRef.current !== null) {
+        window.clearTimeout(selectionActionTimerRef.current);
+        selectionActionTimerRef.current = null;
+      }
+      if (selectionActionFrameId !== null) window.cancelAnimationFrame(selectionActionFrameId);
       clearSelectionAction();
       selectionGestureActiveRef.current = false;
     };

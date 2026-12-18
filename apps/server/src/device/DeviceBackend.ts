@@ -1,17 +1,3 @@
-/**
- * DeviceBackend - platform abstraction behind the device pane.
- *
- * One interface, one implementation per device platform. The iOS simulator
- * backend is the only one today; the contracts and this interface are written
- * so an Android emulator backend can be added without touching the manager,
- * the WebSocket surface, or the MCP tools.
- *
- * Backends speak plain promises rather than Effect: they are thin adapters over
- * subprocesses and sockets, and keeping them promise-shaped makes the fake
- * backend (and therefore every manager test) trivial to drive.
- *
- * @module device/DeviceBackend
- */
 import type {
   DeviceAvailability,
   DeviceGeometry,
@@ -26,28 +12,27 @@ import type {
   DeviceStartRecordingResult,
   DeviceStopRecordingResult,
 } from "@synara/contracts";
+import { DEVICE_MESSAGE_MAX_LENGTH } from "@synara/contracts";
 
-/**
- * One encoded video frame as the backend produces it. `sequence` is owned by
- * the backend (per device, monotonic) so the transport can detect gaps without
- * re-deriving them, and `codecConfig` marks parameter sets that a late
- * subscriber must receive before any keyframe decodes.
- */
 export interface DeviceStreamFrame {
   readonly sequence: number;
   readonly timestampMs: number;
   readonly keyframe: boolean;
   readonly codecConfig: boolean;
   readonly data: Uint8Array;
+  readonly encodedEnvelope?: Uint8Array;
 }
 
 export type DeviceFrameListener = (frame: DeviceStreamFrame) => void;
 
-/**
- * Failure surfaced to the pane as `ThreadDeviceState.lastError`. `retryable`
- * separates transient trouble (device still booting) from a permanent refusal
- * (no such device), so the manager can decide whether to keep the attachment.
- */
+export function fitDeviceMessage(message: string): string {
+  if (message.length <= DEVICE_MESSAGE_MAX_LENGTH) return message;
+  const separator = "\n…\n";
+  const keep = DEVICE_MESSAGE_MAX_LENGTH - separator.length;
+  const head = Math.ceil(keep / 2);
+  return `${message.slice(0, head)}${separator}${message.slice(message.length - (keep - head))}`;
+}
+
 export class DeviceBackendError extends Error {
   readonly retryable: boolean;
 
@@ -65,12 +50,75 @@ export interface DeviceListOptions {
   readonly includeShutdown?: boolean;
 }
 
+export type DeviceTouchEdge = "top" | "left" | "bottom" | "right";
+
+export type DeviceTouchPhase = "down" | "move" | "up";
+
+export interface DeviceInputOptions {
+  readonly signal?: AbortSignal;
+}
+
+export interface DeviceTapOptions extends DeviceInputOptions {
+  readonly holdMs?: number;
+}
+
 export interface DeviceSwipeGesture {
   readonly fromX: number;
   readonly fromY: number;
   readonly toX: number;
   readonly toY: number;
   readonly durationMs: number;
+  readonly edge?: DeviceTouchEdge | undefined;
+}
+
+export type DeviceScreenshotCapture = DeviceScreenshotResult & {
+  readonly proofBytesBase64?: string;
+};
+
+export interface DeviceTypeTextOutcome {
+  readonly skipped: number;
+}
+
+export interface DeviceLaunchOptions {
+  readonly terminateExisting?: boolean | undefined;
+  readonly environment?: Readonly<Record<string, string>> | undefined;
+}
+
+export type DeviceConfiguration =
+  | { readonly kind: "appearance"; readonly appearance: "light" | "dark" }
+  | { readonly kind: "content-size"; readonly category: string }
+  | { readonly kind: "location"; readonly latitude: number; readonly longitude: number }
+  | { readonly kind: "location-clear" }
+  | {
+      readonly kind: "privacy";
+      readonly action: "grant" | "revoke" | "reset";
+      readonly service: string;
+      readonly bundleId?: string | undefined;
+    };
+
+export interface DeviceLogQuery {
+  readonly bundleId: string;
+  readonly sinceSeconds: number;
+  readonly level: "error" | "default" | "info" | "debug";
+  readonly contains?: string | undefined;
+  readonly limit: number;
+}
+
+export interface DeviceCrashReport {
+  readonly path: string;
+  readonly capturedAt: string;
+  readonly exception: string | null;
+  readonly reason: string | null;
+}
+
+export interface DeviceLogResult {
+  readonly bundleId: string;
+  readonly process: string | null;
+  readonly log: readonly string[];
+  readonly console: readonly string[];
+  readonly consoleUnavailableReason?: string;
+  readonly crashes: readonly DeviceCrashReport[];
+  readonly omitted: number;
 }
 
 export interface DeviceKeyEvent {
@@ -82,17 +130,8 @@ export interface DeviceKeyEvent {
 export interface DeviceBackend {
   readonly platform: DevicePlatform;
 
-  /**
-   * Whether the pane can run at all, and which setup steps remain. Cheap enough
-   * to call on every list; backends cache their own probes.
-   */
   availability(): Promise<DeviceAvailability>;
 
-  /**
-   * Discovered devices. `bootSource` is always reported as `"user"` here: the
-   * backend cannot know who asked for a boot, so the manager overrides the
-   * field for devices it booted itself.
-   */
   listDevices(options?: DeviceListOptions): Promise<readonly DeviceDescriptor[]>;
 
   boot(udid: string): Promise<DeviceDescriptor>;
@@ -103,38 +142,57 @@ export interface DeviceBackend {
     udid: string,
     bundleId: string,
     launchArguments?: readonly string[],
+    options?: DeviceLaunchOptions,
   ): Promise<DeviceLaunchAppResult>;
   openUrl(udid: string, url: string): Promise<void>;
 
-  tap(udid: string, x: number, y: number): Promise<void>;
-  swipe(udid: string, gesture: DeviceSwipeGesture): Promise<void>;
-  typeText(udid: string, text: string): Promise<void>;
-  keyEvent(udid: string, event: DeviceKeyEvent): Promise<void>;
-  pressButton(udid: string, button: DeviceHardwareButton): Promise<void>;
+  tap(udid: string, x: number, y: number, options?: DeviceTapOptions): Promise<void>;
+  touch?(
+    udid: string,
+    phase: DeviceTouchPhase,
+    x: number,
+    y: number,
+    options?: DeviceInputOptions,
+  ): Promise<void>;
+  swipe(udid: string, gesture: DeviceSwipeGesture, options?: DeviceInputOptions): Promise<void>;
+  /** HID keys cover printable ASCII only and follow the guest's keyboard layout; use setFocusedValue for exact text. */
+  typeText(
+    udid: string,
+    text: string,
+    options?: DeviceInputOptions,
+  ): Promise<DeviceTypeTextOutcome>;
+  setFocusedValue(udid: string, value: string, options?: DeviceInputOptions): Promise<void>;
+  usesUsKeyboardLayout(udid: string): Promise<boolean>;
+  keyEvent(udid: string, event: DeviceKeyEvent, options?: DeviceInputOptions): Promise<void>;
+  pressButton(
+    udid: string,
+    button: DeviceHardwareButton,
+    options?: DeviceInputOptions,
+  ): Promise<void>;
 
-  /** `save` writes the PNG beside recordings and reports its path. */
   screenshot(
     udid: string,
-    options?: { readonly save?: boolean; readonly maxInlineBytes?: number },
-  ): Promise<DeviceScreenshotResult>;
+    options?: {
+      readonly save?: boolean;
+      readonly maxInlineBytes?: number;
+      readonly resolution?: "pixels" | "points";
+      readonly proof?: boolean;
+    },
+  ): Promise<DeviceScreenshotCapture>;
   startRecording(udid: string): Promise<DeviceStartRecordingResult>;
   stopRecording(udid: string): Promise<DeviceStopRecordingResult>;
   describeUi(udid: string): Promise<DeviceDescribeUiResult>;
 
-  /**
-   * Begin (or join) the encoded video stream for a device. Calling twice for
-   * the same udid replaces the listener rather than starting a second capture.
-   */
-  /**
-   * Screen geometry for a device, when the backend knows it. Null until
-   * something has attached to the device, since the values come from the
-   * native helper rather than from discovery.
-   */
+  configure(udid: string, configuration: DeviceConfiguration): Promise<void>;
+  readLogs(udid: string, query: DeviceLogQuery): Promise<DeviceLogResult>;
+
   geometry(udid: string): DeviceGeometry | null;
 
   attachStream(udid: string, onFrame: DeviceFrameListener): Promise<void>;
   detachStream(udid: string): Promise<void>;
+  requestKeyframe?(udid: string): Promise<void>;
 
-  /** Release every process, socket, and timer the backend owns. */
+  onStreamInterrupted?(listener: (udid: string, reason: string) => void): () => void;
+
   dispose(): Promise<void>;
 }

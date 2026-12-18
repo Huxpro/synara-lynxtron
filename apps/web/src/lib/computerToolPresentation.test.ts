@@ -1,15 +1,12 @@
-// FILE: computerToolPresentation.test.ts
-// Purpose: Pin the approval card's account of a desktop action — the question being
-//          asked is "click what", and the answer must not be the raw wire call.
-// Layer: Web UI logic tests
-
 import type { ComputerWindow } from "@synara/contracts";
 import { describe, expect, it } from "vitest";
+import { t } from "~/i18n";
 
 import {
   computerToolName,
   describeComputerToolCall,
   isComputerToolName,
+  localizedComputerPermissions,
 } from "./computerToolPresentation";
 
 const SAFARI: ComputerWindow = {
@@ -35,7 +32,42 @@ describe("computerToolName", () => {
   });
 });
 
+const sourceTranslate: typeof t = (message, values) => t(message, { ...values, lng: "en" });
+
 describe("describeComputerToolCall", () => {
+  it("describes a requested English source through a source translator", () => {
+    const input = {
+      toolName: "computer_wait",
+      args: { duration_ms: 2_000, app: "Settings", text: "/repo/Settings" },
+    };
+    const source = describeComputerToolCall(input, sourceTranslate);
+    expect(source?.summary).toBe("Wait for 2 seconds in Settings");
+    expect(source?.tool).toBe("computer_wait");
+    expect(source?.params).toContainEqual({ name: "Text", value: "/repo/Settings" });
+    const nested = {
+      toolName: "computer_inspect",
+      args: { tool: "computer_zoom", arguments: { x: 10, y: 20, window_id: "win-7" } },
+      windows: [{ ...SAFARI, title: "Settings" }],
+    };
+    expect(describeComputerToolCall(nested, sourceTranslate)?.summary).toBe(
+      "Zoom into a window at (10, 20) in Safari — Settings",
+    );
+  });
+
+  it("describes generated action labels without translating target names or payloads", () => {
+    const input = {
+      toolName: "mcp__synara__computer_click",
+      args: { label: "Settings", window_id: "win-7", text: "Settings" },
+      windows: [{ ...SAFARI, title: "Settings" }],
+    };
+    const described = describeComputerToolCall(input);
+    expect(described?.tool).toBe("computer_click");
+    expect(described?.summary).toBe("Click on “Settings” in Safari — Settings");
+    expect(
+      localizedComputerPermissions(["screenRecording", "accessibility", "screenRecording"]),
+    ).toBe("Accessibility and Screen Recording");
+  });
+
   it("says verb, coordinate and window instead of the raw call", () => {
     const described = describeComputerToolCall({
       toolName: "mcp__synara__computer_click",
@@ -46,9 +78,6 @@ describe("describeComputerToolCall", () => {
   });
 
   it("names the agent cursor, not the user's cursor, for move_cursor", () => {
-    // The tool moves the agent's overlay cursor only — the hardware pointer
-    // never moves and no application hover is delivered, so the approval and
-    // transcript card must not read as though the user's own pointer moved.
     const described = describeComputerToolCall({
       toolName: "computer_move_cursor",
       args: { x: 10, y: 20 },
@@ -57,7 +86,6 @@ describe("describeComputerToolCall", () => {
   });
 
   it("drops a window id it cannot resolve rather than printing it", () => {
-    // An opaque id tells the user nothing they can check against their screen.
     const described = describeComputerToolCall({
       toolName: "computer_click",
       args: { x: 10, y: 20, window_id: "win-missing" },
@@ -77,9 +105,6 @@ describe("describeComputerToolCall", () => {
   });
 
   it("keeps typed and clipboard values out of transcript summaries", () => {
-    // `computer_write_clipboard` used to be classified a *file change* by a
-    // substring match on "write"; naming its payload "Text" would leave the same
-    // impression, that something is being typed into whatever has focus.
     expect(
       describeComputerToolCall({ toolName: "computer_type_text", args: { text: "hello" } })
         ?.summary,
@@ -111,7 +136,6 @@ describe("describeComputerToolCall", () => {
     expect(
       describeComputerToolCall({ toolName: "computer_scroll", args: { delta_y: 240 } })?.summary,
     ).toBe("Scroll down");
-    // Hotkeys folded into press_key: a chord arrives as the `key` string.
     expect(
       describeComputerToolCall({ toolName: "computer_press_key", args: { key: "cmd+s" } })?.summary,
     ).toBe("Press Command + S");
@@ -159,8 +183,6 @@ describe("describeComputerToolCall", () => {
     expect(describeComputerToolCall({ toolName: "computer_list_apps", args: {} })?.summary).toBe(
       "List apps",
     );
-    // The menu path is the payload: the approving human reads which command
-    // fires, not which pixel was aimed at.
     const menu = describeComputerToolCall({
       toolName: "computer_invoke_menu",
       args: { window_id: "win-7", path: ["File", "Export As…"] },
@@ -169,8 +191,6 @@ describe("describeComputerToolCall", () => {
     expect(menu?.summary).toBe("Invoke a menu item File → Export As… in Safari — Google");
     expect(menu?.params).toContainEqual({ name: "Menu", value: "File → Export As…" });
     expect(menu?.params).toContainEqual({ name: "Window", value: "Safari — Google" });
-    // A frame call names its destination: new position and size land as rows
-    // the approval card can check.
     const frame = describeComputerToolCall({
       toolName: "computer_set_window_frame",
       args: { window_id: "win-7", x: 40, y: 60, width: 900, height: 700 },
@@ -182,8 +202,6 @@ describe("describeComputerToolCall", () => {
       { name: "Size", value: "900×700" },
       { name: "Window", value: "Safari — Google" },
     ]);
-    // Kill and verify resolve their window to the owning app the same way —
-    // and keep the opaque id out when it cannot be resolved.
     expect(
       describeComputerToolCall({
         toolName: "computer_kill_app",
@@ -198,8 +216,6 @@ describe("describeComputerToolCall", () => {
         windows: [SAFARI],
       })?.summary,
     ).toBe("Force-quit an app");
-    // The visibility pair names the direction the flag asks for, not a generic
-    // either/or — an approval must say which half is being requested.
     expect(
       describeComputerToolCall({
         toolName: "computer_set_window_minimized",
@@ -228,8 +244,6 @@ describe("describeComputerToolCall", () => {
         windows: [SAFARI],
       })?.summary,
     ).toBe("Unhide an app");
-    // A hidden launch keeps its verb but flags the off-screen posture as a
-    // row, so "Open an app" cannot read as ordinary.
     const hiddenLaunch = describeComputerToolCall({
       toolName: "computer_launch_app",
       args: { app: "TextEdit", hidden: true },

@@ -1,7 +1,3 @@
-// FILE: electronUpdaterSecurity.test.ts
-// Purpose: Verifies the Windows updater hardening stays shell-free.
-// Layer: Desktop update runtime tests
-
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -208,18 +204,6 @@ describe("electronUpdaterSecurity", () => {
 
     expect(output).toMatch(/^v\d+\.\d+\.\d+/);
     expect(prototype.__synaraSpawnSyncLogPatched).toBe(true);
-  });
-
-  it("replaces the NSIS signature verifier on Windows", async () => {
-    const updater = {
-      verifyUpdateCodeSignature: vi.fn(async () => "old verifier"),
-    };
-    const oldVerifier = updater.verifyUpdateCodeSignature;
-
-    hardenElectronUpdater({ BaseUpdater: class {} }, updater, "win32");
-
-    expect(updater.verifyUpdateCodeSignature).not.toBe(oldVerifier);
-    expect(oldVerifier).not.toHaveBeenCalled();
   });
 
   it("falls back to feed publisher DNs when no embedded override is supplied", async () => {

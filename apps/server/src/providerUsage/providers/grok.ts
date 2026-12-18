@@ -1,9 +1,3 @@
-// FILE: providerUsage/providers/grok.ts
-// Purpose: Live Grok usage fetcher. SuperGrok CLI logins (`~/.grok/auth.json`) call the
-// Grok CLI-proxy billing REST API. Short-lived OIDC tokens are refreshed and written back
-// the same way Codex does. An xAI API key still proves a connected account when no
-// SuperGrok session is present.
-
 import os from "node:os";
 import nodePath from "node:path";
 
@@ -33,6 +27,7 @@ import {
   toUsedPercent,
 } from "../parse";
 import type { ProviderUsageContext, ProviderUsageFetcher } from "../types";
+import { createRefreshLock } from "./refreshLock";
 
 const SOURCE = "grok-xai";
 const API_KEY_URL = "https://api.x.ai/v1/api-key";
@@ -60,19 +55,7 @@ export interface GrokSession {
   root?: Record<string, unknown>;
 }
 
-const refreshLocks = new Map<string, Promise<unknown>>();
-function withRefreshLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const prev = refreshLocks.get(key) ?? Promise.resolve();
-  const run = prev.then(fn, fn);
-  refreshLocks.set(
-    key,
-    run.then(
-      () => undefined,
-      () => undefined,
-    ),
-  );
-  return run;
-}
+const withRefreshLock = createRefreshLock();
 
 function grokAuthPath(ctx: Pick<ProviderUsageContext, "env" | "homeDir">): string {
   const grokHome = ctx.env.GROK_HOME?.trim() || nodePath.join(ctx.homeDir, ".grok");
@@ -156,11 +139,6 @@ export function parseGrokAuthRecord(value: unknown, path?: string): GrokSession 
   return null;
 }
 
-/**
- * Read the `grok login` session that Grok offers ACP clients as `cached_token`, without
- * refreshing or rewriting it. An expired access token only counts when Grok can renew it
- * with the stored refresh token.
- */
 export async function readGrokCachedLogin(
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = os.homedir(),

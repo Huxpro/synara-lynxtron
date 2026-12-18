@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@rstest/core";
 import { readFileSync } from "node:fs";
 
+import { t } from "~/i18n";
 import { resolveSettingsNavigationCompositionGroups } from "@synara-web/components/SettingsNavigationComposition.logic";
 import { resolveSettingsPanelHeader } from "@synara-web/components/settings/SettingsPanelHeaderComposition.logic";
 import { resolveThemePackEditorModel } from "@synara-web/components/settings/ThemePackEditorComposition.logic";
@@ -48,6 +49,17 @@ import {
 } from "@synara-web/theme/theme.logic";
 import { SETTINGS_NAV_ITEMS, SETTINGS_SECTION_IDS } from "@synara-web/settingsNavigation";
 
+const UNPORTED_SECTIONS = [
+  "computer",
+  "connectors",
+  "connections",
+  "accounts",
+  "layout",
+  "privacy",
+  "about",
+  "mates",
+] as const;
+
 describe("shared settings navigation projection", () => {
   it("keeps the full canonical taxonomy available", () => {
     const groups = resolveSettingsNavigationCompositionGroups({
@@ -55,13 +67,16 @@ describe("shared settings navigation projection", () => {
       availableSections: SETTINGS_SECTION_IDS,
     });
 
+    // Upstream's settings redesign (v1.5.4): six groups, the first without a heading.
     expect(groups.map((group) => group.label)).toEqual([
-      "Personal",
-      "Integrations",
-      "Coding",
+      "You",
+      "Synara",
+      "Agents",
+      "Connections",
+      "Workspace",
       "System",
-      "Archived",
     ]);
+    expect(groups.filter((group) => group.hideLabel).map((group) => group.id)).toEqual(["pinned"]);
     const items = groups.flatMap((group) => group.items);
     expect([...items.map((item) => item.id)].sort()).toEqual([...SETTINGS_SECTION_IDS].sort());
     expect(items.every((item) => item.available)).toBe(true);
@@ -70,11 +85,12 @@ describe("shared settings navigation projection", () => {
 
   it("gives every canonical section an explicit native renderer", () => {
     const source = readFileSync(new URL("./SettingsPage.tsx", import.meta.url), "utf8");
-    // Electron's Computer use drives the desktop through its own native driver; Lynx lists
-    // the section as unavailable until that capability is ported.
-    const NATIVE_UNSUPPORTED_SECTIONS = new Set<string>(["computer"]);
+    // Not ported, listed as unavailable: Computer use (Electron drives the desktop through
+    // its own native driver), Connectors (MCP connectors, Beta-only upstream since v1.0.9),
+    // Connections (remote access, v1.5.0), and the sections upstream's settings redesign
+    // added in v1.5.4: Accounts, Layout, Privacy and About; and Mates (v2.0.0).
     const ownerMarkers: Record<
-      Exclude<(typeof SETTINGS_SECTION_IDS)[number], "computer">,
+      Exclude<(typeof SETTINGS_SECTION_IDS)[number], (typeof UNPORTED_SECTIONS)[number]>,
       string
     > = {
       general: "<SettingsGeneralPanel",
@@ -95,9 +111,10 @@ describe("shared settings navigation projection", () => {
     };
 
     for (const section of SETTINGS_SECTION_IDS) {
-      if (section === "computer" || NATIVE_UNSUPPORTED_SECTIONS.has(section)) continue;
-      expect(source).toContain(`section === "${section}"`);
-      expect(source).toContain(ownerMarkers[section]);
+      if ((UNPORTED_SECTIONS as readonly string[]).includes(section)) continue;
+      const ported = section as keyof typeof ownerMarkers;
+      expect(source).toContain(`section === "${ported}"`);
+      expect(source).toContain(ownerMarkers[ported]);
     }
     expect(source).toContain('section === "providers" ?');
     expect(source).toContain(") : null}");
@@ -219,9 +236,11 @@ describe("shared settings navigation projection", () => {
     for (const id of ["general", "appearance", "shortcuts"] as const) {
       const item = SETTINGS_NAV_ITEMS.find((candidate) => candidate.id === id);
       expect(resolveSettingsPanelHeader(id)).toEqual({
-        title: item?.label,
-        description: item?.description,
+        title: t(item!.label),
+        description: t(item!.description),
       });
+      // Upstream's taxonomy holds message keys; the header shows the messages.
+      expect(resolveSettingsPanelHeader(id).title).not.toBe(item!.label);
     }
   });
 

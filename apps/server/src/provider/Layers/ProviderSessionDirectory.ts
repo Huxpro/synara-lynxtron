@@ -120,9 +120,6 @@ const makeProviderSessionDirectory = Effect.gen(function* () {
                   runtimePayload: value.runtimePayload,
                 }),
               ),
-              // A binding for a provider that no longer exists behaves like no
-              // binding at all: the thread starts a fresh session instead of the
-              // whole lookup failing.
               Effect.catchTag("ProviderSessionDirectoryPersistenceError", (error) =>
                 Effect.logDebug("provider session directory ignored unknown persisted provider", {
                   threadId: value.threadId,
@@ -179,7 +176,14 @@ const makeProviderSessionDirectory = Effect.gen(function* () {
               ? null
               : (compatibleRuntime?.resumeCursor ?? null),
         runtimePayload: mergeRuntimePayload(
-          compatibleRuntime?.runtimePayload ?? null,
+          compatibleRuntime?.runtimePayload ??
+            (isRecord(existingRuntime?.runtimePayload) &&
+            existingRuntime.runtimePayload.providerStopControlReceipt !== undefined
+              ? {
+                  providerStopControlReceipt:
+                    existingRuntime.runtimePayload.providerStopControlReceipt,
+                }
+              : null),
           mergeRuntimePayload(binding.runtimePayload ?? null, { providerInstanceId }),
         ),
       })

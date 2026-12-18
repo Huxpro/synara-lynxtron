@@ -1,14 +1,14 @@
 // FILE: ThreadComposerDock.lynx.tsx
 // Purpose: The thread page's composer dock, publishing its height. Upstream's transcript
-//   scroller runs under the composer to 16px above the card's bottom edge, and the message
+//   scroller runs under the composer to 6px above the card's bottom edge, and the message
 //   trail spans that whole scroller. Lynx stacks the transcript above the dock, so the trail
 //   reads the dock's height to reach the same bottom edge.
 
 import { useSyncExternalStore, type ReactNode } from "@lynx-js/react";
 
-/** `.ThreadComposerDock`: `margin-top: -20px` over the transcript, `padding-bottom: 16px`. */
+/** `.ThreadComposerDock`: `margin-top: -20px` over the transcript, `padding-bottom: 6px`. */
 const DOCK_TRANSCRIPT_OVERLAP_PX = 20;
-const DOCK_BOTTOM_PADDING_PX = 16;
+const DOCK_BOTTOM_PADDING_PX = 6;
 
 let dockHeight = 0;
 const listeners = new Set<() => void>();

@@ -27,6 +27,9 @@ import {
   type ProviderKind,
   type ProviderWithDefaultModel,
 } from "@synara/contracts";
+import { humanizeModelSlug } from "./modelName";
+
+export { humanizeModelSlug, normalizeModelDisplayName } from "./modelName";
 
 const MODEL_SLUG_SET_BY_PROVIDER: Record<ProviderKind, ReadonlySet<ModelSlug>> = {
   claudeAgent: new Set(MODEL_OPTIONS_BY_PROVIDER.claudeAgent.map((option) => option.slug)),
@@ -37,7 +40,6 @@ const MODEL_SLUG_SET_BY_PROVIDER: Record<ProviderKind, ReadonlySet<ModelSlug>> =
   droid: new Set(MODEL_OPTIONS_BY_PROVIDER.droid.map((option) => option.slug)),
   opencode: new Set(MODEL_OPTIONS_BY_PROVIDER.opencode.map((option) => option.slug)),
   pi: new Set<ModelSlug>(),
-  // Devin's built-in list is intentionally empty; its CLI supplies the live catalog.
   devin: new Set<ModelSlug>(),
   omp: new Set<ModelSlug>(),
 };
@@ -45,6 +47,7 @@ const MODEL_SLUG_SET_BY_PROVIDER: Record<ProviderKind, ReadonlySet<ModelSlug>> =
 export interface SelectableModelOption {
   slug: string;
   name: string;
+  aliases?: ReadonlyArray<string> | undefined;
 }
 
 const CLAUDE_CODE_EFFORT_SET: ReadonlySet<string> = new Set(CLAUDE_CODE_EFFORT_OPTIONS);
@@ -91,120 +94,6 @@ const MODEL_NAME_BY_SLUG = new Map(
     .map((option) => [option.slug.toLowerCase(), option.name] as const),
 );
 
-const MODEL_TOKEN_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  deepseek: "DeepSeek",
-  glm: "GLM",
-  gpt: "GPT",
-  minimax: "MiniMax",
-  openai: "OpenAI",
-  opencode: "OpenCode",
-  swe: "SWE",
-  xai: "xAI",
-  xhigh: "XHigh",
-};
-
-// First tokens that mark a provider-supplied label as a model-family name
-// worth normalizing: the brand tokens plus families whose casing is already
-// title-case. Anything else (custom names like "MyModel", "K2P6") keeps its
-// original casing untouched.
-const MODEL_FAMILY_TOKENS: ReadonlySet<string> = new Set([
-  ...Object.keys(MODEL_TOKEN_DISPLAY_NAMES),
-  "adaptive",
-  "auto",
-  "claude",
-  "codex",
-  "composer",
-  "cursor",
-  "devin",
-  "gemini",
-  "grok",
-  "inkling",
-  "kimi",
-  "nemotron",
-]);
-
-function humanizeModelToken(token: string): string {
-  const key = token.toLowerCase();
-  const displayName = Object.prototype.hasOwnProperty.call(MODEL_TOKEN_DISPLAY_NAMES, key)
-    ? MODEL_TOKEN_DISPLAY_NAMES[key]
-    : undefined;
-  return displayName ?? token.charAt(0).toUpperCase() + token.slice(1);
-}
-
-const MODEL_DATE_OR_BUILD_TOKEN_PATTERN = /^\d{8}$/u;
-
-// Rejoins version fragments split on "-"/"_": a pure-digit token merges onto a
-// preceding token that already ends in a digit, so "swe-1-6" reads as 1.6,
-// "claude-opus-4-8" as 4.8, and "kimi-k2-6" as K2.6. Zero-prefixed tokens and
-// eight-digit provider date/build stamps stay separate, never version minors.
-function joinModelVersionTokens(tokens: string[]): string[] {
-  const merged: string[] = [];
-  for (const token of tokens) {
-    const previous = merged[merged.length - 1];
-    if (
-      /^\d+$/u.test(token) &&
-      (token === "0" || !token.startsWith("0")) &&
-      !MODEL_DATE_OR_BUILD_TOKEN_PATTERN.test(token) &&
-      previous !== undefined &&
-      /\d$/u.test(previous)
-    ) {
-      merged[merged.length - 1] = `${previous}.${token}`;
-    } else {
-      merged.push(token);
-    }
-  }
-  return merged;
-}
-
-// Canonical brand shapes that differ from plain space-joined words.
-function restoreModelNameSeparators(name: string): string {
-  return name.replace(/\bGPT (\d)/gu, "GPT-$1");
-}
-
-// Turns a raw model slug into a readable label when no built-in name exists.
-// Provider-scoped custom ids ("vendor/model") stay verbatim; everything else is
-// tokenized on -/_, version fragments rejoined with ".", known model-family
-// brands restored to their canonical casing, and GPT versions rehyphenated.
-export function humanizeModelSlug(slug: string): string {
-  if (slug.includes("/")) {
-    return slug;
-  }
-  const tokens = joinModelVersionTokens(slug.split(/[-_]+/g)).map(humanizeModelToken);
-  return restoreModelNameSeparators(tokens.join(" "));
-}
-
-/**
- * Normalizes a provider-supplied display name to Synara's canonical casing:
- * known brand tokens are re-cased ("Swe" → "SWE", "Deepseek" → "DeepSeek"),
- * slug separators become spaces ("GLM-5.3-Flash" → "GLM 5.3 Flash"), digit
- * fragments rejoin as versions, and GPT versions keep their hyphen. Gated on a
- * known family first token so freeform names keep their casing; non-brand
- * tokens and a parenthesized tail pass through unchanged.
- */
-export function normalizeModelDisplayName(name: string): string {
-  const trimmed = name.trim();
-  const parenIndex = trimmed.indexOf("(");
-  const head = parenIndex >= 0 ? trimmed.slice(0, parenIndex).trimEnd() : trimmed;
-  const tail = parenIndex >= 0 ? trimmed.slice(parenIndex) : "";
-  const tokens = head.split(/[-_\s]+/u).filter(Boolean);
-  const [firstToken] = tokens;
-  if (firstToken === undefined || !MODEL_FAMILY_TOKENS.has(firstToken.toLowerCase())) {
-    return trimmed;
-  }
-  const normalized = joinModelVersionTokens(tokens)
-    .map((token) => {
-      const displayName = Object.prototype.hasOwnProperty.call(
-        MODEL_TOKEN_DISPLAY_NAMES,
-        token.toLowerCase(),
-      )
-        ? MODEL_TOKEN_DISPLAY_NAMES[token.toLowerCase()]
-        : undefined;
-      return displayName ?? token;
-    })
-    .join(" ");
-  return `${restoreModelNameSeparators(normalized)}${tail ? ` ${tail}` : ""}`;
-}
-
 export function formatModelDisplayName(model: string | null | undefined): string | undefined {
   const normalized = trimOrNull(model);
   if (!normalized) {
@@ -214,7 +103,34 @@ export function formatModelDisplayName(model: string | null | undefined): string
   return MODEL_NAME_BY_SLUG.get(normalized.toLowerCase()) ?? humanizeModelSlug(normalized);
 }
 
-// ── Effort helpers ────────────────────────────────────────────────────
+// Claude Code resolves each bare name to its current release, which can be newer than the alias table.
+const CLAUDE_FLOATING_MODEL_ALIASES: ReadonlySet<string> = new Set([
+  "fable",
+  "opus",
+  "sonnet",
+  "haiku",
+]);
+
+export function isClaudeFloatingModelAlias(model: string | null | undefined): boolean {
+  return typeof model === "string" && CLAUDE_FLOATING_MODEL_ALIASES.has(model.trim().toLowerCase());
+}
+
+/** A bare Claude alias stays an alias so it keeps naming the model Claude Code runs after a release the static table doesn't know. */
+export function normalizeStoredModelSlug(
+  model: string | null | undefined,
+  provider: ProviderKind,
+): ModelSlug | null {
+  if (provider === "claudeAgent" && isClaudeFloatingModelAlias(model)) {
+    return model!.trim().toLowerCase() as ModelSlug;
+  }
+  return normalizeModelSlug(model, provider);
+}
+
+export function storedModelDisplaySlug(model: string, provider: ProviderKind): string {
+  return provider === "claudeAgent" && isClaudeFloatingModelAlias(model)
+    ? (normalizeModelSlug(model, provider) ?? model)
+    : model;
+}
 
 export function parseCursorCliReasoningEffort(model: string): string | undefined {
   const tokens = model.trim().toLowerCase().split("-");
@@ -313,10 +229,7 @@ export function resolveDevinModelVariant(input: {
     reasoningEffort ?? trimOrNull(input.runtimeModel?.defaultReasoningEffort);
   const effectiveContextWindow =
     contextWindow ?? trimOrNull(input.runtimeModel?.defaultContextWindow);
-  // Thinking is on by default for Devin families that expose a thinking
-  // toggle. Keep the persisted option sparse, but use the effective
-  // default when resolving a non-default context window to its concrete
-  // process-start variant.
+  // Keep the persisted thinking option sparse but use the effective default when resolving non-default context windows to a variant.
   const effectiveThinking =
     input.thinking ?? (input.runtimeModel?.supportsThinkingToggle === true ? true : undefined);
   const matches = (variant: ProviderModelVariantDescriptor): boolean => {
@@ -354,7 +267,6 @@ export function hasAutoCompactWindowOption(caps: ModelCapabilities, value: strin
   return caps.autoCompactWindowOptions?.some((option) => option.value === value) ?? false;
 }
 
-// Claude model ids may carry a context-window qualifier, e.g. `claude-fable-5-1[1m]`.
 const CLAUDE_CONTEXT_WINDOW_SUFFIX_PATTERN = /\[([^\]]+)\]$/u;
 
 export function getClaudeContextWindowSuffix(model: string | null | undefined): string | null {
@@ -564,12 +476,26 @@ export function getProviderOptionDescriptors(input: {
   const descriptors =
     input.caps.optionDescriptors?.map(cloneProviderOptionDescriptor) ??
     legacyCapabilityDescriptors(input.provider, input.caps);
-  return descriptors.map((descriptor) =>
-    withProviderOptionCurrentValue(
-      descriptor,
+  return descriptors.map((descriptor) => {
+    let resolvedDescriptor = descriptor;
+    // Remove the synthetic default also from catalogs cached by the old Claude adapter.
+    if (
+      input.provider === "claudeAgent" &&
+      descriptor.type === "select" &&
+      descriptor.id === "effort"
+    ) {
+      const { currentValue, ...rest } = descriptor;
+      resolvedDescriptor = {
+        ...rest,
+        options: descriptor.options.filter((option) => option.id !== "default"),
+        ...(currentValue && currentValue !== "default" ? { currentValue } : {}),
+      };
+    }
+    return withProviderOptionCurrentValue(
+      resolvedDescriptor,
       providerOptionSelectionValue(input.selections, descriptor.id),
-    ),
-  );
+    );
+  });
 }
 
 export function getProviderOptionCurrentValue(
@@ -584,8 +510,6 @@ export function getProviderOptionCurrentValue(
   return descriptor.currentValue ?? descriptor.options.find((option) => option.isDefault)?.id;
 }
 
-// ── Data-driven capability resolver ───────────────────────────────────
-
 export function getModelCapabilities(
   provider: ProviderKind,
   model: string | null | undefined,
@@ -599,10 +523,7 @@ export function getModelCapabilities(
     return MODEL_CAPABILITIES_INDEX[provider][slug];
   }
   if (provider === "grok" && slug) {
-    // Grok exposes reasoning effort as a provider-level CLI option, while its
-    // runtime model catalog contains only model ids. New models inherit the
-    // matching CLI ladder (grok-build vs Grok 4.5 vs Grok 4.6+) before discovery
-    // returns a descriptor.
+    // Grok effort is a CLI-level option while its runtime catalog has only model ids, so new models inherit the matching ladder.
     return grokCapabilitiesForFamily(resolveGrokEffortFamily(slug));
   }
   if (provider === "claudeAgent" && slug) {
@@ -614,10 +535,7 @@ export function getModelCapabilities(
   return EMPTY_MODEL_CAPABILITIES;
 }
 
-// Claude Code ships new models before Synara's catalog lists them. Catalog
-// entries always win; only an id that is newer than every catalog model of its
-// family borrows that family's newest capabilities. Older or unrecognized ids
-// keep the empty fallback so custom and legacy selections do not gain options.
+// Catalog entries win; only an id newer than every catalog model of its family borrows that family's newest capabilities.
 const CLAUDE_FAMILY_MODEL_PATTERN =
   /^claude-(fable|opus|sonnet|haiku)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/u;
 
@@ -654,11 +572,6 @@ const NEWEST_CLAUDE_CATALOG_MODEL_BY_FAMILY = (() => {
   return newest;
 })();
 
-/**
- * Returns the newest catalog model of `slug`'s Claude family when `slug` is a
- * newer release the catalog does not list yet (e.g. `claude-opus-6` → the
- * newest catalog Opus). Catalog, older, and unrecognized ids return `null`.
- */
 export function resolveNewestKnownClaudeFamilyModel(
   model: string | null | undefined,
 ): ModelSlug | null {
@@ -679,25 +592,27 @@ export function resolveNewestKnownClaudeFamilyModel(
 
 export function resolveGrokEffortFamily(model: string): "build" | "4.5" | "4.6" {
   const slug = model.trim().toLowerCase();
+  const version = /grok-(\d+)\.(\d+)/u.exec(slug);
+  const major = version ? Number(version[1]) : null;
+  const minor = version ? Number(version[2]) : null;
+  // grok-4.7-build-fast is Grok 4.7's fast tier, not the retired grok-build; Grok 4.5+ ids keep their generation's ladder.
+  const versionedGeneration =
+    major !== null && minor !== null && (major > 4 || (major === 4 && minor >= 5));
   if (
-    slug.includes("build") ||
-    slug.includes("code-fast") ||
-    slug === "grok-4" ||
-    slug === "grok-4.3" ||
-    slug.startsWith("grok-4.3-")
+    !versionedGeneration &&
+    (slug.includes("build") ||
+      slug.includes("code-fast") ||
+      slug === "grok-4" ||
+      slug === "grok-4.3" ||
+      slug.startsWith("grok-4.3-"))
   ) {
     return "build";
   }
 
-  const version = /grok-(\d+)\.(\d+)/u.exec(slug);
-  if (!version) {
-    // Preserve the legacy Grok Build ladder for custom or future aliases we
-    // cannot classify. Discovery can still opt known versioned models into
-    // the newer ladders without silently changing persisted custom models.
+  if (major === null || minor === null) {
+    // Preserve the legacy Grok Build ladder for unclassifiable aliases so persisted custom models don't silently change.
     return "build";
   }
-  const major = Number(version[1]);
-  const minor = Number(version[2]);
   if (major < 4 || (major === 4 && minor <= 3)) {
     return "build";
   }
@@ -773,6 +688,14 @@ export function resolveSelectableModel(
     return direct.slug;
   }
 
+  const aliasKey = trimmed.toLowerCase();
+  const byDiscoveredAlias = options.find((option) =>
+    option.aliases?.some((alias) => alias.trim().toLowerCase() === aliasKey),
+  );
+  if (byDiscoveredAlias) {
+    return byDiscoveredAlias.slug;
+  }
+
   const byName = options.find((option) => option.name.toLowerCase() === trimmed.toLowerCase());
   if (byName) {
     return byName.slug;
@@ -788,10 +711,7 @@ export function resolveSelectableModel(
     return resolved.slug;
   }
 
-  // Scoped providers (omp/pi/opencode) surface catalog slugs as
-  // `<upstream-provider>/<model>`, while saved selections and custom entries
-  // can hold the bare model id. Resolve a bare slug to a uniquely matching
-  // scoped option; ambiguity across upstream providers resolves to nothing.
+  // Scoped providers list `<upstream>/<model>` while saved selections can hold the bare id; ambiguous matches resolve to nothing.
   if (
     (provider === "omp" || provider === "pi" || provider === "opencode") &&
     !normalized.includes("/")
@@ -839,16 +759,12 @@ export function trimOrNull<T extends string>(value: T | null | undefined): T | n
   return trimmed || null;
 }
 
-/**
- * Keeps only explicit Claude option overrides. The model-native auto-compact
- * window stays unset so Claude Code can apply server tuning, settings.json,
- * and CLAUDE_CODE_AUTO_COMPACT_WINDOW.
- */
+/** Leave the auto-compact window unset so Claude Code applies server tuning, settings.json and CLAUDE_CODE_AUTO_COMPACT_WINDOW. */
 export function normalizeClaudeModelOptions(
   model: string | null | undefined,
   modelOptions: ClaudeModelOptions | null | undefined,
+  caps: ModelCapabilities = getModelCapabilities("claudeAgent", model),
 ): ClaudeModelOptions | undefined {
-  const caps = getModelCapabilities("claudeAgent", model);
   const defaultReasoningEffort = getDefaultEffort(caps);
   const defaultAutoCompactWindow = getDefaultAutoCompactWindow(caps);
   const resolvedEffort = trimOrNull(modelOptions?.effort);
@@ -880,11 +796,17 @@ export function normalizeClaudeModelOptions(
   return Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
 }
 
+// Windows above 200k need the extended-context id on 200k-base models (Opus/Sonnet 4.6); on native 1M models `[1m]` is a no-op.
+const CLAUDE_EXTENDED_CONTEXT_AUTO_COMPACT_WINDOWS: ReadonlySet<string> = new Set(["400k", "1m"]);
+
 export function resolveApiModelId(modelSelection: ModelSelection): string {
+  const autoCompactWindow =
+    modelSelection.provider === "claudeAgent"
+      ? normalizeClaudeModelOptions(modelSelection.model, modelSelection.options)?.autoCompactWindow
+      : undefined;
   if (
-    modelSelection.provider === "claudeAgent" &&
-    normalizeClaudeModelOptions(modelSelection.model, modelSelection.options)?.autoCompactWindow ===
-      "1m" &&
+    autoCompactWindow !== undefined &&
+    CLAUDE_EXTENDED_CONTEXT_AUTO_COMPACT_WINDOWS.has(autoCompactWindow) &&
     getClaudeContextWindowSuffix(modelSelection.model) === null
   ) {
     return `${modelSelection.model}[1m]`;
@@ -892,11 +814,6 @@ export function resolveApiModelId(modelSelection: ModelSelection): string {
   return modelSelection.model;
 }
 
-/**
- * Map a requested Claude Code effort to the API effort passed at session spawn.
- * `ultrathink` is prompt-injected (no API effort); `ultracode` runs as xhigh plus
- * the `ultracode` session setting.
- */
 export function getEffectiveClaudeCodeEffort(
   effort: ClaudeCodeEffort | null | undefined,
 ): ClaudeApiEffort | null {
@@ -911,15 +828,11 @@ interface ClaudeSpawnProfile {
   readonly autoCompactWindow: string | undefined;
 }
 
-// Claude's live flag settings do not refresh the runtime auto-compaction window.
-// Keep this profile aligned with the adapter's normalized spawn settings.
+// Claude's live flag settings don't refresh the runtime auto-compaction window; keep this profile aligned with the adapter's spawn settings.
 function claudeSpawnProfile(selection: Extract<ModelSelection, { provider: "claudeAgent" }>) {
-  const caps = getModelCapabilities("claudeAgent", selection.model);
+  // Max is spawn-fixed even for models first discovered by a newer CLI; the static catalog must not hide a restart.
   const requestedEffort = trimOrNull(selection.options?.effort ?? null);
-  const effort =
-    requestedEffort && isClaudeCodeEffort(requestedEffort) && hasEffortLevel(caps, requestedEffort)
-      ? requestedEffort
-      : null;
+  const effort = requestedEffort && isClaudeCodeEffort(requestedEffort) ? requestedEffort : null;
   return {
     maxEffort: getEffectiveClaudeCodeEffort(effort) === "max",
     autoCompactWindow: normalizeClaudeModelOptions(selection.model, selection.options)
@@ -936,16 +849,13 @@ export function claudeSelectionRequiresRestart(
     return false;
   }
   if (previous === undefined) {
-    // First observation in this process: the live session was started from the
-    // same selection source, so treat it as unchanged rather than replaying.
+    // First observation in this process: the live session came from the same selection source, so treat it as unchanged.
     return false;
   }
   if (previous.provider !== "claudeAgent") {
     return true;
   }
-  // Normalize against each model before deciding a model-only switch is live:
-  // a persisted `max` request may become spawn-fixed (or stop being so) as the
-  // selected model's capabilities change.
+  // Normalize per model: a persisted `max` may become spawn-fixed, or stop being so, as the model's capabilities change.
   const prev = claudeSpawnProfile(previous);
   const desired = claudeSpawnProfile(next);
   return (
@@ -960,8 +870,7 @@ export function normalizeCursorModelOptions(
 ): CursorModelOptions | undefined {
   const defaultReasoningEffort = getDefaultEffort(capabilities);
   const rawEffort = trimOrNull(modelOptions?.reasoningEffort);
-  // Cursor's fast variants use a different implicit default (Grok fast → low).
-  // Always send the UI-selected effort, including the composer default.
+  // Cursor's fast variants use a different implicit default (Grok fast is low), so always send the UI-selected effort.
   const reasoningEffort =
     rawEffort && hasEffortLevel(capabilities, rawEffort)
       ? rawEffort

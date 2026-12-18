@@ -1,9 +1,3 @@
-// FILE: ComposerModelPickerRow.tsx
-// Purpose: One model row of the composer model picker — name, mod+digit hint, star toggle,
-//   and (for models with an effort ladder, in menu mode) a hover side block that picks model + effort at once.
-// Layer: Chat composer presentation
-// Depends on: composer trait resolution, starred model keys, and shared menu primitives.
-
 import { type ProviderModelDescriptor } from "@synara/contracts";
 
 import { type StarredModel, starredModelSlotKey } from "~/lib/starredModels";
@@ -22,6 +16,7 @@ import {
 } from "../ui/menu";
 import {
   type ComposerModelPickerRow as PickerRow,
+  composerModelDisplayName,
   resolveStarredTraits,
 } from "./ComposerModelPicker.logic";
 import { ComposerPickerMenuSubPopup } from "./ComposerPickerMenuPopup";
@@ -31,25 +26,22 @@ import { ModelStarButton } from "./ModelStarButton";
 import { PICKER_PANEL_ROW_SELECTED_CLASS_NAME } from "./pickerPanelStyles";
 import { getProviderIconClassName } from "./ProviderModelPicker";
 import { resolveRuntimeModelDescriptor } from "./runtimeModelCapabilities";
+import { useTranslation } from "~/i18n";
 
-// Each row resolves its own traits, so a long catalog only recomputes the rows whose
-// inputs changed instead of the whole list on every keystroke.
 export function ComposerModelPickerRow(props: {
   row: PickerRow;
-  /** "⌘1"-style hint, or null beyond the addressable rows. */
   shortcutHint: string | null;
-  /** Provider options the row's model would run with (drives its effort + star state). */
   providerOptions: ProviderOptions | undefined;
   runtimeModels: ReadonlyArray<ProviderModelDescriptor> | null | undefined;
   prompt: string;
-  /** `starredModelSlotKey`s of every starred preset. */
   starredModelSlots: ReadonlySet<string>;
   onSelect: (row: PickerRow) => void;
-  /** Null hides the hover effort side block (the picker's footer slider owns effort). */
   onSelectEffort: ((row: PickerRow, effort: string) => void) | null;
   onToggleStar: (entry: StarredModel) => void;
   onUnstarModel: (entry: Pick<StarredModel, "provider" | "instanceId" | "model">) => void;
 }) {
+  const { t } = useTranslation();
+
   const { row } = props;
   const selection = getComposerTraitSelection(
     row.provider,
@@ -61,6 +53,7 @@ export function ComposerModelPickerRow(props: {
       model: row.model,
       runtimeModels: props.runtimeModels,
     }),
+    t,
   );
   const starEntry: StarredModel = row.preset ?? {
     provider: row.provider,
@@ -68,16 +61,14 @@ export function ComposerModelPickerRow(props: {
     model: row.model,
     ...resolveStarredTraits(selection),
   };
-  // Provider rows ignore the pinned traits: the provider's current traits are shared by
-  // all of its models, so matching them would hide the star of every other preset.
   const starred = row.preset !== null || props.starredModelSlots.has(starredModelSlotKey(row));
-  // Starred rows already pin their effort; Ultrathink locks the ladder to the prompt.
   const onSelectEffort = props.onSelectEffort;
   const effortLevels =
     onSelectEffort !== null && row.preset === null && !selection.ultrathinkPromptControlled
       ? selection.effortLevels
       : [];
   const RowProviderIcon = PROVIDER_ICON_COMPONENT_BY_PROVIDER[row.provider];
+  const displayName = composerModelDisplayName(row.provider, row.name);
   const rowClassName = cn("pe-1", row.selected && PICKER_PANEL_ROW_SELECTED_CLASS_NAME);
   const starButton = (
     <ModelStarButton
@@ -85,8 +76,8 @@ export function ComposerModelPickerRow(props: {
       iconClassName="size-3.5"
       label={
         starred
-          ? `Remove ${row.name} from starred`
-          : `Star ${row.name} with its current effort and speed`
+          ? t("chat:removeFromStarred", { value0: row.name })
+          : t("chat:starWithItsCurrentEffortAndSpeed", { value0: row.name })
       }
       onToggle={() =>
         row.preset === null && starred ? props.onUnstarModel(row) : props.onToggleStar(starEntry)
@@ -103,7 +94,14 @@ export function ComposerModelPickerRow(props: {
         />
       ) : null}
       <span className={cn("truncate", row.detail !== null && "max-w-[62%] shrink-0")}>
-        {row.name}
+        {displayName === row.name ? (
+          row.name
+        ) : (
+          <>
+            <span aria-hidden="true">{displayName}</span>
+            <span className="sr-only">{row.name}</span>
+          </>
+        )}
       </span>
       <span className={cn("min-w-0 flex-1 truncate", COMPOSER_MUTED_ACCENT_TEXT_CLASS_NAME)}>
         {row.detail}
@@ -134,7 +132,6 @@ export function ComposerModelPickerRow(props: {
       <MenuItem
         aria-current={row.selected ? "true" : undefined}
         className={rowClassName}
-        // The picker decides whether a pick closes it (slider mode keeps it open).
         closeOnClick={false}
         onClick={() => props.onSelect(row)}
       >
@@ -147,7 +144,6 @@ export function ComposerModelPickerRow(props: {
       <MenuSubTrigger
         aria-current={row.selected ? "true" : undefined}
         className={rowClassName}
-        // Clicking the row keeps the current effort; the side block picks another.
         onClick={() => props.onSelect(row)}
         onKeyDown={(event) => {
           if (event.key !== "Enter") return;
@@ -160,7 +156,11 @@ export function ComposerModelPickerRow(props: {
       </MenuSubTrigger>
       <ComposerPickerMenuSubPopup>
         <MenuGroup>
-          <MenuGroupLabel>{row.provider === "opencode" ? "Variant" : "Effort"}</MenuGroupLabel>
+          <MenuGroupLabel>
+            {row.provider === "opencode"
+              ? t("chat:traitsPicker_variant")
+              : t("chat:traitsPicker_effort")}
+          </MenuGroupLabel>
           <MenuRadioGroup value={selection.effort ?? ""}>
             {effortLevels.map((level) => (
               <MenuRadioItem
@@ -169,7 +169,9 @@ export function ComposerModelPickerRow(props: {
                 onClick={() => onSelectEffort(row, level.value)}
               >
                 {level.label}
-                {level.value === selection.defaultEffort ? " (default)" : ""}
+                {level.value === selection.defaultEffort
+                  ? t("chat:traitsPicker_defaultSuffix")
+                  : ""}
               </MenuRadioItem>
             ))}
           </MenuRadioGroup>

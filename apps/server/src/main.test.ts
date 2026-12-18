@@ -33,6 +33,11 @@ vi.mock("./threadRetention", async () => {
   };
 });
 
+vi.mock("./remoteBillingPolicy", () => ({
+  startRemoteBillingPolicy: vi.fn(async () => ({ stop: async () => {}, refresh: async () => {} })),
+  recordRemoteBillingPolicyHint: vi.fn(async () => {}),
+}));
+
 import { CliConfig, makeServerStartupLogData, synaraCli, type CliConfigShape } from "./main";
 
 const start = vi.fn(() => undefined);
@@ -78,7 +83,6 @@ function permissionMode(filePath: string): number {
   return fs.statSync(filePath).mode & 0o777;
 }
 
-// Shared service layer used by this CLI test suite.
 const testLayer = Layer.mergeAll(
   Layer.succeed(CliConfig, {
     cwd: "/tmp/synara-test-workspace",
@@ -158,6 +162,8 @@ it.layer(testLayer)("server CLI command", (it) => {
         "--no-browser",
         "--auth-token",
         "auth-secret",
+        "--ssh-forward-port",
+        "4778",
       ]);
 
       assert.equal(start.mock.calls.length, 1);
@@ -169,11 +175,13 @@ it.layer(testLayer)("server CLI command", (it) => {
       assert.equal(resolvedConfig?.devUrl?.toString(), "http://127.0.0.1:5173/");
       assert.equal(resolvedConfig?.noBrowser, true);
       assert.equal(resolvedConfig?.authToken, "auth-secret");
+      assert.equal(resolvedConfig?.sshForwardPort, 4778);
       assert.equal(resolvedConfig?.publicUrl, undefined);
       assert.equal(resolvedConfig?.allowInsecureRemote, false);
       assert.equal(resolvedConfig?.autoBootstrapProjectFromCwd, false);
       assert.equal(resolvedConfig?.logProviderEvents, false);
       assert.equal(resolvedConfig?.logWebSocketEvents, false);
+      assert.equal(resolvedConfig?.remoteBillingPolicyRequired, false);
       assert.equal(stop.mock.calls.length, 1);
     }),
   );
@@ -375,8 +383,10 @@ it.layer(testLayer)("server CLI command", (it) => {
         VITE_DEV_SERVER_URL: "http://localhost:5173",
         SYNARA_NO_BROWSER: "true",
         SYNARA_AUTH_TOKEN: "env-token",
+        SYNARA_REMOTE_BILLING_POLICY_REQUIRED: "true",
         SYNARA_DESKTOP_SHUTDOWN_TOKEN: "shutdown-token",
         SYNARA_MIGRATION_DIVERGENCE_CONSENT: "migration-consent",
+        SYNARA_SSH_FORWARD_PORT: "4777",
       });
 
       assert.equal(start.mock.calls.length, 1);
@@ -388,8 +398,10 @@ it.layer(testLayer)("server CLI command", (it) => {
       assert.equal(resolvedConfig?.devUrl?.toString(), "http://localhost:5173/");
       assert.equal(resolvedConfig?.noBrowser, true);
       assert.equal(resolvedConfig?.authToken, "env-token");
+      assert.equal(resolvedConfig?.remoteBillingPolicyRequired, true);
       assert.equal(resolvedConfig?.desktopShutdownToken, "shutdown-token");
       assert.equal(resolvedConfig?.migrationDivergenceConsent, "migration-consent");
+      assert.equal(resolvedConfig?.sshForwardPort, 4777);
       assert.equal(resolvedConfig?.autoBootstrapProjectFromCwd, false);
       assert.equal(resolvedConfig?.logProviderEvents, false);
       assert.equal(resolvedConfig?.logWebSocketEvents, false);
@@ -854,9 +866,62 @@ it.layer(testLayer)("server CLI command", (it) => {
     Effect.gen(function* () {
       yield* runCli(["--port", "70000"]);
 
-      // effect/unstable/cli renders help/errors for parse failures and returns success.
       assert.equal(start.mock.calls.length, 0);
       assert.equal(stop.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("refuses `synara auth` against a URL conflicting with the stored session", () =>
+    Effect.gen(function* () {
+      const homeDir = makeTempHome("synara-main-auth-conflict-");
+      fs.writeFileSync(
+        path.join(homeDir, "account-credentials.json"),
+        JSON.stringify({
+          accountUrl: "https://accounts.example.com",
+          workosClientId: "client_01ABC",
+          workosApiUrl: "https://api.workos.example",
+          organizationId: "org_1",
+          accessToken: "access-1",
+          refreshToken: "refresh-1",
+        }),
+      );
+
+      const exit = yield* Effect.exit(
+        runCli(["auth", "--home-dir", homeDir, "--account-url", "https://other.example.com"]),
+      );
+
+      assert.isTrue(Exit.isFailure(exit));
+      if (Exit.isFailure(exit)) {
+        const rendered = Cause.pretty(exit.cause);
+        assert.include(rendered, "signed in to https://accounts.example.com");
+        assert.include(rendered, "synara auth logout");
+      }
+      assert.equal(start.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("lets `synara auth` use the persisted accountUrl with no env or flag", () =>
+    Effect.gen(function* () {
+      const homeDir = makeTempHome("synara-main-auth-persisted-");
+      fs.writeFileSync(
+        path.join(homeDir, "account-credentials.json"),
+        JSON.stringify({
+          accountUrl: "https://accounts.example.com",
+          workosClientId: "client_01ABC",
+          workosApiUrl: "https://api.workos.example",
+          organizationId: "org_1",
+          accessToken: "access-1",
+          refreshToken: "refresh-1",
+          hostId: "host_1",
+          hostOwnerUserId: "user_1",
+          hostKeyGeneration: 1,
+        }),
+      );
+
+      const exit = yield* Effect.exit(runCli(["auth", "--home-dir", homeDir]));
+
+      assert.isTrue(Exit.isSuccess(exit));
+      assert.equal(start.mock.calls.length, 0);
     }),
   );
 });

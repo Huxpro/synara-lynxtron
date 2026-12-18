@@ -1,10 +1,3 @@
-// FILE: queuedComposerDrain.ts
-// Purpose: Auto-dispatch composer queued turns for every thread, including ones
-//          whose ChatView is unmounted, using the same gates as the open chat.
-// Layer: Web subscription utility
-// Exports: drain gates, bounded retry state, exclusive per-thread send lock,
-//          locked-dispatch helper, steer-gate sharing, ChatView claim/release, watcher start
-
 import type { AssistantDeliveryMode, MessageId, ThreadId } from "@synara/contracts";
 
 import {
@@ -15,12 +8,19 @@ import {
   type QueuedSteerGate,
   resolveQueuedSteerGateTransition,
 } from "../components/ChatView.logic";
-import { useComposerDraftStore, type QueuedComposerTurn } from "../composerDraftStore";
+import {
+  queuedComposerTurnHasPendingImages,
+  useComposerDraftStore,
+  type QueuedComposerTurn,
+} from "../composerDraftStore";
 import { derivePendingApprovals, derivePendingUserInputs, derivePhase } from "../session-logic";
 import { useStore, type AppState } from "../store";
 import { getThreadFromState } from "../threadDerivation";
-import type { SessionPhase } from "../types";
+import type { SessionPhase, Thread } from "../types";
+import { addWsTransportStateListener, readLatestWsTransportState } from "../wsTransportEvents";
+import { useThreadDispatchStore } from "./chatDispatchStore";
 import { dispatchQueuedComposerTurnHeadless } from "./queuedComposerDispatch";
+import { deriveQueuedComposerPause } from "./queuedComposerPause";
 import { newMessageId } from "./utils";
 
 export interface QueuedComposerAutoDispatchGates {
@@ -35,6 +35,20 @@ export interface QueuedComposerAutoDispatchGates {
   hasPendingProgress: boolean;
   pendingUserInputCount: number;
   queuedTurnCount: number;
+  isQueuePaused?: boolean;
+  canResumeClosedSession?: boolean;
+  isTransportAvailable?: boolean;
+}
+
+export function canResumeClosedQueuedComposerSession(
+  thread: Thread | undefined,
+  resumedTurnId: string | null | undefined,
+): boolean {
+  return (
+    thread?.session?.status === "closed" &&
+    resumedTurnId != null &&
+    thread.latestTurn?.turnId === resumedTurnId
+  );
 }
 
 export function shouldAutoDispatchQueuedComposerTurn(
@@ -42,7 +56,8 @@ export function shouldAutoDispatchQueuedComposerTurn(
 ): boolean {
   return !(
     gates.hasQueueableLiveTurn ||
-    gates.phase === "disconnected" ||
+    (gates.phase === "disconnected" && !gates.canResumeClosedSession) ||
+    gates.isTransportAvailable === false ||
     gates.isSendBusy ||
     gates.isConnecting ||
     gates.isAwaitingTurnStart ||
@@ -51,7 +66,8 @@ export function shouldAutoDispatchQueuedComposerTurn(
     gates.hasPendingCacheReview ||
     gates.hasPendingProgress ||
     gates.pendingUserInputCount > 0 ||
-    gates.queuedTurnCount === 0
+    gates.queuedTurnCount === 0 ||
+    gates.isQueuePaused === true
   );
 }
 
@@ -61,12 +77,16 @@ type QueuedComposerDispatchFn = (input: {
   dispatchMode: "queue" | "steer";
   assistantDeliveryMode: AssistantDeliveryMode;
   messageId?: MessageId;
+  onReconciledMessage?: (messageId: MessageId) => void;
 }) => Promise<boolean>;
 
 const claimedThreadIds = new Set<ThreadId>();
 const autoDispatchLocks = new Set<ThreadId>();
 const steerGatesByThreadId = new Map<ThreadId, QueuedSteerGate>();
-const awaitingTurnStartsByThreadId = new Map<ThreadId, LocalDispatchSnapshot>();
+const awaitingTurnStartsByThreadId = new Map<
+  ThreadId,
+  { snapshot: LocalDispatchSnapshot; fromChatView: boolean }
+>();
 
 interface QueuedComposerRetryState {
   readonly queuedTurnId: string;
@@ -74,13 +94,10 @@ interface QueuedComposerRetryState {
   readonly retryAt: number | null;
 }
 
-// Three delayed retries cover transient RPC failures without turning a
-// persistent failure into an endless timer loop. Once exhausted, a queue-head
-// or relevant thread-state change gives the item a fresh budget.
 const QUEUED_COMPOSER_RETRY_DELAYS_MS = [1_000, 5_000, 15_000] as const;
 const retryStateByThreadId = new Map<ThreadId, QueuedComposerRetryState>();
 
-let drainStartCount = 0;
+const drainWatchers = new Set<symbol>();
 let stopDrainSubscriptions: (() => void) | null = null;
 let tickScheduled = false;
 let drainWakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -123,8 +140,7 @@ export function endQueuedComposerAutoDispatch(threadId: ThreadId): void {
   requestQueuedComposerDrainPass();
 }
 
-// Module-scope try/finally: ChatView is a hot-path compiler target and cannot
-// lower TryStatement without a catch. Callers must already hold the lock.
+// ChatView is a React Compiler target and cannot lower try/finally without a catch; callers hold the lock.
 export async function runLockedQueuedComposerAutoDispatch(input: {
   threadId: ThreadId;
   run: () => Promise<void>;
@@ -138,13 +154,61 @@ export async function runLockedQueuedComposerAutoDispatch(input: {
   }
 }
 
+export function holdQueuedComposerTurnsForStop(threadId: ThreadId): () => void {
+  const thread = getThreadFromState(useStore.getState(), threadId);
+  const stoppedTurnId = thread?.session?.activeTurnId ?? thread?.latestTurn?.turnId ?? null;
+  const drafts = useComposerDraftStore.getState();
+  const previousStoppedTurnId = drafts.draftsByThreadId[threadId]?.queueStoppedTurnId ?? null;
+  if (stoppedTurnId === null || stoppedTurnId === previousStoppedTurnId) {
+    return () => {};
+  }
+  drafts.pauseQueuedTurnsAfterStop(threadId, stoppedTurnId);
+  return () => {
+    const current = useComposerDraftStore.getState().draftsByThreadId[threadId];
+    if (current?.queueStoppedTurnId === stoppedTurnId) {
+      useComposerDraftStore.getState().pauseQueuedTurnsAfterStop(threadId, previousStoppedTurnId);
+    }
+  };
+}
+
+export function prepareQueuedComposerResumeAfterSend(threadId: ThreadId): () => void {
+  const draft = useComposerDraftStore.getState().draftsByThreadId[threadId];
+  const stoppedTurnId = draft?.queueStoppedTurnId ?? null;
+  const resumedTurnId = draft?.queueResumedTurnId ?? null;
+  return () => {
+    const drafts = useComposerDraftStore.getState();
+    const current = drafts.draftsByThreadId[threadId];
+    if (
+      (current?.queueStoppedTurnId ?? null) === stoppedTurnId &&
+      (current?.queueResumedTurnId ?? null) === resumedTurnId
+    ) {
+      drafts.resumeQueuedTurns(threadId, null);
+    }
+  };
+}
+
 export function claimQueuedComposerAutoDispatch(threadId: ThreadId): void {
   claimedThreadIds.add(threadId);
 }
 
 export function releaseQueuedComposerAutoDispatch(threadId: ThreadId): void {
   claimedThreadIds.delete(threadId);
+  const snapshot = useThreadDispatchStore.getState().threads[threadId]?.localDispatch;
+  if (snapshot && !awaitingTurnStartsByThreadId.has(threadId)) {
+    awaitingTurnStartsByThreadId.set(threadId, { snapshot, fromChatView: true });
+  }
   requestQueuedComposerDrainPass();
+}
+
+export function cancelQueuedComposerWorktreeHandoff(
+  threadId: ThreadId,
+  messageId: MessageId,
+): void {
+  const waiting = awaitingTurnStartsByThreadId.get(threadId);
+  if (waiting?.fromChatView && waiting.snapshot.expectedUserMessageId === messageId) {
+    awaitingTurnStartsByThreadId.delete(threadId);
+    requestQueuedComposerDrainPass();
+  }
 }
 
 export function setQueuedComposerDrainAssistantDeliveryMode(nextMode: AssistantDeliveryMode): void {
@@ -156,7 +220,8 @@ export function startQueuedComposerDrainWatcher(options?: {
   now?: () => number;
   assistantDeliveryMode?: AssistantDeliveryMode;
 }): () => void {
-  drainStartCount += 1;
+  const watcher = Symbol();
+  drainWatchers.add(watcher);
   if (options?.dispatch) {
     dispatchQueuedTurn = options.dispatch;
   }
@@ -166,7 +231,7 @@ export function startQueuedComposerDrainWatcher(options?: {
   if (options?.assistantDeliveryMode) {
     assistantDeliveryMode = options.assistantDeliveryMode;
   }
-  if (drainStartCount === 1) {
+  if (drainWatchers.size === 1) {
     const unsubscribeDrafts = useComposerDraftStore.subscribe((current, previous) => {
       if (!haveQueuedTurnsChanged(current.draftsByThreadId, previous.draftsByThreadId)) {
         return;
@@ -181,15 +246,30 @@ export function startQueuedComposerDrainWatcher(options?: {
       resetRetriesForRelevantThreadChanges(current, previous);
       requestQueuedComposerDrainPass();
     });
+    const unsubscribeChatDispatch = useThreadDispatchStore.subscribe((current, previous) => {
+      for (const [threadId, waiting] of awaitingTurnStartsByThreadId) {
+        if (
+          waiting.fromChatView &&
+          current.threads[threadId]?.localDispatch !== previous.threads[threadId]?.localDispatch
+        ) {
+          requestQueuedComposerDrainPass();
+          break;
+        }
+      }
+    });
+    const unsubscribeTransport = addWsTransportStateListener(() => {
+      requestQueuedComposerDrainPass();
+    });
     stopDrainSubscriptions = () => {
       unsubscribeDrafts();
       unsubscribeStore();
+      unsubscribeChatDispatch();
+      unsubscribeTransport();
     };
     requestQueuedComposerDrainPass();
   }
   return () => {
-    drainStartCount = Math.max(0, drainStartCount - 1);
-    if (drainStartCount > 0) {
+    if (!drainWatchers.delete(watcher) || drainWatchers.size > 0) {
       return;
     }
     stopDrainSubscriptions?.();
@@ -205,11 +285,14 @@ export function startQueuedComposerDrainWatcher(options?: {
 }
 
 function requestQueuedComposerDrainPass(): void {
-  if (tickScheduled || !hasQueuedComposerDrainWork()) {
+  const owner = stopDrainSubscriptions;
+  if (!owner || tickScheduled || !hasQueuedComposerDrainWork()) {
     return;
   }
   tickScheduled = true;
   queueMicrotask(() => {
+    // A view release can outlive the app session; its tick must not send or clear a new session's scheduled pass.
+    if (stopDrainSubscriptions !== owner) return;
     tickScheduled = false;
     void runQueuedComposerDrainPass();
   });
@@ -221,7 +304,7 @@ export function resetQueuedComposerDrainForTests(): void {
   steerGatesByThreadId.clear();
   awaitingTurnStartsByThreadId.clear();
   retryStateByThreadId.clear();
-  drainStartCount = 0;
+  drainWatchers.clear();
   stopDrainSubscriptions?.();
   stopDrainSubscriptions = null;
   if (drainWakeTimer !== null) {
@@ -262,7 +345,11 @@ function haveQueuedTurnsChanged(
     ...(Object.keys(previous) as ThreadId[]),
   ]);
   for (const threadId of threadIds) {
-    if (current[threadId]?.queuedTurns !== previous[threadId]?.queuedTurns) {
+    if (
+      current[threadId]?.queuedTurns !== previous[threadId]?.queuedTurns ||
+      current[threadId]?.queueResumedTurnId !== previous[threadId]?.queueResumedTurnId ||
+      current[threadId]?.queueStoppedTurnId !== previous[threadId]?.queueStoppedTurnId
+    ) {
       return true;
     }
   }
@@ -314,6 +401,7 @@ function threadDrainSignal(state: AppState, threadId: ThreadId): string {
     thread.session?.orchestrationStatus ?? "",
     thread.session?.activeTurnId ?? "",
     thread.latestTurn?.turnId ?? "",
+    thread.latestTurn?.state ?? "",
     thread.latestTurn?.startedAt ?? "",
     thread.latestTurn?.completedAt ?? "",
     thread.error ?? "",
@@ -321,6 +409,7 @@ function threadDrainSignal(state: AppState, threadId: ThreadId): string {
     pendingUserInputCount,
     thread.claudeCacheReview?.reviewId ?? "",
     thread.claudeCacheReview?.status ?? "",
+    thread.usageLimitRecovery?.id ?? "",
   ].join("|");
 }
 
@@ -335,10 +424,6 @@ function hasRelevantThreadStateChanged(current: AppState, previous: AppState): b
 
 function resetRetriesForRelevantThreadChanges(current: AppState, previous: AppState): void {
   for (const threadId of retryStateByThreadId.keys()) {
-    // ChatView owns relevant state transitions while claimed. Let it consume
-    // the same bounded retry budget instead of treating its own error reset as
-    // a fresh background-drain attempt. Cache review transitions release a held
-    // queue rather than retrying a failed send, so they reset the budget either way.
     if (
       claimedThreadIds.has(threadId) &&
       (getThreadFromState(current, threadId)?.claudeCacheReview != null) ===
@@ -385,13 +470,40 @@ function readQueuedComposerAutoDispatchGates(threadId: ThreadId): QueuedComposer
     hasPendingProgress: pendingUserInputs.length > 0,
     pendingUserInputCount: pendingUserInputs.length,
     queuedTurnCount: draft?.queuedTurns.length ?? 0,
+    isQueuePaused:
+      deriveQueuedComposerPause({
+        latestTurn: thread?.latestTurn,
+        usageLimitRecovery: thread?.usageLimitRecovery,
+        activities: thread?.activities ?? [],
+        threadError: thread?.error,
+        queuedTurnCount: draft?.queuedTurns.length ?? 0,
+        stoppedTurnId: draft?.queueStoppedTurnId,
+        resumedTurnId: draft?.queueResumedTurnId,
+      }) !== null,
+    canResumeClosedSession: canResumeClosedQueuedComposerSession(thread, draft?.queueResumedTurnId),
+    isTransportAvailable:
+      readLatestWsTransportState() === null || readLatestWsTransportState() === "open",
   };
 }
 
 function advanceAwaitingTurnStarts(): number | null {
   let earliestExpiryMs: number | null = null;
   const now = nowMs();
-  for (const [threadId, localDispatch] of awaitingTurnStartsByThreadId) {
+  const chatDispatches = useThreadDispatchStore.getState().threads;
+  for (const [threadId, waiting] of awaitingTurnStartsByThreadId) {
+    if (waiting.fromChatView) {
+      const current = chatDispatches[threadId]?.localDispatch;
+      if (current) {
+        waiting.snapshot = current;
+      } else if (waiting.snapshot.worktreeSetup) {
+        waiting.snapshot = {
+          ...waiting.snapshot,
+          worktreeSetup: null,
+          startedAt: new Date(now).toISOString(),
+        };
+      }
+    }
+    const localDispatch = waiting.snapshot;
     const thread = getThreadFromState(useStore.getState(), threadId);
     const pendingApprovals = derivePendingApprovals(
       thread?.activities ?? [],
@@ -425,6 +537,9 @@ function advanceAwaitingTurnStarts(): number | null {
       awaitingTurnStartsByThreadId.delete(threadId);
       continue;
     }
+    if (localDispatch.worktreeSetup) {
+      continue;
+    }
     const startedAtMs = Date.parse(localDispatch.startedAt);
     if (!Number.isFinite(startedAtMs)) {
       awaitingTurnStartsByThreadId.delete(threadId);
@@ -440,7 +555,7 @@ function advanceAwaitingTurnStarts(): number | null {
 function advanceSteerGates(): number | null {
   let earliestExpiryMs: number | null = null;
   const now = nowMs();
-  for (const [threadId, gate] of [...steerGatesByThreadId.entries()]) {
+  for (const [threadId, gate] of steerGatesByThreadId) {
     const thread = getThreadFromState(useStore.getState(), threadId);
     const transition = resolveQueuedSteerGateTransition({
       gate,
@@ -537,7 +652,7 @@ function runQueuedComposerDrainPass(): void {
     }
     const draft = useComposerDraftStore.getState().draftsByThreadId[threadId];
     const nextQueuedTurn = draft?.queuedTurns[0];
-    if (!nextQueuedTurn) {
+    if (!nextQueuedTurn || queuedComposerTurnHasPendingImages(nextQueuedTurn)) {
       continue;
     }
     const retryDelay = getQueuedComposerAutoDispatchRetryDelay(threadId, nextQueuedTurn.id);
@@ -564,21 +679,31 @@ function runQueuedComposerDrainPass(): void {
     void runLockedQueuedComposerAutoDispatch({
       threadId,
       run: async () => {
+        let acknowledgedMessageId = messageId;
         const succeeded = await dispatchQueuedTurn({
           threadId,
           queuedTurn: nextQueuedTurn,
           dispatchMode: "queue",
           assistantDeliveryMode,
           messageId,
+          onReconciledMessage: (id) => {
+            acknowledgedMessageId = id;
+          },
         });
         const acceptedReview = getThreadFromState(useStore.getState(), threadId)?.claudeCacheReview;
         if (succeeded || acceptedReview?.messageId === messageId) {
           retryStateByThreadId.delete(threadId);
-          awaitingTurnStartsByThreadId.set(threadId, localDispatch);
+          awaitingTurnStartsByThreadId.set(threadId, {
+            snapshot: { ...localDispatch, expectedUserMessageId: acknowledgedMessageId },
+            fromChatView: false,
+          });
           useComposerDraftStore.getState().removeQueuedTurn(threadId, nextQueuedTurn.id);
           return;
         }
-        if (getThreadFromState(useStore.getState(), threadId)?.claudeCacheReview == null) {
+        if (
+          getThreadFromState(useStore.getState(), threadId)?.claudeCacheReview == null &&
+          getThreadFromState(useStore.getState(), threadId)?.usageLimitRecovery == null
+        ) {
           recordQueuedComposerAutoDispatchFailure(threadId, nextQueuedTurn.id);
         }
       },

@@ -16,7 +16,7 @@ import {
 } from "./hostServices";
 import { resolveSynaraWsUrl } from "./runtimeEndpoint.logic";
 import { fetchEditorIconDataUrl } from "./editorIcon";
-import path from "path";
+import path from "node:path";
 import {
   appendShellLog,
   buildSynaraRelaunchArguments,
@@ -43,6 +43,7 @@ import {
   resolveNativeRendererCommand,
   resolveShellPaths,
   resolveShellUserDataDir,
+  resolveOffscreenWindowOrigin,
   resolveShellWindowPresentation,
   SHELL_WINDOW_MIN_HEIGHT,
   SHELL_WINDOW_MIN_WIDTH,
@@ -349,7 +350,7 @@ function loadLynxBundle(w: LynxWindow): void {
   }
   const loadOptions = {
     data: {
-      ...(startupInitData ?? {}),
+      ...startupInitData,
       initialRoute: route,
       initialSystemDark: readCurrentSystemDark(),
       // The live backend for this window. The renderer bundle carries no
@@ -859,7 +860,7 @@ app.whenReady().then(() => {
   }
 
   // Handle bridge calls from Lynx UI
-  // @ts-ignore
+  // @ts-expect-error -- "-lynx-invoke" is not in Lynxtron's window event typings
   w.on("-lynx-invoke", async (callback: EventCallback, name: string, data: any) => {
     // In our architecture, UI calls NativeModules.bridge.request({ method, params })
     if (name !== "timerSleep") {
@@ -1345,7 +1346,18 @@ app.whenReady().then(() => {
   });
 
   if (windowPresentation.showInactiveAfterSetup) {
+    const offscreen = process.env.SYNARA_BACKGROUND_WINDOW_OFFSCREEN === "1";
+    // macOS pulls a window back onto a display when it is ordered in, so the move
+    // follows the show; the window is transparent in between and never seen.
+    if (offscreen) w.setOpacity(0);
     w.showInactive();
+    if (offscreen) {
+      const origin = resolveOffscreenWindowOrigin(
+        screen.getAllDisplays().map((display) => display.bounds),
+      );
+      w.setPosition(origin.x, origin.y);
+      w.setOpacity(1);
+    }
   } else if (windowPresentation.showAfterSetup) {
     w.show();
   }

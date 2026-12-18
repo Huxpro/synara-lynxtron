@@ -1,11 +1,9 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { WebContents } from "electron";
-import { WebSocketServer } from "ws";
 import { BetterwrightCdpTarget } from "./betterwrightCdp";
 import type { BrowserAutomationVisibleRuntime } from "../browserManager";
 
-/** Private loopback transport. The capability is passed only to the trusted worker. */
 export async function openBetterwrightConnection(
   contents: WebContents,
   diagnostic?: (method: string, outcome: string) => void,
@@ -25,6 +23,7 @@ export async function openBetterwrightConnection(
   const server = createServer((_request, response) => {
     response.writeHead(404).end();
   });
+  const { WebSocketServer } = await import("ws");
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 12 * 1024 * 1024 });
   let target: BetterwrightCdpTarget | undefined;
   let connected = false;
@@ -59,8 +58,6 @@ export async function openBetterwrightConnection(
           expectAgentInput,
         );
       } catch {
-        // The lease never came up: release the backend session and transport,
-        // otherwise the debugger attachment and loopback server leak.
         void close().catch(() => {});
         client.close();
         return;

@@ -46,6 +46,7 @@
 
 .ProviderHandoffDividerTitle,
 .ProviderHandoffEndpointModel,
+.ProviderHandoffEndpointAccount,
 .ProviderHandoffEndpointStatus {
   color: var(--muted-foreground);
   font-size: var(--app-font-size-ui-sm, 12px);
@@ -53,12 +54,14 @@
 }
 
 .ProviderHandoffDividerTitle,
+.ProviderHandoffEndpointAccount,
 .ProviderHandoffEndpointStatus {
   flex-shrink: 0;
 }
 
 .ProviderHandoffDividerButton--failed .ProviderHandoffDividerTitle,
 .ProviderHandoffEndpoint--failed .ProviderHandoffEndpointModel,
+.ProviderHandoffEndpoint--failed .ProviderHandoffEndpointAccount,
 .ProviderHandoffEndpoint--failed .ProviderHandoffEndpointStatus {
   color: var(--destructive);
 }
@@ -97,6 +100,7 @@
 
 /* `text-foreground/84` on the target of a completed handoff. */
 .ProviderHandoffEndpoint--target .ProviderHandoffEndpointModel,
+.ProviderHandoffEndpoint--target .ProviderHandoffEndpointAccount,
 .ProviderHandoffEndpoint--target .ProviderHandoffEndpointStatus {
   color: var(--foreground);
   opacity: 0.84;
@@ -109,6 +113,7 @@
   opacity: 0.75;
 }
 
+.ProviderHandoffEndpointAccount,
 .ProviderHandoffEndpointStatus {
   opacity: 0.7;
 }

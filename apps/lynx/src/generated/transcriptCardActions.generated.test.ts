@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, rs } from "@rstest/core";
 import { setNativeApiForTest } from "../adapters/nativeApi.lynx";
 import {
-  canContinueFailedTurn,
+  canResumeTurn,
   createPlanCardActions,
   createUndoTurnFiles,
-  FAILED_TURN_CONTINUATION_PROMPT,
+  RESUME_TURN_COMMAND_TYPE,
 } from "./transcriptCardActions.generated";
 afterEach(() => setNativeApiForTest(undefined));
 const settled = {
@@ -103,23 +103,18 @@ describe("upstream transcript card actions over Native ports", () => {
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(dispatchCommand).not.toHaveBeenCalled();
   });
-  it("only continues the latest settled failed turn with no pending decision", () => {
-    expect(canContinueFailedTurn(settled as never, "failed-83" as never, true, true)).toBe(true);
+  it("resumes only a settled thread with no pending decision and no send in flight", () => {
+    const idle = { current: false };
+    expect(canResumeTurn(settled as never, true, true, idle)).toBe(true);
     for (const changes of [
-      { latestTurn: { turnId: "new-turn", state: "error" } },
-      { latestTurn: { turnId: "failed-83", state: "completed" } },
       { session: { status: "running" } },
       { hasPendingApprovals: true },
       { hasPendingUserInput: true },
     ])
-      expect(
-        canContinueFailedTurn(
-          { ...settled, ...changes } as never,
-          "failed-83" as never,
-          true,
-          true,
-        ),
-      ).toBe(false);
-    expect(FAILED_TURN_CONTINUATION_PROMPT).toContain("avoid repeating them");
+      expect(canResumeTurn({ ...settled, ...changes } as never, true, true, idle)).toBe(false);
+    expect(canResumeTurn(settled as never, true, true, { current: true })).toBe(false);
+    expect(canResumeTurn(settled as never, null, true, idle)).toBe(false);
+    expect(canResumeTurn(undefined, true, true, idle)).toBe(false);
+    expect(RESUME_TURN_COMMAND_TYPE).toBe("thread.turn.resume");
   });
 });

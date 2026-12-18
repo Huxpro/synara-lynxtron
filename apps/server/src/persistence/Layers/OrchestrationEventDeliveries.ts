@@ -9,6 +9,7 @@ import {
   OrchestrationEventDeliveryRepository,
   ProviderBlockingDeliveryEvidence,
   providerThreadProcessedConsumerName,
+  type BlockedOrchestrationEventDeliveryState,
   type OrchestrationEventDeliveryRepositoryShape,
 } from "../Services/OrchestrationEventDeliveries.ts";
 
@@ -83,6 +84,16 @@ const makeRepository = Effect.gen(function* () {
             toPersistenceSqlError("OrchestrationEventDelivery.recordThreadProcessedSequence"),
           ),
         );
+
+  const readEventSequencePage: OrchestrationEventDeliveryRepositoryShape["readEventSequencePage"] =
+    (input) =>
+      sql<{ readonly sequence: number }>`
+      SELECT sequence FROM orchestration_events
+      WHERE sequence > ${input.sequenceExclusive} AND sequence <= ${input.throughSequenceInclusive}
+      ORDER BY sequence ASC LIMIT ${input.limit}
+    `.pipe(
+        Effect.mapError(toPersistenceSqlError("OrchestrationEventDelivery.readEventSequencePage")),
+      );
 
   const getDelivery: OrchestrationEventDeliveryRepositoryShape["getDelivery"] = (input) =>
     getDeliveryRow(input.consumerName, input.eventSequence).pipe(
@@ -276,7 +287,9 @@ const makeRepository = Effect.gen(function* () {
         WHERE consumer_name = ${input.consumerName}
           AND thread_id = ${input.threadId}
           AND state IN ('dead', 'uncertain')
-        ORDER BY event_sequence ASC
+        -- A bare sort key can scan the entire consumer history for each thread at startup.
+        -- Unary + preserves sequence order while allowing a seek by thread and state.
+        ORDER BY +event_sequence ASC
         LIMIT 1
       `.pipe(
         Effect.map((rows) => Option.fromNullishOr(rows[0])),
@@ -366,7 +379,7 @@ const makeRepository = Effect.gen(function* () {
       .withTransaction(
         Effect.gen(function* () {
           const candidates = yield* sql<{
-            readonly state: "dead" | "uncertain";
+            readonly state: BlockedOrchestrationEventDeliveryState;
           }>`
           SELECT state
           FROM orchestration_event_deliveries
@@ -409,6 +422,7 @@ const makeRepository = Effect.gen(function* () {
 
   return {
     getConsumerState,
+    readEventSequencePage,
     recordThreadProcessedSequence,
     getDelivery,
     claim,

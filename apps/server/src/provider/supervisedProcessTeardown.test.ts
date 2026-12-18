@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type {
   CapturedProcess,
@@ -10,6 +10,8 @@ import {
   ProviderProcessExitUnprovenError,
   teardownProviderProcessTree,
 } from "./supervisedProcessTeardown";
+import { defaultProcessTreeKiller } from "../platform/processTreeController";
+import type { TeardownProcessChildrenSnapshotObserver } from "../platform/windowsProcessSnapshot";
 
 function deterministicClock() {
   let now = 0;
@@ -30,6 +32,75 @@ function deferred<T>() {
 }
 
 describe("teardownProviderProcessTree", () => {
+  it("borrows the runtime observer for fresh Windows capture, liveness, and exit proof", async () => {
+    const rootExit = deferred<void>();
+    let current = new Map([
+      [0, [{ pid: 91, command: "provider.exe", startedAt: "root-start" }]],
+      [91, [{ pid: 92, command: "worker.exe", startedAt: "worker-start" }]],
+    ]);
+    const observer: TeardownProcessChildrenSnapshotObserver = {
+      capture: vi.fn(async () => current),
+      captureWithin: vi.fn(async () => current),
+      retryDelayMs: () => 0,
+      dispose: vi.fn(),
+    };
+    const signal = vi.spyOn(defaultProcessTreeKiller, "signal").mockImplementation(() => {
+      current = new Map();
+      rootExit.resolve(undefined);
+    });
+    try {
+      const result = await teardownProviderProcessTree(
+        { rootPid: 91, rootExited: rootExit.promise },
+        { platform: "win32", windowsProcessSnapshotObserver: observer, ...deterministicClock() },
+      );
+      expect(result).toEqual({ escalated: false, signalErrors: [], capturedBeforeRootExit: true });
+      expect(observer.captureWithin).toHaveBeenNthCalledWith(1, 3_000);
+      expect(observer.captureWithin).toHaveBeenNthCalledWith(2, 250);
+      expect(observer.captureWithin).toHaveBeenNthCalledWith(3, 1_500);
+      expect(signal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          signal: "SIGTERM",
+          tree: {
+            descendants: [{ pid: 92, command: "worker.exe", startedAt: "worker-start" }],
+            captureComplete: true,
+          },
+        }),
+      );
+      expect(observer.dispose).not.toHaveBeenCalled();
+    } finally {
+      signal.mockRestore();
+      observer.dispose();
+    }
+  });
+
+  it("keeps failed borrowed Windows snapshots unproven after the root exits", async () => {
+    const observer: TeardownProcessChildrenSnapshotObserver = {
+      capture: vi.fn(async () => null),
+      captureWithin: vi.fn(async () => null),
+      retryDelayMs: () => 0,
+      dispose: vi.fn(),
+    };
+    const signal = vi.spyOn(defaultProcessTreeKiller, "signal").mockImplementation(() => {});
+    try {
+      const failure = await teardownProviderProcessTree(
+        { rootPid: 91, rootExited: Promise.resolve(), termGraceMs: 5, forceExitMs: 5 },
+        { platform: "win32", windowsProcessSnapshotObserver: observer, ...deterministicClock() },
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
+      expect(failure).toMatchObject({
+        rootExited: true,
+        captureComplete: false,
+        remainingDescendantPids: null,
+      });
+      expect(signal).toHaveBeenCalledTimes(2);
+      for (const [input] of signal.mock.calls) expect(input.includeRootTree).toBe(false);
+      expect(observer.dispose).not.toHaveBeenCalled();
+    } finally {
+      signal.mockRestore();
+      observer.dispose();
+    }
+  });
+
   it.each(["linux", "win32"] as const)(
     "does not certify cleanup when the OS root is gone before its exit notification on %s",
     async (platform) => {
@@ -114,8 +185,6 @@ describe("teardownProviderProcessTree", () => {
   );
 
   it("does not certify an empty PPID snapshot collected after root exit", async () => {
-    // An orphan can still run under init even though PPID traversal from the
-    // former provider root returns an empty, complete snapshot.
     const tree: CapturedProcessTree = { descendants: [], captureComplete: true };
     const result = await teardownProviderProcessTree(
       { rootPid: 91, rootExited: Promise.resolve() },
@@ -261,8 +330,6 @@ describe("teardownProviderProcessTree", () => {
           captureProcessTree: async () => tree,
           inspectProcessTree: async () => ({
             verified: true,
-            // The child PID was reused during the grace period; only the
-            // original grandchild still matches its CIM creation identity.
             survivors: descendantsRunning ? [grandchild] : [],
           }),
           ...clock,
@@ -279,7 +346,11 @@ describe("teardownProviderProcessTree", () => {
   });
 
   it("does not accept root exit as descendant proof when the snapshot failed", async () => {
-    const tree: CapturedProcessTree = { descendants: [], captureComplete: false };
+    const tree: CapturedProcessTree = {
+      descendants: [],
+      captureComplete: false,
+      captureError: "ENOENT: spawn ps",
+    };
     const signals: Array<{ signal: TerminalKillSignal; includeRootTree: boolean | undefined }> = [];
     const clock = deterministicClock();
 
@@ -307,6 +378,7 @@ describe("teardownProviderProcessTree", () => {
       rootExited: true,
       captureComplete: false,
       remainingDescendantPids: null,
+      message: expect.stringContaining("process snapshot failed: ENOENT: spawn ps"),
     });
     expect(signals).toEqual([
       { signal: "SIGTERM", includeRootTree: false },
@@ -361,9 +433,6 @@ describe("teardownProviderProcessTree", () => {
   });
 
   it("does not scan descendants before the root proves exit", async () => {
-    // Descendant identity cannot end the wait until the root has exited, so
-    // scanning beforehand only blocks the event loop. Failure details can use
-    // the already captured descendants without another process-table read.
     const tree: CapturedProcessTree = {
       descendants: [{ pid: 602, command: "stuck-provider" }],
       captureComplete: true,
@@ -436,7 +505,6 @@ describe("teardownProviderProcessTree", () => {
       },
     ).catch(() => undefined);
 
-    // The root exits immediately, so every poll used to trigger its own `ps`.
     expect(sleepCalls).toBeGreaterThan(60);
     expect(inspectCalls).toBeLessThanOrEqual(sleepCalls / 4);
   });

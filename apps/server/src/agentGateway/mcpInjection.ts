@@ -1,27 +1,12 @@
-/**
- * Provider-facing config builders for the Synara agent gateway.
- *
- * One shared module shapes the same MCP connection (endpoint URL + per-thread
- * bearer token) into every provider's native MCP configuration format so the
- * injection rules cannot drift between adapters:
- *
- * - Codex: a shared endpoint-only TOML block plus per-thread HTTP authorization,
- *   or the legacy `bearer_token_env_var` transport for environment-based callers.
- * - Claude Agent SDK: `mcpServers` record with an HTTP entry.
- * - ACP agents (cursor/grok/droid): `mcpServers` session entries; HTTP when
- *   the agent advertises `mcpCapabilities.http`, otherwise a stdio proxy that
- *   forwards to the HTTP endpoint.
- *
- * @module agentGateway/mcpInjection
- */
 import type * as Acp from "@agentclientprotocol/sdk";
+import { SYNARA_MCP_SERVER_NAME } from "@synara/shared/mcpConnectors";
+export { SYNARA_MCP_SERVER_NAME } from "@synara/shared/mcpConnectors";
 
 import type {
   AgentGatewayMcpConnection,
   AgentGatewayStdioProxySpawn,
 } from "./Services/AgentGatewayCredentials.ts";
 
-export const SYNARA_MCP_SERVER_NAME = "synara";
 export const SYNARA_AGENT_GATEWAY_TOKEN_ENV = "SYNARA_AGENT_GATEWAY_TOKEN";
 export const SYNARA_AGENT_GATEWAY_BOOTSTRAP_TOKEN_ENV = "SYNARA_AGENT_GATEWAY_BOOTSTRAP_TOKEN";
 export const SYNARA_AGENT_GATEWAY_URL_ENV = "SYNARA_AGENT_GATEWAY_URL";
@@ -30,18 +15,10 @@ function authorizationHeader(connection: AgentGatewayMcpConnection): string {
   return `Bearer ${connection.bearerToken}`;
 }
 
-/**
- * Codex reads MCP servers from `config.toml`; the config file is shared by all
- * sessions of one Codex home, so the token is never written into it. Instead
- * the block references an env var for environment-based callers, or omits it
- * when the manager supplies authorization in per-thread protocol configuration.
- *
- * The shell_environment_policy table keeps that env var out of exec tool
- * subprocesses: codex defaults to `ignore_default_excludes = true`, so the
- * built-in *TOKEN* filter is inactive and workspace commands would otherwise
- * inherit the gateway bearer token. Appended per-table, so a user-defined
- * policy table is never duplicated (their policy then governs).
- */
+/** Codex defaults to ignore_default_excludes = true, so its *TOKEN* filter is off; this table keeps the bearer out of exec subprocesses. */
+/** Codex cancels MCP tool calls after 60s by default; Synara tools that wait on the user need longer (the longest bounds itself at one hour). */
+export const SYNARA_CODEX_MCP_TOOL_TIMEOUT_SEC = 3_700;
+
 export function buildCodexMcpConfigToml(
   endpointUrl: string,
   credentialTransport: "environment" | "thread" = "environment",
@@ -49,6 +26,7 @@ export function buildCodexMcpConfigToml(
   return [
     `[mcp_servers.${SYNARA_MCP_SERVER_NAME}]`,
     `url = ${JSON.stringify(endpointUrl)}`,
+    `tool_timeout_sec = ${SYNARA_CODEX_MCP_TOOL_TIMEOUT_SEC}`,
     ...(credentialTransport === "environment"
       ? [`bearer_token_env_var = ${JSON.stringify(SYNARA_AGENT_GATEWAY_TOKEN_ENV)}`]
       : []),
@@ -58,16 +36,28 @@ export function buildCodexMcpConfigToml(
   ].join("\n");
 }
 
-/** Sent only over the owned app-server pipe, never written to the shared home. */
 export function buildCodexMcpThreadConfig(connection: AgentGatewayMcpConnection) {
-  return {
-    mcp_servers: {
-      [SYNARA_MCP_SERVER_NAME]: {
-        url: connection.url,
-        http_headers: { Authorization: authorizationHeader(connection) },
-      },
+  const headers = { Authorization: authorizationHeader(connection) };
+  const mcpServers: Record<
+    string,
+    {
+      readonly url: string;
+      readonly http_headers: Record<string, string>;
+      readonly tool_timeout_sec?: number;
+    }
+  > = {
+    [SYNARA_MCP_SERVER_NAME]: {
+      url: connection.url,
+      http_headers: headers,
+      tool_timeout_sec: SYNARA_CODEX_MCP_TOOL_TIMEOUT_SEC,
     },
   };
+  // Connectors only exist in the per-thread config: Codex starts servers it
+  // first sees here, and the shared config.toml must stay secret-free.
+  for (const connector of connection.connectors ?? []) {
+    mcpServers[connector.name] = { url: connector.url, http_headers: headers };
+  }
+  return { mcp_servers: mcpServers };
 }
 
 export interface ClaudeMcpHttpServerConfig {
@@ -84,12 +74,7 @@ export interface OpenCodeMcpRemoteServerConfig {
   readonly oauth: false;
 }
 
-/**
- * OpenCode's dynamic `mcp.add` endpoint is server/directory scoped rather
- * than session scoped. Callers must install this config through either a
- * provider process dedicated to the owning Synara thread or an exclusive
- * external-server/directory lock held for the full agent turn.
- */
+/** OpenCode's mcp.add is server/directory scoped, not session scoped; install under a dedicated process or exclusive directory lock. */
 export function buildOpenCodeMcpServer(
   connection: AgentGatewayMcpConnection,
 ): OpenCodeMcpRemoteServerConfig {
@@ -100,6 +85,21 @@ export function buildOpenCodeMcpServer(
     headers: { Authorization: authorizationHeader(connection) },
     oauth: false,
   };
+}
+
+export function buildOpenCodeConnectorMcpServers(
+  connection: AgentGatewayMcpConnection,
+): Array<{ readonly name: string; readonly config: OpenCodeMcpRemoteServerConfig }> {
+  return (connection.connectors ?? []).map((connector) => ({
+    name: connector.name,
+    config: {
+      type: "remote",
+      url: connector.url,
+      enabled: true,
+      headers: { Authorization: authorizationHeader(connection) },
+      oauth: false,
+    },
+  }));
 }
 
 export interface AgentGatewayMcpToolDescriptor {
@@ -158,7 +158,6 @@ async function postAgentGatewayJsonRpc(input: {
   return payload.result;
 }
 
-/** Load the canonical gateway tool descriptors for native-tool providers. */
 export async function listAgentGatewayMcpTools(input: {
   readonly connection: AgentGatewayMcpConnection;
   readonly fetch?: AgentGatewayMcpFetch;
@@ -188,7 +187,6 @@ export async function listAgentGatewayMcpTools(input: {
   });
 }
 
-/** Invoke the canonical gateway dispatcher through its authenticated MCP route. */
 export function callAgentGatewayMcpTool(input: {
   readonly connection: AgentGatewayMcpConnection;
   readonly name: string;
@@ -208,63 +206,18 @@ export function callAgentGatewayMcpTool(input: {
 export function buildClaudeMcpServers(
   connection: AgentGatewayMcpConnection,
 ): Record<string, ClaudeMcpHttpServerConfig> {
-  return {
-    [SYNARA_MCP_SERVER_NAME]: {
-      type: "http",
-      url: connection.url,
-      headers: { Authorization: authorizationHeader(connection) },
-    },
+  const headers = { Authorization: authorizationHeader(connection) };
+  const servers: Record<string, ClaudeMcpHttpServerConfig> = {
+    [SYNARA_MCP_SERVER_NAME]: { type: "http", url: connection.url, headers },
   };
+  for (const connector of connection.connectors ?? []) {
+    servers[connector.name] = { type: "http", url: connector.url, headers };
+  }
+  return servers;
 }
 
 export type AcpStdioProxySpawn = AgentGatewayStdioProxySpawn;
 
-export interface AntigravityMcpPluginConfig {
-  readonly mcpServers: Record<
-    string,
-    {
-      readonly command: string;
-      readonly args: ReadonlyArray<string>;
-      readonly env: Record<string, string>;
-      readonly disabled: false;
-      readonly disabledTools: ReadonlyArray<string>;
-    }
-  >;
-}
-
-/**
- * Build the secret-free MCP fragment installed with Synara's Antigravity
- * plugin. Antigravity expands the endpoint plus a one-shot bootstrap value
- * from each `agy` process. The stdio proxy consumes that value during MCP
- * initialization and keeps the exchanged session bearer in its own memory,
- * so `run_command` descendants never inherit the bearer.
- *
- * `ELECTRON_RUN_AS_NODE` keeps the generated proxy runnable when a packaged
- * desktop uses its Electron executable as `process.execPath`; it is harmless
- * for regular Node and Bun executables.
- */
-export function buildAntigravityMcpPluginConfig(
-  stdioProxy: AcpStdioProxySpawn,
-): AntigravityMcpPluginConfig {
-  return {
-    mcpServers: {
-      [SYNARA_MCP_SERVER_NAME]: {
-        command: stdioProxy.command,
-        args: [...stdioProxy.args],
-        env: {
-          [SYNARA_AGENT_GATEWAY_URL_ENV]: `$${SYNARA_AGENT_GATEWAY_URL_ENV}`,
-          [SYNARA_AGENT_GATEWAY_BOOTSTRAP_TOKEN_ENV]: `$${SYNARA_AGENT_GATEWAY_BOOTSTRAP_TOKEN_ENV}`,
-          ELECTRON_RUN_AS_NODE: "1",
-        },
-        disabled: false,
-        disabledTools: [],
-      },
-    },
-  };
-}
-
-// Structural view of an ACP initialize response so callers with untyped
-// (raw JSON) responses can reuse the same transport negotiation.
 export interface AcpInitializeCapabilitiesView {
   readonly agentCapabilities?: {
     readonly mcpCapabilities?: {
@@ -273,12 +226,6 @@ export interface AcpInitializeCapabilitiesView {
   } | null;
 }
 
-/**
- * Build the `mcpServers` entries for an ACP `session/new` / `session/load`
- * payload. Prefers the HTTP transport when the agent advertises support and
- * falls back to the stdio->HTTP proxy script otherwise (stdio is the ACP
- * baseline every agent must accept).
- */
 export function buildAcpSynaraMcpServers(input: {
   readonly connection: AgentGatewayMcpConnection;
   readonly initializeResult: AcpInitializeCapabilitiesView;
@@ -286,13 +233,17 @@ export function buildAcpSynaraMcpServers(input: {
 }): Array<Acp.McpServer> {
   const supportsHttp = input.initializeResult.agentCapabilities?.mcpCapabilities?.http === true;
   if (supportsHttp) {
+    const headers = [{ name: "Authorization", value: authorizationHeader(input.connection) }];
     return [
-      {
-        type: "http",
-        name: SYNARA_MCP_SERVER_NAME,
-        url: input.connection.url,
-        headers: [{ name: "Authorization", value: authorizationHeader(input.connection) }],
-      },
+      { type: "http", name: SYNARA_MCP_SERVER_NAME, url: input.connection.url, headers },
+      ...(input.connection.connectors ?? []).map(
+        (connector): Acp.McpServer => ({
+          type: "http",
+          name: connector.name,
+          url: connector.url,
+          headers: [...headers],
+        }),
+      ),
     ];
   }
   return [
@@ -307,5 +258,15 @@ export function buildAcpSynaraMcpServers(input: {
         { name: "ELECTRON_RUN_AS_NODE", value: "1" },
       ],
     },
+    ...(input.connection.connectors ?? []).map((connector) => ({
+      name: connector.name,
+      command: input.stdioProxy.command,
+      args: [...input.stdioProxy.args],
+      env: [
+        { name: SYNARA_AGENT_GATEWAY_URL_ENV, value: connector.url },
+        { name: SYNARA_AGENT_GATEWAY_TOKEN_ENV, value: input.connection.bearerToken },
+        { name: "ELECTRON_RUN_AS_NODE", value: "1" },
+      ],
+    })),
   ];
 }

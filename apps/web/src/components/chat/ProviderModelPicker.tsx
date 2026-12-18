@@ -1,11 +1,5 @@
-// FILE: ProviderModelPicker.tsx
-// Purpose: Renders the composer provider/model menu and supports controlled opening for shortcuts.
-// Layer: Chat composer presentation
-// Depends on: provider availability metadata, shared menu primitives, and picker trigger styling.
-
 import {
   type ModelSlug,
-  type OmpModelOptions,
   type ProviderInstanceId,
   ProviderKind,
   type ServerProviderStatus,
@@ -15,7 +9,10 @@ import * as Schema from "effect/Schema";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { type ProviderPickerKind, PROVIDER_OPTIONS } from "../../session-logic";
 import { appHistory } from "../../appNavigation";
-import { formatProviderModelOptionName } from "../../providerModelOptions";
+import {
+  formatProviderModelOptionName,
+  getOmpModelSelectionIssue,
+} from "../../providerModelOptions";
 import { compareProvidersByOrder } from "../../providerOrdering";
 import {
   Menu,
@@ -60,10 +57,11 @@ import { Skeleton } from "../ui/skeleton";
 import { PlusIcon } from "~/lib/icons";
 import { isProviderUsable } from "../../lib/providerAvailability";
 import {
-  MISSING_PROVIDER_INSTANCE_LABEL,
+  providerAccountIdentityLabel,
   providerAccountQualifiedLabel,
 } from "../../lib/providerInstancePresentation";
 import { ProviderAccountDot } from "../ProviderAccountMark";
+import { t, useTranslation } from "~/i18n";
 
 function isAvailableProviderOption(option: (typeof PROVIDER_OPTIONS)[number]): option is {
   value: ProviderKind;
@@ -80,28 +78,32 @@ export function resolveLiveProviderAvailability(provider: ServerProviderStatus |
   if (!provider) {
     return {
       disabled: true,
-      label: "Checking",
+      label: t("chat:providerModelPicker_checking"),
     };
   }
 
   if (!provider.available) {
     return {
       disabled: true,
-      label: provider.authStatus === "unauthenticated" ? "Sign in" : "Unavailable",
+      label:
+        provider.authStatus === "unauthenticated"
+          ? t("chat:providerModelPicker_signIn")
+          : t("chat:providerModelPicker_unavailable"),
     };
   }
 
   if (provider.authStatus === "unauthenticated") {
     return {
       disabled: true,
-      label: "Sign in",
+      label: t("chat:providerModelPicker_signIn"),
     };
   }
 
   if (!isProviderUsable(provider)) {
     return {
       disabled: true,
-      label: provider.status === "warning" ? "Check" : "Unavailable",
+      label:
+        provider.status === "warning" ? t("chat:check") : t("chat:providerModelPicker_unavailable"),
     };
   }
 
@@ -121,11 +123,6 @@ function isUnsupportedProviderInstanceStatus(status: ServerProviderStatus): bool
 
 export const AVAILABLE_PROVIDER_OPTIONS = PROVIDER_OPTIONS.filter(isAvailableProviderOption);
 
-// Removes user-hidden providers from a provider option list while always
-// preserving any providers the caller marks as protected (the active and
-// locked provider for the current thread). Without that carve-out, hiding the
-// provider you're already using would erase the entry that lets you switch
-// away from it.
 function filterProviderOptionsByVisibility<T extends { value: ProviderKind }>(
   options: ReadonlyArray<T>,
   hiddenProviders: ReadonlySet<ProviderKind>,
@@ -139,8 +136,6 @@ function filterProviderOptionsByVisibility<T extends { value: ProviderKind }>(
   );
 }
 
-// Providers the picker may offer: installed ones in the user's order, minus hidden
-// providers, always keeping the active/locked provider reachable.
 export function resolveVisibleProviderOptions(input: {
   provider: ProviderKind;
   lockedProvider: ProviderKind | null;
@@ -231,7 +226,6 @@ function resolveModelOptionsForProviderInstance(input: {
   );
 }
 
-// Keeps persisted favorite model keys stable while preserving the user's order.
 function toggleFavoriteModelKey(
   current: ReadonlyArray<string>,
   provider: FavoriteModelProvider,
@@ -254,6 +248,9 @@ function resolveSelectedModelLabel(input: {
   model: string;
   options: ReadonlyArray<ProviderModelOption>;
 }): string {
+  if (input.provider === "omp" && getOmpModelSelectionIssue(input.model, input.options)) {
+    return t("chat:selectOMPModel");
+  }
   const resolvedSlug = resolveSelectableModel(input.provider, input.model, input.options);
   if (resolvedSlug) {
     const resolvedOption = input.options.find((option) => option.slug === resolvedSlug);
@@ -309,23 +306,19 @@ type ProviderModelMenuItemsProps = {
     model: ModelSlug,
     instanceId?: ProviderInstanceId,
   ) => void;
-  onProviderModelRoleSelect?: (
-    model: ModelSlug,
-    options: OmpModelOptions,
-    instanceId: ProviderInstanceId,
-  ) => void;
-  // Invoked after a model selection commits so callers can close ancestor
-  // menus and refocus the composer.
   onAfterSelection?: () => void;
 };
 
-// Renders only the popup body of the provider/model picker. Designed to be
-// dropped into any shared picker popup or submenu so the same selection logic can
-// be reused by the standalone picker and the combined composer trait picker.
 export const ProviderModelMenuItems = function ProviderModelMenuItems(
   props: ProviderModelMenuItemsProps,
 ) {
+  const { t } = useTranslation();
+
   const { onAfterSelection } = props;
+  const openProviderSettings = () => {
+    onAfterSelection?.();
+    appHistory.push("/settings?section=providers");
+  };
   const [modelSearchQuery, setModelSearchQuery] = useState("");
   const [cursorFavoriteModelSlugs, setCursorFavoriteModelSlugs] = useLocalStorage(
     FAVORITE_MODEL_STORAGE_KEYS.cursor,
@@ -418,10 +411,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
     (provider: ProviderKind): ProviderInstanceId => {
       const instances = getProviderInstances(provider);
       if (activeProvider === provider) {
-        // The active instance id is identity-bearing. Keep a removed id selected
-        // so callers can present an explicit missing state instead of making a
-        // healthy sibling look selected while the saved value still points at
-        // the removed account.
+        // Keep a removed instance id selected so callers show a missing state, not a healthy sibling that looks selected.
         return selectedProviderInstanceId;
       }
       return (
@@ -445,19 +435,21 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
   );
 
   const resolveInstanceAvailability = useCallback(
-    (instance: ProviderModelPickerInstance): { disabled: boolean; label: string | null } => {
+    (
+      instance: ProviderModelPickerInstance,
+    ): { disabled: boolean; label: string | null; identity: string | null } => {
+      const status = findProviderStatusForInstance({
+        providers: props.providers,
+        provider: instance.provider,
+        instanceId: instance.instanceId,
+      });
+      const identity = providerAccountIdentityLabel(status);
       if (!instance.enabled) {
-        return { disabled: true, label: "Disabled" };
+        return { disabled: true, label: t("chat:disabled"), identity };
       }
-      return resolveLiveProviderAvailability(
-        findProviderStatusForInstance({
-          providers: props.providers,
-          provider: instance.provider,
-          instanceId: instance.instanceId,
-        }),
-      );
+      return { ...resolveLiveProviderAvailability(status), identity };
     },
-    [props.providers],
+    [props.providers, t],
   );
 
   const resolveProviderOptionAvailability = useCallback(
@@ -468,9 +460,14 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
       if (instanceAvailabilities.some((availability) => !availability.disabled)) {
         return { disabled: false, label: null };
       }
-      return instanceAvailabilities[0] ?? { disabled: true, label: "Unavailable" };
+      return (
+        instanceAvailabilities[0] ?? {
+          disabled: true,
+          label: t("chat:providerModelPicker_unavailable"),
+        }
+      );
     },
-    [getProviderInstances, resolveInstanceAvailability],
+    [getProviderInstances, resolveInstanceAvailability, t],
   );
 
   const handleModelChange = (
@@ -481,24 +478,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
     if (props.disabled) return;
     if (!value) return;
     const providerOptions = getModelOptionsForProviderInstance(provider, instanceId);
-    const selectedOption = providerOptions.find((option) => option.slug === value);
-    if (selectedOption?.role) {
-      if (props.onProviderModelRoleSelect) {
-        props.onProviderModelRoleSelect(
-          selectedOption.role.model,
-          selectedOption.role.thinkingLevel
-            ? { thinkingLevel: selectedOption.role.thinkingLevel }
-            : {},
-          instanceId,
-        );
-      } else {
-        // Surfaces without the role callback still commit the role's model so
-        // picking a role can never close the menu with a silent no-op.
-        props.onProviderModelChange(provider, selectedOption.role.model, instanceId);
-      }
-      onAfterSelection?.();
-      return;
-    }
+    if (provider === "omp" && getOmpModelSelectionIssue(value, providerOptions)) return;
     const resolvedModel = resolveSelectableModel(provider, value, providerOptions);
     if (!resolvedModel) return;
     props.onProviderModelChange(provider, resolvedModel, instanceId);
@@ -507,6 +487,10 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
 
   const handleInstanceChange = (provider: ProviderKind, instanceId: ProviderInstanceId) => {
     if (props.disabled || !instanceId) return;
+    if (provider === "omp" && activeProvider === provider) {
+      props.onProviderModelChange(provider, props.model, instanceId);
+      return;
+    }
     const providerOptions = getModelOptionsForProviderInstance(provider, instanceId);
     const model = activeProvider === provider ? props.model : (providerOptions[0]?.slug ?? "");
     if (!model) return;
@@ -531,25 +515,28 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
       return null;
     }
     const sectionLabel =
-      provider === "codex" || provider === "claudeAgent" ? "Accounts" : "Profiles";
+      provider === "codex" || provider === "claudeAgent" ? t("chat:accounts") : t("chat:profiles");
     return (
       <>
-        <div className="px-2.5 pb-1 pt-1.5 text-ui-xs font-medium text-muted-foreground uppercase tracking-[0.08em]">
+        <div className="px-2.5 pb-1 pt-1.5 text-ui leading-snug text-muted-foreground">
           {sectionLabel}
         </div>
         <MenuRadioGroup
           value={selectedInstanceId}
           onValueChange={(value) => {
-            if (!props.disabled && value) {
+            if (props.disabled || !value) return;
+            if (provider === activeProvider && value === selectedInstanceId) {
+              onAfterSelection?.();
+            } else {
               handleInstanceChange(provider, value);
             }
           }}
         >
           {selectedInstanceIsMissing ? (
             <MenuRadioItem value={selectedInstanceId} disabled>
-              <span className="truncate">{MISSING_PROVIDER_INSTANCE_LABEL}</span>
-              <span className="ms-auto text-ui-xs text-muted-foreground/80 uppercase tracking-[0.08em]">
-                Unavailable
+              <span className="truncate">{t("settings:missingAccount")}</span>
+              <span className="ms-auto text-ui-xs text-muted-foreground">
+                {t("chat:providerModelPicker_unavailable")}
               </span>
             </MenuRadioItem>
           ) : null}
@@ -562,8 +549,13 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
                 disabled={availability.disabled}
               >
                 <span className="truncate">{instance.label}</span>
+                {availability.identity ? (
+                  <span className="min-w-0 truncate text-ui-xs text-muted-foreground">
+                    {availability.identity}
+                  </span>
+                ) : null}
                 {availability.label ? (
-                  <span className="ms-auto text-ui-xs text-muted-foreground/80 uppercase tracking-[0.08em]">
+                  <span className="ms-auto text-ui-xs text-muted-foreground">
                     {availability.label}
                   </span>
                 ) : null}
@@ -590,14 +582,16 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
     setFavoriteModelSlugs((current) => toggleFavoriteModelKey(current, provider, instanceId, slug));
   };
 
-  // `instanceId` pins the list to one account; without it the provider's selected one.
   const renderModelRadioGroup = (
     provider: ProviderKind,
     instanceId: ProviderInstanceId = getSelectedInstanceIdForProvider(provider),
   ) => {
     if (props.loadingModelProviders?.[provider]) {
       return (
-        <div className="space-y-2 px-2 py-2" aria-label="Loading models">
+        <div
+          className="space-y-2 px-2 py-2"
+          aria-label={t("chat:providerModelPicker_loadingModels")}
+        >
           {Array.from({ length: 6 }, (_, index) => (
             <div key={index} className="flex items-center gap-2 rounded-md px-2 py-1.5">
               <Skeleton className="size-3.5 rounded-full" />
@@ -641,10 +635,23 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
           })
         : groupProviderModelOptions(filteredOptions);
 
+    const modelSelectionIssue =
+      provider === "omp" && isActiveAccount
+        ? getOmpModelSelectionIssue(props.model, providerOptions)
+        : null;
     const discoveryError = props.discoveryErrorsByProvider?.[provider];
-    const discoveryErrorElement = discoveryError ? (
-      <div className="px-2 py-1.5 text-ui leading-snug text-destructive">{discoveryError}</div>
-    ) : null;
+    const discoveryErrorElement = (
+      <>
+        {modelSelectionIssue ? (
+          <div role="status" className="px-2 py-1.5 text-ui leading-snug text-destructive">
+            {modelSelectionIssue}
+          </div>
+        ) : null}
+        {discoveryError ? (
+          <div className="px-2 py-1.5 text-ui leading-snug text-destructive">{discoveryError}</div>
+        ) : null}
+      </>
+    );
 
     const activeModelSlug = isActiveAccount
       ? (resolveSelectableModel(provider, props.model, providerOptions) ?? props.model)
@@ -672,18 +679,18 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
         <div
           role="status"
           aria-live="polite"
-          aria-label="Couldn’t load OMP models. Check that omp is installed and authenticated."
+          aria-label={t("chat:couldnTLoadOMPModelsCheckThatOmpIs2")}
           tabIndex={-1}
           className="text-ui-sm flex items-start gap-1.5 px-2 py-2 text-amber-600 dark:text-amber-300/90"
         >
           <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-          <span>Couldn’t load OMP models — check that omp is installed and authenticated</span>
+          <span>{t("chat:couldnTLoadOMPModelsCheckThatOmpIs")}</span>
         </div>
       ) : (
         <div className="px-2 py-2 text-muted-foreground text-ui leading-snug">
           {provider === "pi" && normalizedModelSearchQuery.length === 0
-            ? "No Pi models found"
-            : "No matches"}
+            ? t("chat:providerModelPicker_noPiModels")
+            : t("workspace:providerModelPicker_noMatches")}
         </div>
       );
 
@@ -717,7 +724,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
 
     return (
       <PickerPanelShell
-        searchPlaceholder="Search models or providers"
+        searchPlaceholder={t("chat:providerModelPicker_searchModels")}
         query={modelSearchQuery}
         onQueryChange={setModelSearchQuery}
         stopSearchKeyPropagation
@@ -740,9 +747,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
     });
     if (status?.enabled === false) {
       return (
-        <MenuItem onClick={() => appHistory.push("/settings?section=providers")}>
-          Enable a provider in Settings
-        </MenuItem>
+        <MenuItem onClick={openProviderSettings}>{t("chat:enableAProviderInSettings")}</MenuItem>
       );
     }
     return (
@@ -759,7 +764,6 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
         const OptionIcon = PROVIDER_ICON_COMPONENT_BY_PROVIDER[option.value];
         const accounts = getProviderInstances(option.value).filter((instance) => instance.enabled);
         if (props.showProviderInstanceChoices !== false && accounts.length > 1) {
-          // Several accounts: each is its own entry, like another provider would be.
           return accounts.map((account) => {
             const accountAvailability = resolveInstanceAvailability(account);
             const accountLabel = providerAccountQualifiedLabel(option.label, account.label);
@@ -770,7 +774,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
                   className={cn(
                     "size-3 shrink-0",
                     accountAvailability.disabled && "opacity-80",
-                    providerIconClassName(option.value, "text-muted-foreground/85"),
+                    providerIconClassName(option.value, "text-muted-foreground"),
                   )}
                 />
                 <ProviderAccountDot
@@ -785,15 +789,11 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
                 <MenuItem
                   key={account.instanceId}
                   disabled={!canOpenProviderSettings}
-                  onClick={
-                    canOpenProviderSettings
-                      ? () => appHistory.push("/settings?section=providers")
-                      : undefined
-                  }
+                  onClick={canOpenProviderSettings ? openProviderSettings : undefined}
                 >
                   {accountIcon}
                   <span className="truncate">{accountLabel}</span>
-                  <span className="ms-auto text-ui-sm text-muted-foreground/80">
+                  <span className="ms-auto text-ui-sm text-muted-foreground">
                     {accountAvailability.label}
                   </span>
                 </MenuItem>
@@ -804,6 +804,11 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
                 <MenuSubTrigger>
                   {accountIcon}
                   <span className="truncate">{accountLabel}</span>
+                  {accountAvailability.identity ? (
+                    <span className="ms-auto min-w-0 truncate text-ui-xs text-muted-foreground">
+                      {accountAvailability.identity}
+                    </span>
+                  ) : null}
                 </MenuSubTrigger>
                 <ComposerPickerMenuSubPopup
                   fixedWidth
@@ -822,23 +827,17 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
             <MenuItem
               key={option.value}
               disabled={!canOpenProviderSettings}
-              onClick={
-                canOpenProviderSettings
-                  ? () => appHistory.push("/settings?section=providers")
-                  : undefined
-              }
+              onClick={canOpenProviderSettings ? openProviderSettings : undefined}
             >
               <OptionIcon
                 aria-hidden="true"
                 className={cn(
                   "size-3 shrink-0 opacity-80",
-                  providerIconClassName(option.value, "text-muted-foreground/85"),
+                  providerIconClassName(option.value, "text-muted-foreground"),
                 )}
               />
               <span>{option.label}</span>
-              <span className="ms-auto text-ui-sm text-muted-foreground/80">
-                {availability.label}
-              </span>
+              <span className="ms-auto text-ui-sm text-muted-foreground">{availability.label}</span>
             </MenuItem>
           );
         }
@@ -849,7 +848,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
                 aria-hidden="true"
                 className={cn(
                   "size-3 shrink-0",
-                  providerIconClassName(option.value, "text-muted-foreground/85"),
+                  providerIconClassName(option.value, "text-muted-foreground"),
                 )}
               />
               {option.label}
@@ -876,8 +875,8 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
               providerStatus.driver ??
               providerStatus.provider}
           </span>
-          <span className="ms-auto text-ui-xs text-muted-foreground/80 uppercase tracking-[0.08em]">
-            Missing driver
+          <span className="ms-auto text-ui-xs text-muted-foreground">
+            {t("chat:missingDriver")}
           </span>
         </MenuItem>
       ))}
@@ -885,9 +884,9 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
       visibleUnsupportedProviderInstances.length > 0 ? (
         <MenuSeparator />
       ) : null}
-      <MenuItem onClick={() => appHistory.push("/settings?section=providers")}>
-        <PlusIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground/85" />
-        <span>Add Providers</span>
+      <MenuItem onClick={openProviderSettings}>
+        <PlusIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+        <span>{t("chat:addProviders")}</span>
       </MenuItem>
     </>
   );
@@ -917,7 +916,7 @@ export function resolveProviderModelLabel(input: {
 
 export function getProviderIconClassName(
   provider: ProviderKind | ProviderPickerKind,
-  fallbackClassName: string = "text-muted-foreground/70",
+  fallbackClassName: string = "text-muted-foreground",
 ): string {
   return providerIconClassName(provider, fallbackClassName);
 }
@@ -938,7 +937,6 @@ type ProviderModelPickerProps = {
   showProviderInstanceChoices?: boolean;
   activeProviderIconClassName?: string;
   compact?: boolean;
-  // Icon-only trigger for narrow composers; the model name moves to title/sr-only.
   hideLabel?: boolean;
   disabled?: boolean;
   open?: boolean;
@@ -950,14 +948,11 @@ type ProviderModelPickerProps = {
     model: ModelSlug,
     instanceId?: ProviderInstanceId,
   ) => void;
-  onProviderModelRoleSelect?: (
-    model: ModelSlug,
-    options: OmpModelOptions,
-    instanceId: ProviderInstanceId,
-  ) => void;
 };
 
 export const ProviderModelPicker = function ProviderModelPicker(props: ProviderModelPickerProps) {
+  const { t } = useTranslation();
+
   const { onOpenChange, onSelectionCommitted, open } = props;
   const [uncontrolledMenuOpen, setUncontrolledMenuOpen] = useState(false);
   const selectionCommitTimerRef = useRef<number | null>(null);
@@ -988,7 +983,6 @@ export const ProviderModelPicker = function ProviderModelPicker(props: ProviderM
             instance.provider === activeProvider &&
             instance.instanceId === (props.selectedProviderInstanceId ?? activeProvider),
         );
-  // The model alone does not say which account runs it once a provider has several.
   const selectedAccountHasSiblings =
     selectedAccount !== undefined &&
     (props.providerInstances ?? []).some(
@@ -998,17 +992,23 @@ export const ProviderModelPicker = function ProviderModelPicker(props: ProviderM
         instance.instanceId !== selectedAccount.instanceId,
     );
   const triggerLabel = selectedProviderInstanceIsMissing
-    ? `${MISSING_PROVIDER_INSTANCE_LABEL} · ${selectedModelLabel}`
+    ? t("common:symbol9", {
+        value0: t("settings:missingAccount"),
+        value1: selectedModelLabel,
+      })
     : selectedAccount && selectedAccountHasSiblings
-      ? `${selectedAccount.label} · ${selectedModelLabel}`
+      ? t("common:symbol9", { value0: selectedAccount.label, value1: selectedModelLabel })
       : selectedModelLabel;
   const ProviderIcon = PROVIDER_ICON_COMPONENT_BY_PROVIDER[activeProvider];
-  const setMenuOpen = (nextOpen: boolean) => {
-    if (open === undefined) {
-      setUncontrolledMenuOpen(nextOpen);
-    }
-    onOpenChange?.(nextOpen);
-  };
+  const setMenuOpen = useCallback(
+    (nextOpen: boolean) => {
+      if (open === undefined) {
+        setUncontrolledMenuOpen(nextOpen);
+      }
+      onOpenChange?.(nextOpen);
+    },
+    [open, onOpenChange],
+  );
   const scheduleSelectionCommitted = () => {
     if (selectionCommitTimerRef.current !== null) {
       window.clearTimeout(selectionCommitTimerRef.current);
@@ -1033,6 +1033,15 @@ export const ProviderModelPicker = function ProviderModelPicker(props: ProviderM
     scheduleSelectionCommitted();
   };
 
+  useEffect(() => {
+    if (!isMenuOpen) return;
+    return appHistory.subscribe(() => setMenuOpen(false));
+  }, [isMenuOpen, setMenuOpen]);
+
+  useEffect(() => {
+    if (isMenuOpen && props.disabled) setMenuOpen(false);
+  }, [isMenuOpen, props.disabled, setMenuOpen]);
+
   const triggerButton = (
     <PickerTriggerButton
       disabled={props.disabled ?? false}
@@ -1044,9 +1053,8 @@ export const ProviderModelPicker = function ProviderModelPicker(props: ProviderM
           <ProviderIcon
             aria-hidden="true"
             className={cn(
-              // opacity-100 opts out of the Button base's [&_svg]:opacity-80 dimming.
               "size-3.5 shrink-0 opacity-100",
-              providerIconClassName(activeProvider, "text-muted-foreground/70"),
+              providerIconClassName(activeProvider, "text-muted-foreground"),
               props.activeProviderIconClassName,
             )}
           />
@@ -1079,7 +1087,7 @@ export const ProviderModelPicker = function ProviderModelPicker(props: ProviderM
           {!isMenuOpen ? (
             <TooltipPopup side="top" sideOffset={6} variant="picker">
               <span className="inline-flex items-center gap-2 px-1 py-0.5">
-                <span>Change model</span>
+                <span>{t("chat:providerModelPicker_changeModel")}</span>
                 <ShortcutKbd
                   shortcutLabel={props.shortcutLabel}
                   className="h-4 min-w-4 text-ui-2xs"
@@ -1120,9 +1128,6 @@ export const ProviderModelPicker = function ProviderModelPicker(props: ProviderM
             : {})}
           {...(props.disabled !== undefined ? { disabled: props.disabled } : {})}
           onProviderModelChange={props.onProviderModelChange}
-          {...(props.onProviderModelRoleSelect
-            ? { onProviderModelRoleSelect: props.onProviderModelRoleSelect }
-            : {})}
           onAfterSelection={handleAfterSelection}
         />
       </ComposerPickerMenuPopup>

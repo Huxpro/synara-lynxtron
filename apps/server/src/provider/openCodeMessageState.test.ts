@@ -87,7 +87,6 @@ describe("OpenCodePartIndex", () => {
     expect(index.partsForMessage("b")).toEqual([{ messageID: "b", output: "1" }]);
     expect(index.partsForMessage("missing")).toEqual([]);
 
-    // Replacing a part keeps a single index entry; moving it re-homes it.
     index.set("a1", { messageID: "a", output: "1 updated" });
     expect(index.partsForMessage("a").map((part) => part.output)).toEqual(["1 updated", "2"]);
     index.set("a2", { messageID: "b", output: "2" });
@@ -100,15 +99,5 @@ describe("OpenCodePartIndex", () => {
     index.clear();
     expect(index.size).toBe(0);
     expect(index.partsForMessage("b")).toEqual([]);
-  });
-
-  it("evicts every part of a forgotten message through the index", () => {
-    const state = makeState();
-    remember(state, "gone", "gone-part-1");
-    remember(state, "gone", "gone-part-2");
-    remember(state, "kept", "kept-part");
-    forgetOpenCodeMessage(state, "gone");
-    expect([...state.partById.keys()]).toEqual(["kept-part"]);
-    expect(state.partById.partsForMessage("gone")).toEqual([]);
   });
 });

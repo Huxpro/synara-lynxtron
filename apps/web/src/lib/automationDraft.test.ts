@@ -1,14 +1,10 @@
-// FILE: automationDraft.test.ts
-// Purpose: Locks down automation creation draft warnings.
-// Layer: Web lib test
-// Depends on: automationDraft warning helpers.
-
 import { describe, expect, it } from "vitest";
 
 import {
   acknowledgedWarningIdsForAutomaticChatAutomation,
   acknowledgedRiskIdsForDraft,
   automationApprovalGaps,
+  automationDraftWarningPresentation,
   buildAutomationDraftWarnings,
   hasBlockingAutomationDraftWarnings,
 } from "./automationDraft";
@@ -49,6 +45,11 @@ describe("automation draft warnings", () => {
     ]);
     expect(warnings[0]?.detail).toContain("provider mentions");
     expect(hasBlockingAutomationDraftWarnings(warnings, new Set())).toBe(true);
+    const warning = warnings[0]!;
+    const display = automationDraftWarningPresentation(warning);
+    expect(display.title).toBe(warning.title);
+    expect(display.requiresAcknowledgement).toBe(true);
+    expect(warning.title).toBe("Composer context is not persisted");
   });
 
   it("auto-acknowledges bounded thread fast loops without hiding standalone risks", () => {
@@ -182,8 +183,6 @@ describe("automationApprovalGaps", () => {
   });
 
   it("shows local-checkout approval for heartbeat updates without blocking the run", () => {
-    // Heartbeat reuses the target thread (no local env), so local-checkout never blocks
-    // dispatch. It is still surfaced so automation.update accepts a local heartbeat.
     const gaps = automationApprovalGaps({
       ...base,
       runtimeMode: "full-access",
@@ -211,8 +210,6 @@ describe("automationApprovalGaps", () => {
   });
 
   it("does not block an auto worktree but covers its fallback on approve", () => {
-    // worktreeMode "auto" is not a definite blocker, so Run now is blocked only by
-    // full-access. The banner still shows the local-checkout fallback risk that approval saves.
     const gaps = automationApprovalGaps({
       ...base,
       runtimeMode: "full-access",
@@ -240,9 +237,6 @@ describe("automationApprovalGaps", () => {
   });
 
   it("surfaces and persists the fast-loop risk when approving for another blocker", () => {
-    // fast-interval never blocks a run on its own, but when the banner is already shown for a
-    // run blocker, approving also persists fast-interval (or automation.update would reject
-    // the sub-minute schedule). It is therefore surfaced too, so consent is transparent.
     const gaps = automationApprovalGaps({
       ...base,
       schedule: { type: "interval", everySeconds: 15 },

@@ -1,12 +1,3 @@
-// FILE: GitHubItemFloatingComposer.tsx
-// Purpose: The composer that floats at the bottom of a GitHub item's detail page, on the chat
-//          composer's own shell and send control: a one-line question box with a "+" menu, the
-//          project and environment chips above it, and mic and send at its end. Submitting hands the question to the host (the inbox puts it into the
-//          item's side chat). Purely a text box: model, approvals, and context live in the side
-//          chat it opens.
-// Layer: Pull request presentation
-// Exports: GitHubItemFloatingComposer
-
 import type { ProjectId, ThreadId } from "@synara/contracts";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -37,9 +28,8 @@ import { resolveThreadEnvironmentPresentation } from "~/lib/threadEnvironment";
 import { cn } from "~/lib/utils";
 import { newThreadId } from "~/lib/utils";
 import { useStore } from "~/store";
+import { useTranslation } from "~/i18n";
 
-// The context chips above the question: the composer toolbar's own picker trigger (project,
-// environment), on the secondary ink because here they frame the question rather than lead it.
 const CHIP_CLASS_NAME = cn(
   COMPOSER_TOOLBAR_PICKER_TRIGGER_CLASS_NAME,
   "max-w-full cursor-default text-muted-foreground hover:bg-transparent",
@@ -57,16 +47,16 @@ export function GitHubItemFloatingComposer({
   className,
 }: {
   placeholder: string;
-  /** Projects the question can be asked in; more than one makes the project chip a picker. */
   projects: ReadonlyArray<{ projectId: ProjectId; projectTitle: string }>;
   projectId: ProjectId;
   onProjectChange: (projectId: ProjectId) => void;
-  /** Entries of the "+" menu. */
   plusMenu: ReactNode;
   pending: boolean;
   onSubmit: (text: string) => void;
   className?: string;
 }) {
+  const { t } = useTranslation();
+
   const [text, setText] = useState("");
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const project = useStore((store) => store.projects.find((entry) => entry.id === projectId));
@@ -77,7 +67,6 @@ export function GitHubItemFloatingComposer({
   const providerInstances = useMemo(() => getProviderInstanceOptions(settings), [settings]);
   const providerStatuses = useProviderStatusesForLocalConfig();
   const refreshProviderStatuses = useRefreshProviderStatusesNow();
-  // Voice notes are transcribed on the Codex ChatGPT session whatever the side chat's provider.
   const voiceProviderTarget = useMemo(
     () =>
       resolveVoiceTranscriptionTarget({
@@ -115,7 +104,7 @@ export function GitHubItemFloatingComposer({
           {projects.length > 1 ? (
             <Menu>
               <MenuTrigger
-                aria-label={`Project: ${projectTitle}`}
+                aria-label={t("git:project", { value0: projectTitle })}
                 className={cn(
                   COMPOSER_TOOLBAR_PICKER_TRIGGER_CLASS_NAME,
                   "max-w-full text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -139,12 +128,12 @@ export function GitHubItemFloatingComposer({
               </ComposerPickerMenuPopup>
             </Menu>
           ) : (
-            <span className={CHIP_CLASS_NAME} title="Project">
+            <span className={CHIP_CLASS_NAME} title={t("chat:detail_project")}>
               <FolderIcon aria-hidden className="size-3.5 shrink-0" />
               <span className="truncate">{projectTitle}</span>
             </span>
           )}
-          <span className={CHIP_CLASS_NAME} title="Runs in this project's local checkout">
+          <span className={CHIP_CLASS_NAME} title={t("git:runsInThisProjectSLocalCheckout")}>
             <CentralIcon name="macbook-air" className="size-3.5 shrink-0" />
             {LOCAL_ENVIRONMENT.shortLabel}
           </span>
@@ -157,7 +146,7 @@ export function GitHubItemFloatingComposer({
                   variant="ghost"
                   size="icon-sm"
                   className="mb-px shrink-0 text-muted-foreground"
-                  aria-label="More ways to use this item"
+                  aria-label={t("git:moreWaysToUseThisItem")}
                 />
               }
             >
@@ -182,11 +171,12 @@ export function GitHubItemFloatingComposer({
             }}
             className={cn(
               COMPOSER_EDITOR_TYPOGRAPHY_CLASS_NAME,
-              "field-sizing-content max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1 outline-none placeholder:text-muted-foreground/70",
+              "field-sizing-content max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1 outline-none placeholder:text-[var(--color-text-foreground-tertiary)]",
             )}
           />
           {voice.showVoiceNotesControl ? (
             <ComposerVoiceButton
+              appearance="circle"
               disabled={!project}
               isRecording={voice.isVoiceRecording}
               isTranscribing={voice.isVoiceTranscribing}
@@ -198,13 +188,12 @@ export function GitHubItemFloatingComposer({
               }
             />
           ) : null}
-          {/* The send control every composer uses. */}
           <Button
             variant="prominent"
             size="icon-xs"
             className="mb-0.5 size-7 shrink-0 rounded-full sm:size-7"
             disabled={!canSend}
-            aria-label={pending ? "Starting side chat" : "Ask in a side chat"}
+            aria-label={pending ? t("git:startingSideChat") : t("git:askInASideChat")}
             onClick={submit}
           >
             {pending ? (

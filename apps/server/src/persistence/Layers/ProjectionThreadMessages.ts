@@ -4,6 +4,7 @@ import {
   selectSegmentEndedAt,
   joinMessageTextChunks,
 } from "../messageTextChunks.ts";
+import { MessageId } from "@synara/contracts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
 import { Effect, Layer, Option, Schema } from "effect";
@@ -19,6 +20,7 @@ import {
   type ProjectionThreadMessageDbRow,
 } from "../projectionThreadMessageRow.ts";
 import {
+  GetNewestProjectionThreadMessageIdByTurnInput,
   GetProjectionThreadMessageInput,
   ProjectionThreadMessageRepository,
   type ProjectionThreadMessageRepositoryShape,
@@ -31,6 +33,10 @@ import {
 
 const MessageTimestampRowSchema = Schema.Struct({
   messageAt: Schema.String,
+});
+
+const MessageIdRowSchema = Schema.Struct({
+  messageId: MessageId,
 });
 
 const makeProjectionThreadMessageRepository = Effect.gen(function* () {
@@ -178,6 +184,26 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
       `,
   });
 
+  const getNewestProjectionThreadMessageIdByTurnRow = SqlSchema.findOneOption({
+    Request: GetNewestProjectionThreadMessageIdByTurnInput,
+    Result: MessageIdRowSchema,
+    execute: ({ threadId, turnId, role }) =>
+      sql`
+        SELECT
+          message_id AS "messageId"
+        FROM projection_thread_messages
+        WHERE thread_id = ${threadId}
+          AND turn_id = ${turnId}
+          AND role = ${role}
+        ORDER BY
+          CASE WHEN sequence IS NULL THEN 0 ELSE 1 END DESC,
+          sequence DESC,
+          created_at DESC,
+          message_id DESC
+        LIMIT 1
+      `,
+  });
+
   const getLatestHumanMessageAtRow = SqlSchema.findOneOption({
     Request: ListProjectionThreadMessagesInput,
     Result: MessageTimestampRowSchema,
@@ -188,6 +214,30 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
         AND role = 'user'
         AND (dispatch_origin IS NULL OR dispatch_origin = 'user')
       ORDER BY "messageAt" DESC
+      LIMIT 1
+    `,
+  });
+
+  const getLatestSpokenAssistantMessageAtRow = SqlSchema.findOneOption({
+    Request: ListProjectionThreadMessagesInput,
+    Result: MessageTimestampRowSchema,
+    execute: ({ threadId }) => sql`
+      SELECT created_at AS "messageAt"
+      FROM projection_thread_messages
+      WHERE thread_id = ${threadId}
+        AND role = 'assistant'
+        AND is_streaming = 0
+        AND UPPER(
+          LTRIM(
+            RTRIM(text, char(32, 9, 10, 11, 12, 13, 160, 46, 33, 8230)),
+            char(32, 9, 10, 11, 12, 13, 160)
+          )
+        ) NOT IN ('', 'SILENT')
+      ORDER BY
+        CASE WHEN sequence IS NULL THEN 0 ELSE 1 END DESC,
+        sequence DESC,
+        created_at DESC,
+        message_id DESC
       LIMIT 1
     `,
   });
@@ -380,6 +430,18 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
       ),
     );
 
+  const getNewestIdByThreadTurnRole: ProjectionThreadMessageRepositoryShape["getNewestIdByThreadTurnRole"] =
+    (input) =>
+      getNewestProjectionThreadMessageIdByTurnRow(input).pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "ProjectionThreadMessageRepository.getNewestIdByThreadTurnRole:query",
+            "ProjectionThreadMessageRepository.getNewestIdByThreadTurnRole:decodeRow",
+          ),
+        ),
+        Effect.map(Option.map((row) => row.messageId)),
+      );
+
   const getLatestUserMessageAt: ProjectionThreadMessageRepositoryShape["getLatestUserMessageAt"] = (
     input,
   ) =>
@@ -399,6 +461,17 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
         Effect.map(Option.match({ onNone: () => null, onSome: (row) => row.messageAt })),
       );
 
+  const getLatestSpokenAssistantMessageAt: ProjectionThreadMessageRepositoryShape["getLatestSpokenAssistantMessageAt"] =
+    (input) =>
+      getLatestSpokenAssistantMessageAtRow(input).pipe(
+        Effect.mapError(
+          toPersistenceSqlError(
+            "ProjectionThreadMessageRepository.getLatestSpokenAssistantMessageAt:query",
+          ),
+        ),
+        Effect.map(Option.match({ onNone: () => null, onSome: (row) => row.messageAt })),
+      );
+
   const deleteByThreadId: ProjectionThreadMessageRepositoryShape["deleteByThreadId"] = (input) =>
     deleteProjectionThreadMessageRows(input).pipe(
       Effect.flatMap(() => deleteMessageTextSegmentRows(input)),
@@ -410,9 +483,11 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
   return {
     upsert,
     getByThreadAndMessageId,
+    getNewestIdByThreadTurnRole,
     listByThreadId,
     getLatestUserMessageAt,
     getLatestHumanMessageAt,
+    getLatestSpokenAssistantMessageAt,
     deleteByThreadId,
   } satisfies ProjectionThreadMessageRepositoryShape;
 });

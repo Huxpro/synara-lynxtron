@@ -6,6 +6,7 @@
 // Browser globals Lynx has no value for are bound to Lynx modules below
 // (EVENT_ROUTER_GLOBAL_PORTS): window.
 
+import { useTranslation } from "~/i18n";
 import { useNavigate } from "@tanstack/react-router";
 import {
   PROVIDER_DISPLAY_NAMES,
@@ -19,8 +20,8 @@ import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh"
 import {
   buildThreadHandoffImportedActivities,
   buildThreadHandoffImportedMessages,
-  canContinueThreadHandoff,
   canCreateThreadHandoff,
+  ProviderHandoffBackgroundTasksError,
   type ProviderHandoffOutcome,
   resolveProviderHandoffOutcome,
   resolveThreadHandoffModelSelection,
@@ -34,8 +35,6 @@ import { getThreadFromState } from "~/threadDerivation";
 import { type Thread } from "~/types";
 import { lynxWindowTimers as window } from "../platform/windowTimers";
 
-// Provider startup (CLI spawn, auth, MCP) can take a while; past this the
-// caller keeps the user's message and reports the handoff as still starting.
 const PROVIDER_HANDOFF_OUTCOME_TIMEOUT_MS = 120_000;
 
 function waitForProviderHandoffOutcome(
@@ -68,14 +67,14 @@ function waitForProviderHandoffOutcome(
 }
 
 export function useThreadHandoff() {
+  const { t } = useTranslation();
+
   const navigate = useNavigate();
   const projects = useStore((store) => store.projects);
   const syncServerShellSnapshot = useStore((store) => store.syncServerShellSnapshot);
   const providerStatuses = useProviderStatusesForLocalConfig();
   const refreshProviderStatuses = useRefreshProviderStatusesNow();
 
-  // Shared by both Hand off destinations: the same preconditions, target
-  // availability check, and target model selection.
   const prepareThreadHandoff = async (
     thread: Thread,
     targetProvider: ProviderKind,
@@ -83,16 +82,16 @@ export function useThreadHandoff() {
   ) => {
     const api = readNativeApi();
     if (!api) {
-      throw new Error("Native API not found");
+      throw new Error(t("common:nativeAPINotFound"));
     }
 
     const project = projects.find((entry) => entry.id === thread.projectId);
     if (!project) {
-      throw new Error("Project not found for handoff thread.");
+      throw new Error(t("common:projectNotFoundForHandoffThread"));
     }
 
     if (!canCreateThreadHandoff({ thread })) {
-      throw new Error("This thread cannot be handed off yet.");
+      throw new Error(t("common:thisThreadCannotBeHandedOffYet"));
     }
     const sourceProviderInstanceId =
       thread.session?.providerInstanceId ??
@@ -103,7 +102,7 @@ export function useThreadHandoff() {
       targetProvider === thread.modelSelection.provider &&
       targetInstanceId === sourceProviderInstanceId
     ) {
-      throw new Error("This handoff target is not available for the current thread.");
+      throw new Error(t("common:thisHandoffTargetIsNotAvailableForTheCurrent"));
     }
     const targetAvailability = await resolveProviderSendAvailabilityWithRefresh({
       provider: targetProvider,
@@ -114,7 +113,7 @@ export function useThreadHandoff() {
     if (!targetAvailability.usable) {
       throw new Error(
         targetAvailability.usable
-          ? "This handoff target is not available for the current thread."
+          ? t("common:thisHandoffTargetIsNotAvailableForTheCurrent")
           : targetAvailability.unavailableReason,
       );
     }
@@ -130,28 +129,16 @@ export function useThreadHandoff() {
     return { api, modelSelection };
   };
 
-  // Keeps the thread (id, transcript, project, worktree) and switches who runs
-  // its next turn. The server starts the target session, records the handoff in
-  // the timeline, and restores the source selection if the target cannot start.
-  // Resolves once the target is up; throws when it failed or is still starting,
-  // so a caller holding a message keeps it.
   const continueThreadHandoff = async (
     thread: Thread,
     targetProvider: ProviderKind,
     targetProviderInstanceId?: ProviderInstanceId,
-    // The model picked in the composer; the header menu leaves it to the
-    // same default the new-thread handoff uses.
     explicitModelSelection?: ModelSelection,
+    options?: { readonly stopBackgroundTasks?: boolean },
   ): Promise<void> => {
-    if (
-      !canContinueThreadHandoff({ sourceProvider: thread.modelSelection.provider, targetProvider })
-    ) {
-      throw new Error("Hand off to a new thread to switch between accounts of the same provider.");
-    }
     const prepared = await prepareThreadHandoff(thread, targetProvider, targetProviderInstanceId);
     const modelSelection = explicitModelSelection ?? prepared.modelSelection;
     const commandId = newCommandId();
-    // The composer shows the provider the next message goes to.
     useComposerDraftStore.getState().setModelSelectionAndSticky(thread.id, modelSelection);
     await prepared.api.orchestration.dispatchCommand({
       type: "thread.meta.update",
@@ -159,14 +146,18 @@ export function useThreadHandoff() {
       threadId: thread.id,
       modelSelection,
       providerHandoff: true,
+      ...(options?.stopBackgroundTasks ? { providerHandoffStopsBackgroundTasks: true } : {}),
     });
     const outcome = await waitForProviderHandoffOutcome(thread.id, commandId);
     const targetName = PROVIDER_DISPLAY_NAMES[targetProvider] ?? targetProvider;
+    if (outcome.status === "failed" && outcome.blockedByBackgroundTasks) {
+      throw new ProviderHandoffBackgroundTasksError(thread.modelSelection.provider, targetProvider);
+    }
     if (outcome.status === "failed") {
-      throw new Error(`${targetName} could not start: ${outcome.detail}`);
+      throw new Error(t("common:couldNotStart", { value0: targetName, value1: outcome.detail }));
     }
     if (outcome.status === "pending") {
-      throw new Error(`${targetName} is still starting. Try again once it is ready.`);
+      throw new Error(t("common:isStillStartingTryAgainOnceItIsReady", { value0: targetName }));
     }
   };
 

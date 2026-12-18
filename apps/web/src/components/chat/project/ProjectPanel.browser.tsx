@@ -1,11 +1,3 @@
-// FILE: ProjectPanel.browser.tsx
-// Purpose: Covers the Group panel's configured state end to end — configuring
-//          through the settings dialog while the panel is open flips the panel
-//          into the configured layout, loads tasks/threads, and later opens the
-//          dialog in edit mode.
-// Layer: Chat UI browser tests
-// Depends on: ProjectPanel plus GroupSettingsDialog with a stubbed nativeApi.
-
 import "~/index.css";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -153,6 +145,7 @@ function renderPanel() {
         defaultModelSelection={{ provider: "codex", model: "gpt-5-codex" }}
         onOpenCoordinator={vi.fn()}
         onOpenThread={vi.fn()}
+        onOpenLibrary={vi.fn()}
         onOpenThreadSplit={vi.fn()}
         onOpenAutomation={vi.fn()}
         onClose={vi.fn()}
@@ -182,8 +175,6 @@ describe("ProjectPanel configured state", () => {
   it("shows the configured state after the dialog saves while the panel is open", async () => {
     const saved = overview();
     harness.api.projectAgent.configure.mockImplementation(async () => {
-      // The server pushes config-upserted alongside the mutation response; once
-      // it accepts the write, getOverview reports the configured overview.
       harness.api.projectAgent.getOverview.mockResolvedValue(saved);
       emitProjectAgentEvent({ type: "config-upserted", config: saved.config! });
       return saved;
@@ -200,21 +191,15 @@ describe("ProjectPanel configured state", () => {
     await page.getByRole("button", { name: "Create hub" }).click();
     await vi.waitFor(() => expect(harness.api.projectAgent.configure).toHaveBeenCalledOnce());
 
-    // The panel flips into the configured layout and loads the lists behind it.
     await vi.waitFor(() => {
       expect(harness.api.projectAgent.listTasks).toHaveBeenCalled();
       expect(harness.api.projectAgent.listThreadIndex).toHaveBeenCalled();
     });
-    await expect.element(page.getByText("Hubs", { exact: true })).toBeInTheDocument();
-    // The coordinator row is a single model line: the group name (default
-    // coordinator name resolves to it) opens the coordinator thread.
+    await expect.element(page.getByText("alpha", { exact: true })).toBeInTheDocument();
     await expect.element(page.getByRole("button", { name: "Open alpha" })).toBeInTheDocument();
-    // The settings dialog closed on save; the edit-mode affordance is up.
     await expect.element(page.getByText("Set up your hub")).not.toBeInTheDocument();
     await expect.element(page.getByRole("button", { name: "Hub settings" })).toBeInTheDocument();
 
-    // The panel's stream outlives the dialog's subscription — a later task
-    // upsert still reaches it and re-lists the thread index.
     const threadIndexCalls = harness.api.projectAgent.listThreadIndex.mock.calls.length;
     emitProjectAgentEvent({
       type: "task-upserted",
@@ -239,7 +224,6 @@ describe("ProjectPanel configured state", () => {
       expect(harness.api.projectAgent.listThreadIndex).toHaveBeenCalledTimes(threadIndexCalls + 1),
     );
 
-    // Reopening settings is edit mode — the title is the group name, not onboarding.
     await page.getByRole("button", { name: "Hub settings" }).click();
     await vi.waitFor(() => expect(document.body.textContent).toContain("General"));
     expect(document.body.textContent).toContain("alpha");
@@ -333,50 +317,26 @@ describe("ProjectPanel polished sections", () => {
     });
   });
 
-  it("shows secondary sections as rows with a plain count that open in place", async () => {
+  it("keeps memory and linked repositories together, separate from activity", async () => {
     await renderPanel();
-
-    const contextRow = await vi.waitFor(() => {
-      const found = Array.from(document.querySelectorAll("button")).find((button) =>
-        button.textContent?.startsWith("Context"),
-      );
-      expect(found).not.toBeUndefined();
-      return found!;
-    });
-    // Counts sit in the row as text, never as a badge pinned over an icon.
-    expect(contextRow.textContent).toMatch(/^Context\d+$/);
-    expect(document.querySelector("[data-environment-panel-variant] span.absolute")).toBeNull();
-    expect(contextRow.getAttribute("aria-expanded")).toBe("false");
-    const tileFill = getComputedStyle(contextRow.parentElement!.parentElement!).backgroundColor;
-    await page.getByRole("button", { name: /^Context/ }).hover();
-    await expect
-      .poll(() => {
-        const rowFill = getComputedStyle(contextRow).backgroundColor;
-        return (
-          contextRow.getAnimations().length === 0 &&
-          rowFill !== "rgba(0, 0, 0, 0)" &&
-          rowFill !== tileFill
-        );
-      })
-      .toBe(true);
-
-    await page.getByRole("button", { name: /^Context/ }).click();
-    expect(contextRow.getAttribute("aria-expanded")).toBe("true");
+    await page.getByRole("radio", { name: "Context" }).click();
     await expect.element(page.getByRole("region", { name: "Context" })).toBeInTheDocument();
-    // One section open at a time: opening Automations closes Context.
+    await expect.element(page.getByRole("button", { name: "Memory" })).toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Library" })).toBeInTheDocument();
+    await page.getByRole("radio", { name: "Activity" }).click();
     await page.getByRole("button", { name: /^Automations/ }).click();
-    expect(contextRow.getAttribute("aria-expanded")).toBe("false");
+    await expect.element(page.getByRole("region", { name: "Automations" })).toBeInTheDocument();
   });
 
   it("lists every hub thread by state in the Threads section, not an empty state", async () => {
     const idleOne = makeThreadSummary(ThreadId.makeUnsafe("thread-idle-1"), {
-      title: "Idle one",
+      title: "Draft the release guide",
     });
     const idleTwo = makeThreadSummary(ThreadId.makeUnsafe("thread-idle-2"), {
-      title: "Idle two",
+      title: "Review web changes",
     });
     const waiting = makeThreadSummary(ThreadId.makeUnsafe("thread-waiting"), {
-      title: "Needs you",
+      title: "Check iOS storage",
       hasPendingApprovals: true,
     });
     harness.api.projectAgent.listThreadIndex.mockResolvedValue(
@@ -385,92 +345,15 @@ describe("ProjectPanel polished sections", () => {
     setSidebarSummaries([idleOne, idleTwo, waiting]);
     await renderPanel();
 
-    // Threads is always shown: the list needs no click.
     await expect.element(page.getByText("Idle", { exact: true })).toBeInTheDocument();
     await vi.waitFor(() => {
-      expect(document.body.textContent).toContain("Idle one");
-      expect(document.body.textContent).toContain("Idle two");
-      expect(document.body.textContent).toContain("Needs you");
+      expect(document.body.textContent).toContain("Draft the release guide");
+      expect(document.body.textContent).toContain("Review web changes");
+      expect(document.body.textContent).toContain("Check iOS storage");
     });
     expect(document.body.textContent).not.toContain("No threads in progress or waiting on you.");
     expect(document.body.textContent).not.toContain("Other threads");
-  });
-
-  it("caps the panel at the overlay height and scrolls inside, keeping the bar pinned", async () => {
-    // Enough idle threads that the open Threads section overflows the overlay.
-    const threads = Array.from({ length: 60 }, (_, index) =>
-      makeThreadSummary(ThreadId.makeUnsafe(`thread-cap-${index}`), { title: `Idle ${index}` }),
-    );
-    harness.api.projectAgent.listThreadIndex.mockResolvedValue(
-      threadIndexEntries(threads.map((thread) => thread.id)),
-    );
-    setSidebarSummaries(threads);
-    await renderPanel();
-
-    const overlay = await vi.waitFor(() => {
-      const found = document.querySelector<HTMLElement>("[data-environment-panel-variant]");
-      expect(found).not.toBeNull();
-      return found!;
-    });
-    const surface = overlay.firstElementChild as HTMLElement;
-
-    await vi.waitFor(() => expect(document.body.textContent).toContain("Idle 59"));
-    // Let the disclosure's open animation settle before measuring.
-    await new Promise<void>((resolve) => window.setTimeout(resolve, 350));
-
-    const overlayRect = overlay.getBoundingClientRect();
-    const surfaceRect = surface.getBoundingClientRect();
-    // The panel grows with content but never past the overlay's inner height —
-    // viewport minus the wrapper's top offset and bottom margin.
-    expect(surfaceRect.height).toBeLessThanOrEqual(
-      overlayRect.height -
-        parseFloat(getComputedStyle(overlay).paddingTop) -
-        parseFloat(getComputedStyle(overlay).paddingBottom) +
-        1,
-    );
-
-    // The body scrolls inside; the header (title) stays pinned inside the
-    // capped surface.
-    const scrollBody = surface.querySelector<HTMLElement>("div.overflow-y-auto");
-    expect(scrollBody).not.toBeNull();
-    expect(scrollBody!.scrollHeight).toBeGreaterThan(scrollBody!.clientHeight);
-    const title = Array.from(surface.querySelectorAll("p")).find(
-      (el) => el.textContent === "Hubs",
-    )!;
-    const titleTopBefore = title.getBoundingClientRect().top;
-    expect(titleTopBefore).toBeGreaterThanOrEqual(surfaceRect.top - 0.5);
-    scrollBody!.scrollTop = scrollBody!.scrollHeight;
-    await vi.waitFor(() => expect(scrollBody!.scrollTop).toBeGreaterThan(0));
-    expect(Math.abs(title.getBoundingClientRect().top - titleTopBefore)).toBeLessThanOrEqual(1);
-  });
-
-  it("renders the coordinator model line without repeating the provider name", async () => {
-    harness.api.projectAgent.getOverview.mockResolvedValue(
-      overview({
-        config: {
-          ...configPayload(),
-          coordinatorModelSelection: {
-            provider: "claudeAgent",
-            model: "claude-opus-5-5",
-            options: { effort: "medium" },
-          },
-        },
-      }),
-    );
-    await renderPanel();
-
-    const modelButton = await vi.waitFor(() => {
-      const found = Array.from(document.querySelectorAll("button")).find((button) =>
-        button.getAttribute("aria-label")?.startsWith("Open "),
-      );
-      expect(found).not.toBeUndefined();
-      return found!;
-    });
-    const text = modelButton.textContent ?? "";
-    expect(text).toContain("Coordinator");
-    expect(text).toContain("Claude Opus 5.5");
-    expect(text).toContain("Medium");
-    expect(text).not.toContain("Claude ·");
+    await page.getByRole("radio", { name: "Context" }).click();
   });
 
   it("always shows Threads by state, with live threads under Working and no activity chart", async () => {

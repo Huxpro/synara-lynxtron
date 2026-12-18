@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   IsoDateTime,
   ProjectActivity,
@@ -35,6 +36,10 @@ export const ProjectAgentReceipt = Schema.Struct({
 });
 export type ProjectAgentReceipt = typeof ProjectAgentReceipt.Type;
 
+export const WORKER_BATCH_ROLLUP_RETRY_OPERATION = "worker-batch-rollup-retry";
+export const workerBatchRollupRetryPrefix = (projectId: string) =>
+  `${WORKER_BATCH_ROLLUP_RETRY_OPERATION}:${createHash("sha256").update(projectId).digest("hex")}:`;
+
 export interface ProjectAgentConfigSummaryRow {
   readonly projectId: ProjectId;
   readonly coordinatorName: ProjectAgentConfig["coordinatorName"];
@@ -43,14 +48,11 @@ export interface ProjectAgentConfigSummaryRow {
   readonly coordinatorColor: string | null;
   readonly revision: ProjectAgentConfig["revision"];
   readonly goalStatus: ProjectGoalStatus | null;
-  /** Coordinator objective text stored on the config (`config.goal`). */
   readonly goal: string | null;
   readonly pausedAt: string | null;
   readonly archivedAt: string | null;
-  /** Visible index ∪ open-task-assigned member threads (excludes the coordinator). */
   readonly memberThreadIds: ReadonlyArray<ThreadId>;
   readonly linkedProjectIds: ReadonlyArray<ProjectId>;
-  /** Head content hash of instructions.md, when the document exists. */
   readonly instructionsHash: string | null;
 }
 
@@ -157,21 +159,15 @@ export interface ProjectAgentRepositoryShape {
     readonly diskHash?: string | null;
     readonly conflictPending?: boolean;
   }) => Effect.Effect<ProjectDocumentRevision, ProjectAgentRepositoryError>;
-  /** Update only the head row's disk-sync marker after the mirror write lands. */
   readonly markDocumentDiskSynced: (input: {
     readonly projectId: ProjectId;
     readonly logicalPath: string;
     readonly diskHash: string;
   }) => Effect.Effect<void, ProjectAgentRepositoryError>;
-  /** Remove one document entirely: revisions plus its head row. */
   readonly deleteDocument: (input: {
     readonly projectId: ProjectId;
     readonly logicalPath: string;
   }) => Effect.Effect<void, ProjectAgentRepositoryError>;
-  /** Remove every project-agent row for a project (config, goals, tasks,
-   *  evidence, documents, activity, digests, inbox, cursors, index, receipts).
-   *  Used when a group is deleted; the orchestration project.delete command
-   *  still runs afterwards for the projection layer. */
   readonly deleteProjectData: (
     projectId: ProjectId,
   ) => Effect.Effect<void, ProjectAgentRepositoryError>;
@@ -204,8 +200,13 @@ export interface ProjectAgentRepositoryShape {
   readonly listThreadIndex: (
     projectId: ProjectId,
   ) => Effect.Effect<ReadonlyArray<ProjectThreadIndexEntry>, ProjectAgentRepositoryError>;
+  readonly enqueueLateLibraryHandbacks: (
+    projectId: ProjectId,
+    now: string,
+  ) => Effect.Effect<void, ProjectAgentRepositoryError>;
   readonly insertInboxEvent: (
     event: ProjectInboxEvent,
+    checkpointTurnId?: string,
   ) => Effect.Effect<
     { readonly inserted: boolean; readonly event: ProjectInboxEvent },
     ProjectAgentRepositoryError
@@ -220,6 +221,12 @@ export interface ProjectAgentRepositoryShape {
     readonly projectId: ProjectId;
     readonly inboxId: string;
   }) => Effect.Effect<Option.Option<ProjectInboxEvent>, ProjectAgentRepositoryError>;
+  readonly hasInboxEventAt: (input: {
+    readonly projectId: ProjectId;
+    readonly sourceThreadId: ThreadId;
+    readonly sourceEventId: string;
+    readonly createdAt: string;
+  }) => Effect.Effect<boolean, ProjectAgentRepositoryError>;
   readonly getCursor: (projectId: ProjectId) => Effect.Effect<
     {
       readonly processedThroughInboxId: string | null;
@@ -248,6 +255,18 @@ export interface ProjectAgentRepositoryShape {
   readonly saveReceipt: (
     receipt: ProjectAgentReceipt,
   ) => Effect.Effect<void, ProjectAgentRepositoryError>;
+  readonly listWorkerBatchRollupRetries: (projectId: ProjectId) => Effect.Effect<
+    ReadonlyArray<{
+      readonly requestId: string;
+      readonly threadId: ThreadId;
+      readonly batchId: string;
+    }>,
+    ProjectAgentRepositoryError
+  >;
+  readonly deleteWorkerBatchRollupRetry: (input: {
+    readonly projectId: ProjectId;
+    readonly requestId: string;
+  }) => Effect.Effect<void, ProjectAgentRepositoryError>;
   readonly countRunningWorkers: (
     projectId: ProjectId,
   ) => Effect.Effect<number, ProjectAgentRepositoryError>;
@@ -257,11 +276,6 @@ export interface ProjectAgentRepositoryShape {
   readonly upsertManagedWorker: (
     worker: ProjectManagedWorker,
   ) => Effect.Effect<ProjectManagedWorker, ProjectAgentRepositoryError>;
-  /**
-   * Compare-and-set write of the monitor-owned worker columns guarded by the
-   * row's `updated_at` — a stale read cannot revert a concurrent settle.
-   * `applied: false` on a guard miss; the caller re-reads or drops the write.
-   */
   readonly saveManagedWorkerMonitor: (input: {
     readonly worker: ProjectManagedWorker;
     readonly expectedUpdatedAt: IsoDateTime;
@@ -272,6 +286,10 @@ export interface ProjectAgentRepositoryShape {
   readonly listManagedWorkers: (
     projectId: ProjectId,
   ) => Effect.Effect<ReadonlyArray<ProjectManagedWorker>, ProjectAgentRepositoryError>;
+  readonly hasPublishedWorkerBatchRollup: (input: {
+    readonly coordinatorThreadId: ThreadId;
+    readonly batchId: string;
+  }) => Effect.Effect<boolean, ProjectAgentRepositoryError>;
   readonly listManagedWorkersByBatch: (input: {
     readonly projectId: ProjectId;
     readonly batchId: string;
@@ -283,9 +301,7 @@ export class ProjectAgentRepository extends ServiceMap.Service<
   ProjectAgentRepositoryShape
 >()("synara/persistence/Services/ProjectAgentRepository") {}
 
-// Digest errors are raw provider/CLI output (ANSI colour codes, multi-KB
-// banners). The contract caps `lastError` at 2,000 characters; an oversize
-// row would fail to decode and take the whole group overview down with it.
+// Digest errors are raw CLI output; lastError is capped at 2,000 chars in the contract, and an oversize row breaks the group overview.
 const DIGEST_ERROR_MAX_LENGTH = 2_000;
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;]*[A-Za-z]/g;

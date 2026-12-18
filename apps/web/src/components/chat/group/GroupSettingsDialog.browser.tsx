@@ -48,6 +48,8 @@ const api = vi.hoisted(() => {
       })),
       linkProject: vi.fn(),
       unlinkProject: vi.fn(),
+      pauseGroup: vi.fn(),
+      resumeGroup: vi.fn(),
       deleteGroup: vi.fn(async () => ({
         deletedProjectId: "project-group-1",
         libraryLeftOnDiskPath: null,
@@ -182,7 +184,6 @@ describe("GroupSettingsDialog", () => {
       environment: "local",
     });
     expect(typeof payload.requestId).toBe("string");
-    // Name unchanged: no rename command dispatched.
     expect(api.orchestration.dispatchCommand).not.toHaveBeenCalled();
   });
 
@@ -302,13 +303,64 @@ describe("GroupSettingsDialog", () => {
     expect(payload.coordinatorName).toBe("beta");
   });
 
+  it("saves a rename after Pause and Resume in the same dialog", async () => {
+    await renderDialog();
+    await expect.element(page.getByLabelText("Hub name")).toBeInTheDocument();
+
+    const lifecycle = (revision: number, pausedAt: string | null) =>
+      overview({ config: { ...overview().config!, revision, pausedAt } });
+    api.projectAgent.pauseGroup.mockResolvedValue(lifecycle(5, "2026-09-02T00:00:00.000Z"));
+    api.projectAgent.getOverview.mockResolvedValue(lifecycle(5, "2026-09-02T00:00:00.000Z"));
+    await page.getByRole("button", { name: "Pause", exact: true }).click();
+    api.projectAgent.resumeGroup.mockResolvedValue(lifecycle(6, null));
+    api.projectAgent.getOverview.mockResolvedValue(lifecycle(6, null));
+    await page.getByRole("button", { name: "Resume", exact: true }).click();
+    await expect
+      .element(page.getByRole("button", { name: "Pause", exact: true }))
+      .toBeInTheDocument();
+
+    await page.getByLabelText("Hub name").fill("beta");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+
+    await vi.waitFor(() => expect(api.projectAgent.configure).toHaveBeenCalledOnce());
+    const payload = api.projectAgent.configure.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(payload.expectedRevision).toBe(6);
+  });
+
+  it("keeps the opened revision when a newer config also changed a setting", async () => {
+    await renderDialog();
+    await expect.element(page.getByLabelText("Hub name")).toBeInTheDocument();
+
+    const config = overview().config!;
+    const pausedAfterOtherSave = overview({
+      config: {
+        ...config,
+        revision: 6,
+        pausedAt: "2026-09-02T00:00:00.000Z",
+        limits: { ...config.limits, maxConcurrentWorkers: 2 },
+      },
+    });
+    api.projectAgent.pauseGroup.mockResolvedValue(pausedAfterOtherSave);
+    api.projectAgent.getOverview.mockResolvedValue(pausedAfterOtherSave);
+    await page.getByRole("button", { name: "Pause", exact: true }).click();
+    await expect
+      .element(page.getByRole("button", { name: "Resume", exact: true }))
+      .toBeInTheDocument();
+
+    await page.getByLabelText("Hub name").fill("beta");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+
+    await vi.waitFor(() => expect(api.projectAgent.configure).toHaveBeenCalledOnce());
+    const payload = api.projectAgent.configure.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(payload.expectedRevision).toBe(4);
+  });
+
   it("autosaves Memory instructions to instructions.md", async () => {
     await renderDialog();
 
     await page.getByRole("button", { name: "Memory" }).click();
     const textarea = page.getByLabelText("Hub instructions");
     await textarea.fill("Always write tests first.");
-    // Flush the debounced autosave by blurring.
     await page.getByRole("button", { name: "General" }).click();
 
     await vi.waitFor(() => expect(api.projectAgent.writeDocument).toHaveBeenCalled());
@@ -349,15 +401,6 @@ describe("GroupSettingsDialog", () => {
     );
   });
 
-  it("shows the onboarding copy and Create hub button", async () => {
-    api.projectAgent.getOverview.mockResolvedValue(
-      overview({ configured: false, config: null, coordinatorStatus: "unconfigured" }),
-    );
-    await renderDialog({ mode: "onboarding" });
-    expect(document.body.textContent).toContain("Set up your hub");
-    await expect.element(page.getByRole("button", { name: "Create hub" })).toBeInTheDocument();
-  });
-
   it("keeps the hub and closes onboarding when discard is declined", async () => {
     api.projectAgent.getOverview.mockResolvedValue(
       overview({ configured: false, config: null, coordinatorStatus: "unconfigured" }),
@@ -370,7 +413,6 @@ describe("GroupSettingsDialog", () => {
 
     await page.getByRole("button", { name: "Keep hub" }).click();
     await vi.waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
-    // The setup dialog itself must close too — a re-open would re-prompt.
     await vi.waitFor(() => expect(document.body.textContent).not.toContain("Discard this hub?"));
     expect(api.projectAgent.deleteGroup).not.toHaveBeenCalled();
   });

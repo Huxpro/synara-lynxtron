@@ -94,9 +94,7 @@ describe("Lynx sidebar hover parity", () => {
     expect(source).toContain("useStore.getState().markThreadUnread(thread.id as never)");
     expect(source).toContain("resolveNativeThreadHandoffTargets(detail, handoffProviders)");
     // Upstream's Handoff submenu, and upstream's hook for both destinations.
-    expect(source).toContain(
-      "middleItems: buildNativeThreadHandoffMenuItems(handoffTargets, continueHandoffTargets)",
-    );
+    expect(source).toContain("middleItems: buildNativeThreadHandoffMenuItems(handoffTargets)");
     // On a thread that may not be open: its detail is leased for the whole operation.
     expect(source).toContain("await withLeasedThreadDetail(thread.id, async (storeThread) => {");
     expect(source).toContain("await continueThreadHandoff(storeThread, target.provider");

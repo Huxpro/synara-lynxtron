@@ -2,12 +2,34 @@ import { Deferred, Effect, Fiber, Ref, Stream } from "effect";
 import { describe, expect, it } from "vitest";
 
 import {
-  MAX_STREAMS_PER_RPC_CLIENT,
+  MAX_NON_THREAD_STREAMS_PER_RPC_CLIENT,
   MAX_THREAD_STREAMS_PER_RPC_CLIENT,
   makeWsStreamAdmission,
 } from "./wsStreamAdmission";
 
 describe("WsStreamAdmission", () => {
+  it("keeps all thread slots available when panel subscriptions fill their budget", async () => {
+    await Effect.gen(function* () {
+      const admission = yield* makeWsStreamAdmission();
+      for (let i = 0; i < 14; i++) {
+        yield* admission.acquire(1, { key: `panel:${i}` });
+      }
+      for (let i = 0; i < 6; i++) {
+        yield* admission.acquire(1, { key: `thread:${i}`, threadId: String(i) });
+      }
+      yield* admission.acquire(1, { key: "thread:coordinator", threadId: "coordinator" });
+      for (let i = 14; i < MAX_NON_THREAD_STREAMS_PER_RPC_CLIENT; i++) {
+        yield* admission.acquire(1, { key: `panel:${i}` });
+      }
+      const overflow = yield* admission.acquire(1, { key: "panel:extra" }).pipe(Effect.flip);
+      expect(overflow.code).toBe("STREAM_CAPACITY_EXCEEDED");
+      yield* admission.acquire(1, { key: "thread:last", threadId: "last" });
+      expect((yield* admission.snapshot).active).toBe(
+        MAX_NON_THREAD_STREAMS_PER_RPC_CLIENT + MAX_THREAD_STREAMS_PER_RPC_CLIENT,
+      );
+    }).pipe(Effect.runPromise);
+  });
+
   it("reports thread-scoped rejection evidence without changing admission semantics", async () => {
     const recorded: Array<Record<string, unknown>> = [];
     await Effect.gen(function* () {
@@ -49,7 +71,7 @@ describe("WsStreamAdmission", () => {
         recordRejection: () => Deferred.await(persistenceGate),
       });
       const leases = yield* Effect.forEach(
-        Array.from({ length: MAX_STREAMS_PER_RPC_CLIENT }, (_, index) => index),
+        Array.from({ length: MAX_NON_THREAD_STREAMS_PER_RPC_CLIENT }, (_, index) => index),
         (index) => admission.acquire(1, { key: `stream:${index}` }),
       );
 
@@ -85,11 +107,6 @@ describe("WsStreamAdmission", () => {
 
       yield* Deferred.await(started);
       expect(yield* admission.snapshot).toMatchObject({ active: 1, releasedTotal: 0 });
-      // A same-key resubscribe takes the lease over and tears the evicted
-      // stream down through its eviction latch — the fiber draining it
-      // completes without manual interruption. The takeover's own release is
-      // the only one counted because the evicted lease is already gone from
-      // the ledger when the evicted stream finalizes.
       yield* Stream.runDrain(admission.guard(1, { key: "server.settings" }, Stream.empty));
       expect(yield* Ref.get(subscriptions)).toBe(1);
       yield* Fiber.join(fiber);
@@ -106,8 +123,6 @@ describe("WsStreamAdmission", () => {
   it("bounds live taps under repeated same-key resubscribes", async () => {
     await Effect.gen(function* () {
       const admission = yield* makeWsStreamAdmission();
-      // Forks a guarded never-ending stream and waits until it is admitted, so
-      // successive resubscribes evict in a deterministic order.
       const forkGuardedNever = () =>
         Effect.gen(function* () {
           const admitted = yield* Deferred.make<void>();
@@ -125,9 +140,6 @@ describe("WsStreamAdmission", () => {
         });
       const first = yield* forkGuardedNever();
       const second = yield* forkGuardedNever();
-      // Each takeover must terminate its predecessor: joining the evicted
-      // fibers completes without manual interruption, and capacity accounting
-      // never sees more than the single live lease.
       yield* Fiber.join(first);
       const third = yield* forkGuardedNever();
       yield* Fiber.join(second);
@@ -154,24 +166,24 @@ describe("WsStreamAdmission", () => {
     await Effect.gen(function* () {
       const admission = yield* makeWsStreamAdmission();
       const attempts = yield* Effect.forEach(
-        Array.from({ length: MAX_STREAMS_PER_RPC_CLIENT + 4 }, (_, index) => index),
+        Array.from({ length: MAX_NON_THREAD_STREAMS_PER_RPC_CLIENT + 4 }, (_, index) => index),
         (index) => admission.acquire(1, { key: `stream:${index}` }).pipe(Effect.exit),
         { concurrency: "unbounded" },
       );
       const admitted = attempts.filter((attempt) => attempt._tag === "Success");
       const rejected = attempts.filter((attempt) => attempt._tag === "Failure");
 
-      expect(admitted).toHaveLength(MAX_STREAMS_PER_RPC_CLIENT);
+      expect(admitted).toHaveLength(MAX_NON_THREAD_STREAMS_PER_RPC_CLIENT);
       expect(rejected).toHaveLength(4);
       expect(yield* admission.snapshot).toMatchObject({
         clients: 1,
-        active: MAX_STREAMS_PER_RPC_CLIENT,
-        admittedTotal: MAX_STREAMS_PER_RPC_CLIENT,
+        active: MAX_NON_THREAD_STREAMS_PER_RPC_CLIENT,
+        admittedTotal: MAX_NON_THREAD_STREAMS_PER_RPC_CLIENT,
         rejectedCapacityTotal: 4,
       });
 
       const independentLease = yield* admission.acquire(2, { key: "independent" });
-      expect((yield* admission.snapshot).active).toBe(MAX_STREAMS_PER_RPC_CLIENT + 1);
+      expect((yield* admission.snapshot).active).toBe(MAX_NON_THREAD_STREAMS_PER_RPC_CLIENT + 1);
       yield* admission.release(independentLease);
     }).pipe(Effect.runPromise);
   });
@@ -191,8 +203,6 @@ describe("WsStreamAdmission", () => {
         replacedDuplicateTotal: 1,
       });
 
-      // The evicted lease's release must be a no-op: its stream finalizes
-      // later and must not decrement the takeover's live lease.
       yield* admission.release(first);
       expect(yield* admission.snapshot).toMatchObject({ active: 2, releasedTotal: 0 });
 

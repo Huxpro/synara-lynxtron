@@ -2,17 +2,15 @@
 // Purpose: The Code review page's persisted filters, read from and merged into the app
 //   settings record that Electron's `useAppSettings` owns (same storage key, same keys,
 //   upstream's defaults from `AppSettingsSchema`).
-// Why not upstream's `useAppSettings`: it re-encodes the whole record through its schema,
-//   which drops keys this build does not know; Native merges only the keys it writes.
+//   Read and merged through storedAppSettings.lynx.ts.
 
 import { useCallback, useEffect, useState } from "@lynx-js/react";
 import type { GitHubInboxSort } from "@synara/contracts";
 import type { TimestampFormat } from "@synara-web/appSettings";
-import { APP_SETTINGS_STORAGE_KEY } from "@synara-web/appSettingsStorageProjection.logic";
 import type { GitHubInboxFilterSettings } from "@synara-web/components/githubInbox/githubInbox.logic";
 import type { PullRequestListGroupKey } from "@synara-web/components/pullRequest/pullRequestList.logic";
 
-import { webStorage } from "../platform/storage";
+import { mergeStoredAppSettings, readStoredAppSettingsRecord } from "./storedAppSettings.lynx";
 
 export interface GitHubInboxSettings extends GitHubInboxFilterSettings {
   readonly githubInboxSort: GitHubInboxSort;
@@ -43,19 +41,8 @@ function strings(value: unknown): string[] {
     : [];
 }
 
-function readRecord(): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(webStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? "{}");
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
 export function readGitHubInboxSettings(): GitHubInboxSettings {
-  const record = readRecord();
+  const record = readStoredAppSettingsRecord();
   return {
     githubInboxKind: oneOf(KINDS, record.githubInboxKind),
     githubInboxState: oneOf(STATES, record.githubInboxState),
@@ -77,7 +64,7 @@ const listeners = new Set<() => void>();
 /** Merges the patch into the stored record; every other key is written back untouched. */
 export function writeGitHubInboxSettings(patch: GitHubInboxSettingsPatch): void {
   "background only";
-  webStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ ...readRecord(), ...patch }));
+  mergeStoredAppSettings(patch);
   for (const listener of listeners) listener();
 }
 

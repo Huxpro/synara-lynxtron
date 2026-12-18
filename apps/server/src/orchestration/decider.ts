@@ -1,10 +1,16 @@
+import { importedUserMessageText } from "@synara/shared/threadTranscript";
+import { QUIT_RESUME_INTERRUPT_COMMAND_PREFIX } from "@synara/shared/turnResume";
+import { isDeepStrictEqual } from "node:util";
 import type {
   OrchestrationCommand,
   OrchestrationEvent,
   OrchestrationReadModel,
   OrchestrationThread,
+  OrchestrationThreadPullRequest,
+  OrchestrationThreadPullRequestLink,
   ProjectKind,
   ThreadGoalAchievement,
+  ThreadId,
 } from "@synara/contracts";
 import {
   ASYNC_USER_INPUT_ALREADY_ANSWERED,
@@ -12,6 +18,7 @@ import {
 } from "@synara/shared/asyncUserInput";
 import {
   EventId,
+  MessageId,
   MAX_PINNED_PROJECTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   PINNED_MESSAGES_MAX_COUNT,
@@ -19,27 +26,46 @@ import {
   SPACES_MAX_COUNT,
   THREAD_GOAL_ACHIEVEMENTS_MAX_COUNT,
   TurnId,
+  CommandId,
 } from "@synara/contracts";
 import {
   deriveAssociatedWorktreeMetadata,
   deriveAssociatedWorktreeMetadataPatch,
   workspaceRootsEqual,
 } from "@synara/shared/threadWorkspace";
-import { collectSubagentDescendants } from "@synara/shared/threadHierarchy";
+import {
+  collectArchivedWithThread,
+  collectRestoredWithThread,
+} from "@synara/shared/threadHierarchy";
+import {
+  findPullRequestLink,
+  linkPullRequest,
+  pullRequestLinksEqual,
+  refreshPullRequestSnapshots,
+  resolveCurrentPullRequest,
+  syncDiscoveredPullRequest,
+  unlinkPullRequest,
+} from "@synara/shared/threadPullRequestLinks";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
 import { autoRuntimeModeSelectionIssue } from "@synara/shared/runtimeMode";
 import { isGroupContainerKind } from "@synara/shared/projectContainers";
-import { findProjectFolderProblem } from "@synara/shared/projectFolders";
 import { providerSupportsNativeTurnSteering } from "@synara/shared/providerMetadata";
 import {
   collectTailTurnIds,
+  failedTailTurnHintFor,
   resolveTailUserMessageEditTarget,
 } from "@synara/shared/conversationEdit";
 import { Effect } from "effect";
 
 import { computerActivationMetadata } from "../computer/computerActivation.ts";
 
-import { OrchestrationCommandInvariantError } from "./Errors.ts";
+import {
+  NATIVE_REVIEW_ATTACHMENTS_UNSUPPORTED,
+  OrchestrationCommandInvariantError,
+  STEER_TARGET_TURN_NOT_RUNNING,
+  threadModelSelectionChangedDetail,
+} from "./Errors.ts";
+import { projectEvent } from "./projector.ts";
 import { withProjectRelocationEvents } from "./projectRelocation.ts";
 import { buildForkThreadTitle } from "./forkThreadTitle.ts";
 import { hasNativeHandoffMessages } from "./handoff.ts";
@@ -64,6 +90,7 @@ import {
   requireApprovalNotResponded,
   requireProject,
   requireProjectAbsent,
+  requireValidProjectFolders,
   requireProjectHasNoThreads,
   requireProjectWorkspaceRootAvailable,
   requireSpace,
@@ -72,6 +99,7 @@ import {
   requireSpaceNameAvailable,
   type SpaceAssignmentWorkspacePaths,
   requireThread,
+  MATE_DELEGATION_STOP_COMMAND_PREFIX,
   requireThreadAbsent,
   requireThreadArchived,
   requireThreadNotArchived,
@@ -79,17 +107,28 @@ import {
   threadHasCheckpointRevertInProgress,
   threadResumePreconditionDetail,
   threadResumePreconditionViolation,
+  threadTurnWasStopped,
 } from "./commandInvariants.ts";
 
+function isDifferentUsageLimitStopTarget(
+  thread: OrchestrationThread,
+  turnId: TurnId | undefined,
+): boolean {
+  if (turnId === undefined || thread.session?.activeTurnId === turnId) return false;
+  const recovery = thread.usageLimitRecovery;
+  if (recovery != null) {
+    return recovery.state === "resuming"
+      ? turnId !== recovery.resumedTurnId
+      : turnId !== recovery.turnId;
+  }
+  const source = thread.usageLimitRecoverySource;
+  return source?.admissionSequence !== undefined && turnId !== source.turnId;
+}
+
 const nowIso = () => new Date().toISOString();
-// Commands from the web client always carry an explicit assistantDeliveryMode;
-// this default only covers legacy/omitted fields. Streaming is the safe fallback:
-// an unrecorded preference should degrade to live output, never to a silent
-// buffer that withholds the whole assistant message until turn completion.
+// The web always sends a mode; the default covers legacy fields and falls back to streaming, never a silent buffer.
 const DEFAULT_ASSISTANT_DELIVERY_MODE = "streaming" as const;
 const GROUP_CONTAINER_PROJECT_KIND_SET = new Set<ProjectKind>(["studio", "group"]);
-// Kinds that claim exclusive ownership of a workspace root. Chat containers are excluded: they
-// use placeholder roots (e.g. the home dir) that legitimately coexist with real projects.
 const WORKSPACE_OWNING_PROJECT_KIND_SET = new Set<ProjectKind>(["project", "studio", "group"]);
 
 function validateSidechatExecutionAvailable(
@@ -106,8 +145,6 @@ function validateSidechatExecutionAvailable(
     : Effect.void;
 }
 
-// A standalone sidechat is a top-level, user-created thread in the project's own checkout:
-// no source thread to fork or return to, no parent, no worktree or branch switch.
 function validateStandaloneSidechatCreate(
   command: Extract<OrchestrationCommand, { type: "thread.create" }>,
 ) {
@@ -146,23 +183,18 @@ function validateAutoRuntimeMode(
       );
 }
 
-/**
- * A same-thread provider handoff restarts the session on another provider, so
- * it shares Hand off's preconditions: no running turn, pending approval, or
- * pending question the new session could not settle.
- */
 function validateProviderHandoff(
   command: Extract<OrchestrationCommand, { type: "thread.meta.update" }>,
   thread: OrchestrationThread,
 ) {
   const target = command.modelSelection;
-  // A live session cannot switch between instances of one provider in place
-  // (the turn path rejects that), so those handoffs keep using a new thread.
   const detail =
     target === undefined
       ? "A provider handoff needs a target model selection."
-      : target.provider === thread.modelSelection.provider
-        ? `Thread '${command.threadId}' already runs on '${target.provider}'; hand off to a new thread instead.`
+      : target.provider === thread.modelSelection.provider &&
+          (target.instanceId ?? target.provider) ===
+            (thread.modelSelection.instanceId ?? thread.modelSelection.provider)
+        ? `Thread '${command.threadId}' already runs on '${target.instanceId ?? target.provider}'.`
         : thread.session?.status === "starting" || thread.session?.status === "running"
           ? `Thread '${command.threadId}' still has a running turn.`
           : thread.hasPendingApprovals || thread.hasPendingUserInput
@@ -202,6 +234,53 @@ function withEventBase(
     correlationId: input.commandId,
     metadata: input.metadata ?? {},
   };
+}
+
+function pullRequestLinksEvent(input: {
+  readonly command: Pick<OrchestrationCommand, "commandId">;
+  readonly thread: OrchestrationThread;
+  readonly nextLinks: ReadonlyArray<OrchestrationThreadPullRequestLink>;
+  readonly occurredAt: string;
+}): ReadonlyArray<Omit<OrchestrationEvent, "sequence">> {
+  if (pullRequestLinksEqual(input.thread.pullRequests, input.nextLinks)) return [];
+  return [
+    {
+      ...withEventBase({
+        aggregateKind: "thread",
+        aggregateId: input.thread.id,
+        occurredAt: input.occurredAt,
+        commandId: input.command.commandId,
+      }),
+      type: "thread.meta-updated",
+      payload: {
+        threadId: input.thread.id,
+        pullRequests: [...input.nextLinks],
+        lastKnownPr: resolveCurrentPullRequest(input.nextLinks),
+        updatedAt: input.occurredAt,
+      },
+    },
+  ];
+}
+
+/** Old clients still send lastKnownPr; null now clears only branch-managed links and keeps explicit ones. */
+function legacyPullRequestPatch(
+  thread: OrchestrationThread,
+  lastKnownPr: OrchestrationThreadPullRequest | null | undefined,
+  occurredAt: string,
+): {
+  readonly pullRequests?: OrchestrationThreadPullRequestLink[];
+  readonly lastKnownPr?: OrchestrationThreadPullRequest | null;
+} {
+  if (lastKnownPr === undefined) return {};
+  const pullRequests =
+    lastKnownPr === null
+      ? syncDiscoveredPullRequest(thread.pullRequests, null, occurredAt)
+      : linkPullRequest(thread.pullRequests, {
+          pullRequest: lastKnownPr,
+          source: "user",
+          linkedAt: occurredAt,
+        });
+  return { pullRequests, lastKnownPr: resolveCurrentPullRequest(pullRequests) };
 }
 
 function userMessageUpsertEvent(input: {
@@ -314,9 +393,7 @@ function validateProjectPinLimit(input: {
   readonly wasPinned?: boolean;
   readonly staleProjectIds?: ReadonlySet<string>;
 }): Effect.Effect<void, OrchestrationCommandInvariantError> {
-  // The kind invariant must hold for the EFFECTIVE pin state, not only when the command sets
-  // isPinned: a kind-only update (e.g. project -> studio) would otherwise carry an existing pin
-  // onto a kind that can never be pinned.
+  // Check the kind invariant on the effective pin state; a kind-only update would otherwise carry a pin onto an unpinnable kind.
   const nextIsPinned = input.command.isPinned ?? input.wasPinned ?? false;
   if (nextIsPinned && input.nextKind !== "project") {
     return Effect.fail(
@@ -405,7 +482,13 @@ function deriveCommandAssociatedWorktreeMetadataPatch(input: {
 type CreatedThreadWorkspaceCommand = Pick<
   Extract<
     OrchestrationCommand,
-    { type: "thread.create" | "thread.handoff.create" | "thread.fork.create" }
+    {
+      type:
+        | "thread.create"
+        | "thread.handoff.create"
+        | "thread.remote-handoff.create"
+        | "thread.fork.create";
+    }
   >,
   | "envMode"
   | "branch"
@@ -425,8 +508,6 @@ function resolveCreatedThreadWorkspaceMetadata(
       envMode: "local" as const,
       branch: null,
       worktreePath: null,
-      // Backward compatibility: older Studio clients sent "Use a folder" through
-      // worktreePath. Preserve that folder while stripping its worktree semantics.
       workingDirectory:
         command.workingDirectory !== undefined ? command.workingDirectory : command.worktreePath,
       associatedWorktreePath: null,
@@ -456,16 +537,7 @@ function resolveCreatedThreadWorkspaceMetadata(
   };
 }
 
-/**
- * Stamps authoritative goal timestamps for `thread.meta.update`. `goalAchieved`
- * takes precedence over everything: it records a ThreadGoalAchievement (with
- * pause-adjusted elapsed time, anchored to the thread's latest turn) and clears
- * the goal in the same event. A goal change takes precedence over `goalPaused`
- * in the same command: a newly set goal starts the pursuit clock, an edit of an
- * existing goal keeps the running clock and pause state, and clearing resets
- * everything. Pause freezes the clock at `goalPausedAt`; resume rebases
- * `goalStartedAt` so the paused span is excluded from the elapsed time.
- */
+/** goalAchieved beats a goal change, which beats goalPaused; resume rebases goalStartedAt to exclude the paused span. */
 function resolveThreadGoalPatch(
   command: Extract<OrchestrationCommand, { type: "thread.meta.update" }>,
   currentThread: OrchestrationThread,
@@ -598,20 +670,280 @@ function deriveConversationRollbackTarget(
   };
 }
 
-export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand")(function* ({
+const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
   command,
   readModel,
   workspacePaths,
+  backgroundTaskThreadIds,
+  readLiveSteerTurn,
 }: {
   readonly command: OrchestrationCommand;
+  readonly backgroundTaskThreadIds?: ReadonlySet<ThreadId> | undefined;
+  readonly readLiveSteerTurn?:
+    | ((ownerThreadId: ThreadId) => Effect.Effect<TurnId | undefined>)
+    | undefined;
   readonly readModel: OrchestrationReadModel;
-  /** Reserved container roots; when provided, space assignment rejects legacy chat containers. */
   readonly workspacePaths?: SpaceAssignmentWorkspacePaths | undefined;
 }): Effect.fn.Return<
   Omit<OrchestrationEvent, "sequence"> | ReadonlyArray<Omit<OrchestrationEvent, "sequence">>,
   OrchestrationCommandInvariantError
 > {
   switch (command.type) {
+    case "thread.usage-limit.admit": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      if (
+        command.recoveryId !== undefined &&
+        (thread.usageLimitRecovery?.id !== command.recoveryId ||
+          thread.usageLimitRecovery.state !== "resuming" ||
+          thread.usageLimitRecovery.policyEpoch !== command.policyEpoch)
+      ) {
+        return usageLimitMetadataEvent(command, {});
+      }
+      const current = thread.usageLimitRecoverySource?.admissionSequence;
+      return usageLimitMetadataEvent(
+        command,
+        current !== undefined && current > command.admissionSequence
+          ? {}
+          : {
+              usageLimitRecoverySource: {
+                turnId: TurnId.makeUnsafe(`pending:${command.admissionSequence}`),
+                bindingKey: "admission",
+                admissionSequence: command.admissionSequence,
+                policyEpoch: command.policyEpoch,
+              },
+            },
+      );
+    }
+    case "thread.usage-limit.source": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      return usageLimitMetadataEvent(
+        command,
+        thread.session?.activeTurnId === command.source.turnId &&
+          (command.expectedBindingKey === undefined ||
+            thread.usageLimitRecoverySource?.bindingKey === command.expectedBindingKey)
+          ? { usageLimitRecoverySource: command.source }
+          : {},
+      );
+    }
+    case "thread.usage-limit.defer": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      const recovery = thread.usageLimitRecovery;
+      const pausedAt = (thread.goal ?? "").trim() ? nowIso() : undefined;
+      return usageLimitMetadataEvent(
+        command,
+        recovery?.id === command.recoveryId &&
+          recovery.state === "resuming" &&
+          recovery.resumedTurnId === undefined
+          ? {
+              usageLimitRecovery: {
+                ...recovery,
+                state: "waiting",
+                ...(pausedAt
+                  ? { goalStartedAt: thread.goalStartedAt ?? null, goalPausedAt: pausedAt }
+                  : {}),
+              },
+              ...(pausedAt ? { goalPausedAt: pausedAt } : {}),
+            }
+          : {},
+      );
+    }
+    case "thread.usage-limit.started":
+    case "thread.usage-limit.finish": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      const recovery = thread.usageLimitRecovery;
+      if (
+        !recovery ||
+        recovery.id !== command.recoveryId ||
+        recovery.state !== "resuming" ||
+        (recovery.resumedTurnId !== undefined && recovery.resumedTurnId !== command.turnId)
+      )
+        return usageLimitMetadataEvent(command, {});
+      return usageLimitMetadataEvent(command, {
+        usageLimitRecovery:
+          command.type === "thread.usage-limit.finish"
+            ? null
+            : { ...recovery, resumedTurnId: command.turnId },
+      });
+    }
+    case "thread.usage-limit.cancel-turn": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      if (
+        thread.latestTurn?.turnId !== command.sourceTurnId &&
+        thread.latestTurn?.turnId !== command.turnId &&
+        thread.session?.activeTurnId !== command.turnId
+      )
+        return usageLimitMetadataEvent(command, {});
+      const recovery = thread.usageLimitRecovery;
+      return usageLimitMetadataEvent(command, {
+        usageLimitRecoveryCancelledAt: nowIso(),
+        usageLimitRecoveryCancelledTurnId: command.turnId,
+        ...(recovery &&
+        (recovery.id === command.recoveryId ||
+          recovery.turnId === command.turnId ||
+          recovery.resumedTurnId === command.turnId)
+          ? {
+              usageLimitRecovery: null,
+              ...(recovery.goalPausedAt !== undefined &&
+              thread.goalPausedAt == null &&
+              thread.goal?.trim()
+                ? { goalPausedAt: nowIso() }
+                : {}),
+            }
+          : {}),
+      });
+    }
+    case "thread.usage-limit.cancel": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      const matches =
+        command.recoveryId === undefined || thread.usageLimitRecovery?.id === command.recoveryId;
+      return usageLimitMetadataEvent(
+        command,
+        matches
+          ? {
+              usageLimitRecovery: null,
+              usageLimitRecoverySource: null,
+              usageLimitRecoveryCancelledAt: nowIso(),
+              usageLimitRecoveryCancelledTurnId:
+                thread.session?.activeTurnId ?? thread.latestTurn?.turnId ?? null,
+              ...(thread.usageLimitRecovery?.goalPausedAt !== undefined &&
+              thread.goalPausedAt == null &&
+              thread.goal?.trim()
+                ? { goalPausedAt: nowIso() }
+                : {}),
+            }
+          : {},
+      );
+    }
+    case "thread.usage-limit.schedule": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      const recovery = command.recovery;
+      const latest = thread.latestTurn;
+      const resetMs = Date.parse(recovery.resetAt);
+      const cancelled =
+        thread.usageLimitRecoveryCancelledTurnId === recovery.turnId ||
+        (thread.usageLimitRecoveryCancelledTurnId == null &&
+          thread.usageLimitRecoveryCancelledAt != null &&
+          latest != null &&
+          latest.requestedAt <= thread.usageLimitRecoveryCancelledAt);
+      const source = thread.usageLimitRecoverySource;
+      if (
+        !source ||
+        source.bindingKey === "pending" ||
+        source.turnId !== recovery.turnId ||
+        source.bindingKey !== recovery.bindingKey ||
+        source.policyEpoch !== recovery.policyEpoch ||
+        !latest ||
+        latest.turnId !== recovery.turnId ||
+        latest.state !== "error" ||
+        cancelled ||
+        thread.archivedAt != null ||
+        thread.settledAt != null ||
+        thread.parentThreadId != null ||
+        thread.interactionMode === "plan" ||
+        isExpiredSidechat(thread) ||
+        thread.claudeCacheReview != null ||
+        !Number.isFinite(resetMs) ||
+        resetMs <= Date.parse(command.createdAt) ||
+        (thread.usageLimitRecoveryLastResetAt != null &&
+          resetMs <= Date.parse(thread.usageLimitRecoveryLastResetAt)) ||
+        thread.modelSelection.provider !== recovery.provider ||
+        (thread.modelSelection.instanceId ?? thread.modelSelection.provider) !==
+          recovery.providerInstanceId ||
+        thread.modelSelection.model !== recovery.model ||
+        ((thread.goal ?? "").trim() && thread.goalPausedAt != null)
+      ) {
+        return usageLimitMetadataEvent(command, {});
+      }
+      const pausedAt = (thread.goal ?? "").trim() ? nowIso() : undefined;
+      return usageLimitMetadataEvent(command, {
+        usageLimitRecovery: {
+          ...recovery,
+          state: "waiting",
+          ...(pausedAt
+            ? { goalStartedAt: thread.goalStartedAt ?? null, goalPausedAt: pausedAt }
+            : {}),
+        },
+        ...(pausedAt ? { goalPausedAt: pausedAt } : {}),
+      });
+    }
+    case "thread.usage-limit.resume": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      const recovery = thread.usageLimitRecovery;
+      if (!recovery || recovery.id !== command.recoveryId || recovery.state === "resuming")
+        return usageLimitMetadataEvent(command, {});
+      if (
+        recovery.policyEpoch !== command.policyEpoch ||
+        thread.archivedAt != null ||
+        thread.settledAt != null ||
+        thread.parentThreadId != null ||
+        isExpiredSidechat(thread) ||
+        thread.latestTurn?.turnId !== recovery.turnId ||
+        thread.latestTurn.state !== "error" ||
+        thread.modelSelection.provider !== recovery.provider ||
+        (thread.modelSelection.instanceId ?? thread.modelSelection.provider) !==
+          recovery.providerInstanceId ||
+        thread.modelSelection.model !== recovery.model ||
+        (recovery.goalPausedAt !== undefined &&
+          (thread.goalPausedAt !== recovery.goalPausedAt ||
+            (thread.goalStartedAt ?? null) !== recovery.goalStartedAt))
+      ) {
+        return usageLimitMetadataEvent(command, { usageLimitRecovery: null });
+      }
+      if (
+        Date.parse(recovery.resetAt) > Date.now() ||
+        threadHasInFlightTurn(thread) ||
+        thread.hasPendingApprovals ||
+        thread.hasPendingUserInput ||
+        thread.claudeCacheReview != null ||
+        threadHasCheckpointRevertInProgress(thread) ||
+        thread.interactionMode === "plan" ||
+        (thread.snoozedUntil != null && Date.parse(thread.snoozedUntil) > Date.now())
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Usage-limit recovery is not ready.",
+        });
+      }
+      const goalPatch =
+        recovery.goalPausedAt !== undefined
+          ? resolveThreadGoalPatch(
+              {
+                type: "thread.meta.update",
+                commandId: command.commandId,
+                threadId: thread.id,
+                goalPaused: false,
+              },
+              thread,
+              nowIso(),
+            )
+          : {};
+      const nextRecovery = { ...recovery, state: "resuming" as const };
+      return [
+        usageLimitMetadataEvent(command, {
+          usageLimitRecovery: nextRecovery,
+          usageLimitRecoveryLastResetAt: recovery.resetAt,
+          ...goalPatch,
+        }),
+        {
+          ...withEventBase({
+            aggregateKind: "thread",
+            aggregateId: thread.id,
+            occurredAt: command.createdAt,
+            commandId: command.commandId,
+          }),
+          type: "thread.goal-continuation-requested",
+          payload: {
+            threadId: thread.id,
+            goalStartedAt: goalPatch.goalStartedAt ?? thread.goalStartedAt ?? null,
+            trigger: "turn-completed",
+            sourceTurnId: recovery.turnId,
+            usageLimitRecovery: nextRecovery,
+            createdAt: command.createdAt,
+          },
+        },
+      ];
+    }
+
     case "space.create": {
       yield* requireSpaceAbsent({ readModel, command, spaceId: command.spaceId });
       if (command.spaceId === RESERVED_VOID_SPACE_ID) {
@@ -653,8 +985,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
 
     case "space.meta.update": {
       const existingSpace = yield* requireSpace({ readModel, command, spaceId: command.spaceId });
-      // Fields equal to the current value are not changes: a Save with nothing edited (or a
-      // rename that resends the icon) must not append an event or bump updatedAt.
       const nextName =
         command.name !== undefined && command.name !== existingSpace.name
           ? command.name
@@ -730,9 +1060,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     case "space.delete": {
       yield* requireSpace({ readModel, command, spaceId: command.spaceId });
       const occurredAt = nowIso();
-      // The deletion event owns the re-filing invariant. Projectors clear every matching
-      // assignment in one pass, avoiding an unbounded event fanout for large spaces while
-      // still including soft-deleted projects that a recovery flow could resurrect.
+      // Projectors clear every matching assignment in one pass, avoiding event fanout, and include soft-deleted projects a recovery could resurrect.
       return {
         ...withEventBase({
           aggregateKind: "space",
@@ -754,8 +1082,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         if (seenProjectIds.has(projectId)) continue;
         seenProjectIds.add(projectId);
         const project = yield* requireProject({ readModel, command, projectId });
-        // Already-filed and concurrently-deleted projects are settled, not errors: the
-        // batch stays atomic for real failures without rejecting a raced retry.
         if (project.deletedAt !== null || project.spaceId === command.spaceId) continue;
         if ((project.kind ?? "project") !== "project") {
           return yield* new OrchestrationCommandInvariantError({
@@ -803,28 +1129,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const staleProjects: Array<OrchestrationReadModel["projects"][number]> = [];
       const nextProjectKind = command.kind ?? "project";
       const additionalFolders = command.additionalFolders ?? [];
-      if (additionalFolders.length > 0) {
-        if (nextProjectKind !== "project") {
-          return yield* new OrchestrationCommandInvariantError({
-            commandType: command.type,
-            detail: "Only ordinary projects can have additional folders.",
-          });
-        }
-        const folderProblem = findProjectFolderProblem(
-          [command.workspaceRoot, ...additionalFolders],
-          { platform: process.platform },
-        );
-        if (folderProblem !== null) {
-          return yield* new OrchestrationCommandInvariantError({
-            commandType: command.type,
-            detail: folderProblem,
-          });
-        }
-      }
+      yield* requireValidProjectFolders({
+        command,
+        kind: nextProjectKind,
+        workspaceRoot: command.workspaceRoot,
+        additionalFolders,
+      });
       if (nextProjectKind === "project") {
-        // The app-managed Studio container owns its root exclusively and is never retired here:
-        // silently deleting it would orphan Studio threads, so adding its folder as a project
-        // is rejected outright.
+        // The Studio container owns its root and is never retired here; deleting it would orphan Studio threads.
         const existingStudioProject = listActiveProjectsByWorkspaceRoot(
           readModel,
           command.workspaceRoot,
@@ -854,8 +1166,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         }
 
         for (const staleProject of staleProjects) {
-          // A removed folder can leave an active project shell with no live threads.
-          // Retire that stale shell so re-adding the same folder creates a fresh project.
           events.push({
             ...withEventBase({
               aggregateKind: "project",
@@ -872,9 +1182,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         }
       }
       if (isGroupContainerKind(nextProjectKind)) {
-        // Cross-kind on purpose: a regular project already using this root would otherwise
-        // coexist with the group container, breaking workspace-root-to-project uniqueness
-        // that shell snapshot mapping and duplicate recovery rely on.
+        // Cross-kind on purpose: a regular project on this root would break the root-to-project uniqueness shell mapping and recovery rely on.
         const existingOwningProject = listActiveProjectsByWorkspaceRoot(
           readModel,
           command.workspaceRoot,
@@ -895,8 +1203,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         staleProjectIds: new Set(staleProjects.map((project) => project.id)),
       });
 
-      // Filing a new project into the requested space is best-effort: creation must never
-      // fail because the space raced a delete, so an unusable target degrades to Void.
       const requestedSpace =
         command.spaceId != null ? findSpaceById(readModel, command.spaceId) : undefined;
       const creationSpaceId =
@@ -962,7 +1268,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.workspaceRoot !== undefined ||
         command.defaultModelSelection !== undefined ||
         command.scripts !== undefined ||
-        command.isPinned !== undefined;
+        command.isPinned !== undefined ||
+        command.additionalFolders !== undefined;
       const isLegacyHomeChatContainer = isLegacyHomeChatContainerRow({
         projectTitle: existingProject.title,
         projectWorkspaceRoot: existingProject.workspaceRoot,
@@ -990,26 +1297,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: "The legacy Chats container workspace root cannot be changed.",
         });
       }
-      // Relocating the primary folder must keep the folder set distinct and un-nested.
       if (
-        command.workspaceRoot !== undefined &&
-        (existingProject.additionalFolders ?? []).length > 0
+        command.workspaceRoot !== undefined ||
+        command.additionalFolders !== undefined ||
+        command.kind !== undefined
       ) {
-        const folderProblem = findProjectFolderProblem(
-          [command.workspaceRoot, ...(existingProject.additionalFolders ?? [])],
-          { platform: process.platform },
-        );
-        if (folderProblem !== null) {
-          return yield* new OrchestrationCommandInvariantError({
-            commandType: command.type,
-            detail: folderProblem,
-          });
-        }
+        yield* requireValidProjectFolders({
+          command,
+          kind: nextProjectKind,
+          workspaceRoot: command.workspaceRoot ?? existingProject.workspaceRoot,
+          additionalFolders: command.additionalFolders ?? existingProject.additionalFolders ?? [],
+        });
       }
       if (effectiveSpaceId !== null) {
-        // Assignability is an invariant of the resulting row, not only of commands that
-        // explicitly set spaceId. Metadata-only updates must not turn an already-filed
-        // project into the legacy Home/Chats container while retaining its space.
+        // Assignability is an invariant of the resulting row; metadata-only updates must not turn a filed project into the Home container.
         yield* requireSpaceAssignableProject({
           command,
           projectTitle: command.title ?? existingProject.title,
@@ -1042,10 +1343,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: "Project is already assigned to this space.",
         });
       }
-      // Ownership must hold for the project's *effective* root, not only when the root field is
-      // present on the command: a kind-only update (e.g. chat -> studio) would otherwise slip a
-      // second workspace-owning project onto a root that a project- or studio-kind row already
-      // claims, bypassing the same cross-kind rule project.create enforces.
+      // Check ownership on the effective root; a kind-only update could otherwise put a second owner on an already claimed root.
       const ownershipMayChange =
         command.workspaceRoot !== undefined ||
         (command.kind !== undefined && command.kind !== (existingProject.kind ?? "project"));
@@ -1086,6 +1384,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(command.scripts !== undefined ? { scripts: command.scripts } : {}),
           ...(command.isPinned !== undefined ? { isPinned: command.isPinned } : {}),
           ...(changedSpaceId !== undefined ? { spaceId: changedSpaceId } : {}),
+          ...(command.additionalFolders !== undefined
+            ? { additionalFolders: command.additionalFolders }
+            : {}),
           updatedAt: occurredAt,
         },
       } satisfies Omit<Extract<OrchestrationEvent, { type: "project.meta-updated" }>, "sequence">;
@@ -1134,10 +1435,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
-      // Provider-native threads mirror subagents the provider already runs;
-      // Synara never starts a session for them, so the Auto-mode capability
-      // check can only reject the projection (and durably poison the runtime
-      // journal replaying it), never prevent an unverified Auto session.
+      // Provider-native threads mirror subagents the provider runs; the Auto check could only reject the projection and poison the journal replay.
       if (command.creationSource !== "provider_native") {
         yield* validateAutoRuntimeMode(command, command.modelSelection, command.runtimeMode);
       }
@@ -1179,7 +1477,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           subagentNickname: command.subagentNickname,
           subagentRole: command.subagentRole,
           forkSourceThreadId: null,
-          // A standalone sidechat starts its inactivity clock at creation, like a forked one.
           ...(sidechatContext !== null
             ? {
                 sidechatContext,
@@ -1187,7 +1484,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 sidechatExpiredAt: null,
               }
             : {}),
-          lastKnownPr: command.lastKnownPr,
+          lastKnownPr: command.lastKnownPr ?? null,
+          pullRequests: command.lastKnownPr
+            ? linkPullRequest([], {
+                pullRequest: command.lastKnownPr,
+                source: "checkout",
+                linkedAt: command.createdAt,
+              })
+            : [],
           handoff: null,
           createdAt: command.createdAt,
           updatedAt: command.createdAt,
@@ -1195,16 +1499,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       };
     }
 
-    case "thread.handoff.create": {
+    case "thread.handoff.create":
+    case "thread.remote-handoff.create": {
+      const remote = command.type === "thread.remote-handoff.create";
       const project = yield* requireProject({
         readModel,
         command,
         projectId: command.projectId,
-      });
-      yield* requireThread({
-        readModel,
-        command,
-        threadId: command.sourceThreadId,
       });
       yield* requireThreadAbsent({
         readModel,
@@ -1213,22 +1514,33 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       });
       yield* validateAutoRuntimeMode(command, command.modelSelection, command.runtimeMode);
 
-      const sourceThread = yield* requireThread({
-        readModel,
-        command,
-        threadId: command.sourceThreadId,
-      });
-      if (sourceThread.projectId !== command.projectId) {
-        return yield* new OrchestrationCommandInvariantError({
-          commandType: command.type,
-          detail: `Source thread '${command.sourceThreadId}' belongs to a different project.`,
+      let sourceProvider = remote ? command.sourceProvider : command.modelSelection.provider;
+      if (remote) {
+        if (project.kind !== undefined && project.kind !== "project") {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "The handoff destination must be a regular project.",
+          });
+        }
+      } else {
+        const sourceThread = yield* requireThread({
+          readModel,
+          command,
+          threadId: command.sourceThreadId,
         });
-      }
-      if (sourceThread.handoff !== null && !hasNativeHandoffMessages(sourceThread)) {
-        return yield* new OrchestrationCommandInvariantError({
-          commandType: command.type,
-          detail: `Source thread '${command.sourceThreadId}' must contain at least one native chat message after handoff before it can be handed off again.`,
-        });
+        sourceProvider = sourceThread.modelSelection.provider;
+        if (sourceThread.projectId !== command.projectId) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: `Source thread '${command.sourceThreadId}' belongs to a different project.`,
+          });
+        }
+        if (sourceThread.handoff !== null && !hasNativeHandoffMessages(sourceThread)) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: `Source thread '${command.sourceThreadId}' must contain at least one native chat message after handoff before it can be handed off again.`,
+          });
+        }
       }
 
       const createdEvent: Omit<OrchestrationEvent, "sequence"> = {
@@ -1258,7 +1570,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           forkSourceThreadId: null,
           handoff: {
             sourceThreadId: command.sourceThreadId,
-            sourceProvider: sourceThread.modelSelection.provider,
+            sourceProvider,
+            ...(remote ? { sourceEnvironmentId: command.sourceEnvironmentId } : {}),
             importedAt: command.createdAt,
             bootstrapStatus: "pending",
           },
@@ -1267,11 +1580,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         },
       };
 
-      // Imported messages keep their source-thread timestamps so the transcript still
-      // reads chronologically. They are not activity in this thread: the retention
-      // clock floors on the new thread's own createdAt/updatedAt (see
-      // `threadRetention.getThreadLastActivityMs`) so a handoff of an old
-      // conversation is never born past the retention cutoff.
+      // Imported messages keep source timestamps; retention floors on the thread's own createdAt so a handoff is never born past the cutoff.
       const importedMessageEvents: ReadonlyArray<Omit<OrchestrationEvent, "sequence">> =
         command.importedMessages.map((message) => ({
           ...withEventBase({
@@ -1287,6 +1596,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             role: message.role,
             text: message.text,
             ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
+            ...(remote && message.dispatchOrigin !== undefined
+              ? { dispatchOrigin: message.dispatchOrigin }
+              : {}),
             turnId: null,
             streaming: false,
             source: "handoff-import",
@@ -1358,8 +1670,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           subagentNickname: null,
           subagentRole: null,
           forkSourceThreadId: command.sourceThreadId,
-          // Resolved against the source lazily, at the provider fork: an
-          // unknown or mid-turn point falls back to the imported transcript.
           ...(command.throughMessageId !== undefined
             ? { forkSourceMessageId: command.throughMessageId }
             : {}),
@@ -1372,13 +1682,39 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         },
       };
 
-      // Imported messages keep their source-thread timestamps so the transcript still
-      // reads chronologically. They are not activity in this thread: the retention
-      // clock floors on the new thread's own createdAt/updatedAt (see
-      // `threadRetention.getThreadLastActivityMs`) so a fork of an old conversation
-      // is never born past the retention cutoff.
+      // Imported messages keep source timestamps; retention floors on the thread's own createdAt so a fork is never born past the cutoff.
+      if (
+        command.importedMessages === "source-thread" &&
+        (command.sidechatSourceThreadId !== sourceThread.id ||
+          command.throughMessageId !== undefined)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Copying the complete source transcript requires a Side chat of that thread.",
+        });
+      }
+      const importedMessages =
+        command.importedMessages === "source-thread"
+          ? sourceThread.messages.flatMap((message) =>
+              (message.role === "user" || message.role === "assistant") && !message.streaming
+                ? [
+                    {
+                      messageId: MessageId.makeUnsafe(crypto.randomUUID()),
+                      role: message.role,
+                      text:
+                        message.role === "user"
+                          ? importedUserMessageText(message.text, message.id)
+                          : message.text,
+                      attachments: message.attachments,
+                      createdAt: message.createdAt,
+                      updatedAt: message.updatedAt,
+                    },
+                  ]
+                : [],
+            )
+          : command.importedMessages;
       const importedMessageEvents: ReadonlyArray<Omit<OrchestrationEvent, "sequence">> =
-        command.importedMessages.map((message) => ({
+        importedMessages.map((message) => ({
           ...withEventBase({
             aggregateKind: "thread",
             aggregateId: command.threadId,
@@ -1487,7 +1823,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "thread.delete": {
-      const thread = yield* requireThread({
+      const getThreadForDelete = command.requireActive ? requireThreadNotArchived : requireThread;
+      const thread = yield* getThreadForDelete({
         readModel,
         command,
         threadId: command.threadId,
@@ -1536,13 +1873,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       const occurredAt = nowIso();
-      // Subagent threads are only reachable through their parent, so archiving a
-      // thread archives its still-active subagent subtree with it. The commanded
-      // thread goes last: the command receipt records the final event's aggregate.
-      const subagentThreadIds = collectSubagentDescendants(readModel.threads, command.threadId)
-        .filter((thread) => thread.deletedAt === null && (thread.archivedAt ?? null) === null)
-        .map((thread) => thread.id);
-      return [...subagentThreadIds, command.threadId].flatMap(
+      // Archiving a parent archives its active subagent subtree; the commanded thread goes last because the receipt records the final aggregate.
+      const familyThreadIds = collectArchivedWithThread(
+        readModel.threads,
+        command.threadId,
+        command.includeAgentCreatedChildren === true,
+        backgroundTaskThreadIds,
+      ).map((thread) => thread.id);
+      return [...familyThreadIds, command.threadId].flatMap(
         (threadId): Array<Omit<OrchestrationEvent, "sequence">> => {
           const review = readModel.threads.find(
             (entry) => entry.id === threadId,
@@ -1586,13 +1924,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       const occurredAt = nowIso();
-      // Restoring a parent brings back the subagent subtree that was archived with
-      // it. The commanded thread goes last: the command receipt records the final
-      // event's aggregate.
-      const subagentThreadIds = collectSubagentDescendants(readModel.threads, command.threadId)
-        .filter((thread) => thread.deletedAt === null && (thread.archivedAt ?? null) !== null)
-        .map((thread) => thread.id);
-      return [...subagentThreadIds, command.threadId].map(
+      // Restoring a parent restores its archived subagent subtree; the commanded thread goes last because the receipt records the final aggregate.
+      const familyThreadIds = collectRestoredWithThread(readModel.threads, command.threadId).map(
+        (thread) => thread.id,
+      );
+      return [...familyThreadIds, command.threadId].map(
         (threadId): Omit<OrchestrationEvent, "sequence"> => ({
           ...withEventBase({
             aggregateKind: "thread",
@@ -1615,6 +1951,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      if (
+        command.expectedModelSelection !== undefined &&
+        !isDeepStrictEqual(thread.modelSelection, command.expectedModelSelection)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: threadModelSelectionChangedDetail(command.threadId),
+        });
+      }
       const expectedSnoozedUntil = command.expectedSnoozedUntil;
       const expiresSnooze = expectedSnoozedUntil !== undefined;
       if (command.snoozedUntil != null || expiresSnooze) {
@@ -1640,16 +1985,32 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         }
       }
       const project = readModel.projects.find((candidate) => candidate.id === thread.projectId);
-      // Provider-native threads: see thread.create — the selection mirrors the
-      // provider's own subagent, so the Auto-mode capability check doesn't apply.
       if (command.modelSelection !== undefined && thread.creationSource !== "provider_native") {
         yield* validateAutoRuntimeMode(command, command.modelSelection, thread.runtimeMode);
       }
       if (command.providerHandoff === true) {
         yield* validateProviderHandoff(command, thread);
+      } else if (command.providerHandoffStopsBackgroundTasks === true) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Stopping background tasks is only allowed as part of a provider handoff.",
+        });
       }
       const occurredAt = nowIso();
-      return {
+      const goalPatch = resolveThreadGoalPatch(command, thread, occurredAt);
+      const startsWithMessage =
+        command.goalStartBehavior === "start-with-message" &&
+        command.goal !== undefined &&
+        command.goal.trim().length > 0 &&
+        !thread.goal?.trim() &&
+        goalPatch.goalStartedAt != null &&
+        command.goalAchieved !== true &&
+        thread.archivedAt == null &&
+        thread.parentThreadId == null &&
+        thread.interactionMode !== "plan" &&
+        !threadHasInFlightTurn(thread) &&
+        !isExpiredSidechat(thread);
+      const metadataEvent: Omit<OrchestrationEvent, "sequence"> = {
         ...withEventBase({
           aggregateKind: "thread",
           aggregateId: command.threadId,
@@ -1683,21 +2044,117 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             : {}),
           ...(command.subagentRole !== undefined ? { subagentRole: command.subagentRole } : {}),
           ...(command.handoff !== undefined ? { handoff: command.handoff } : {}),
-          ...(command.lastKnownPr !== undefined ? { lastKnownPr: command.lastKnownPr } : {}),
+          ...legacyPullRequestPatch(thread, command.lastKnownPr, occurredAt),
           ...(command.pinnedMessages !== undefined
             ? { pinnedMessages: command.pinnedMessages }
             : {}),
           ...(command.notes !== undefined ? { notes: command.notes } : {}),
           ...(command.goalStartBehavior !== undefined
-            ? { goalStartBehavior: command.goalStartBehavior }
+            ? { goalStartBehavior: startsWithMessage ? "defer" : command.goalStartBehavior }
             : {}),
-          ...resolveThreadGoalPatch(command, thread, occurredAt),
+          ...goalPatch,
           ...(command.providerHandoff === true
-            ? { providerHandoff: { sourceModelSelection: thread.modelSelection } }
+            ? {
+                providerHandoff: {
+                  sourceModelSelection: thread.modelSelection,
+                  ...(command.providerHandoffStopsBackgroundTasks === true
+                    ? { stopBackgroundTasks: true }
+                    : {}),
+                },
+              }
             : {}),
           updatedAt: occurredAt,
         },
       };
+      if (!startsWithMessage) return metadataEvent;
+
+      const goal = goalPatch.goal!;
+      const messageId = MessageId.makeUnsafe(`goal:${command.commandId}`);
+      const messageEvent = userMessageUpsertEvent({
+        commandId: command.commandId,
+        threadId: command.threadId,
+        message: {
+          id: messageId,
+          role: "user",
+          text: `/goal ${/^(?:clear|pause|resume|edit)$|^--(?:\s|$)/i.test(goal.trim()) ? "-- " : ""}${goal}`,
+          dispatchMode: "queue",
+          dispatchOrigin: "user",
+          turnId: null,
+          streaming: false,
+          source: "native",
+          createdAt: occurredAt,
+          updatedAt: occurredAt,
+        },
+        turnId: null,
+        startsNewTurn: true,
+        occurredAt,
+      });
+      return [
+        metadataEvent,
+        messageEvent,
+        {
+          ...withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt,
+            commandId: command.commandId,
+          }),
+          causationEventId: messageEvent.eventId,
+          type: "thread.turn-queued",
+          payload: {
+            threadId: command.threadId,
+            messageId,
+            initialGoalStartedAt: goalPatch.goalStartedAt!,
+            dispatchMode: "queue",
+            dispatchOrigin: "user",
+            runtimeMode: thread.runtimeMode,
+            interactionMode: thread.interactionMode,
+            createdAt: occurredAt,
+          },
+        },
+      ];
+    }
+
+    case "thread.pull-request.link": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      if (
+        command.source === "created" &&
+        findPullRequestLink(thread.pullRequests, command.pullRequest.url)?.dismissedAt != null
+      ) {
+        return [];
+      }
+      const occurredAt = nowIso();
+      return pullRequestLinksEvent({
+        command,
+        thread,
+        occurredAt,
+        nextLinks: linkPullRequest(thread.pullRequests, {
+          pullRequest: command.pullRequest,
+          source: command.source ?? "user",
+          linkedAt: occurredAt,
+        }),
+      });
+    }
+
+    case "thread.pull-request.unlink": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      const occurredAt = nowIso();
+      const nextLinks = unlinkPullRequest(thread.pullRequests, command.url, occurredAt);
+      if (nextLinks === null) return [];
+      return pullRequestLinksEvent({ command, thread, occurredAt, nextLinks });
+    }
+
+    case "thread.pull-request.sync": {
+      const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
+      const occurredAt = nowIso();
+      let nextLinks = [...(thread.pullRequests ?? [])];
+      if (command.discovered !== undefined) {
+        nextLinks = syncDiscoveredPullRequest(nextLinks, command.discovered, occurredAt);
+      }
+      if (command.snapshots !== undefined) {
+        nextLinks = refreshPullRequestSnapshots(nextLinks, command.snapshots);
+      }
+      return pullRequestLinksEvent({ command, thread, occurredAt, nextLinks });
     }
 
     case "thread.pinned-message.add": {
@@ -1836,6 +2293,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      if (
+        command.planApprovalTurnId !== undefined &&
+        (thread.interactionMode !== "plan" ||
+          command.interactionMode !== "default" ||
+          thread.session?.activeTurnId !== command.planApprovalTurnId)
+      ) {
+        return [];
+      }
       const occurredAt = nowIso();
       return {
         ...withEventBase({
@@ -1849,6 +2314,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           threadId: command.threadId,
           previousInteractionMode: thread.interactionMode,
           interactionMode: command.interactionMode,
+          ...(command.planApprovalTurnId !== undefined ? { reason: "plan-approved" } : {}),
           updatedAt: occurredAt,
         },
       };
@@ -1861,9 +2327,35 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       yield* validateSidechatExecutionAvailable(command, targetThread);
+      const gatewayCompletion = command.gatewayCompletionPrecondition;
+      if (
+        gatewayCompletion !== undefined &&
+        (targetThread.archivedAt != null ||
+          targetThread.snoozedUntil != null ||
+          threadTurnWasStopped(targetThread, gatewayCompletion.sourceTurnId) ||
+          targetThread.claudeCacheReview != null ||
+          targetThread.hasPendingApprovals ||
+          targetThread.hasPendingUserInput ||
+          threadHasInFlightTurn(targetThread) ||
+          targetThread.latestTurn?.state !== "completed" ||
+          targetThread.latestTurn.turnId !== gatewayCompletion.sourceTurnId ||
+          targetThread.modelSelection.provider !== gatewayCompletion.provider ||
+          targetThread.modelSelection.instanceId !== gatewayCompletion.instanceId ||
+          targetThread.runtimeMode !== gatewayCompletion.runtimeMode ||
+          (targetThread.latestUserMessageAt ?? null) !== gatewayCompletion.latestUserMessageAt)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The delegated wave no longer owns an idle creator thread.",
+        });
+      }
+      if (command.reviewTarget !== undefined && command.message.attachments.length > 0) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: NATIVE_REVIEW_ATTACHMENTS_UNSUPPORTED,
+        });
+      }
       if (command.resumePrecondition !== undefined) {
-        // Quit-resume continuations are only valid while the thread is exactly as
-        // it was recorded; checked here so it holds inside the serialized dispatch.
         const violation = threadResumePreconditionViolation(
           targetThread,
           command.resumePrecondition,
@@ -1901,8 +2393,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             detail: "This asynchronous question is unavailable in this Codex thread.",
           });
         }
-        // Serialized command admission makes concurrent answers from multiple
-        // clients a single durable submission, even with different command ids.
         if (questionMessage.asyncUserInput.response) {
           return yield* new OrchestrationCommandInvariantError({
             commandType: command.type,
@@ -1932,15 +2422,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: "The question response exceeds the maximum message length.",
         });
       }
-      // A quit-resume command is planned just before commands are admitted.
-      // Respect settings changed before its serialized dispatch instead of
-      // replaying the planner's stale permission or interaction mode.
+      // Respect settings changed since the resume was planned instead of replaying the planner's stale permission or interaction mode.
       const runtimeMode =
-        command.resumePrecondition === undefined && !questionResponse
+        command.resumePrecondition === undefined &&
+        gatewayCompletion === undefined &&
+        !questionResponse
           ? command.runtimeMode
           : targetThread.runtimeMode;
       const interactionMode =
-        command.resumePrecondition === undefined && !questionResponse
+        command.resumePrecondition === undefined &&
+        gatewayCompletion === undefined &&
+        !questionResponse
           ? command.interactionMode
           : targetThread.interactionMode;
       yield* validateAutoRuntimeMode(
@@ -1976,6 +2468,45 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         targetThread.session?.providerName ?? targetThread.modelSelection.provider;
       const isThreadRunning =
         targetThread.session?.status === "running" && targetThread.session.activeTurnId !== null;
+      if (
+        (targetThread.creationSource === "provider_native" ||
+          targetThread.id.startsWith("subagent:")) &&
+        (activeProvider === "codex" ||
+          !isThreadRunning ||
+          targetThread.latestTurn?.state !== "running" ||
+          targetThread.latestTurn.turnId !== targetThread.session?.activeTurnId)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail:
+            activeProvider === "codex"
+              ? `Direct messages to Codex subagent '${targetThread.id}' are unavailable.`
+              : `Subagent '${targetThread.id}' is no longer running.`,
+        });
+      }
+      if (dispatchMode === "steer" && command.expectedActiveTurnId !== undefined) {
+        if (command.reviewTarget !== undefined) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "A review cannot steer an existing turn.",
+          });
+        }
+        const projectedTurnId = isThreadRunning ? targetThread.session?.activeTurnId : undefined;
+        // The serialized projection can lag the provider's terminal event.
+        const liveTurnId =
+          readLiveSteerTurn && projectedTurnId === command.expectedActiveTurnId
+            ? yield* readLiveSteerTurn(targetThread.parentThreadId ?? targetThread.id)
+            : projectedTurnId;
+        if (
+          projectedTurnId !== command.expectedActiveTurnId ||
+          liveTurnId !== command.expectedActiveTurnId
+        ) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: STEER_TARGET_TURN_NOT_RUNNING,
+          });
+        }
+      }
       // Subagent threads never queue: their messages steer the running child task
       // through the parent session, so deferring until the turn settles would
       // deliver the message only after the subagent already finished.
@@ -1985,7 +2516,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         targetThread.parentThreadId === null &&
         (targetThread.claudeCacheReview != null ||
           (isThreadRunning &&
-            (dispatchMode === "queue" || !providerSupportsNativeTurnSteering(activeProvider))));
+            (dispatchMode === "queue" ||
+              !providerSupportsNativeTurnSteering(
+                activeProvider,
+                targetThread.session?.supportsNativeTurnSteering,
+              ))));
       const snoozeEvents: Array<Omit<OrchestrationEvent, "sequence">> =
         (command.dispatchOrigin ?? "user") === "user" &&
         (targetThread.snoozedUntil != null || targetThread.snoozeReminderAt != null)
@@ -2024,11 +2559,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(command.message.skills !== undefined ? { skills: command.message.skills } : {}),
           ...(command.message.mentions !== undefined ? { mentions: command.message.mentions } : {}),
           dispatchMode,
-          // Explicit "user" (not absent): edit-resends replay through a fresh
-          // server-side turn.start without an origin, and the projection
-          // upsert coalesces absent origins — a human resend of a message
-          // originally dispatched by an automation/agent must overwrite the
-          // stale origin instead of inheriting it.
+          // Explicit "user", not absent: the projection coalesces absent origins, so a human resend would inherit a stale automation origin.
           dispatchOrigin: command.dispatchOrigin ?? "user",
           startsNewTurn: dispatchMode !== "steer" || !isThreadRunning || shouldQueue,
           turnId: null,
@@ -2049,6 +2580,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         ...computerActivationMetadata({ ...command, userMessageText: command.message.text }),
         assistantDeliveryMode: command.assistantDeliveryMode ?? DEFAULT_ASSISTANT_DELIVERY_MODE,
         dispatchMode,
+        ...(dispatchMode === "steer" && command.expectedActiveTurnId !== undefined
+          ? { expectedActiveTurnId: command.expectedActiveTurnId }
+          : {}),
         dispatchOrigin: command.dispatchOrigin ?? "user",
         runtimeMode,
         interactionMode,
@@ -2278,6 +2812,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           messageId: command.messageId,
+          ...(command.initialGoalStartedAt !== undefined
+            ? { initialGoalStartedAt: command.initialGoalStartedAt }
+            : {}),
           ...(command.modelSelection !== undefined
             ? { modelSelection: command.modelSelection }
             : {}),
@@ -2316,10 +2853,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           ...(command.turnId !== undefined ? { turnId: command.turnId } : {}),
+          ...(command.requestedBy !== undefined ? { requestedBy: command.requestedBy } : {}),
           createdAt: command.createdAt,
         },
       };
-      if ((thread.goal ?? "").trim().length === 0 || thread.goalPausedAt != null) {
+      if (
+        command.commandId.startsWith(MATE_DELEGATION_STOP_COMMAND_PREFIX) ||
+        (thread.goal ?? "").trim().length === 0 ||
+        thread.goalPausedAt != null ||
+        isDifferentUsageLimitStopTarget(thread, command.turnId)
+      ) {
         return interruptEvent;
       }
 
@@ -2586,6 +3129,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         messageId: command.messageId,
         activeTurnId:
           thread.session?.status === "running" ? (thread.session.activeTurnId ?? null) : null,
+        failedTailTurn: failedTailTurnHintFor(thread.latestTurn),
       });
       if (!editTarget.editable) {
         return yield* new OrchestrationCommandInvariantError({
@@ -2714,6 +3258,63 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       };
     }
 
+    case "thread.turn.resume": {
+      const thread = yield* requireThreadNotArchived({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      yield* validateSidechatExecutionAvailable(command, thread);
+      if (command.resumePrecondition !== undefined) {
+        const violation = threadResumePreconditionViolation(thread, command.resumePrecondition);
+        if (violation !== null) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: threadResumePreconditionDetail(command.threadId, violation),
+          });
+        }
+      }
+      const refusal = threadHasInFlightTurn(thread)
+        ? `Thread '${command.threadId}' already has a turn in flight.`
+        : threadHasCheckpointRevertInProgress(thread)
+          ? checkpointRevertInProgressDetail(command.threadId)
+          : thread.hasPendingApprovals || thread.hasPendingUserInput
+            ? `Thread '${command.threadId}' is waiting for an answer.`
+            : thread.usageLimitRecovery != null
+              ? `Thread '${command.threadId}' resumes on its own after the usage limit.`
+              : thread.creationSource === "provider_native" || thread.id.startsWith("subagent:")
+                ? `Subagent '${command.threadId}' cannot be resumed.`
+                : null;
+      if (refusal !== null) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: refusal,
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.goal-continuation-requested",
+        payload: {
+          threadId: command.threadId,
+          goalStartedAt: null,
+          trigger: "manual-resume",
+          ...(thread.latestTurn !== null ? { sourceTurnId: thread.latestTurn.turnId } : {}),
+          ...(command.continuationPrompt !== undefined
+            ? { resumePrompt: command.continuationPrompt }
+            : {}),
+          ...(command.computerControlGeneration !== undefined
+            ? { resumeComputerControlGeneration: command.computerControlGeneration }
+            : {}),
+          createdAt: command.createdAt,
+        },
+      };
+    }
+
     case "thread.session.set": {
       const thread = yield* requireThread({
         readModel,
@@ -2743,6 +3344,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           session: command.session,
+          ...(command.session.status === "starting" && command.pendingResumeMessageId !== undefined
+            ? { pendingResumeMessageId: command.pendingResumeMessageId }
+            : {}),
         },
       };
     }
@@ -2767,6 +3371,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           role: message.role,
           text: message.text,
           ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
+          ...(message.dispatchOrigin !== undefined
+            ? { dispatchOrigin: message.dispatchOrigin }
+            : {}),
           turnId: null,
           streaming: false,
           source: "native" as const,
@@ -2783,7 +3390,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       const existingMessage = thread.messages.find((message) => message.id === command.messageId);
-      return {
+      if (
+        command.attachments !== undefined &&
+        (existingMessage?.role !== "assistant" || existingMessage.streaming)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Late image snapshots require an already finalized assistant message.",
+        });
+      }
+      const turnId = resolveStableMessageTurnId({
+        existingTurnId: existingMessage?.turnId,
+        incomingTurnId: command.turnId,
+      });
+      const deltaEvent: Omit<OrchestrationEvent, "sequence"> = {
         ...withEventBase({
           aggregateKind: "thread",
           aggregateId: command.threadId,
@@ -2796,19 +3416,44 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           messageId: command.messageId,
           role: "assistant",
           text: command.delta,
+          ...(command.attachments !== undefined ? { attachments: command.attachments } : {}),
           ...(command.segmentStartedAt ? { segmentStartedAt: command.segmentStartedAt } : {}),
           ...(command.segmentSequence !== undefined
             ? { segmentSequence: command.segmentSequence }
             : {}),
-          turnId: resolveStableMessageTurnId({
-            existingTurnId: existingMessage?.turnId,
-            incomingTurnId: command.turnId,
-          }),
+          turnId,
           streaming: true,
           createdAt: command.createdAt,
           updatedAt: command.createdAt,
         },
       };
+      if (existingMessage?.role !== "assistant" || existingMessage.streaming) {
+        return deltaEvent;
+      }
+      // A late provider delta after completion is appended and settled in the same command; nothing would complete a reopened row.
+      return [
+        deltaEvent,
+        {
+          ...withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
+            commandId: command.commandId,
+          }),
+          type: "thread.message-sent",
+          payload: {
+            threadId: command.threadId,
+            messageId: command.messageId,
+            role: "assistant",
+            text: `${existingMessage.text}${command.delta}`,
+            ...(command.attachments !== undefined ? { attachments: command.attachments } : {}),
+            turnId,
+            streaming: false,
+            createdAt: command.createdAt,
+            updatedAt: command.createdAt,
+          },
+        },
+      ];
     }
 
     case "thread.message.assistant.complete": {
@@ -2831,6 +3476,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           messageId: command.messageId,
           role: "assistant",
           text: existingMessage?.text ?? "",
+          ...(command.attachments !== undefined ? { attachments: command.attachments } : {}),
           ...(command.asyncQuestions
             ? {
                 asyncUserInput: existingMessage?.asyncUserInput ?? {
@@ -2872,9 +3518,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `User message '${command.messageId}' is already bound to turn '${message.turnId}'.`,
         });
       }
-      // The command engine requires at least one event per accepted command.
-      // Re-emit the canonical upsert when already bound to this exact turn so
-      // recovery retries with a fresh command id remain safely idempotent.
+      // The engine needs one event per command; re-emit the upsert when already bound so retries with fresh command ids stay idempotent.
       return userMessageUpsertEvent({
         commandId: command.commandId,
         threadId: command.threadId,
@@ -2951,6 +3595,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           files: command.files,
           assistantMessageId: command.assistantMessageId ?? null,
           completedAt: command.completedAt,
+          ...(command.providerTurnSucceeded ? { providerTurnSucceeded: true as const } : {}),
+          ...(command.providerTurnFailed ? { providerTurnFailed: true as const } : {}),
           ...(command.preserveLatestTurn ? { preserveLatestTurn: true } : {}),
         },
       };
@@ -3068,3 +3714,256 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
   }
 });
+
+function usageLimitMetadataEvent(
+  command: {
+    readonly commandId: CommandId;
+    readonly threadId: import("@synara/contracts").ThreadId;
+  },
+  patch: Partial<Extract<OrchestrationEvent, { type: "thread.meta-updated" }>["payload"]>,
+): Omit<Extract<OrchestrationEvent, { type: "thread.meta-updated" }>, "sequence"> {
+  const occurredAt = nowIso();
+  return {
+    ...withEventBase({
+      aggregateKind: "thread",
+      aggregateId: command.threadId,
+      occurredAt,
+      commandId: command.commandId,
+    }),
+    type: "thread.meta-updated",
+    payload: { threadId: command.threadId, updatedAt: occurredAt, ...patch },
+  };
+}
+
+export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommandWithRecovery")(
+  function* (input: Parameters<typeof decideCommand>[0]) {
+    const { command, readModel } = input;
+    const handlesRecovery =
+      command.type === "thread.meta.update" ||
+      command.type === "thread.turn.start" ||
+      command.type === "thread.turn.interrupt" ||
+      command.type === "thread.session.stop" ||
+      command.type === "thread.archive" ||
+      command.type === "thread.delete" ||
+      command.type === "thread.conversation.rollback" ||
+      command.type === "thread.message.edit-and-resend" ||
+      command.type === "thread.runtime-mode.set" ||
+      command.type === "thread.interaction-mode.set" ||
+      (command.type === "thread.session.set" &&
+        (command.usageLimitRecovery !== undefined ||
+          command.session.status === "interrupted" ||
+          command.session.status === "stopped" ||
+          command.session.status === "error"));
+    if (!handlesRecovery) return yield* decideCommand(input);
+    const thread =
+      "threadId" in command
+        ? readModel.threads.find((entry) => entry.id === command.threadId)
+        : undefined;
+    if (
+      command.type === "thread.turn.interrupt" &&
+      command.usageLimitRecoveryId !== undefined &&
+      thread
+    ) {
+      const recovery = thread.usageLimitRecovery;
+      if (recovery?.id !== command.usageLimitRecoveryId)
+        return usageLimitMetadataEvent(command, {});
+      const cancel = usageLimitMetadataEvent(command, {
+        usageLimitRecovery: null,
+        usageLimitRecoverySource: null,
+        usageLimitRecoveryCancelledAt: nowIso(),
+        usageLimitRecoveryCancelledTurnId: recovery.resumedTurnId ?? recovery.turnId,
+        ...(thread.goal?.trim() && thread.goalPausedAt == null ? { goalPausedAt: nowIso() } : {}),
+      });
+      if (recovery.state !== "resuming" || recovery.resumedTurnId === undefined) return cancel;
+      const stop = yield* decideCommand({
+        ...input,
+        command: { ...command, turnId: recovery.resumedTurnId },
+      });
+      return [cancel, ...(Array.isArray(stop) ? stop : [stop])];
+    }
+    const events = yield* decideCommand(input);
+    if (
+      command.type === "thread.turn.interrupt" &&
+      thread &&
+      (command.commandId.startsWith(MATE_DELEGATION_STOP_COMMAND_PREFIX) ||
+        isDifferentUsageLimitStopTarget(thread, command.turnId))
+    )
+      return events;
+    if (
+      command.type === "thread.session.set" &&
+      command.session.status === "error" &&
+      command.usageLimitRecovery
+    ) {
+      const sessionEvents = Array.isArray(events) ? events : [events];
+      let settled = readModel;
+      for (const event of sessionEvents)
+        settled = yield* projectEvent(settled, {
+          ...event,
+          sequence: settled.snapshotSequence + 1,
+        }).pipe(
+          Effect.mapError(
+            () =>
+              new OrchestrationCommandInvariantError({
+                commandType: command.type,
+                detail: "Could not settle usage-limit source turn.",
+              }),
+          ),
+        );
+      const scheduled = yield* decideCommand({
+        ...input,
+        readModel: settled,
+        command: {
+          type: "thread.usage-limit.schedule",
+          commandId: command.commandId,
+          threadId: command.threadId,
+          recovery: command.usageLimitRecovery,
+          createdAt: command.createdAt,
+        },
+      });
+      return [...sessionEvents, ...(Array.isArray(scheduled) ? scheduled : [scheduled])];
+    }
+    if (
+      command.type === "thread.session.set" &&
+      thread?.usageLimitRecovery?.state === "resuming" &&
+      (command.session.status === "interrupted" ||
+        command.session.status === "stopped" ||
+        command.session.status === "error")
+    ) {
+      const recovery = thread.usageLimitRecovery;
+      if (
+        recovery.resumedTurnId === undefined ||
+        thread.session?.activeTurnId === recovery.resumedTurnId ||
+        thread.latestTurn?.turnId === recovery.resumedTurnId ||
+        (thread.session?.status === "starting" &&
+          thread.session.activeTurnId == null &&
+          thread.latestTurn?.turnId === recovery.turnId)
+      ) {
+        const cancelled = yield* decideCommand({
+          ...input,
+          command: {
+            type: "thread.usage-limit.cancel",
+            commandId: command.commandId,
+            threadId: thread.id,
+            recoveryId: recovery.id,
+            createdAt: command.createdAt,
+          },
+        });
+        return [
+          ...(Array.isArray(events) ? events : [events]),
+          ...(Array.isArray(cancelled) ? cancelled : [cancelled]),
+        ];
+      }
+    }
+    if (!thread || !("threadId" in command)) return events;
+    // Only a real change invalidates a wait; clients echo current values, and treating echoes as edits silently disarmed recovery.
+    const metadataChange =
+      command.type === "thread.meta.update" &&
+      ((command.modelSelection !== undefined &&
+        !isDeepStrictEqual(command.modelSelection, thread.modelSelection)) ||
+        (command.goal !== undefined && command.goal.trim() !== (thread.goal ?? "").trim()) ||
+        (command.goalPaused !== undefined &&
+          command.goalPaused !== (thread.goalPausedAt != null)) ||
+        command.goalAchieved === true ||
+        command.isSettled === true ||
+        (command.worktreePath !== undefined &&
+          command.worktreePath !== (thread.worktreePath ?? null)) ||
+        (command.workingDirectory !== undefined &&
+          command.workingDirectory !== (thread.workingDirectory ?? null)) ||
+        (command.parentThreadId !== undefined &&
+          command.parentThreadId !== (thread.parentThreadId ?? null)));
+    const cancel =
+      metadataChange ||
+      command.type === "thread.turn.interrupt" ||
+      command.type === "thread.session.stop" ||
+      command.type === "thread.archive" ||
+      command.type === "thread.delete" ||
+      command.type === "thread.conversation.rollback" ||
+      command.type === "thread.message.edit-and-resend" ||
+      command.type === "thread.runtime-mode.set" ||
+      command.type === "thread.interaction-mode.set" ||
+      (command.type === "thread.turn.start" &&
+        (thread.usageLimitRecovery != null || !threadHasInFlightTurn(thread)));
+    if (!cancel) return events;
+    if (
+      thread.usageLimitRecovery == null &&
+      thread.usageLimitRecoverySource == null &&
+      command.type !== "thread.turn.interrupt" &&
+      command.type !== "thread.session.stop"
+    )
+      return events;
+    const sourceTurnId =
+      (command.type === "thread.turn.interrupt" ? command.turnId : undefined) ??
+      thread.session?.activeTurnId ??
+      thread.latestTurn?.turnId ??
+      null;
+    const isQuitResumeInterrupt =
+      command.type === "thread.turn.interrupt" &&
+      command.requestedBy !== "user" &&
+      command.commandId.startsWith(QUIT_RESUME_INTERRUPT_COMMAND_PREFIX);
+    if (
+      command.type === "thread.turn.start" &&
+      sourceTurnId === null &&
+      thread.usageLimitRecovery == null &&
+      thread.usageLimitRecoverySource == null
+    )
+      return events;
+    const cancelEvent = usageLimitMetadataEvent(command, {
+      usageLimitRecovery: null,
+      ...(command.type === "thread.turn.start" || metadataChange
+        ? { usageLimitRecoverySource: null }
+        : {}),
+      usageLimitRecoveryCancelledTurnId: isQuitResumeInterrupt
+        ? (thread.usageLimitRecoveryCancelledTurnId ?? null)
+        : sourceTurnId,
+      usageLimitRecoveryCancelledAt: isQuitResumeInterrupt
+        ? (thread.usageLimitRecoveryCancelledAt ?? null)
+        : sourceTurnId === null && command.type === "thread.turn.start"
+          ? null
+          : nowIso(),
+    });
+    const original = Array.isArray(events) ? events : [events];
+    const metadataIndex = original.findIndex(
+      (event) =>
+        event.type === "thread.meta-updated" && event.payload.threadId === command.threadId,
+    );
+    if (metadataIndex >= 0 && cancelEvent.type === "thread.meta-updated") {
+      const merged = original.map((event, index) =>
+        index === metadataIndex && event.type === "thread.meta-updated"
+          ? {
+              ...event,
+              payload: {
+                ...event.payload,
+                ...cancelEvent.payload,
+                updatedAt: event.payload.updatedAt,
+              },
+            }
+          : event,
+      );
+      return Array.isArray(events) ? merged : merged[0]!;
+    }
+    if (
+      (command.type === "thread.turn.interrupt" || command.type === "thread.session.stop") &&
+      thread.usageLimitRecovery == null &&
+      cancelEvent.type === "thread.meta-updated"
+    ) {
+      const fenced = original.map((event) =>
+        event.type === "thread.turn-interrupt-requested" ||
+        event.type === "thread.session-stop-requested"
+          ? {
+              ...event,
+              payload: {
+                ...event.payload,
+                usageLimitRecoveryCancelledAt: cancelEvent.payload.usageLimitRecoveryCancelledAt,
+                usageLimitRecoveryCancelledTurnId:
+                  cancelEvent.payload.usageLimitRecoveryCancelledTurnId,
+              },
+            }
+          : event,
+      );
+      return Array.isArray(events) ? fenced : fenced[0]!;
+    }
+    return command.type === "thread.turn.interrupt"
+      ? [...original, cancelEvent]
+      : [cancelEvent, ...original];
+  },
+);

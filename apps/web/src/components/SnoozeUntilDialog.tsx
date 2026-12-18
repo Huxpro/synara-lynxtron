@@ -1,10 +1,15 @@
-// FILE: SnoozeUntilDialog.tsx
-// Purpose: Custom snooze date-time entry, shared by the sidebar menu and the in-chat notice.
-// Layer: Shared UI component
-// Exports: SnoozeUntilDialog
-
 import { parseFutureDateTimeLocalValue, toDateTimeLocalValue } from "../lib/threadSnooze";
 import { RenameDialog } from "./RenameDialog";
+import { useTranslation } from "~/i18n";
+
+// Reads the clock outside render-pure code; open is an argument so each open recomputes "an hour from now".
+function initialSnoozeValue(currentSnoozedUntil: string | null, _open: boolean): string {
+  return toDateTimeLocalValue(
+    currentSnoozedUntil !== null
+      ? new Date(currentSnoozedUntil)
+      : new Date(Date.now() + 60 * 60_000),
+  );
+}
 
 export function SnoozeUntilDialog({
   open,
@@ -17,19 +22,17 @@ export function SnoozeUntilDialog({
   onOpenChange: (open: boolean) => void;
   onSnooze: (deadline: Date) => void;
 }) {
-  const initialValue = toDateTimeLocalValue(
-    currentSnoozedUntil !== null
-      ? new Date(currentSnoozedUntil)
-      : new Date(Date.now() + 60 * 60_000),
-  );
+  const { t } = useTranslation();
+
+  const initialValue = initialSnoozeValue(currentSnoozedUntil, open);
   return (
     <RenameDialog
       open={open}
-      title="Snooze until"
-      description="The chat returns with a reminder at this time."
+      title={t("common:snoozeUntil")}
+      description={t("common:theChatReturnsWithAReminderAtThisTime")}
       initialValue={initialValue}
       inputType="datetime-local"
-      saveLabel="Snooze"
+      saveLabel={t("workspace:snooze")}
       isValueValid={(value) => parseFutureDateTimeLocalValue(value, Date.now()) !== null}
       onOpenChange={onOpenChange}
       onSave={(value) => {

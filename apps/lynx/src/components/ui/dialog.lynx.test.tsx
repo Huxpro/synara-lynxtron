@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fireEvent, render, waitFor } from "@lynx-js/react/testing-library";
 
 import { Dialog, DialogClose, DialogPopup, DialogTitle, DialogTrigger } from "./dialog.lynx";
+import { DEFAULT_LIGHT_ICON_SECONDARY } from "../../adapters/defaultThemePaint.testUtils";
 
 const select = rs.fn();
 const invoke = rs.fn();
@@ -179,7 +180,7 @@ describe("Lynx Dialog dismiss contract", () => {
     const customClose = elementTree.root?.querySelector(".CustomClose");
     expect(defaultClose?.getAttribute("accessibility-label")).toBe("Close");
     expect(defaultClose?.querySelector(".LxDialogClose__icon")?.getAttribute("content")).toContain(
-      'stroke="rgba(13, 13, 13, 0.598)"',
+      `stroke="${DEFAULT_LIGHT_ICON_SECONDARY}"`,
     );
     const styles = readFileSync(new URL("./primitives.css", import.meta.url), "utf8");
     expect(styles).toMatch(/\.LxDialogClose__icon\s*\{[^}]*opacity:\s*0\.8;/s);

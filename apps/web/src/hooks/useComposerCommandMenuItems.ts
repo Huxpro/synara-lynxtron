@@ -1,4 +1,6 @@
 import type {
+  Mate,
+  McpConnector,
   ProjectEntry,
   ProviderAgentDescriptor,
   ProviderArtifactsState,
@@ -30,7 +32,11 @@ import {
   getProviderNativeSlashCommandSearchTerms,
   shouldHideProviderNativeCommandFromComposerMenu,
 } from "../composerSlashCommands";
-import { threadMentionPathForThreadId } from "@synara/shared/threadMentions";
+import { mcpConnectorMentionPath } from "@synara/shared/mcpConnectors";
+import {
+  mateMentionPathForMateId,
+  threadMentionPathForThreadId,
+} from "@synara/shared/threadMentions";
 import { isGroupContainerKind } from "@synara/shared/projectContainers";
 
 import type { ComposerCommandItem } from "../components/chat/ComposerCommandMenu";
@@ -38,6 +44,7 @@ import type { ProviderModelOption } from "../providerModelOptions";
 import { getClaudeArtifactCommandNotice } from "../lib/claudeArtifactCommands";
 import { compareProvidersByOrder } from "../providerOrdering";
 import type { ComposerThreadMentionSource, Project } from "../types";
+import { t, useTranslation } from "~/i18n";
 
 type ComposerPluginSuggestion = {
   plugin: ProviderPluginDescriptor;
@@ -62,14 +69,21 @@ function threadSuggestionTitle(title: string): string {
   return title.trim() || "Untitled thread";
 }
 
-function threadSuggestionContainerName(project: Project | undefined): string {
-  if (!project) return "Unknown project";
-  if (project.kind === "chat") return "Chats";
-  // Group containers (legacy "studio" included) use their own title in mentions.
+function threadSuggestionContainerName(
+  project: Project | undefined,
+  translate?: (message: string) => string,
+): string {
+  // Serialized mention names keep their original source names across language changes; only the suggestion description translates.
+  if (!project) return translate?.("workspace:list_unknownProject") ?? "Unknown project";
+  if (project.kind === "chat") return translate?.("workspace:general_chats") ?? "Chats";
   if (isGroupContainerKind(project.kind)) {
-    return project.name.trim() || "Hubs";
+    return project.name.trim() || (translate?.("common:hubs") ?? "Hubs");
   }
-  return project.name.trim() || project.folderName.trim() || "Untitled project";
+  return (
+    project.name.trim() ||
+    project.folderName.trim() ||
+    (translate?.("workspace:searchPalette_untitledProject") ?? "Untitled project")
+  );
 }
 
 function threadSuggestionRecency(thread: ComposerThreadMentionSource): string {
@@ -110,10 +124,7 @@ function makeUniqueMentionName(input: {
   }
 }
 
-// Mention tokens/chips resolve back to their reference by name, so two chats
-// sharing a title would be indistinguishable once inserted (wrong provider
-// icon, ambiguous context). Build friendly project-qualified names first, then
-// guarantee uniqueness across the final serialized names with a stable id suffix.
+// Mention chips resolve by name, so chats sharing a title would be ambiguous; add a stable id suffix for uniqueness.
 function withDisambiguatedMentionNames(
   candidates: ReadonlyArray<Omit<ThreadMentionCandidate, "mentionName">>,
 ): ThreadMentionCandidate[] {
@@ -172,11 +183,13 @@ function withDisambiguatedMentionNames(
   });
 }
 
-function buildThreadMentionCandidates(input: {
+interface ThreadMentionSources {
   readonly threads: readonly ComposerThreadMentionSource[];
   readonly projects: readonly Project[];
   readonly currentThreadId: string | null;
-}): ThreadMentionCandidate[] {
+}
+
+function buildThreadMentionCandidates(input: ThreadMentionSources): ThreadMentionCandidate[] {
   const projectById = new Map(input.projects.map((project) => [project.id, project]));
   return withDisambiguatedMentionNames(
     input.threads
@@ -191,8 +204,6 @@ function buildThreadMentionCandidates(input: {
   );
 }
 
-// Resolves the mention a dropped chat row should insert: the exact name/path the
-// `@` menu would produce, or null when that chat is not mentionable here.
 export function resolveThreadMentionForThreadId(input: {
   readonly threads: readonly ComposerThreadMentionSource[];
   readonly projects: readonly Project[];
@@ -209,14 +220,25 @@ export function resolveThreadMentionForThreadId(input: {
   };
 }
 
-export function buildThreadMentionComposerItems(input: {
-  readonly threads: readonly ComposerThreadMentionSource[];
-  readonly projects: readonly Project[];
-  readonly currentThreadId: string | null;
-  readonly query: string;
-}): ComposerCommandItem[] {
-  const candidates = buildThreadMentionCandidates(input);
-  const query = normalizeProviderDiscoveryText(input.query);
+export function buildThreadMentionComposerItems(
+  input: ThreadMentionSources & { readonly query: string },
+  translate: typeof t = t,
+): ComposerCommandItem[] {
+  return rankThreadMentionCandidates(
+    buildThreadMentionCandidates(input),
+    input.projects,
+    input.query,
+    translate,
+  );
+}
+
+function rankThreadMentionCandidates(
+  candidates: readonly ThreadMentionCandidate[],
+  projects: readonly Project[],
+  search: string,
+  translate: typeof t,
+): ComposerCommandItem[] {
+  const query = normalizeProviderDiscoveryText(search);
   const ranked = (
     query
       ? rankProviderDiscoveryItems(candidates, query, ({ title }) => [{ value: title }])
@@ -225,14 +247,17 @@ export function buildThreadMentionComposerItems(input: {
         )
   ).slice(0, THREAD_MENTION_SUGGESTION_LIMIT);
 
-  return ranked.map(({ thread, title, projectName, mentionName }) => ({
+  return ranked.map(({ thread, title, mentionName }) => ({
     id: `thread:${thread.id}`,
     type: "thread" as const,
     threadId: thread.id,
     provider: thread.provider,
     mention: { name: mentionName, path: threadMentionPathForThreadId(thread.id) },
-    label: title,
-    description: projectName,
+    label: thread.title.trim() ? title : translate("workspace:searchPalette_untitledThread"),
+    description: threadSuggestionContainerName(
+      projects.find((project) => project.id === thread.projectId),
+      translate,
+    ),
   }));
 }
 
@@ -281,6 +306,82 @@ export function buildSearchableModelOptions(input: {
     });
 }
 
+type MateMentionSource = Pick<Mate, "id" | "name" | "role" | "threadId">;
+
+export function buildMateMentionComposerItems(input: {
+  mates: readonly MateMentionSource[];
+  currentThreadId: string | null;
+  query: string;
+  otherMentionNames: ReadonlySet<string>;
+}): ComposerCommandItem[] {
+  const available = input.mates.filter((mate) => mate.threadId !== input.currentThreadId);
+  const names = new Map<string, number>();
+  for (const mate of available) {
+    const key = mentionNameKey(mate.name);
+    names.set(key, (names.get(key) ?? 0) + 1);
+  }
+  const reservedNames = new Set([...names.keys(), ...input.otherMentionNames]);
+  const usedNames = new Set<string>();
+  return rankProviderDiscoveryItems(
+    available,
+    normalizeProviderDiscoveryText(input.query),
+    ({ name, role }) => [{ value: name }, { value: role, weight: 150 }],
+  )
+    .slice(0, THREAD_MENTION_SUGGESTION_LIMIT)
+    .map((mate) => {
+      const key = mentionNameKey(mate.name);
+      const name =
+        names.get(key) === 1 && !input.otherMentionNames.has(key)
+          ? mate.name
+          : makeUniqueMentionName({
+              preferredName: mate.name,
+              threadId: mate.id,
+              reservedNames,
+              usedNames,
+            });
+      usedNames.add(mentionNameKey(name));
+      return {
+        id: `mate:${mate.id}`,
+        type: "mate" as const,
+        label: mate.name,
+        description: mate.role,
+        mention: { name, path: mateMentionPathForMateId(mate.id) },
+      };
+    });
+}
+
+export function buildConversationMentionItems(
+  input: {
+    readonly query: string;
+    readonly threadSources: ThreadMentionSources | undefined;
+    readonly mates: readonly MateMentionSource[] | null | undefined;
+    readonly otherMentionNames: ReadonlySet<string>;
+  },
+  translate: typeof t = t,
+): ComposerCommandItem[] {
+  const { query, threadSources, mates } = input;
+  const threads = threadSources ? buildThreadMentionCandidates(threadSources) : [];
+  const mateThreadIds = mates?.length ? new Set(mates.map((mate) => mate.threadId)) : null;
+  const chatItems = rankThreadMentionCandidates(
+    mateThreadIds ? threads.filter(({ thread }) => !mateThreadIds.has(thread.id)) : threads,
+    threadSources?.projects ?? [],
+    query,
+    translate,
+  );
+  if (!mates?.length) return chatItems;
+  const otherMentionNames = new Set(input.otherMentionNames);
+  for (const candidate of threads) otherMentionNames.add(mentionNameKey(candidate.mentionName));
+  return [
+    ...chatItems,
+    ...buildMateMentionComposerItems({
+      mates,
+      query,
+      currentThreadId: threadSources?.currentThreadId ?? null,
+      otherMentionNames,
+    }),
+  ];
+}
+
 export function useComposerCommandMenuItems(input: {
   composerTrigger: ComposerTrigger | null;
   provider: ProviderKind;
@@ -295,16 +396,16 @@ export function useComposerCommandMenuItems(input: {
   canOfferForkCommand: boolean;
   canOfferSideCommand: boolean;
   canOfferExportCommand: boolean;
+  canOfferDesignCommand: boolean;
   surfaceAppSlashCommands?: ReadonlySet<string>;
-  /** Artifact publishing state reported by provider command discovery. */
   providerArtifacts?: ProviderArtifactsState | undefined;
   dynamicAgents: readonly ProviderAgentDescriptor[];
-  threadMentionSources?: {
-    readonly threads: readonly ComposerThreadMentionSource[];
-    readonly projects: readonly Project[];
-    readonly currentThreadId: string | null;
-  };
+  threadMentionSources?: ThreadMentionSources;
+  mates?: readonly MateMentionSource[] | null;
+  connectors?: readonly McpConnector[];
 }): ComposerCommandItem[] {
+  const { t } = useTranslation();
+
   const {
     composerTrigger,
     provider,
@@ -319,20 +420,21 @@ export function useComposerCommandMenuItems(input: {
     canOfferForkCommand,
     canOfferSideCommand,
     canOfferExportCommand,
+    canOfferDesignCommand,
     surfaceAppSlashCommands,
     providerArtifacts,
     dynamicAgents,
     threadMentionSources,
+    mates,
+    connectors,
   } = input;
 
   if (!composerTrigger) return [];
 
-  // Keep trigger-specific discovery outside ChatView so the view mostly orchestrates state.
   if (composerTrigger.kind === "mention") {
     const query = normalizeProviderDiscoveryText(composerTrigger.query);
 
     const agentItems: ComposerCommandItem[] = (() => {
-      // Use dynamic agents when available, fallback to static
       if (dynamicAgents.length > 0) {
         return rankProviderDiscoveryItems(dynamicAgents, query, ({ name, displayName }) => [
           { value: name },
@@ -347,7 +449,6 @@ export function useComposerCommandMenuItems(input: {
           description: displayName,
         }));
       }
-      // Static fallback
       return rankProviderDiscoveryItems(
         getAgentMentionAutocompleteAliases(provider),
         query,
@@ -363,10 +464,23 @@ export function useComposerCommandMenuItems(input: {
       }));
     })();
 
-    const pluginItems = rankProviderDiscoveryItems(
-      providerPlugins.filter(({ plugin }) => isInstalledProviderPlugin(plugin)),
-      query,
-      ({ plugin }) => buildPluginSearchFields(plugin),
+    const connectorItems = rankProviderDiscoveryItems(connectors ?? [], query, (connector) => [
+      { value: connector.name },
+      { value: connector.presetId ?? "", weight: 200 },
+    ]).map((connector) => ({
+      id: `connector:${connector.connectorId}`,
+      type: "connector" as const,
+      connectorName: connector.name,
+      mention: { name: connector.name, path: mcpConnectorMentionPath(connector.serverName) },
+      label: connector.name,
+      description:
+        connector.transport === "stdio" ? connector.command : new URL(connector.url).host,
+    }));
+    const installedPlugins = providerPlugins.filter(({ plugin }) =>
+      isInstalledProviderPlugin(plugin),
+    );
+    const pluginItems = rankProviderDiscoveryItems(installedPlugins, query, ({ plugin }) =>
+      buildPluginSearchFields(plugin),
     ).map(({ plugin, mention }) => ({
       id: `plugin:${plugin.id}`,
       type: "plugin" as const,
@@ -382,7 +496,7 @@ export function useComposerCommandMenuItems(input: {
               id: "local-root",
               type: "local-root" as const,
               label: `@${LOCAL_FOLDER_MENTION_NAME}`,
-              description: "Browse folders on this computer",
+              description: t("common:browseFoldersOnThisComputer"),
             },
           ]
         : [];
@@ -394,19 +508,47 @@ export function useComposerCommandMenuItems(input: {
       label: basenameOfPath(entry.path),
       description: entry.parentPath ?? "",
     }));
-    const threadItems = threadMentionSources
-      ? buildThreadMentionComposerItems({
-          ...threadMentionSources,
-          query: composerTrigger.query,
-        })
-      : [];
-    // Keep mention suggestions ordered by primary intent: plugins and chats
-    // first, then local context, then subagent delegation targets.
-    return [...pluginItems, ...threadItems, ...localRootItems, ...pathItems, ...agentItems];
+    const conversationItems = buildConversationMentionItems(
+      {
+        query: composerTrigger.query,
+        threadSources: threadMentionSources,
+        mates,
+        otherMentionNames: new Set(
+          mates?.length
+            ? [
+                ...installedPlugins.map(({ mention }) => mentionNameKey(mention.name)),
+                ...(connectors ?? []).map(({ name }) => mentionNameKey(name)),
+              ]
+            : [],
+        ),
+      },
+      t,
+    );
+    return [
+      ...connectorItems,
+      ...pluginItems,
+      ...conversationItems,
+      ...localRootItems,
+      ...pathItems,
+      ...agentItems,
+    ];
   }
 
-  if (composerTrigger.kind === "slash-command") {
+  if (composerTrigger.kind === "slash-command" || composerTrigger.kind === "skill") {
     const query = normalizeProviderDiscoveryText(composerTrigger.query);
+    const skillItems: ComposerCommandItem[] = rankProviderDiscoveryItems(
+      providerSkills,
+      query,
+      buildSkillSearchFields,
+    ).map((skill) => ({
+      id: `skill:${skill.path}`,
+      type: "skill" as const,
+      skill,
+      label: skill.interface?.displayName ?? skill.name,
+      description: skill.interface?.shortDescription ?? skill.description ?? skill.path,
+    }));
+    if (composerTrigger.kind === "skill") return skillItems;
+
     const availableCommands = getAvailableComposerSlashCommands({
       provider,
       supportsFastSlashCommand,
@@ -415,6 +557,7 @@ export function useComposerCommandMenuItems(input: {
       canOfferForkCommand,
       canOfferSideCommand,
       canOfferExportCommand,
+      canOfferDesignCommand,
       providerNativeCommandNames: providerNativeCommands.map((command) => command.name),
     });
     const visibleAppCommands = surfaceAppSlashCommands
@@ -427,7 +570,7 @@ export function useComposerCommandMenuItems(input: {
         type: "slash-command" as const,
         command: definition.command,
         label: definition.label,
-        description: definition.description,
+        description: t(definition.description),
         source: definition.source,
       }),
     );
@@ -456,40 +599,17 @@ export function useComposerCommandMenuItems(input: {
       provider,
       command: command.name,
       label: `/${command.name}`,
-      description: command.description ?? `Run ${provider} native command`,
-      notice: getClaudeArtifactCommandNotice({
-        provider,
-        command: command.name,
-        artifacts: providerArtifacts,
-      }),
-    }));
-    // `/` is the universal picker surface; provider dispatch can adapt the
-    // visible slash token to backend-specific skill syntax when needed.
-    const skillItems: ComposerCommandItem[] = rankProviderDiscoveryItems(
-      providerSkills,
-      query,
-      buildSkillSearchFields,
-    ).map((skill) => ({
-      id: `skill:${skill.path}`,
-      type: "skill" as const,
-      skill,
-      label: skill.interface?.displayName ?? skill.name,
-      description: skill.interface?.shortDescription ?? skill.description ?? skill.path,
+      description: command.description ?? t("common:runNativeCommand", { value0: provider }),
+      notice: getClaudeArtifactCommandNotice(
+        {
+          provider,
+          command: command.name,
+          artifacts: providerArtifacts,
+        },
+        t,
+      ),
     }));
     return [...builtInItems, ...rankedProviderCommandItems, ...skillItems];
-  }
-
-  if (composerTrigger.kind === "skill") {
-    const query = normalizeProviderDiscoveryText(composerTrigger.query);
-    return rankProviderDiscoveryItems(providerSkills, query, buildSkillSearchFields).map(
-      (skill) => ({
-        id: `skill:${skill.path}`,
-        type: "skill" as const,
-        skill,
-        label: skill.interface?.displayName ?? skill.name,
-        description: skill.interface?.shortDescription ?? skill.description ?? skill.path,
-      }),
-    );
   }
 
   return rankProviderDiscoveryItems(searchableModelOptions, composerTrigger.query, (option) => [

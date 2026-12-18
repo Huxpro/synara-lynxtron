@@ -13,10 +13,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parseCssColor as parseSharedCssColor } from "../apps/lynx/scripts/css-color.logic.mjs";
+import { loadLynxDevtoolConnector, sendWithReadRetry } from "./lynx-devtool-connector.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const defaultLynxDevtoolConnector =
-  "/Users/dev/.agents/skills/lynx-devtool/scripts/connector.mjs";
 
 /** Parses a CSS color (any serialization Chromium or Lynx emits) into [r, g, b, a]. */
 export function parseCssColor(value) {
@@ -202,17 +201,17 @@ async function measureElectron(electron, probe) {
 }
 
 async function openNative(port) {
-  const connectorPath = process.env.LYNX_DEVTOOL_CONNECTOR?.trim() || defaultLynxDevtoolConnector;
-  const { createDefaultConnector } = await import(connectorPath);
+  const { createDefaultConnector, clientIdForPort } = await loadLynxDevtoolConnector();
   const connector = createDefaultConnector();
-  const clientId = `localhost:${port}`;
+  const clientId = clientIdForPort(port);
   const sessions = await connector.sendListSessionMessage(clientId);
   const session = sessions.at(-1);
   if (!session) throw new Error(`No Lynx DevTool session on ${clientId}.`);
-  const send = async (method, params = {}) => {
-    const reply = await connector.sendCDPMessage(clientId, session.session_id, method, params);
-    return reply?.result ?? reply;
-  };
+  const send = (method, params = {}) =>
+    sendWithReadRetry(async () => {
+      const reply = await connector.sendCDPMessage(clientId, session.session_id, method, params);
+      return reply?.result ?? reply;
+    }, method);
   return { send };
 }
 

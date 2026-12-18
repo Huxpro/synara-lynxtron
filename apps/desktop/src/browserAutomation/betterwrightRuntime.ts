@@ -1,25 +1,11 @@
-import { BetterWright, NetworkPolicy, type CredentialVault } from "betterwright";
+import type { BetterWright, CredentialVault } from "betterwright";
 import { BrowserAutomationErrorMessages } from "@synara/contracts";
 import type { WebContents } from "electron";
+import { getBetterwrightNetworkGuard } from "./betterwrightNetworkGuard";
 import { synaraHostTarget } from "./betterwrightHostTarget";
 import type { BrowserAutomationVisibleRuntime } from "../browserManager";
 import { BrowserAutomationHostError } from "./hostErrors";
-
-const UNAVAILABLE_SCRIPT_API_ERRORS = new Set([
-  ...[
-    "getByRole",
-    "getByLabel",
-    "getByText",
-    "getByPlaceholder",
-    "getByTestId",
-    "locator",
-    "document",
-    "window",
-    "location",
-    "waitForTimeout",
-  ].map((name) => `${name} is not defined`),
-  "page.snapshot is not a function",
-]);
+import { describeBetterwrightFailure } from "./betterwrightFailure";
 
 export interface BetterwrightRunOptions {
   readonly home: string;
@@ -32,13 +18,10 @@ export interface BetterwrightRunOptions {
   readonly expectAgentInput?: BrowserAutomationVisibleRuntime["expectAgentInput"];
 }
 
-/** The caller must hold Synara's tab, human-control and download-denial leases. */
 export async function runBetterwright<T>(options: BetterwrightRunOptions): Promise<T> {
   options.signal.throwIfAborted();
   const throttled = options.contents.getBackgroundThrottling();
-  // Locator stability checks require animation frames even when the agent's
-  // native view is parked behind the composer. Restore the idle policy after
-  // the worker and its CDP connection have both drained.
+  // Locator stability checks need animation frames even when the native view is parked; restore idle throttling after drain.
   if (throttled) options.contents.setBackgroundThrottling(false);
   try {
     return await runConnectedBetterwright<T>(options);
@@ -63,8 +46,6 @@ async function runConnectedBetterwright<T>(options: BetterwrightRunOptions): Pro
   let browser: BetterWright | undefined;
   let stopping: Promise<void> | undefined;
   const stop = (cancel: boolean): Promise<void> => {
-    // Revoke synchronously before requesting worker shutdown. Neither completion
-    // nor cancellation releases the host's tab lock until both have drained.
     stopping ??= Promise.allSettled([hostTarget.revokeAll(cancel), browser?.close()]).then(
       (results) => {
         const failure = results.find((result) => result.status === "rejected");
@@ -77,9 +58,10 @@ async function runConnectedBetterwright<T>(options: BetterwrightRunOptions): Pro
     void stop(true).catch(() => {});
   };
   options.signal.addEventListener("abort", onAbort, { once: true });
-  let succeeded = false;
+  let executionSettled = false;
   try {
     options.signal.throwIfAborted();
+    const { BetterWright } = await import("betterwright");
     browser = new BetterWright({
       home: options.home,
       hostTarget,
@@ -90,45 +72,50 @@ async function runConnectedBetterwright<T>(options: BetterwrightRunOptions): Pro
       headless: false,
       adBlock: false,
       parkBackgroundPages: false,
-      policy: new NetworkPolicy({ allowLoopback: true }),
+      policy: getBetterwrightNetworkGuard(options.contents.session).policy,
     });
     const result = await Promise.race([
       browser.run<T>(options.code, {
         timeout: options.timeoutMs / 1000,
         signal: options.signal,
-        // Shared tabs never consume the automatic UI catalog; opting out keeps
-        // worker traffic to the evaluated script.
         automaticUI: false,
       }),
       aborting,
     ]);
     options.signal.throwIfAborted();
+    executionSettled = result.ok || result.executionSettled === true;
     if (!result.ok) {
-      // Only fixed host-owned guidance crosses the boundary, never worker error text.
       const credentialTarget =
         typeof result.error === "string" &&
         /^credential form (?:not-found:|ambiguous:|detection found no password field\.|submit detection failed:)/u.test(
           result.error,
         );
+      if (
+        credentialTarget ||
+        result.error === BrowserAutomationErrorMessages.BrowserCredentialUseUnavailable
+      ) {
+        throw new BrowserAutomationHostError({
+          code: credentialTarget
+            ? "BrowserCredentialTargetRequired"
+            : "BrowserCredentialUseUnavailable",
+          retryable: false,
+          phase: "evaluate",
+          effectMayHaveCommitted: true,
+        });
+      }
+      const failure = describeBetterwrightFailure(result.error);
       throw new BrowserAutomationHostError({
-        code:
-          result.error === BrowserAutomationErrorMessages.BrowserCredentialUseUnavailable
-            ? "BrowserCredentialUseUnavailable"
-            : typeof result.error === "string" && UNAVAILABLE_SCRIPT_API_ERRORS.has(result.error)
-              ? "BrowserScriptApiUnavailable"
-              : credentialTarget
-                ? "BrowserCredentialTargetRequired"
-                : "BrowserEvaluationFailed",
+        code: failure.code,
         retryable: false,
         phase: "evaluate",
         effectMayHaveCommitted: true,
+        cause: failure.cause,
       });
     }
-    succeeded = true;
     return result.result as T;
   } finally {
     if (onAbortRace) options.signal.removeEventListener("abort", onAbortRace);
     options.signal.removeEventListener("abort", onAbort);
-    await stop(!succeeded);
+    await stop(!executionSettled);
   }
 }

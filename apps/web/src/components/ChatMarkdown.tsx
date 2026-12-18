@@ -1,8 +1,3 @@
-// FILE: ChatMarkdown.tsx
-// Purpose: Renders assistant and plan markdown with syntax highlighting and local file links.
-// Layer: Web chat presentation component
-// Exports: ChatMarkdown
-
 import {
   CheckIcon,
   CopyIcon,
@@ -13,21 +8,27 @@ import {
   TriangleAlertIcon,
   type LucideIcon,
 } from "~/lib/icons";
-import { ThreadId, type ProviderMentionReference } from "@synara/contracts";
-import { isLocalAbsolutePath } from "@synara/shared/path";
-import "katex/dist/katex.min.css";
+import {
+  INLINE_VISUAL_EMBED_FENCE,
+  ThreadId,
+  type ProviderMentionReference,
+} from "@synara/contracts";
+import { isSupportedLocalVideoPath } from "@synara/shared/localPreviewFiles";
+import { isLocalAbsolutePath, isUncPath } from "@synara/shared/path";
+import type { ChatAttachment } from "~/types";
 import { matchWikiLinkAt, remarkWikiLinks } from "../lib/remarkWikiLinks";
 import { remarkGithubAlerts, type GithubAlertKind } from "../lib/remarkGithubAlerts";
 import { remarkHtmlBreaks } from "../lib/remarkHtmlBreaks";
+import { MARKDOWN_IMAGE_ROW_CLASS_NAME, remarkImageRows } from "../lib/remarkImageRows";
 import React, {
   Children,
   createContext,
   useContext,
   type CSSProperties,
-  Suspense,
   isValidElement,
+  lazy,
   memo,
-  use,
+  Suspense,
   useDeferredValue,
   useEffect,
   useLayoutEffect,
@@ -40,20 +41,26 @@ import React, {
 import type { Components } from "react-markdown";
 import ReactMarkdown from "react-markdown";
 import { defaultUrlTransform } from "react-markdown";
-import rehypeKatex from "rehype-katex";
-import rehypeRaw from "rehype-raw";
-import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
-import { copyTextToClipboard } from "../hooks/useCopyToClipboard";
-import { resolveDiffThemeName, type DiffThemeName } from "../lib/diffRendering";
+import { copyTextToClipboard, useCopyToClipboard } from "../hooks/useCopyToClipboard";
+import { resolveDiffThemeName, type DiffThemeName } from "../lib/diffTheme";
+import { LRUCache } from "../lib/lruCache";
 import { dedentCode, parseCodeFenceInfo, type CodeFenceInfo } from "../lib/codeFence";
-import { MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS } from "../lib/syntaxHighlightingLimits";
+import {
+  MAX_MERMAID_DIAGRAM_LENGTH,
+  MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS,
+} from "../lib/syntaxHighlightingLimits";
 import { getFileIconName, pathLooksLikeKnownFile } from "../file-icons";
 import { CentralIcon } from "~/lib/central-icons";
-import { isLocalImageMarkdownSrc } from "../lib/localImageUrls";
+import {
+  isLocalImageMarkdownSrc,
+  isLocalVideoMarkdownSrc,
+  normalizeMarkdownImagePath,
+} from "../lib/localImageUrls";
 import { repairMarkdownTableDelimiters } from "../lib/markdownTableRepair";
+import { resolveMarkdownTextDirection, scriptDirection } from "../lib/markdownDirection";
+import { extractTableMarkdown, rehypeTableLayout } from "../lib/markdownTableLayout";
 import { showFileReferenceContextMenu } from "../lib/fileReferenceContextMenu";
 import {
   ChatLinkActionsContext,
@@ -62,6 +69,8 @@ import {
 } from "../lib/linkContextMenu";
 import { useTheme } from "../hooks/useTheme";
 import { useSmoothStreamedText } from "../hooks/useSmoothStreamedText";
+import { useStableCallback } from "../hooks/useStableCallback";
+import { useStableValue } from "../hooks/useStableValue";
 import { useThrottledStreamingValue } from "../hooks/useThrottledStreamingValue";
 import { openWorkspaceFileReference, useWorkspaceFileOpener } from "../lib/workspaceFileOpener";
 import { useQuery } from "@tanstack/react-query";
@@ -74,6 +83,7 @@ import {
 } from "../markdown-links";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { GeneratedMarkdownImage } from "./chat/GeneratedMarkdownImage";
+import { GeneratedMarkdownVideo } from "./chat/GeneratedMarkdownVideo";
 import { TerminalContextInlineChip } from "./chat/TerminalContextInlineChip";
 import type { ParsedTerminalContextEntry } from "../lib/terminalContext";
 import { formatInlineTerminalContextLabel } from "./chat/userMessageTerminalContexts";
@@ -83,6 +93,8 @@ import {
 } from "./composerInlineChip";
 import { LinkChipIcon } from "./LinkChipIcon";
 import { InlineAgentChip } from "./chat/InlineAgentChip";
+import { readInlineVisualEmbedId } from "@synara/shared/inlineVisual";
+import { InlineVisualEmbedContext } from "./chat/inlineVisualEmbedContext";
 import { InlineLinkChip } from "./InlineLinkChip";
 import { InlineMentionChip } from "./chat/InlineMentionChip";
 import { InlineSkillChip } from "./chat/InlineSkillChip";
@@ -96,21 +108,43 @@ import {
   parseComposerChipSegment,
 } from "../lib/remarkComposerChips";
 import { IconButton } from "./ui/icon-button";
-import { applyActiveChatFindMatch, type ThreadFindRange } from "./chat/threadFind.logic";
+import { Skeleton } from "./ui/skeleton";
+import {
+  applyActiveChatFindMatch,
+  normalizeFindQuery,
+  type ThreadFindRange,
+} from "./chat/threadFind.logic";
+import {
+  useStreamingMarkdownChildren,
+  type StreamingMarkdownBlock,
+} from "./chat/streamingMarkdownBlocks";
 import {
   ChatFindRenderProvider,
   FindAwareCodeFallback,
   FindAwareMarkdownText,
   FindAwareShikiHtml,
+  useChatFindActive,
 } from "./ChatMarkdownFind";
+import { useTranslation } from "~/i18n";
 
 const EXTERNAL_HTTP_HREF_PATTERN = /^https?:\/\//i;
-// Trailing `:line` / `:line:col` position suffix on a resolved file link. Kept on
-// the href (so opening jumps to the line) but stripped for icon/title resolution.
 const MARKDOWN_LINK_POSITION_SUFFIX_PATTERN = /:\d+(?::\d+)?$/;
 const MARKDOWN_EXTERNAL_LINK_CLASS_NAME =
   "inline font-medium text-[var(--info-foreground)] underline-offset-2 hover:underline";
 const MARKDOWN_EXTERNAL_LINK_ICON_CLASS_NAME = `${COMPOSER_INLINE_CHIP_TOKEN_ICON_CLASS_NAME} ${COMPOSER_INLINE_CHIP_ICON_LABEL_GAP_CLASS_NAME}`;
+// Mermaid is heavy and only fences that need it should download it.
+const LazyMermaidDiagram = lazy(() => import("./MermaidDiagram"));
+
+// A diagram keeps its card while it renders, so the source fence does not flash first.
+function MermaidDiagramSkeleton() {
+  const { t } = useTranslation();
+  return (
+    <div className="flex justify-center p-3">
+      <Skeleton className="h-28 w-full max-w-[28rem]" />
+      <span className="sr-only">{t("chat:mermaidRendering")}</span>
+    </div>
+  );
+}
 
 function isExternalHttpHref(href: string | undefined): href is string {
   return typeof href === "string" && EXTERNAL_HTTP_HREF_PATTERN.test(href);
@@ -140,58 +174,33 @@ class CodeHighlightErrorBoundary extends React.Component<
 interface ChatMarkdownProps {
   text: string;
   cwd: string | undefined;
+  threadId?: string | null | undefined;
+  previewVideoLinks?: boolean;
+  imageAttachments?: ReadonlyArray<ChatAttachment> | undefined;
   wikiLinkRoot?: string | undefined;
-  /**
-   * Assigns native bidi ownership to transcript markdown blocks. The default
-   * keeps the shared renderer's existing direction behavior for previews,
-   * plans, and other non-transcript consumers.
-   */
   directionMode?: "off" | "auto-blocks";
   isStreaming?: boolean;
+  defaultWrapCode?: boolean | undefined;
   className?: string | undefined;
   style?: CSSProperties | undefined;
   onImageExpand?:
     | ((preview: ExpandedImagePreview, sourceImage?: HTMLImageElement) => void)
     | undefined;
-  /** Case-insensitive substring to wrap while in-thread find is open. */
   findQuery?: string | undefined;
-  /** Active occurrence in this markdown body; other hits stay dimmer. */
   findActiveRange?: ThreadFindRange | null | undefined;
-  /**
-   * "user" renders a sent prompt: GFM plus hard line breaks (single newlines
-   * survive the way they were typed), no math/KaTeX and no literal-dollar
-   * rewriting (`$50` and `$skill` stay verbatim), and composer inline tokens
-   * (skills, mentions, agents, bare links) render as the shared chips.
-   */
   variant?: "assistant" | "user";
-  /** Mention metadata for chip icon resolution; only used by the user variant. */
   mentionReferences?: ReadonlyArray<ProviderMentionReference> | undefined;
-  /**
-   * Parses and sanitizes authored HTML embedded in the markdown. Keep this
-   * disabled for provider/user content, which must continue to render HTML as
-   * text.
-   */
   parseHtml?: boolean | undefined;
+  shareParse?: boolean | undefined;
   onOpenThread?: ((threadId: ThreadId) => void) | undefined;
-  /** Terminal selections rendered as inline chips inside user-message markdown. */
+  renderThreadLink?: ((threadId: ThreadId, label: ReactNode) => ReactNode) | undefined;
   terminalContexts?: ReadonlyArray<ParsedTerminalContextEntry> | undefined;
-  /**
-   * Makes GFM task-list checkboxes interactive. Receives the 1-based line of
-   * the task item in `text` so the caller can flip that `[ ]` marker at the
-   * source (line numbers stay valid because the internal dollar protection is
-   * length- and newline-preserving). Without it checkboxes render read-only.
-   */
+  /** Line numbers stay valid because the internal dollar protection is length- and newline-preserving. */
   onTaskToggle?: ((input: { sourceLine: number; checked: boolean }) => void) | undefined;
-  /**
-   * Absolute paths already observed on this turn's tool calls. A relative
-   * inline-code chip uses one of these when the match is unique.
-   */
   knownAbsoluteFilePaths?: ReadonlyArray<string> | undefined;
 }
 
-// Source line of the enclosing task-list item, provided by the `li` override.
-// The checkbox `input` element is synthesized by mdast-util-to-hast without
-// position info, so it cannot read its own source location.
+// The checkbox input is synthesized by mdast-util-to-hast without position info, so it cannot read its own source line.
 const TaskItemSourceLineContext = React.createContext<number | null>(null);
 
 function MarkdownTaskCheckbox(props: {
@@ -221,42 +230,217 @@ type MarkdownRehypePlugins = NonNullable<
 >;
 interface ParsedMarkdownProps {
   text: string;
+  splitBlocks: boolean;
   remarkPlugins: MarkdownRemarkPlugins;
   rehypePlugins: MarkdownRehypePlugins;
   components: Components;
+  parseCacheScope: string | null;
 }
 
-const ParsedMarkdown = memo(function ParsedMarkdown(props: ParsedMarkdownProps) {
-  return (
-    <ReactMarkdown
-      remarkPlugins={props.remarkPlugins}
-      rehypePlugins={props.rehypePlugins}
-      components={props.components}
-      urlTransform={markdownUrlTransform}
-    >
-      {props.text}
-    </ReactMarkdown>
+// The LRU admits an entry larger than its whole budget by evicting everything else, so oversized messages are skipped.
+// Measured ~13.5 bytes per source character; 14 is used.
+const PARSED_MARKDOWN_CACHE_MAX_ENTRIES = 400;
+const PARSED_MARKDOWN_CACHE_MAX_BYTES = 20 * 1024 * 1024;
+const PARSED_MARKDOWN_BYTES_PER_SOURCE_CHAR = 14;
+const PARSED_MARKDOWN_CACHE_MAX_SOURCE_CHARS = 64 * 1024;
+const parsedMarkdownCache = new LRUCache<readonly ReactNode[]>(
+  PARSED_MARKDOWN_CACHE_MAX_ENTRIES,
+  PARSED_MARKDOWN_CACHE_MAX_BYTES,
+);
+
+export function getSharedParseCacheSizeForTests(): number {
+  return parsedMarkdownCache.size;
+}
+
+// react-markdown's `Markdown` is synchronous and hook-free, so calling it as a function yields the element tree it renders.
+const renderMarkdownToElements = ReactMarkdown;
+
+function markdownRootChildren(root: ReactNode): readonly ReactNode[] {
+  if (
+    isValidElement<{ children?: ReactNode }>(root) &&
+    root.type === React.Fragment &&
+    root.key === null
+  ) {
+    const children = root.props.children;
+    if (Array.isArray(children)) return children;
+    return children === undefined || children === null ? [] : [children];
+  }
+  return root === undefined || root === null ? [] : [root];
+}
+
+interface MarkdownParseOptions {
+  readonly remarkPlugins: MarkdownRemarkPlugins;
+  readonly rehypePlugins: MarkdownRehypePlugins;
+  readonly components: Components;
+  readonly parseCacheScope: string | null;
+}
+
+function parseMarkdownBlock(
+  block: StreamingMarkdownBlock,
+  options: MarkdownParseOptions,
+): readonly ReactNode[] {
+  if (
+    options.parseCacheScope === null ||
+    block.offset !== 0 ||
+    block.text.length > PARSED_MARKDOWN_CACHE_MAX_SOURCE_CHARS
+  ) {
+    return parseMarkdownBlockUncached(block, options);
+  }
+  const cacheKey = `${options.parseCacheScope}\u0000${block.text}`;
+  const cached = parsedMarkdownCache.get(cacheKey);
+  if (cached !== null) return cached;
+  const children = parseMarkdownBlockUncached(block, options);
+  parsedMarkdownCache.set(
+    cacheKey,
+    children,
+    block.text.length * PARSED_MARKDOWN_BYTES_PER_SOURCE_CHAR,
   );
+  return children;
+}
+
+function parseMarkdownBlockUncached(
+  block: StreamingMarkdownBlock,
+  options: MarkdownParseOptions,
+): readonly ReactNode[] {
+  return markdownRootChildren(
+    renderMarkdownToElements({
+      children: block.text,
+      remarkPlugins:
+        block.offset === 0
+          ? options.remarkPlugins
+          : withSourcePositionOffset(options.remarkPlugins, block),
+      rehypePlugins: options.rehypePlugins,
+      components: options.components,
+      urlTransform: markdownUrlTransform,
+    }),
+  );
+}
+
+const ParsedMarkdown = memo(function ParsedMarkdown({
+  text,
+  splitBlocks,
+  remarkPlugins,
+  rehypePlugins,
+  components,
+  parseCacheScope,
+}: ParsedMarkdownProps) {
+  const children = useStreamingMarkdownChildren(
+    text,
+    splitBlocks,
+    {
+      remarkPlugins,
+      rehypePlugins,
+      components,
+      parseCacheScope: splitBlocks ? null : parseCacheScope,
+    },
+    parseMarkdownBlock,
+  );
+  return <>{children}</>;
 });
 
-const MARKDOWN_REMARK_PLUGINS: MarkdownRemarkPlugins = [
+const CHAT_FIND_TEXT_TAG_NAME = "chat-find-text";
+const CHAT_FIND_TEXT_START_ATTRIBUTE = "data-chat-find-text-start";
+
+// Lazy-load KaTeX (~280 KB JS + 28 KB CSS) and authored-HTML plugins in production; tests load them upfront to stay deterministic.
+type MathPluginsBundle = {
+  readonly remarkMath: MarkdownRemarkPlugins[number];
+  readonly rehypeKatex: MarkdownRehypePlugins[number];
+};
+type AuthoredHtmlPluginsBundle = {
+  readonly plugins: MarkdownRehypePlugins;
+};
+
+let cachedMathPlugins: MathPluginsBundle | null = null;
+let mathPluginsPromise: Promise<MathPluginsBundle> | null = null;
+let cachedAuthoredHtmlPlugins: AuthoredHtmlPluginsBundle | null = null;
+let authoredHtmlPluginsPromise: Promise<AuthoredHtmlPluginsBundle> | null = null;
+
+type RehypeSanitizeSchema = (typeof import("rehype-sanitize"))["defaultSchema"];
+
+function buildAuthoredHtmlPlugins(
+  rehypeRawPlugin: unknown,
+  rehypeSanitizePlugin: unknown,
+  baseSchema: RehypeSanitizeSchema,
+): AuthoredHtmlPluginsBundle {
+  // KaTeX runs after the sanitizer so its generated MathML/styles do not widen the allowlist.
+  const authoredHtmlSchema = {
+    ...baseSchema,
+    tagNames: [...(baseSchema.tagNames ?? []), CHAT_FIND_TEXT_TAG_NAME],
+    attributes: {
+      ...baseSchema.attributes,
+      [CHAT_FIND_TEXT_TAG_NAME]: ["dataChatFindTextStart"],
+      blockquote: [
+        ...(baseSchema.attributes?.blockquote ?? []),
+        ["dataGithubAlert", "note", "tip", "important", "warning", "caution"],
+      ],
+      span: [...(baseSchema.attributes?.span ?? []), ["className", MARKDOWN_IMAGE_ROW_CLASS_NAME]],
+    },
+    protocols: {
+      ...baseSchema.protocols,
+      href: [...(baseSchema.protocols?.href ?? []), "file", "thread", "synara"],
+    },
+  };
+  return {
+    plugins: [
+      rehypeRawPlugin as MarkdownRehypePlugins[number],
+      [rehypeSanitizePlugin, authoredHtmlSchema] as MarkdownRehypePlugins[number],
+    ],
+  };
+}
+
+function loadMathPlugins(): Promise<MathPluginsBundle> {
+  if (cachedMathPlugins) return Promise.resolve(cachedMathPlugins);
+  if (!mathPluginsPromise) {
+    mathPluginsPromise = Promise.all([
+      import("remark-math"),
+      import("rehype-katex"),
+      import("katex/dist/katex.min.css"),
+    ]).then(([remarkMathMod, rehypeKatexMod]) => {
+      cachedMathPlugins = {
+        remarkMath: [remarkMathMod.default, { singleDollarTextMath: true }],
+        rehypeKatex: [
+          rehypeKatexMod.default,
+          { output: "htmlAndMathml", strict: false, throwOnError: false },
+        ],
+      };
+      return cachedMathPlugins;
+    });
+  }
+  return mathPluginsPromise;
+}
+
+function loadAuthoredHtmlPlugins(): Promise<AuthoredHtmlPluginsBundle> {
+  if (cachedAuthoredHtmlPlugins) return Promise.resolve(cachedAuthoredHtmlPlugins);
+  if (!authoredHtmlPluginsPromise) {
+    authoredHtmlPluginsPromise = Promise.all([
+      import("rehype-raw"),
+      import("rehype-sanitize"),
+    ]).then(([rehypeRawMod, rehypeSanitizeMod]) => {
+      cachedAuthoredHtmlPlugins = buildAuthoredHtmlPlugins(
+        rehypeRawMod.default,
+        rehypeSanitizeMod.default,
+        rehypeSanitizeMod.defaultSchema,
+      );
+      return cachedAuthoredHtmlPlugins;
+    });
+  }
+  return authoredHtmlPluginsPromise;
+}
+
+if (import.meta.env.MODE === "test") {
+  await Promise.all([loadMathPlugins(), loadAuthoredHtmlPlugins()]);
+}
+
+const BASE_MARKDOWN_REMARK_PLUGINS: MarkdownRemarkPlugins = [
   remarkGfm,
-  [remarkMath, { singleDollarTextMath: true }],
   remarkGithubAlerts,
   remarkHtmlBreaks,
+  remarkImageRows,
 ];
-// User prompts are casual typing, not authored markdown: hard-break single
-// newlines and skip math entirely (the composer chip plugin is appended per
-// render because it closes over the message's mention references).
 const USER_MARKDOWN_REMARK_PLUGINS: MarkdownRemarkPlugins = [remarkGfm, remarkBreaks];
-const USER_MARKDOWN_REHYPE_PLUGINS: MarkdownRehypePlugins = [];
+const USER_MARKDOWN_REHYPE_PLUGINS: MarkdownRehypePlugins = [rehypeTableLayout];
 const LITERAL_DOLLAR_PLACEHOLDER = "\uE000";
-// `\$` is two source characters that render as a single `$`. Collapsing it to one placeholder used
-// to shorten the protected string, which shifted every downstream source offset (find positions
-// are resolved against the raw text but applied against the parsed mdast positions). A two-character
-// placeholder keeps `protectLiteralMarkdownDollars` length-preserving so those offsets stay aligned;
-// it is restored ahead of the single-char placeholder (the two share no characters, so order is
-// only for clarity).
+// `\$` is two source characters that render as one `$`; a two-character placeholder keeps find offsets aligned.
 const ESCAPED_DOLLAR_PLACEHOLDER = "\uE001\uE002";
 
 function restoreLiteralDollarPlaceholders(value: string): string {
@@ -267,8 +451,6 @@ function restoreLiteralDollarPlaceholders(value: string): string {
     .replaceAll(encodeURIComponent(LITERAL_DOLLAR_PLACEHOLDER), "$");
 }
 
-// synara://thread/<target> links carry an id or title that may be
-// %-encoded; a malformed sequence keeps the raw target instead of throwing.
 function decodeSynaraThreadLinkTarget(target: string): string {
   try {
     return decodeURIComponent(target).trim();
@@ -307,8 +489,8 @@ function rehypeRestoreLiteralDollars() {
   };
 }
 
-const MARKDOWN_REHYPE_PLUGINS: MarkdownRehypePlugins = [
-  [rehypeKatex, { output: "htmlAndMathml", strict: false, throwOnError: false }],
+const BASE_MARKDOWN_REHYPE_PLUGINS: MarkdownRehypePlugins = [
+  [rehypeTableLayout, restoreLiteralDollarPlaceholders],
   rehypeRestoreLiteralDollars,
 ];
 
@@ -316,55 +498,109 @@ type BidiHastNode = {
   type?: string;
   tagName?: string;
   properties?: Record<string, unknown>;
+  value?: string;
   children?: BidiHastNode[];
 };
 
-const TOP_LEVEL_BIDI_OWNER_TAGS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6"]);
-const NESTED_BIDI_OWNER_TAGS = new Set(["li", "blockquote", "th", "td"]);
+const BIDI_OWNER_TAGS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "th", "td"]);
+const BIDI_CONTAINER_TAGS = new Set(["ul", "ol", "blockquote"]);
+const BIDI_OPAQUE_TAGS = new Set(["pre", "code", "script", "style"]);
 
-function setBidiDirection(node: BidiHastNode, direction: "auto" | "ltr"): void {
+function isBidiOpaque(node: BidiHastNode): boolean {
+  if (!node.tagName) return false;
+  if (BIDI_OPAQUE_TAGS.has(node.tagName)) return true;
+  const className = node.properties?.className;
+  return className === "katex" || (Array.isArray(className) && className.includes("katex"));
+}
+
+function ownsItsDirection(node: BidiHastNode): boolean {
+  return Boolean(
+    node.tagName &&
+    (BIDI_OWNER_TAGS.has(node.tagName) ||
+      BIDI_CONTAINER_TAGS.has(node.tagName) ||
+      node.tagName === "table"),
+  );
+}
+
+function isAutomaticBidiLink(node: BidiHastNode): boolean {
+  const href = node.properties?.href;
+  if (node.tagName !== "a" || typeof href !== "string" || node.children?.length !== 1) {
+    return false;
+  }
+  let labelNode = node.children[0];
+  if (labelNode?.tagName === CHAT_FIND_TEXT_TAG_NAME && labelNode.children?.length === 1) {
+    labelNode = labelNode.children[0];
+  }
+  const label = labelNode?.type === "text" ? labelNode.value : undefined;
+  if (!label) return false;
+  return (
+    (href === label && /^[a-z][a-z0-9+.-]*:\/\//i.test(label)) ||
+    (/^www\./i.test(label) && href === `http://${label}`) ||
+    href === `mailto:${label}`
+  );
+}
+
+function collectBlockText(node: BidiHastNode): string {
+  const parts: string[] = [];
+
+  const walk = (child: BidiHastNode) => {
+    if (child.type === "text") {
+      parts.push(child.value ?? "");
+      return;
+    }
+    if (isBidiOpaque(child) || ownsItsDirection(child) || isAutomaticBidiLink(child)) return;
+    for (const grandchild of child.children ?? []) walk(grandchild);
+  };
+
+  for (const child of node.children ?? []) walk(child);
+  return parts.join(" ");
+}
+
+function majorityDirection(directions: ReadonlyArray<"rtl" | "ltr">): "rtl" | "ltr" | undefined {
+  let rtl = 0;
+  let ltr = 0;
+  for (const direction of directions) {
+    if (direction === "rtl") rtl += 1;
+    else ltr += 1;
+  }
+  if (rtl + ltr === 0) return undefined;
+  return rtl > ltr ? "rtl" : "ltr";
+}
+
+function setBidiDirection(node: BidiHastNode, direction: "rtl" | "ltr"): void {
   node.properties = { ...node.properties, dir: direction };
 }
 
-function applyNestedBidiOwners(node: BidiHastNode): void {
-  if (node.type === "element" && node.tagName) {
-    if (NESTED_BIDI_OWNER_TAGS.has(node.tagName)) {
-      setBidiDirection(node, "auto");
-    } else if (
-      node.tagName === "pre" ||
-      node.tagName === "table" ||
-      (Array.isArray(node.properties?.className) && node.properties.className.includes("katex")) ||
-      node.properties?.className === "katex"
-    ) {
-      // Code, tables, and rendered math retain source/LTR ordering and must
-      // not contribute their Latin text to an enclosing prose block's scan.
-      setBidiDirection(node, "ltr");
-    }
+function resolveBidiDirections(node: BidiHastNode): "rtl" | "ltr" | undefined {
+  if (node.type === "text" || isBidiOpaque(node)) return undefined;
+
+  const childDirections: Array<"rtl" | "ltr"> = [];
+  for (const child of node.children ?? []) {
+    const direction = resolveBidiDirections(child);
+    if (direction) childDirections.push(direction);
   }
 
-  for (const child of node.children ?? []) {
-    applyNestedBidiOwners(child);
+  if (node.type !== "element" || !node.tagName) {
+    return majorityDirection(childDirections);
   }
+  if (BIDI_OWNER_TAGS.has(node.tagName)) {
+    const direction =
+      scriptDirection(collectBlockText(node)) ?? majorityDirection(childDirections) ?? undefined;
+    if (direction) setBidiDirection(node, direction);
+    return direction;
+  }
+  if (BIDI_CONTAINER_TAGS.has(node.tagName)) {
+    const direction = majorityDirection(childDirections);
+    if (direction) setBidiDirection(node, direction);
+    return direction;
+  }
+  return undefined;
 }
 
-/**
- * Let the browser's Unicode bidi algorithm choose each prose block's first
- * strong direction. Regular anchors intentionally remain direction-neutral:
- * a link label is part of its paragraph's content, so setting dir=auto on the
- * anchor would isolate it and make a link-only Arabic paragraph resolve LTR.
- */
+/** First-strong (dir="auto") fails in technical Persian: a paragraph opening with Latin tokens would lay out LTR. */
 function rehypeBidiBlockDirection() {
   return (tree: BidiHastNode) => {
-    for (const child of tree.children ?? []) {
-      if (
-        child.type === "element" &&
-        child.tagName &&
-        TOP_LEVEL_BIDI_OWNER_TAGS.has(child.tagName)
-      ) {
-        setBidiDirection(child, "auto");
-      }
-      applyNestedBidiOwners(child);
-    }
+    resolveBidiDirections(tree);
   };
 }
 
@@ -381,26 +617,6 @@ type MarkdownParentNode = {
   children?: MarkdownNode[];
 };
 type MarkdownNode = MarkdownTextNode | MarkdownParentNode | Record<string, unknown>;
-const CHAT_FIND_TEXT_TAG_NAME = "chat-find-text";
-const CHAT_FIND_TEXT_START_ATTRIBUTE = "data-chat-find-text-start";
-// Keep the renderer's generated metadata through the authored-HTML sanitizer.
-// KaTeX runs afterward so its generated MathML/styles do not widen this allowlist.
-const AUTHORED_HTML_SCHEMA = {
-  ...defaultSchema,
-  tagNames: [...(defaultSchema.tagNames ?? []), CHAT_FIND_TEXT_TAG_NAME],
-  attributes: {
-    ...defaultSchema.attributes,
-    [CHAT_FIND_TEXT_TAG_NAME]: ["dataChatFindTextStart"],
-    blockquote: [
-      ...(defaultSchema.attributes?.blockquote ?? []),
-      ["dataGithubAlert", "note", "tip", "important", "warning", "caution"],
-    ],
-  },
-  protocols: {
-    ...defaultSchema.protocols,
-    href: [...(defaultSchema.protocols?.href ?? []), "file", "thread", "synara"],
-  },
-};
 function remarkFindableText() {
   return (tree: MarkdownNode) => wrapFindableTextNodes(tree);
 }
@@ -432,6 +648,46 @@ function wrapFindableTextNode(node: MarkdownTextNode): MarkdownNode {
     },
     children: [node],
   };
+}
+
+type SourcePoint = { line: number; column: number; offset?: number | undefined };
+type SourcePositionedNode = {
+  position?: { start: SourcePoint; end: SourcePoint } | undefined;
+  children?: SourcePositionedNode[];
+};
+
+/** Runs after plugins that slice a block's source by offset; points are replaced, never mutated, since plugins may share them. */
+function remarkSourcePositionOffset(options: { offset: number; lineOffset: number }) {
+  const shiftPoint = (point: SourcePoint): SourcePoint => ({
+    ...point,
+    line: point.line + options.lineOffset,
+    ...(point.offset === undefined ? {} : { offset: point.offset + options.offset }),
+  });
+  const shiftNode = (node: SourcePositionedNode): void => {
+    if (node.position) {
+      node.position = {
+        ...node.position,
+        start: shiftPoint(node.position.start),
+        end: shiftPoint(node.position.end),
+      };
+    }
+    for (const child of node.children ?? []) shiftNode(child);
+  };
+  return (tree: SourcePositionedNode) => shiftNode(tree);
+}
+
+function withSourcePositionOffset(
+  plugins: MarkdownRemarkPlugins,
+  block: StreamingMarkdownBlock,
+): MarkdownRemarkPlugins {
+  const offsetPlugin: MarkdownRemarkPlugins[number] = [
+    remarkSourcePositionOffset,
+    { offset: block.offset, lineOffset: block.line - 1 },
+  ];
+  const findableIndex = plugins.indexOf(remarkFindableText);
+  return findableIndex < 0
+    ? [...plugins, offsetPlugin]
+    : [...plugins.slice(0, findableIndex), offsetPlugin, ...plugins.slice(findableIndex)];
 }
 
 const INLINE_MATH_HINT_REGEX = /[\\^_=+\-*/<>()[\]{}]/;
@@ -515,7 +771,7 @@ function findInlineCodeEndIndex(value: string, index: number, length: number): n
     cursor = markerEnd;
   }
 
-  return value.length;
+  return -1;
 }
 
 function looksLikeInlineMath(content: string): boolean {
@@ -532,7 +788,6 @@ function looksLikeInlineMath(content: string): boolean {
   return /^(?:\d+(?:\.\d+)?)?[A-Za-z][A-Za-z0-9]{0,15}$/.test(trimmed);
 }
 
-// Reject obvious literal/currency dollars before searching for a closing math delimiter.
 function canOpenInlineMath(value: string, index: number): boolean {
   const next = value[index + 1];
   if (!next || /\s/.test(next)) {
@@ -543,15 +798,12 @@ function canOpenInlineMath(value: string, index: number): boolean {
     if (closingIndex === -1 || /\d/.test(value[closingIndex + 1] ?? "")) {
       return false;
     }
-    // A numeric prefix can be a coefficient. Require a complete expression
-    // on this line; do not pair prices across lines or consume `$5-$10`.
     const content = value.slice(index + 1, closingIndex);
     return !/[\r\n]/.test(content) && looksLikeInlineMath(content);
   }
   return true;
 }
 
-// Markdown math delimiters should hug content; loose "$ " endings are treated as prose.
 function canCloseInlineMath(value: string, index: number): boolean {
   const previous = value[index - 1];
   if (!previous || /\s/.test(previous)) {
@@ -569,8 +821,6 @@ function findInlineMathClosingDollar(value: string, index: number): number {
     }
     const linkEnd = findInlineMarkdownLinkEnd(value, cursor);
     if (linkEnd !== -1) {
-      // Dollars in Markdown links/images cannot close preceding literal text.
-      // Dollar-free [f](x) remains valid inside a TeX expression.
       if (value.slice(cursor, linkEnd).includes("$")) {
         return -1;
       }
@@ -596,9 +846,7 @@ function protectLiteralDollarsInMarkdownLinks(value: string): string {
       continue;
     }
 
-    // Scan links and math together: splitting at every `[` breaks TeX such as
-    // \left[...\right] before its closing dollars can be found. A math span is
-    // consumed whole below, so brackets inside it never enter link detection.
+    // Scan links and math together: splitting at every `[` breaks TeX such as \left[...\right] before its closing dollars are found.
     const linkEnd = findInlineMarkdownLinkEnd(value, cursor);
     if (linkEnd !== -1) {
       result += value.slice(cursor, linkEnd).replaceAll("$", LITERAL_DOLLAR_PLACEHOLDER);
@@ -710,9 +958,12 @@ function findInlineMarkdownLinkEnd(value: string, index: number): number {
   return parenEnd === -1 ? -1 : parenEnd + 1;
 }
 
-// Tighten single-dollar math so currency and escaped dollars stay literal without touching code spans.
-function protectLiteralMarkdownDollars(value: string): string {
+function protectLiteralMarkdownDollars(value: string): {
+  readonly text: string;
+  readonly hasMath: boolean;
+} {
   let result = "";
+  let hasMath = false;
   let cursor = 0;
 
   while (cursor < value.length) {
@@ -735,6 +986,10 @@ function protectLiteralMarkdownDollars(value: string): string {
         markerEnd += 1;
       }
       const inlineCodeEndIndex = findInlineCodeEndIndex(value, cursor, markerEnd - cursor);
+      if (inlineCodeEndIndex === -1) {
+        const remainder = value.slice(cursor);
+        return { text: result + remainder, hasMath: hasMath || remainder.includes("$") };
+      }
       result += value.slice(cursor, inlineCodeEndIndex);
       cursor = inlineCodeEndIndex;
       continue;
@@ -748,16 +1003,15 @@ function protectLiteralMarkdownDollars(value: string): string {
       nextCodeIndex += 1;
     }
 
-    result += protectLiteralDollarsInMarkdownLinks(value.slice(cursor, nextCodeIndex));
+    const prose = protectLiteralDollarsInMarkdownLinks(value.slice(cursor, nextCodeIndex));
+    hasMath ||= prose.includes("$");
+    result += prose;
     cursor = nextCodeIndex;
   }
 
-  return result;
+  return { text: result, hasMath };
 }
 
-// Returns the raw fence info string (the token after ```), e.g. "ts" or the
-// Cursor reference form "173:186:packages/shared/src/model.ts". Parsing into a
-// highlighter language + file metadata is handled by `parseCodeFenceInfo`.
 function extractRawFenceInfo(className: string | undefined): string {
   const match = className?.match(CODE_FENCE_LANGUAGE_REGEX);
   return match?.[1] ?? "text";
@@ -784,10 +1038,7 @@ function extractCodeBlock(
     return null;
   }
 
-  // The single child is the fenced code element. Its rendered `type` is the
-  // custom `code` component (not the string "code") once we override `code`
-  // below, so detect by shape (a valid element carrying the code text) rather
-  // than by tag identity. `pre` only ever wraps a code element in markdown.
+  // Once `code` is overridden the child's type is the custom component, not "code", so detect by shape.
   const onlyChild = childNodes[0];
   if (!isValidElement<{ className?: string; children?: ReactNode }>(onlyChild)) {
     return null;
@@ -801,21 +1052,12 @@ function extractCodeBlock(
 
 const INLINE_CODE_FILE_PATH_MAX_LENGTH = 120;
 
-// Decides whether an inline code span names a file/path that should render as a
-// mention chip (icon + medium label), matching how a file reads in the composer.
-// Conservative on purpose: requires a recognized filename/extension and rejects
-// whitespace and URLs so ordinary prose tokens stay plain inline code.
 function inlineCodeFilePath(raw: string): string | null {
-  // Strip a pair of surrounding quotes/backticks the author may have wrapped the
-  // path in (e.g. `'src/data/social-metrics.ts'`).
   const value = raw.trim().replace(/^['"`]+|['"`]+$/g, "");
   if (value.length === 0 || /\s/.test(value) || value.includes("://")) {
     return null;
   }
   const withoutPosition = value.replace(MARKDOWN_LINK_POSITION_SUFFIX_PATTERN, "");
-  // Absolute local files and directories (`/Users/…/annotate-pr`) are chips
-  // even without a known filename extension. Relative names still need a
-  // recognizable file so ordinary tokens stay code.
   if (resolveMarkdownFileLinkTarget(withoutPosition)) {
     return value;
   }
@@ -856,12 +1098,6 @@ function VerifiedWorkspaceFileChip(props: {
   );
 }
 
-// Shared openable file chip: the same mention-chip UI (file icon + medium label)
-// used for both assistant markdown file links and inline code that names a file.
-// A plain click prefers the surface's in-app viewer (right-dock file pane);
-// meta/ctrl-click — or a surface without a viewer — opens the preferred
-// external editor. `targetPath` may carry a `:line` suffix (used to open); the
-// chip icon and title use the position-free path.
 function OpenableFileChip(props: {
   targetPath: string;
   theme: "light" | "dark";
@@ -869,9 +1105,10 @@ function OpenableFileChip(props: {
   href?: string;
 }) {
   const opener = useWorkspaceFileOpener();
+  const { previewVideoLinks, cwd, threadId } = useContext(MarkdownRenderContext)!;
   const chipPath = props.targetPath.replace(MARKDOWN_LINK_POSITION_SUFFIX_PATTERN, "");
   const revealPath = isLocalAbsolutePath(chipPath) ? chipPath : undefined;
-  return (
+  const chip = (
     <InlineMentionChip
       path={chipPath}
       theme={props.theme}
@@ -880,7 +1117,10 @@ function OpenableFileChip(props: {
         event.preventDefault();
         event.stopPropagation();
         const forceExternalEditor = event.metaKey || event.ctrlKey;
-        openWorkspaceFileReference(forceExternalEditor ? null : opener, props.targetPath);
+        void openWorkspaceFileReference(forceExternalEditor ? null : opener, props.targetPath, {
+          x: event.clientX,
+          y: event.clientY,
+        });
       }}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -898,10 +1138,33 @@ function OpenableFileChip(props: {
       {...(props.label !== undefined ? { label: props.label } : {})}
     />
   );
+  if (
+    !previewVideoLinks ||
+    !isSupportedLocalVideoPath(chipPath) ||
+    chipPath.startsWith("//") ||
+    isUncPath(chipPath)
+  ) {
+    return chip;
+  }
+
+  const label = nodeToPlainText(props.label);
+  if (props.href && !label.trim()) return chip;
+  return (
+    <>
+      {chip}
+      <span className={MARKDOWN_IMAGE_ROW_CLASS_NAME}>
+        {/* File targets are already decoded. Protect literal escapes like %20. */}
+        <GeneratedMarkdownVideo
+          src={encodeURI(chipPath)}
+          alt={label}
+          cwd={cwd}
+          threadId={threadId}
+        />
+      </span>
+    </>
+  );
 }
 
-// Renders the custom element emitted by the composer-chips remark plugin with the
-// shared chip components, so chips in a sent message match the composer exactly.
 function ComposerChipElement(props: {
   serializedSegment: string | undefined;
   theme: "light" | "dark";
@@ -960,14 +1223,21 @@ function MarkdownCodeBlock({
   fence,
   children,
   direction,
+  defaultWrap: defaultWrapProp,
+  allowWrap: allowWrapProp,
 }: {
   code: string;
   fence: CodeFenceInfo;
   children: ReactNode;
   direction?: "ltr" | undefined;
+  defaultWrap?: boolean | undefined;
+  allowWrap?: boolean | undefined;
 }) {
+  const { t } = useTranslation();
+  const allowWrap = allowWrapProp ?? true;
+
   const [copied, setCopied] = useState(false);
-  const [wrap, setWrap] = useState(false);
+  const [wrap, setWrap] = useState(defaultWrapProp ?? false);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleCopy = () => {
     void copyTextToClipboard(code)
@@ -1000,23 +1270,25 @@ function MarkdownCodeBlock({
       <div className="chat-markdown-codeblock__header">
         <CodeBlockHeaderTitle fence={fence} />
         <div className="chat-markdown-codeblock__actions">
-          <IconButton
-            className="chat-markdown-codeblock__action"
-            onClick={toggleWrap}
-            title={wrap ? "Disable soft wrap" : "Enable soft wrap"}
-            label={wrap ? "Disable soft wrap" : "Enable soft wrap"}
-            aria-pressed={wrap}
-            data-active={wrap ? "true" : "false"}
-            size="icon-xs"
-            variant="ghost"
-          >
-            <TextWrapIcon className="size-3" />
-          </IconButton>
+          {allowWrap ? (
+            <IconButton
+              className="chat-markdown-codeblock__action"
+              onClick={toggleWrap}
+              title={wrap ? t("chat:disableSoftWrap") : t("chat:enableSoftWrap")}
+              label={wrap ? t("chat:disableSoftWrap") : t("chat:enableSoftWrap")}
+              aria-pressed={wrap}
+              data-active={wrap ? "true" : "false"}
+              size="icon-xs"
+              variant="ghost"
+            >
+              <TextWrapIcon className="size-3" />
+            </IconButton>
+          ) : null}
           <IconButton
             className="chat-markdown-codeblock__action"
             onClick={handleCopy}
-            title={copied ? "Copied" : "Copy code"}
-            label={copied ? "Copied" : "Copy code"}
+            title={copied ? t("chat:theme_copied") : t("chat:copyCode")}
+            label={copied ? t("chat:theme_copied") : t("chat:copyCode")}
             size="icon-xs"
             variant="ghost"
           >
@@ -1029,31 +1301,90 @@ function MarkdownCodeBlock({
   );
 }
 
-interface SuspenseShikiCodeBlockProps {
+function MarkdownTable({
+  source,
+  children,
+  ...props
+}: React.ComponentProps<"table"> & {
+  source: { start: number; end: number; column: number } | null;
+}) {
+  const { t } = useTranslation();
+  const readSourceText = useContext(MarkdownSourceTextReaderContext);
+  const { copyToClipboard, isCopied } = useCopyToClipboard({ timeout: 1200 });
+  const copyLabel = isCopied ? t("chat:theme_copied") : t("chat:copyTable");
+  const handleCopy = () => {
+    if (!source) return;
+    const markdown = extractTableMarkdown(readSourceText(), source);
+    if (markdown) copyToClipboard(markdown);
+  };
+
+  return (
+    <div className="chat-markdown-table">
+      {source ? (
+        <div className="chat-markdown-table__actions">
+          <IconButton
+            className="chat-markdown-table__action"
+            onClick={handleCopy}
+            title={copyLabel}
+            label={copyLabel}
+            size="icon-xs"
+            variant="ghost"
+          >
+            {isCopied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
+          </IconButton>
+        </div>
+      ) : null}
+      <div className="chat-markdown-table__scroll">
+        <table {...props}>{children}</table>
+      </div>
+    </div>
+  );
+}
+
+interface AsyncShikiCodeBlockProps {
   language: string;
   code: string;
   themeName: DiffThemeName;
   isStreaming: boolean;
   sourceOffset: number;
+  fallback: ReactNode;
 }
 
 type SyntaxHighlightingModule = typeof import("../lib/syntaxHighlighting");
+let loadedSyntaxHighlightingModule: SyntaxHighlightingModule | null = null;
 let syntaxHighlightingModulePromise: Promise<SyntaxHighlightingModule> | null = null;
 
+// Defer the Shiki bootstrap to the first idle frame so first paint and keystrokes never block on synchronous Oniguruma tokenization.
+function waitForInitialHighlightIdle(): Promise<void> {
+  if (typeof window === "undefined") {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(finish, { timeout: 250 });
+    } else {
+      window.setTimeout(finish, 0);
+    }
+  });
+}
+
 function getSyntaxHighlightingModulePromise(): Promise<SyntaxHighlightingModule> {
-  syntaxHighlightingModulePromise ??= import("../lib/syntaxHighlighting");
+  syntaxHighlightingModulePromise ??= waitForInitialHighlightIdle()
+    .then(() => import("../lib/syntaxHighlighting"))
+    .then((mod) => {
+      loadedSyntaxHighlightingModule = mod;
+      return mod;
+    });
   return syntaxHighlightingModulePromise;
 }
 
-// While a message streams, its open code block grows on every reveal commit (~25/s) and
-// each commit re-tokenizes the whole block — quadratic in block length and the single
-// largest renderer cost of a code-heavy turn. Highlight at most this often while
-// streaming; the prefix already on screen stays put and the trailing value always lands,
-// so the block converges to exactly the settled highlight.
-// Each highlight costs roughly linearly in block length, so the cadence also stretches
-// with size: small blocks stay at the base interval, a block at
-// `STREAMING_CODE_HIGHLIGHT_SLOW_CHARS` is highlighted at most once per
-// `STREAMING_CODE_HIGHLIGHT_MAX_INTERVAL_MS`, keeping per-second tokenization work bounded.
+// Each streaming commit re-tokenizes the open code block (quadratic), so throttle, stretching the interval with block size.
 const STREAMING_CODE_HIGHLIGHT_INTERVAL_MS = 160;
 const STREAMING_CODE_HIGHLIGHT_MAX_INTERVAL_MS = 1_000;
 const STREAMING_CODE_HIGHLIGHT_BASE_CHARS = 8_000;
@@ -1074,118 +1405,120 @@ export function streamingCodeHighlightIntervalMs(codeLength: number): number {
   );
 }
 
-function SuspenseShikiCodeBlock({
+function AsyncShikiCodeBlock({
   language,
   code: liveCode,
   themeName,
   isStreaming,
   sourceOffset,
-}: SuspenseShikiCodeBlockProps) {
+  fallback,
+}: AsyncShikiCodeBlockProps) {
   const code = useThrottledStreamingValue(
     liveCode,
     isStreaming,
     streamingCodeHighlightIntervalMs(liveCode.length),
   );
-  const syntaxHighlighting = use(getSyntaxHighlightingModulePromise());
-  return (
-    <LoadedShikiCodeBlock
-      syntaxHighlighting={syntaxHighlighting}
-      language={language}
-      code={code}
-      themeName={themeName}
-      isStreaming={isStreaming}
-      sourceOffset={sourceOffset}
-    />
-  );
-}
-
-function LoadedShikiCodeBlock({
-  syntaxHighlighting,
-  language,
-  code,
-  themeName,
-  isStreaming,
-  sourceOffset,
-}: SuspenseShikiCodeBlockProps & { syntaxHighlighting: SyntaxHighlightingModule }) {
-  const cacheKey = syntaxHighlighting.createSyntaxHighlightCacheKey(code, language, themeName);
-  const cachedHighlightedHtml = !isStreaming
-    ? syntaxHighlighting.getCachedSyntaxHighlightedHtml(cacheKey)
+  const syncCacheKey = loadedSyntaxHighlightingModule
+    ? loadedSyntaxHighlightingModule.createSyntaxHighlightCacheKey(code, language, themeName)
     : null;
+  const cachedHighlightedHtml =
+    syncCacheKey !== null && !isStreaming
+      ? (loadedSyntaxHighlightingModule?.getCachedSyntaxHighlightedHtml(syncCacheKey) ?? null)
+      : null;
 
-  if (cachedHighlightedHtml != null) {
-    return <FindAwareShikiHtml html={cachedHighlightedHtml} sourceOffset={sourceOffset} />;
-  }
-
-  // The uncached path lives in its own component: an early return above must
-  // not change this component's hook order once the cache fills.
-  return (
-    <UncachedShikiCodeBlock
-      syntaxHighlighting={syntaxHighlighting}
-      cacheKey={cacheKey}
-      language={language}
-      code={code}
-      themeName={themeName}
-      isStreaming={isStreaming}
-      sourceOffset={sourceOffset}
-    />
-  );
-}
-
-function UncachedShikiCodeBlock({
-  syntaxHighlighting,
-  cacheKey,
-  language,
-  code,
-  themeName,
-  isStreaming,
-  sourceOffset,
-}: SuspenseShikiCodeBlockProps & {
-  syntaxHighlighting: SyntaxHighlightingModule;
-  cacheKey: string;
-}) {
-  const highlighter = use(syntaxHighlighting.getSyntaxHighlighterPromise(language));
-  const highlightedHtml = syntaxHighlighting.highlightCodeToHtmlWithFallback(
-    highlighter,
-    code,
-    language,
-    themeName,
-  );
+  const [asyncResult, setAsyncResult] = useState<{
+    readonly key: string;
+    readonly html: string;
+  } | null>(null);
 
   useEffect(() => {
-    if (!isStreaming) {
-      syntaxHighlighting.cacheSyntaxHighlightedHtml(cacheKey, highlightedHtml, code);
+    if (cachedHighlightedHtml !== null) {
+      return;
     }
-  }, [cacheKey, code, highlightedHtml, isStreaming, syntaxHighlighting]);
+    let disposed = false;
+    let cancelScheduled: (() => void) | null = null;
+    const targetKey = `${language}:${themeName}:${code.length}:${code}`;
 
-  return <FindAwareShikiHtml html={highlightedHtml} sourceOffset={sourceOffset} />;
+    const scheduleWithModule = (mod: SyntaxHighlightingModule) => {
+      if (disposed) return;
+      const cacheKey = mod.createSyntaxHighlightCacheKey(code, language, themeName);
+      if (!isStreaming) {
+        const hit = mod.getCachedSyntaxHighlightedHtml(cacheKey);
+        if (hit !== null) {
+          setAsyncResult({ key: targetKey, html: hit });
+          return;
+        }
+      }
+      cancelScheduled = mod.scheduleSyntaxHighlight({
+        cacheKey,
+        code,
+        language,
+        themeName,
+        cacheResult: !isStreaming,
+        onHighlighted: (html) => {
+          if (!disposed) {
+            setAsyncResult({ key: targetKey, html });
+          }
+        },
+      });
+    };
+
+    if (loadedSyntaxHighlightingModule) {
+      scheduleWithModule(loadedSyntaxHighlightingModule);
+    } else {
+      void getSyntaxHighlightingModulePromise()
+        .then(scheduleWithModule)
+        .catch(() => undefined);
+    }
+
+    return () => {
+      disposed = true;
+      cancelScheduled?.();
+    };
+  }, [cachedHighlightedHtml, code, isStreaming, language, themeName]);
+
+  const targetKey = `${language}:${themeName}:${code.length}:${code}`;
+  const highlightedHtml =
+    cachedHighlightedHtml ?? (asyncResult?.key === targetKey ? asyncResult.html : null);
+
+  if (highlightedHtml !== null) {
+    return <FindAwareShikiHtml html={highlightedHtml} sourceOffset={sourceOffset} />;
+  }
+  return <>{fallback}</>;
 }
 
 interface MarkdownRenderContextValue {
   isInsideLink: boolean;
+  previewVideoLinks: boolean;
   cwd: ChatMarkdownProps["cwd"];
+  threadId: ChatMarkdownProps["threadId"];
+  imageAttachmentIdsBySource: ReadonlyMap<string, string>;
   knownAbsoluteFilePaths: string[] | undefined;
   diffThemeName: DiffThemeName;
   isStreaming: boolean;
+  defaultWrapCode: boolean;
   isUserVariant: boolean;
   usesAutomaticBlockDirection: boolean;
   mentionReferences: ChatMarkdownProps["mentionReferences"];
   onImageExpand: ChatMarkdownProps["onImageExpand"];
   onOpenThread: ChatMarkdownProps["onOpenThread"];
+  renderThreadLink: ChatMarkdownProps["renderThreadLink"];
   onTaskToggle: ChatMarkdownProps["onTaskToggle"];
   resolvedTheme: ReturnType<typeof useTheme>["resolvedTheme"];
   terminalContexts: ChatMarkdownProps["terminalContexts"];
-  sourceText: string;
 }
 
 const MarkdownRenderContext = createContext<MarkdownRenderContextValue | null>(null);
+// Raw text changes every token; keeping it out of MarkdownRenderContext avoids re-rendering settled links, images and chips.
+const MarkdownSourceTextContext = createContext("");
+const MarkdownSourceTextReaderContext = createContext<() => string>(() => "");
 
-// Stable component types preserve code highlighting timers, copy state and image state.
-const GITHUB_ALERTS: Record<GithubAlertKind, { title: string; icon: LucideIcon }> = {
-  note: { title: "Note", icon: InfoIcon },
-  tip: { title: "Tip", icon: LightbulbIcon },
-  important: { title: "Important", icon: InfoIcon },
-  warning: { title: "Warning", icon: TriangleAlertIcon },
-  caution: { title: "Caution", icon: OctagonAlertIcon },
+const GITHUB_ALERTS: Record<GithubAlertKind, { titleKey: string; icon: LucideIcon }> = {
+  note: { titleKey: "chat:note", icon: InfoIcon },
+  tip: { titleKey: "chat:tip", icon: LightbulbIcon },
+  important: { titleKey: "chat:important", icon: InfoIcon },
+  warning: { titleKey: "chat:warning", icon: TriangleAlertIcon },
+  caution: { titleKey: "chat:caution", icon: OctagonAlertIcon },
 };
 
 function TechnicalBidiIsolate(props: { active: boolean; children: ReactNode }) {
@@ -1201,6 +1534,7 @@ function TechnicalBidiIsolate(props: { active: boolean; children: ReactNode }) {
 
 const MARKDOWN_COMPONENTS: Components = {
   blockquote: function MarkdownBlockquote({ node: _node, children, ...props }) {
+    const { t } = useTranslation();
     const kind = (props as { "data-github-alert"?: GithubAlertKind })["data-github-alert"];
     const alert = kind ? GITHUB_ALERTS[kind] : undefined;
     if (!alert) return <blockquote {...props}>{children}</blockquote>;
@@ -1209,7 +1543,7 @@ const MARKDOWN_COMPONENTS: Components = {
       <blockquote {...props}>
         <p className="markdown-alert-title">
           <Icon aria-hidden className="size-[1.1em] shrink-0" />
-          {alert.title}
+          {t(alert.titleKey)}
         </p>
         {children}
       </blockquote>
@@ -1224,12 +1558,12 @@ const MARKDOWN_COMPONENTS: Components = {
       knownAbsoluteFilePaths,
       resolvedTheme,
       onOpenThread,
+      renderThreadLink,
     } = context;
     const linkedContext = useMemo(
       () => ({ ...context, onImageExpand: undefined, isInsideLink: true }),
       [context],
     );
-    // Linked images belong to the link, not to the fullscreen gallery.
     const linkedChildren = (
       <MarkdownRenderContext.Provider value={linkedContext}>
         {children}
@@ -1242,11 +1576,15 @@ const MARKDOWN_COMPONENTS: Components = {
       : restoredHref?.startsWith("synara://thread/")
         ? decodeSynaraThreadLinkTarget(restoredHref.slice("synara://thread/".length))
         : null;
+    const customThreadLink = threadHref
+      ? (renderThreadLink?.(ThreadId.makeUnsafe(threadHref), linkedChildren) ?? null)
+      : null;
+    if (customThreadLink !== null) return customThreadLink;
     if (threadHref && onOpenThread) {
       return (
         <button
           type="button"
-          className="inline p-0 text-inherit underline decoration-foreground/30 underline-offset-2 hover:decoration-foreground/70"
+          className="chat-markdown-thread-link inline p-0 text-inherit underline decoration-foreground/30 underline-offset-2 hover:decoration-foreground/70"
           onClick={() => onOpenThread(ThreadId.makeUnsafe(threadHref))}
         >
           {linkedChildren}
@@ -1255,10 +1593,6 @@ const MARKDOWN_COMPONENTS: Components = {
     }
     const isExternalHttp = isExternalHttpHref(restoredHref);
     if (isUserVariant && isExternalHttp) {
-      // GFM autolinks a pasted URL before the chips plugin can see it; when the
-      // link text is just the URL itself, render the composer's link chip so a
-      // pasted link looks identical in the composer and in the sent bubble.
-      // Authored `[label](url)` links keep the regular anchor treatment below.
       const plainText = nodeToPlainText(children);
       if (
         plainText === restoredHref ||
@@ -1285,8 +1619,6 @@ const MARKDOWN_COMPONENTS: Components = {
           className={isExternalHttp ? MARKDOWN_EXTERNAL_LINK_CLASS_NAME : props.className}
           {...(isExternalHttp
             ? {
-                // A plain click on a pull request or issue follows the user's setting (in
-                // the app by default); cmd/ctrl-click keeps the default external open.
                 onClick: (event: React.MouseEvent) => {
                   if (event.metaKey || event.ctrlKey) return;
                   const openGitHubItem = resolveGitHubItemClickOpener(restoredHref, linkActions);
@@ -1327,15 +1659,55 @@ const MARKDOWN_COMPONENTS: Components = {
       </TechnicalBidiIsolate>
     );
   },
+  table: function MarkdownTableElement({ node, children, ...props }) {
+    const { usesAutomaticBlockDirection } = useContext(MarkdownRenderContext)!;
+    const start = node?.position?.start;
+    const end = node?.position?.end;
+    const source =
+      start?.offset === undefined || end?.offset === undefined
+        ? null
+        : { start: start.offset, end: end.offset, column: start.column };
+    return (
+      <MarkdownTable
+        source={source}
+        {...props}
+        dir={usesAutomaticBlockDirection ? "ltr" : undefined}
+      >
+        {children}
+      </MarkdownTable>
+    );
+  },
   pre: function MarkdownPre({ node, children, ...props }) {
-    const { sourceText, diffThemeName, isStreaming, usesAutomaticBlockDirection } =
-      useContext(MarkdownRenderContext)!;
+    const {
+      diffThemeName,
+      isStreaming,
+      defaultWrapCode,
+      isUserVariant,
+      usesAutomaticBlockDirection,
+      resolvedTheme,
+    } = useContext(MarkdownRenderContext)!;
+    const chatFindActive = useChatFindActive();
+    const sourceText = useContext(MarkdownSourceTextContext);
+    const renderInlineVisual = useContext(InlineVisualEmbedContext);
     const codeBlock = extractCodeBlock(children);
     if (!codeBlock) {
-      return <pre {...props}>{children}</pre>;
+      return (
+        <pre {...props} dir={usesAutomaticBlockDirection ? "ltr" : undefined}>
+          {children}
+        </pre>
+      );
     }
 
-    const fence = parseCodeFenceInfo(extractRawFenceInfo(codeBlock.className));
+    const rawFenceInfo = extractRawFenceInfo(codeBlock.className);
+    if (rawFenceInfo === INLINE_VISUAL_EMBED_FENCE && renderInlineVisual && !isUserVariant) {
+      const visualId = readInlineVisualEmbedId(codeBlock.code);
+      const visual = visualId === null ? null : renderInlineVisual(visualId);
+      if (visual !== null) return <div className="my-4 first:mt-0 last:mb-0">{visual}</div>;
+      // The fence streams in before its id is complete.
+      if (isStreaming && visualId === null) return null;
+    }
+
+    const fence = parseCodeFenceInfo(rawFenceInfo);
     const code = dedentCode(codeBlock.code);
     const blockStart = node?.position?.start?.offset ?? 0;
     const codeOffsetInSource = sourceText.indexOf(code, blockStart);
@@ -1348,38 +1720,62 @@ const MARKDOWN_COMPONENTS: Components = {
       </pre>
     );
 
+    // A fenced file reference keeps its code view; only an authored mermaid fence
+    // becomes a diagram, and the info string is matched without regard to casing.
+    const rendersDiagram =
+      fence.language.toLowerCase() === "mermaid" &&
+      !fence.isFileReference &&
+      code.trim().length > 0 &&
+      !isStreaming &&
+      !chatFindActive &&
+      code.length <= MAX_MERMAID_DIAGRAM_LENGTH;
+
     return (
       <MarkdownCodeBlock
         code={code}
         fence={fence}
         direction={usesAutomaticBlockDirection ? "ltr" : undefined}
+        defaultWrap={defaultWrapCode}
+        allowWrap={!rendersDiagram}
       >
-        {code.length > MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS ? (
+        {rendersDiagram ? (
+          <CodeHighlightErrorBoundary fallback={highlightedFallback}>
+            <Suspense fallback={<MermaidDiagramSkeleton />}>
+              <LazyMermaidDiagram
+                code={code}
+                theme={resolvedTheme === "dark" ? "dark" : "light"}
+                fallback={highlightedFallback}
+                pending={<MermaidDiagramSkeleton />}
+              />
+            </Suspense>
+          </CodeHighlightErrorBoundary>
+        ) : code.length > MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS ? (
           highlightedFallback
         ) : (
           <CodeHighlightErrorBoundary fallback={highlightedFallback}>
-            <Suspense fallback={highlightedFallback}>
-              <SuspenseShikiCodeBlock
-                language={fence.language}
-                code={code}
-                themeName={diffThemeName}
-                isStreaming={isStreaming}
-                sourceOffset={sourceOffset}
-              />
-            </Suspense>
+            <AsyncShikiCodeBlock
+              language={fence.language}
+              code={code}
+              themeName={diffThemeName}
+              isStreaming={isStreaming}
+              sourceOffset={sourceOffset}
+              fallback={highlightedFallback}
+            />
           </CodeHighlightErrorBoundary>
         )}
       </MarkdownCodeBlock>
     );
   },
   code: function MarkdownInlineCode({ node, className, children, ...props }) {
-    const { sourceText, knownAbsoluteFilePaths, cwd, resolvedTheme, usesAutomaticBlockDirection } =
-      useContext(MarkdownRenderContext)!;
-    // Fenced blocks carry a `language-*` class and are rendered by `pre`;
-    // only inline code (no class) that names a file becomes an openable
-    // mention chip. Absolute local paths chip immediately. Relative names
-    // chip only when that file actually exists in the chat workspace.
-    if (!className) {
+    const {
+      knownAbsoluteFilePaths,
+      cwd,
+      resolvedTheme,
+      usesAutomaticBlockDirection,
+      isInsideLink,
+    } = useContext(MarkdownRenderContext)!;
+    const sourceText = useContext(MarkdownSourceTextContext);
+    if (!className && !isInsideLink) {
       const filePath = inlineCodeFilePath(nodeToPlainText(children));
       if (filePath) {
         const nodeStart = node?.position?.start?.offset ?? 0;
@@ -1421,16 +1817,31 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
   img: function MarkdownImage({ node: _node, src, alt: altProp, ...props }) {
-    const { cwd, onImageExpand, isInsideLink } = useContext(MarkdownRenderContext)!;
+    const { cwd, threadId, imageAttachmentIdsBySource, onImageExpand, isInsideLink } =
+      useContext(MarkdownRenderContext)!;
     const alt = altProp ?? "";
     const restoredSrc = src ? restoreLiteralDollarPlaceholders(src) : "";
-    if (isLocalImageMarkdownSrc(restoredSrc)) {
+    const attachmentId = imageAttachmentIdsBySource.get(normalizeMarkdownImagePath(restoredSrc));
+    if (attachmentId || isLocalImageMarkdownSrc(restoredSrc)) {
       return (
         <GeneratedMarkdownImage
           src={restoredSrc}
           alt={alt}
           cwd={cwd}
+          threadId={threadId}
+          attachmentId={attachmentId}
           onImageExpand={onImageExpand}
+          isLinked={isInsideLink}
+        />
+      );
+    }
+    if (isLocalVideoMarkdownSrc(restoredSrc)) {
+      return (
+        <GeneratedMarkdownVideo
+          src={restoredSrc}
+          alt={alt}
+          cwd={cwd}
+          threadId={threadId}
           isLinked={isInsideLink}
         />
       );
@@ -1462,7 +1873,6 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
   li: function MarkdownListItem({ node, children, ...props }) {
-    // Task items carry their source line down to the checkbox via context.
     const isTaskItem =
       typeof props.className === "string" && props.className.includes("task-list-item");
     const sourceLine = node?.position?.start.line ?? null;
@@ -1484,10 +1894,7 @@ const MARKDOWN_COMPONENTS: Components = {
     }
     return <input {...props} />;
   },
-  // Custom elements emitted by the composer-chips remark plugin (user
-  // variant only; they never appear in assistant markdown). `Components`
-  // only models intrinsic tags, so these entries are typed on their own
-  // and cast into the map.
+  // `Components` only models intrinsic tags, so these custom elements are typed separately and cast into the map.
   ...({
     [COMPOSER_CHIP_TAG_NAME]: function MarkdownComposerChip(props: {
       className?: string | undefined;
@@ -1539,12 +1946,20 @@ const MARKDOWN_COMPONENTS: Components = {
   } as unknown as Components),
 };
 
+function stringArraysEqual(previous: readonly string[], next: readonly string[]): boolean {
+  return previous.length === next.length && previous.every((value, index) => value === next[index]);
+}
+
 function ChatMarkdown({
   text,
   cwd,
+  threadId,
+  previewVideoLinks,
+  imageAttachments,
   directionMode: directionModeProp,
   wikiLinkRoot,
   isStreaming: isStreamingProp,
+  defaultWrapCode: defaultWrapCodeProp,
   className: classNameProp,
   style,
   onImageExpand,
@@ -1556,23 +1971,43 @@ function ChatMarkdown({
   mentionReferences,
   terminalContexts,
   onOpenThread,
+  renderThreadLink,
   parseHtml: parseHtmlProp,
+  shareParse: shareParseProp,
 }: ChatMarkdownProps) {
-  // Defaults applied with ?? in the body, not in the destructuring: default
-  // values in parameter destructuring make React Compiler 1.0.0 bail on the
-  // whole component (BuildHIR AssignmentPattern), losing its auto-memoization.
+  // Defaults go in the body: destructuring defaults make React Compiler 1.0.0 bail on the component (BuildHIR AssignmentPattern).
   const isStreaming = isStreamingProp ?? false;
+  const defaultWrapCode = defaultWrapCodeProp ?? false;
   const className = classNameProp ?? "text-chat leading-relaxed";
   const variant = variantProp ?? "assistant";
   const directionMode = directionModeProp ?? "off";
   const usesAutomaticBlockDirection = directionMode === "auto-blocks";
+  const textDirection = useMemo(
+    () => (usesAutomaticBlockDirection ? resolveMarkdownTextDirection(text) : undefined),
+    [text, usesAutomaticBlockDirection],
+  );
   const parseHtml = parseHtmlProp ?? false;
   const findQuery = findQueryProp ?? "";
   const findActiveRange = findActiveRangeProp ?? null;
   const { resolvedTheme } = useTheme();
   const diffThemeName = resolveDiffThemeName(resolvedTheme);
   const isUserVariant = variant === "user";
-  const extractedAbsoluteFilePaths = useMemo(() => extractAbsoluteFilesystemPaths(text), [text]);
+  const imageAttachmentIdsBySource = useMemo(() => {
+    const aliases = new Map<string, string>();
+    if (!isUserVariant) {
+      for (const attachment of imageAttachments ?? []) {
+        if (attachment.type === "image" && attachment.sourcePath) {
+          aliases.set(attachment.sourcePath, attachment.id);
+        }
+      }
+    }
+    return aliases;
+  }, [imageAttachments, isUserVariant]);
+  // A fresh array per streamed token would rebuild the render context and re-render every link and code node.
+  const extractedAbsoluteFilePaths = useStableValue(
+    useMemo(() => extractAbsoluteFilesystemPaths(text), [text]),
+    stringArraysEqual,
+  );
   const knownAbsoluteFilePaths = useMemo(() => {
     if (
       (knownAbsoluteFilePathsProp === undefined || knownAbsoluteFilePathsProp.length === 0) &&
@@ -1582,31 +2017,60 @@ function ChatMarkdown({
     }
     return [...new Set([...(knownAbsoluteFilePathsProp ?? []), ...extractedAbsoluteFilePaths])];
   }, [extractedAbsoluteFilePaths, knownAbsoluteFilePathsProp]);
-  // Reveal streamed text at a steady, adaptive cadence so tokens appear fluidly instead of
-  // in the ~100ms network clumps that land in the store. No-ops (returns `text`) when not
-  // streaming or under reduced motion. Governs cadence only; the deferred value below still
-  // bounds the markdown re-parse cost.
   const smoothedText = useSmoothStreamedText(text, isStreaming);
-  // The dollar rewrite exists to disambiguate math from currency; the user
-  // variant has no math, so its text must stay byte-for-byte what was typed.
-  // Table repair runs first so find offsets use the same normalized text.
-  const normalizedText = useMemo(
-    () =>
-      isUserVariant
-        ? smoothedText
-        : protectLiteralMarkdownDollars(repairMarkdownTableDelimiters(smoothedText)),
-    [isUserVariant, smoothedText],
-  );
-  // While streaming, let React deprioritize and coalesce the markdown re-parse so a
-  // fast token stream (one flush per ~100ms) doesn't re-render the full ReactMarkdown
-  // tree on every flush. The deferred value always converges to the latest text, and
-  // completed messages render the exact current text immediately (no visual change).
-  const deferredNormalizedText = useDeferredValue(normalizedText);
-  const renderedText = isStreaming ? deferredNormalizedText : normalizedText;
+  // The user variant has no math, so its text stays byte-for-byte as typed; table repair runs first so find offsets match.
   const sourceText = useMemo(
-    () => (isUserVariant ? text : repairMarkdownTableDelimiters(text)),
+    () => (isUserVariant || !text.includes("|") ? text : repairMarkdownTableDelimiters(text)),
     [isUserVariant, text],
   );
+  const normalizedMarkdown = useMemo(() => {
+    if (isUserVariant) return { text: smoothedText, hasMath: false };
+    const repairedText =
+      smoothedText === text
+        ? sourceText
+        : smoothedText.includes("|")
+          ? repairMarkdownTableDelimiters(smoothedText)
+          : smoothedText;
+    return repairedText.includes("$") ||
+      repairedText.includes("\\(") ||
+      repairedText.includes("\\[")
+      ? protectLiteralMarkdownDollars(repairedText)
+      : { text: repairedText, hasMath: false };
+  }, [isUserVariant, smoothedText, text, sourceText]);
+  const deferredMarkdown = useDeferredValue(normalizedMarkdown);
+  const { text: renderedText, hasMath: needsMathPlugins } = isStreaming
+    ? deferredMarkdown
+    : normalizedMarkdown;
+  // Authored HTML previews go through rehype-raw, which re-parses positions, and are never streamed.
+  const splitBlocks = isStreaming && !isUserVariant && !parseHtml;
+  const [mathPlugins, setMathPlugins] = useState<MathPluginsBundle | null>(() => cachedMathPlugins);
+  const [authoredHtmlPlugins, setAuthoredHtmlPlugins] = useState<AuthoredHtmlPluginsBundle | null>(
+    () => cachedAuthoredHtmlPlugins,
+  );
+  useEffect(() => {
+    if (!needsMathPlugins || mathPlugins !== null) return;
+    let cancelled = false;
+    void loadMathPlugins().then((loaded) => {
+      if (!cancelled) setMathPlugins(loaded);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsMathPlugins, mathPlugins]);
+  useEffect(() => {
+    if (!parseHtml || isUserVariant || authoredHtmlPlugins !== null) return;
+    let cancelled = false;
+    void loadAuthoredHtmlPlugins().then((loaded) => {
+      if (!cancelled) setAuthoredHtmlPlugins(loaded);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [parseHtml, isUserVariant, authoredHtmlPlugins]);
+  // Without a find query keep the provider value stable instead of recomputing it per streamed token.
+  const normalizedFindQuery = normalizeFindQuery(findQuery);
+  const findSourceText = normalizedFindQuery.length > 0 ? sourceText : "";
+  const readSourceText = useStableCallback(() => sourceText);
   const composerChipsRemarkPlugin = useMemo(
     () =>
       isUserVariant
@@ -1620,62 +2084,94 @@ function ChatMarkdown({
         : null,
     [isUserVariant, mentionReferences, terminalContexts],
   );
+  const activeMathPlugin = needsMathPlugins ? mathPlugins : null;
   const remarkPlugins = useMemo<MarkdownRemarkPlugins>(() => {
     if (composerChipsRemarkPlugin) {
       return [...USER_MARKDOWN_REMARK_PLUGINS, composerChipsRemarkPlugin, remarkFindableText];
     }
     return [
-      ...MARKDOWN_REMARK_PLUGINS,
+      ...(activeMathPlugin
+        ? [
+            remarkGfm,
+            activeMathPlugin.remarkMath,
+            remarkGithubAlerts,
+            remarkHtmlBreaks,
+            remarkImageRows,
+          ]
+        : BASE_MARKDOWN_REMARK_PLUGINS),
       [remarkWikiLinks, { root: wikiLinkRoot ?? cwd }],
       remarkFindableText,
     ];
-  }, [composerChipsRemarkPlugin, wikiLinkRoot, cwd]);
+  }, [composerChipsRemarkPlugin, activeMathPlugin, wikiLinkRoot, cwd]);
+  const activeAuthoredHtmlPlugins =
+    !isUserVariant && parseHtml ? (authoredHtmlPlugins?.plugins ?? null) : null;
   const rehypePlugins = useMemo<MarkdownRehypePlugins>(() => {
-    // Raw HTML is only enabled for authored local-file previews. Sanitize
-    // immediately after parsing so scripts, event handlers, and unsafe URL
-    // schemes never reach React's renderer.
+    // Sanitize immediately after parsing so scripts, event handlers and unsafe URL schemes never reach React.
+    const mathAndLiteralRehype: MarkdownRehypePlugins = activeMathPlugin
+      ? [
+          [rehypeTableLayout, restoreLiteralDollarPlaceholders],
+          activeMathPlugin.rehypeKatex,
+          rehypeRestoreLiteralDollars,
+        ]
+      : BASE_MARKDOWN_REHYPE_PLUGINS;
     const basePlugins: MarkdownRehypePlugins = isUserVariant
       ? USER_MARKDOWN_REHYPE_PLUGINS
-      : parseHtml
-        ? [rehypeRaw, [rehypeSanitize, AUTHORED_HTML_SCHEMA], ...MARKDOWN_REHYPE_PLUGINS]
-        : MARKDOWN_REHYPE_PLUGINS;
+      : activeAuthoredHtmlPlugins
+        ? [...activeAuthoredHtmlPlugins, ...mathAndLiteralRehype]
+        : mathAndLiteralRehype;
     return usesAutomaticBlockDirection ? [...basePlugins, rehypeBidiBlockDirection] : basePlugins;
-  }, [isUserVariant, parseHtml, usesAutomaticBlockDirection]);
+  }, [isUserVariant, activeAuthoredHtmlPlugins, activeMathPlugin, usesAutomaticBlockDirection]);
+  const parseCacheScope =
+    !shareParseProp || isStreaming || composerChipsRemarkPlugin
+      ? null
+      : `${activeAuthoredHtmlPlugins ? 1 : 0}${activeMathPlugin ? 1 : 0}${usesAutomaticBlockDirection ? 1 : 0}:${wikiLinkRoot ?? cwd ?? ""}`;
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const hadFindHighlightRef = useRef(false);
   useLayoutEffect(() => {
+    const hasFind = normalizedFindQuery.length > 0 || findActiveRange !== null;
+    if (!hasFind && !hadFindHighlightRef.current) return;
+    hadFindHighlightRef.current = hasFind;
     applyActiveChatFindMatch(rootRef.current, findActiveRange);
-  }, [findActiveRange, findQuery, renderedText]);
+  }, [findActiveRange, normalizedFindQuery, renderedText]);
   const renderContext = useMemo<MarkdownRenderContextValue>(
     () => ({
       isInsideLink: false,
+      previewVideoLinks: !isUserVariant && !!previewVideoLinks,
       cwd,
+      threadId,
+      imageAttachmentIdsBySource,
       knownAbsoluteFilePaths,
       diffThemeName,
       isStreaming,
+      defaultWrapCode,
       isUserVariant,
       usesAutomaticBlockDirection,
       mentionReferences,
       onImageExpand,
       onOpenThread,
+      renderThreadLink,
       onTaskToggle,
       resolvedTheme,
       terminalContexts,
-      sourceText,
     }),
     [
       cwd,
+      threadId,
+      previewVideoLinks,
+      imageAttachmentIdsBySource,
       knownAbsoluteFilePaths,
       diffThemeName,
       isStreaming,
+      defaultWrapCode,
       isUserVariant,
       usesAutomaticBlockDirection,
       mentionReferences,
       onImageExpand,
       onOpenThread,
+      renderThreadLink,
       onTaskToggle,
       resolvedTheme,
       terminalContexts,
-      sourceText,
     ],
   );
 
@@ -1684,20 +2180,27 @@ function ChatMarkdown({
       ref={rootRef}
       className={`chat-markdown ${isUserVariant ? "chat-markdown--user " : ""}w-full min-w-0 ${className} text-foreground`}
       {...(usesAutomaticBlockDirection ? { "data-direction-mode": "auto-blocks" } : {})}
+      dir={textDirection}
       style={style}
     >
       <ChatFindRenderProvider
         query={findQuery}
-        sourceText={sourceText}
+        sourceText={findSourceText}
         activeRange={findActiveRange}
       >
         <MarkdownRenderContext.Provider value={renderContext}>
-          <ParsedMarkdown
-            text={renderedText}
-            remarkPlugins={remarkPlugins}
-            rehypePlugins={rehypePlugins}
-            components={MARKDOWN_COMPONENTS}
-          />
+          <MarkdownSourceTextContext.Provider value={findSourceText}>
+            <MarkdownSourceTextReaderContext.Provider value={readSourceText}>
+              <ParsedMarkdown
+                text={renderedText}
+                splitBlocks={splitBlocks}
+                remarkPlugins={remarkPlugins}
+                rehypePlugins={rehypePlugins}
+                components={MARKDOWN_COMPONENTS}
+                parseCacheScope={parseCacheScope}
+              />
+            </MarkdownSourceTextReaderContext.Provider>
+          </MarkdownSourceTextContext.Provider>
         </MarkdownRenderContext.Provider>
       </ChatFindRenderProvider>
     </div>

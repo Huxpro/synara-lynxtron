@@ -4,10 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
+import { FilesystemBrowseInput, FilesystemBrowseResult } from "@synara/contracts";
+import { Schema } from "effect";
 import { afterEach, assert, describe, expect, it, vi } from "vitest";
 
 import * as ProcessRunner from "./processRunner";
 import {
+  browseWorkspaceEntries,
+  createWorkspaceFolder,
   clearWorkspaceIndexCache,
   discoverProjectScripts,
   listWorkspaceDirectories,
@@ -15,6 +19,7 @@ import {
   searchWorkspaceContent,
   searchWorkspaceEntries,
   resolveWorkspaceFileReferences,
+  resolveWorkspaceEntry,
 } from "./workspaceEntries";
 
 const tempDirs: string[] = [];
@@ -90,7 +95,6 @@ describe("searchWorkspaceEntries", () => {
     const paths = result.entries.map((entry) => entry.path);
 
     assert.strictEqual(paths[0], "apps/web/src/lib/central-icons.tsx");
-    // The directory-only matches still appear, just after everything named "cent…".
     assert.include(paths, "apps/web/public/central-icons-fill/3d.svg");
   });
 
@@ -420,8 +424,6 @@ describe("searchWorkspaceEntries", () => {
     clearWorkspaceIndexCache(cwd);
     await staleBuild;
 
-    // The pre-invalidation build must not have re-seeded the cache, so this
-    // search triggers a fresh walk instead of serving the stale snapshot.
     await searchWorkspaceEntries({ cwd, query: "", limit: 100 });
 
     assert.equal(rootReadCount, 2);
@@ -472,6 +474,76 @@ describe("searchLocalEntries", () => {
   });
 });
 
+describe("browseWorkspaceEntries", () => {
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0, tempDirs.length)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("creates only one new child of an existing parent and never replaces an existing folder", async () => {
+    const root = makeTempDir("synara-picker-mkdir-");
+    const fullPath = await createWorkspaceFolder({ parentPath: root, name: "New project" });
+    const { entries } = await browseWorkspaceEntries({ partialPath: root + "/" });
+    expect(entries).toEqual([{ name: "New project", fullPath }]);
+    await expect(
+      createWorkspaceFolder({ parentPath: root, name: "New project" }),
+    ).rejects.toMatchObject({ code: "EEXIST" });
+    await expect(
+      createWorkspaceFolder({ parentPath: path.join(root, "absent"), name: "child" }),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    for (const name of ["../escape", "child/escape", "child\\\\escape"]) {
+      await expect(createWorkspaceFolder({ parentPath: root, name })).rejects.toThrow(
+        "valid folder name",
+      );
+    }
+  });
+
+  it("resolves bare and explicit relative browse paths against cwd", async () => {
+    const root = makeTempDir("synara-relative-browse-");
+    const child = path.join(root, "child");
+    fs.mkdirSync(child);
+    for (const partialPath of ["chi", "./chi"]) {
+      await expect(browseWorkspaceEntries({ partialPath, cwd: root })).resolves.toEqual({
+        parentPath: root,
+        entries: [{ name: "child", fullPath: child }],
+      });
+    }
+    await expect(browseWorkspaceEntries({ partialPath: "child/", cwd: root })).resolves.toEqual({
+      parentPath: child,
+      entries: [],
+    });
+  });
+
+  it("keeps folder names with surrounding whitespace encodable over RPC", async () => {
+    const root = makeTempDir("synara-filesystem-browse-");
+    fs.mkdirSync(path.join(root, "Photos ", "2026"), { recursive: true });
+    fs.mkdirSync(path.join(root, " Archive"));
+    writeFile(root, "notes.txt");
+    const encode = Schema.encodeUnknownSync(FilesystemBrowseResult);
+
+    const listing = await browseWorkspaceEntries({ partialPath: `${root}/` });
+    expect(encode(listing)).toEqual({
+      parentPath: root,
+      entries: [
+        { name: " Archive", fullPath: path.join(root, " Archive") },
+        { name: "Photos ", fullPath: path.join(root, "Photos ") },
+      ],
+    });
+
+    const nested = await browseWorkspaceEntries(
+      Schema.decodeUnknownSync(FilesystemBrowseInput)({
+        cwd: path.join(root, "Photos "),
+        partialPath: "./",
+      }),
+    );
+    expect(encode(nested)).toEqual({
+      parentPath: path.join(root, "Photos "),
+      entries: [{ name: "2026", fullPath: path.join(root, "Photos ", "2026") }],
+    });
+  });
+});
+
 describe("listWorkspaceDirectories", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -504,7 +576,6 @@ describe("listWorkspaceDirectories", () => {
       ).rejects.toThrow("outside the workspace root");
     }
 
-    // Traversal that stays contained inside the root is still allowed.
     const contained = await listWorkspaceDirectories({
       cwd,
       includeFiles: true,
@@ -523,7 +594,6 @@ describe("listWorkspaceDirectories", () => {
       listWorkspaceDirectories({ cwd, includeFiles: true, relativePath: "innocent" }),
     ).rejects.toThrow("outside the workspace root");
 
-    // A symlink that resolves inside the root is still allowed.
     writeFile(cwd, "docs/guide.md", "# guide");
     fs.symlinkSync(path.join(cwd, "docs"), path.join(cwd, "docs-alias"));
     const contained = await listWorkspaceDirectories({
@@ -532,6 +602,63 @@ describe("listWorkspaceDirectories", () => {
       relativePath: "docs-alias",
     });
     expect(contained.entries.map((entry) => entry.name)).toEqual(["guide.md"]);
+  });
+});
+
+describe("resolveWorkspaceEntry", () => {
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0, tempDirs.length)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies relative files, directories and missing paths", async () => {
+    const cwd = makeTempDir("synara-workspace-resolve-entry-");
+    writeFile(cwd, "src/app.ts", "export {};");
+    fs.mkdirSync(path.join(cwd, "docs"), { recursive: true });
+
+    expect(await resolveWorkspaceEntry({ cwd, path: "src/app.ts" })).toEqual({ kind: "file" });
+    expect(await resolveWorkspaceEntry({ cwd, path: "docs" })).toEqual({ kind: "directory" });
+    expect(await resolveWorkspaceEntry({ cwd, path: "missing" })).toEqual({ kind: "missing" });
+  });
+
+  it("classifies absolute paths and keeps relative escapes missing", async () => {
+    const cwd = makeTempDir("synara-workspace-resolve-entry-");
+    const outside = makeTempDir("synara-workspace-resolve-entry-outside-");
+    fs.mkdirSync(path.join(outside, "folder"), { recursive: true });
+    writeFile(outside, "note.txt", "outside");
+
+    expect(await resolveWorkspaceEntry({ path: path.join(outside, "note.txt") })).toEqual({
+      kind: "file",
+    });
+    expect(await resolveWorkspaceEntry({ path: path.join(outside, "folder") })).toEqual({
+      kind: "directory",
+    });
+    expect(await resolveWorkspaceEntry({ cwd, path: "../" })).toEqual({ kind: "missing" });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "resolves only directory aliases inside the workspace",
+    async () => {
+      const cwd = makeTempDir("synara-workspace-resolve-entry-");
+      const outside = makeTempDir("synara-workspace-resolve-entry-outside-");
+      fs.mkdirSync(path.join(cwd, "docs"));
+      fs.symlinkSync(path.join(cwd, "docs"), path.join(cwd, "docs-alias"));
+      fs.symlinkSync(outside, path.join(cwd, "external-alias"));
+
+      expect(await resolveWorkspaceEntry({ cwd, path: "docs-alias" })).toEqual({
+        kind: "directory",
+      });
+      expect(await resolveWorkspaceEntry({ cwd, path: "external-alias" })).toEqual({
+        kind: "missing",
+      });
+    },
+  );
+
+  it("requires a workspace for relative paths", async () => {
+    await expect(resolveWorkspaceEntry({ path: "docs" })).rejects.toThrow(
+      "A workspace is required to resolve a relative entry.",
+    );
   });
 });
 
@@ -627,6 +754,7 @@ describe("searchWorkspaceContent", () => {
       "export const a = 1;\nexport function findMe() {\n  return true;\n}\n",
     );
     writeFile(cwd, "src/other.ts", "const FINDME = 'x';\n");
+    writeFile(cwd, "src/unicode.ts", `${"İ".repeat(16)}\nfindMe\nunrelated line\n`);
     writeFile(cwd, "README.md", "not a match\n");
 
     const result = await searchWorkspaceContent({ cwd, query: "findme" });
@@ -635,6 +763,7 @@ describe("searchWorkspaceContent", () => {
     expect(result.matches).toEqual([
       { path: "src/index.ts", lineNumber: 2, lineText: "export function findMe() {" },
       { path: "src/other.ts", lineNumber: 1, lineText: "const FINDME = 'x';" },
+      { path: "src/unicode.ts", lineNumber: 2, lineText: "findMe" },
     ]);
   });
 
@@ -703,8 +832,6 @@ describe("searchWorkspaceContent", () => {
   });
 
   it("scans files past the first 2000 in alphabetical order", async () => {
-    // Regression guard: a fixed file-count cap applied to the sorted index
-    // used to permanently exclude files late in the alphabet from every query.
     const cwd = makeTempDir("synara-content-search-no-count-cap-");
     fs.mkdirSync(path.join(cwd, "bulk"), { recursive: true });
     for (let index = 0; index < 2_000; index += 1) {
@@ -721,5 +848,151 @@ describe("searchWorkspaceContent", () => {
       { path: "zzz-last.txt", lineNumber: 1, lineText: "needle at the end of the alphabet" },
     ]);
     expect(result.truncated).toBe(false);
+  });
+
+  it("returns exact localeCompare top-limit results, stops early across 200 files, and preserves exact truncated flag", async () => {
+    const cwd = makeTempDir("synara-content-search-early-stop-");
+    for (let index = 0; index < 200; index += 1) {
+      writeFile(cwd, `src/file-${String(index).padStart(3, "0")}.ts`, `needle ${index}\n`);
+    }
+
+    const originalOpen = fsPromises.open.bind(fsPromises);
+    let openCount = 0;
+    vi.spyOn(fsPromises, "open").mockImplementation(async (filePath, ...rest) => {
+      openCount += 1;
+      if (String(filePath).endsWith("file-000.ts")) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      return originalOpen(filePath, ...rest);
+    });
+
+    const limited = await searchWorkspaceContent({ cwd, query: "needle", limit: 4 });
+    expect(limited.matches.map((match) => match.path)).toEqual([
+      "src/file-000.ts",
+      "src/file-001.ts",
+      "src/file-002.ts",
+      "src/file-003.ts",
+    ]);
+    expect(limited.truncated).toBe(true);
+    expect(openCount).toBeLessThan(100);
+
+    vi.restoreAllMocks();
+    const exactDir = makeTempDir("synara-content-search-exact-limit-");
+    for (let index = 0; index < 6; index += 1) {
+      writeFile(exactDir, `src/exact-${index}.ts`, `needle ${index}\n`);
+    }
+    const exact = await searchWorkspaceContent({ cwd: exactDir, query: "needle", limit: 6 });
+    expect(exact.matches).toHaveLength(6);
+    expect(exact.truncated).toBe(false);
+  });
+
+  it("preserves Unicode case-folding parity for ASCII queries and rejects multiline queries", async () => {
+    const cwd = makeTempDir("synara-content-search-unicode-parity-");
+    writeFile(cwd, "src/kelvin.ts", "Key\nKEY\n");
+    writeFile(cwd, "src/dotted.ts", "xİ\n");
+    writeFile(cwd, "src/multiline.ts", "ab\ncd\n");
+
+    const kelvinResult = await searchWorkspaceContent({ cwd, query: "key" });
+    expect(kelvinResult.matches).toEqual([
+      { path: "src/kelvin.ts", lineNumber: 1, lineText: "Key" },
+      { path: "src/kelvin.ts", lineNumber: 2, lineText: "KEY" },
+    ]);
+
+    const dottedResult = await searchWorkspaceContent({ cwd, query: "xi" });
+    expect(dottedResult.matches).toEqual([
+      { path: "src/dotted.ts", lineNumber: 1, lineText: "xİ" },
+    ]);
+
+    const multilineResult = await searchWorkspaceContent({ cwd, query: "ab\ncd" });
+    expect(multilineResult).toEqual({ matches: [], truncated: false });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "re-verifies canonical containment if a directory is swapped for an escaping symlink mid-search",
+    async () => {
+      const cwd = makeTempDir("synara-content-search-dir-swap-");
+      const outside = makeTempDir("synara-content-search-dir-swap-outside-");
+      writeFile(outside, "b.txt", "outside needle\n");
+      writeFile(cwd, "sub/a.txt", "safe file\n");
+      writeFile(cwd, "sub/b.txt", "inside needle\n");
+
+      // Warm index before search so sub/a.txt and sub/b.txt are already listed.
+      await searchWorkspaceEntries({ cwd, query: "sub", limit: 10 });
+
+      const originalOpen = fsPromises.open.bind(fsPromises);
+      const originalRealpath = fsPromises.realpath.bind(fsPromises);
+      let swapped = false;
+      vi.spyOn(fsPromises, "realpath").mockImplementation(async (targetPath, ...rest) => {
+        if (String(targetPath).endsWith(`${path.sep}sub${path.sep}b.txt`)) {
+          // Wait until a.txt triggers the directory swap before resolving b.txt.
+          while (!swapped) {
+            await new Promise((resolve) => setTimeout(resolve, 2));
+          }
+        }
+        return originalRealpath(targetPath, ...rest);
+      });
+      vi.spyOn(fsPromises, "open").mockImplementation(async (targetPath, ...rest) => {
+        if (!swapped && String(targetPath).endsWith(`${path.sep}sub${path.sep}a.txt`)) {
+          fs.rmSync(path.join(cwd, "sub"), { recursive: true, force: true });
+          fs.symlinkSync(outside, path.join(cwd, "sub"));
+          swapped = true;
+        }
+        return originalOpen(targetPath, ...rest);
+      });
+
+      const result = await searchWorkspaceContent({ cwd, query: "needle" });
+      expect(result.matches).toEqual([]);
+    },
+  );
+
+  it("matches non-ASCII queries case-insensitively and follows intra-workspace symlinks", async () => {
+    const cwd = makeTempDir("synara-content-search-nonascii-");
+    writeFile(cwd, "src/menu.ts", "const drink = 'CAFÉ latte';\n");
+    if (process.platform !== "win32") {
+      fs.symlinkSync(path.join(cwd, "src/menu.ts"), path.join(cwd, "src/menu-link.ts"));
+      runGit(cwd, ["init"]);
+      runGit(cwd, ["add", "src/menu.ts", "src/menu-link.ts"]);
+    }
+
+    const result = await searchWorkspaceContent({ cwd, query: "café" });
+    expect(result.matches.some((match) => match.path === "src/menu.ts")).toBe(true);
+    if (process.platform !== "win32") {
+      expect(result.matches.some((match) => match.path === "src/menu-link.ts")).toBe(true);
+    }
+  });
+
+  it("aborts content and local searches promptly both before start and mid-flight", async () => {
+    const cwd = makeTempDir("synara-content-search-abort-");
+    for (let index = 0; index < 120; index += 1) {
+      writeFile(cwd, `src/file-${String(index).padStart(3, "0")}.ts`, `no match ${index}\n`);
+    }
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      searchWorkspaceContent({ cwd, query: "needle" }, preAborted.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    await expect(
+      searchLocalEntries({ rootPath: cwd, query: "src" }, preAborted.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    // Prewarm index so the mid-flight abort exercises file scanning itself.
+    await searchWorkspaceEntries({ cwd, query: "file", limit: 10 });
+    const midFlight = new AbortController();
+    const originalOpen = fsPromises.open.bind(fsPromises);
+    let opened = 0;
+    vi.spyOn(fsPromises, "open").mockImplementation(async (targetPath, ...rest) => {
+      opened += 1;
+      if (opened === 5) {
+        midFlight.abort();
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return originalOpen(targetPath, ...rest);
+    });
+
+    await expect(
+      searchWorkspaceContent({ cwd, query: "needle" }, midFlight.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(opened).toBeLessThan(60);
   });
 });

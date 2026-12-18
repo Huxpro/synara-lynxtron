@@ -9,7 +9,7 @@ import type {
   ProjectSearchEntriesResult,
   ProjectSearchLocalEntriesResult,
 } from "@synara/contracts";
-import { PROJECT_SEARCH_CONTENT_MIN_QUERY_LENGTH } from "@synara/contracts";
+import { PROJECT_SEARCH_CONTENT_MIN_QUERY_LENGTH, ThreadId } from "@synara/contracts";
 import { isLocalAbsolutePath } from "@synara/shared/path";
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { ensureNativeApi } from "~/nativeApi";
@@ -17,6 +17,7 @@ import {
   EXPENSIVE_READ_RETRY_OPTIONS,
   expensiveReadErrorRefetchInterval,
 } from "./expensiveReadRetry";
+import { createActivityRefreshThrottle } from "./activityRefreshThrottle";
 import { resolveWorkspaceFileReferenceBatched } from "./workspaceFileReferenceBatch";
 
 export const projectQueryKeys = {
@@ -25,7 +26,11 @@ export const projectQueryKeys = {
     ["projects", "list-directories", cwd, relativePath, includeFiles] as const,
   readFile: (cwd: string | null, relativePath: string | null) =>
     ["projects", "read-file", cwd, relativePath] as const,
-  localPreviewGrant: (path: string | null) => ["projects", "local-preview-grant", path] as const,
+  localPreviewGrant: (
+    path: string | null,
+    cwd: string | null = null,
+    threadId: string | null = null,
+  ) => ["projects", "local-preview-grant", path, cwd, threadId] as const,
   resolveOutOfRootFileReference: (cwd: string | null, relativePath: string | null) =>
     ["projects", "resolve-out-of-root-file-reference", cwd, relativePath] as const,
   resolveWorkspaceFileReference: (cwd: string | null, relativePath: string | null) =>
@@ -54,11 +59,7 @@ const activeProjectFileRefreshes = new WeakMap<
   Map<string, ActiveProjectFileRefresh>
 >();
 
-/**
- * Revalidates one active file read from scratch. A watcher can emit while the
- * initial read is still in flight; invalidation alone would join that older
- * fetch and let pre-change contents become the new cache value.
- */
+/** A watcher can emit while the first read is in flight; invalidation alone would join it and cache pre-change contents. */
 export function refetchFreshProjectFileQuery(
   queryClient: QueryClient,
   input: { readonly cwd: string | null; readonly relativePath: string | null },
@@ -104,8 +105,6 @@ export function refetchFreshProjectFileQuery(
   return entry.promise;
 }
 
-// Scope live file-change invalidations to one workspace so unrelated
-// project/worktree caches stay warm (mirrors invalidateGitQueriesForCwds).
 export function invalidateProjectFileQueriesForCwds(
   queryClient: QueryClient,
   cwds: Iterable<string>,
@@ -126,6 +125,28 @@ export function invalidateProjectFileQueriesForCwds(
   );
 }
 
+export const invalidateProjectFileQueriesForCwdsAfterActivity = createActivityRefreshThrottle(
+  (queryClient, cwd) => {
+    void invalidateProjectFileQueriesForCwds(queryClient, [cwd]);
+  },
+);
+
+export function invalidateSettledTurnProjectQueriesForCwds(
+  queryClient: QueryClient,
+  cwds: Iterable<string>,
+) {
+  const uniqueCwds = [...new Set([...cwds].filter((cwd) => cwd.length > 0))];
+  return Promise.all(
+    uniqueCwds.flatMap((cwd) => [
+      queryClient.invalidateQueries({ queryKey: ["projects", "discover-scripts", cwd] as const }),
+      queryClient.invalidateQueries({ queryKey: ["projects", "search-content", cwd] as const }),
+      queryClient.invalidateQueries({
+        queryKey: ["projects", "search-local-entries", cwd] as const,
+      }),
+    ]),
+  );
+}
+
 const DEFAULT_SEARCH_ENTRIES_LIMIT = 80;
 const DEFAULT_LIST_DIRECTORIES_STALE_TIME = 15_000;
 const DEFAULT_SEARCH_ENTRIES_STALE_TIME = 15_000;
@@ -135,8 +156,7 @@ const DEFAULT_SEARCH_LOCAL_ENTRIES_LIMIT = 50;
 const DEFAULT_SEARCH_LOCAL_ENTRIES_STALE_TIME = 10_000;
 const DEFAULT_SEARCH_CONTENT_LIMIT = 50;
 const DEFAULT_SEARCH_CONTENT_STALE_TIME = 10_000;
-// Mirrors the schema bound in contracts: below this length the server would
-// reject the request at decode time, so the query must stay disabled.
+// Mirrors the contracts schema bound: below this length the server rejects the request at decode time, so keep the query disabled.
 export const SEARCH_CONTENT_MIN_QUERY_LENGTH = PROJECT_SEARCH_CONTENT_MIN_QUERY_LENGTH;
 const DEFAULT_READ_FILE_STALE_TIME = 5_000;
 const DEFAULT_WORKSPACE_FILE_REFERENCE_STALE_TIME = 15_000;
@@ -160,19 +180,13 @@ const EMPTY_SEARCH_CONTENT_RESULT: ProjectSearchContentResult = {
 };
 const ABSOLUTE_LOCAL_READ_CWD = "/";
 
-// Fire-and-forget warm-up of the server's workspace search index, called when
-// the search palette opens so the first keystroke's query never pays for a
-// cold index build. Failures are irrelevant: the search itself builds the
-// index anyway, just later.
 export function prewarmProjectSearchIndex(cwd: string | null): void {
   if (!cwd) return;
   try {
     void ensureNativeApi()
       .projects.prewarmSearchIndex({ cwd })
       .catch(() => undefined);
-  } catch {
-    // Native API not ready yet — nothing to warm.
-  }
+  } catch {}
 }
 
 export function isLocalPreviewGrantUsable(
@@ -186,8 +200,6 @@ export function isLocalPreviewGrantUsable(
   );
 }
 
-// Refresh short-lived preview grants while a file pane is open, with a cap so
-// backend restarts recover quickly instead of waiting for the full token TTL.
 export function localPreviewGrantRefetchIntervalMs(
   grant: Pick<ProjectCreateLocalFilePreviewGrantResult, "expiresAt"> | null | undefined,
   nowMs = Date.now(),
@@ -264,8 +276,7 @@ export function projectReadFileQueryOptions(input: {
     },
     enabled: (input.enabled ?? true) && effectiveCwd !== null && input.relativePath !== null,
     staleTime: input.staleTime ?? DEFAULT_READ_FILE_STALE_TIME,
-    // File-not-found must surface immediately for out-of-root relocation.
-    // Capacity is retried in-place by the transport; do not stack another budget.
+    // File-not-found must surface at once for out-of-root relocation; capacity is retried in place by the transport.
     retry: false,
     refetchInterval: expensiveReadErrorRefetchInterval,
   });
@@ -297,10 +308,6 @@ export function projectResolveWorkspaceFileReferenceQueryOptions(input: {
   });
 }
 
-// Locates a workspace-relative reference that failed to read because it never
-// existed under the workspace root: the server retries it against ancestors of
-// the root (bounded to the home directory) and returns the real absolute path,
-// or null. The caller then reopens the file through the preview-grant flow.
 export function projectResolveOutOfRootFileReferenceQueryOptions(input: {
   cwd: string | null;
   relativePath: string | null;
@@ -329,20 +336,32 @@ export function projectResolveOutOfRootFileReferenceQueryOptions(input: {
 
 export function projectLocalPreviewGrantQueryOptions(input: {
   path: string | null;
+  cwd?: string | null | undefined;
+  threadId?: string | null | undefined;
   enabled?: boolean;
   staleTime?: number;
 }) {
   return queryOptions<ProjectCreateLocalFilePreviewGrantResult>({
-    queryKey: projectQueryKeys.localPreviewGrant(input.path),
+    queryKey: projectQueryKeys.localPreviewGrant(
+      input.path,
+      input.cwd ?? null,
+      input.threadId ?? null,
+    ),
     queryFn: async () => {
       const api = ensureNativeApi();
       if (!input.path) {
         throw new Error("Local file preview grant is unavailable.");
       }
-      return api.projects.createLocalFilePreviewGrant({ path: input.path });
+      return api.projects.createLocalFilePreviewGrant({
+        path: input.path,
+        ...(input.cwd ? { cwd: input.cwd } : {}),
+        ...(input.threadId ? { threadId: ThreadId.makeUnsafe(input.threadId) } : {}),
+      });
     },
     enabled: (input.enabled ?? true) && input.path !== null,
     staleTime: input.staleTime ?? 60_000,
+    // Grant failures are deterministic; retrying delays the directory redirect and external editor handoff.
+    retry: false,
     refetchInterval: (query) => localPreviewGrantRefetchIntervalMs(query.state.data),
   });
 }
@@ -414,17 +433,20 @@ export function projectSearchLocalEntriesQueryOptions(input: {
   const trimmedQuery = input.query.trim();
   return queryOptions({
     queryKey: projectQueryKeys.searchLocalEntries(input.rootPath, trimmedQuery, limit),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const api = ensureNativeApi();
       if (!input.rootPath) {
         throw new Error("Local entry search is unavailable.");
       }
-      return api.projects.searchLocalEntries({
-        rootPath: input.rootPath,
-        query: trimmedQuery,
-        limit,
-        ...(input.includeFiles !== undefined ? { includeFiles: input.includeFiles } : {}),
-      });
+      return api.projects.searchLocalEntries(
+        {
+          rootPath: input.rootPath,
+          query: trimmedQuery,
+          limit,
+          ...(input.includeFiles !== undefined ? { includeFiles: input.includeFiles } : {}),
+        },
+        { signal },
+      );
     },
     enabled: (input.enabled ?? true) && input.rootPath !== null && trimmedQuery.length >= 2,
     staleTime: input.staleTime ?? DEFAULT_SEARCH_LOCAL_ENTRIES_STALE_TIME,
@@ -444,16 +466,19 @@ export function projectSearchContentQueryOptions(input: {
   const trimmedQuery = input.query.trim();
   return queryOptions({
     queryKey: projectQueryKeys.searchContent(input.cwd, trimmedQuery, limit),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const api = ensureNativeApi();
       if (!input.cwd) {
         throw new Error("Workspace content search is unavailable.");
       }
-      return api.projects.searchContent({
-        cwd: input.cwd,
-        query: trimmedQuery,
-        limit,
-      });
+      return api.projects.searchContent(
+        {
+          cwd: input.cwd,
+          query: trimmedQuery,
+          limit,
+        },
+        { signal },
+      );
     },
     enabled:
       (input.enabled ?? true) &&

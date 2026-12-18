@@ -36,6 +36,7 @@ import {
   modelSelectionsEqual,
   resolveGroupModelCatalogPrefetchProviders,
 } from "./groupSettingsDialog.logic";
+import { useTranslation } from "~/i18n";
 
 function useGroupModelCatalog(input: {
   readonly selection: ModelSelection;
@@ -48,9 +49,6 @@ function useGroupModelCatalog(input: {
     selectedProvider: input.selection.provider,
     selectedProviderInstanceId: input.selectedProviderInstanceId,
     discoveryEnabled: input.pickerOpen,
-    // Warm discovery for the row's provider so dynamic effort levels are known
-    // even when the model picker itself never opens; an open picker warms
-    // every visible provider like the composer's does.
     prefetchProviders: resolveGroupModelCatalogPrefetchProviders(
       input.pickerOpen,
       input.selection.provider,
@@ -64,10 +62,6 @@ function useGroupModelCatalog(input: {
   });
 }
 
-/**
- * Reapply the current effort override on a model change when the new model
- * exposes the same option id and accepts the same value; otherwise drop it.
- */
 function carryEffortOverride(input: {
   readonly current: ModelSelection;
   readonly currentRuntimeModel: ProviderModelDescriptor | undefined;
@@ -107,7 +101,6 @@ function carryEffortOverride(input: {
   );
 }
 
-// The account a group role runs in: the one its selection names, else the provider's default.
 function useSelectionProviderInstanceId(
   settings: AppSettings,
   selection: ModelSelection,
@@ -119,6 +112,8 @@ function useSelectionProviderInstanceId(
 }
 
 function UseDefaultLink(props: { readonly disabled: boolean; readonly onClick: () => void }) {
+  const { t } = useTranslation();
+
   return (
     <button
       type="button"
@@ -129,7 +124,7 @@ function UseDefaultLink(props: { readonly disabled: boolean; readonly onClick: (
       )}
       onClick={props.onClick}
     >
-      Use default
+      {t("workspace:useDefault")}
     </button>
   );
 }
@@ -236,6 +231,8 @@ export function GroupEffortRow(props: {
   readonly projectCwd: string;
   readonly onChange: (next: ModelSelection) => void;
 }) {
+  const { t } = useTranslation();
+
   const { settings } = useAppSettings();
   const selectedProviderInstanceId = useSelectionProviderInstanceId(settings, props.selection);
   const { runtimeModelsByProvider, selectedProviderModelsLoading } = useGroupModelCatalog({
@@ -255,10 +252,12 @@ export function GroupEffortRow(props: {
     "",
     props.selection.options ?? undefined,
     runtimeModel,
+    t,
   );
   const optionId = traits.primarySelectDescriptor?.id ?? null;
+  const promptInjectedValues = new Set(traits.promptInjectedValues);
   const effortOptions = traits.effortLevels.filter(
-    (option) => !traits.promptInjectedValues.includes(option.value),
+    (option) => !promptInjectedValues.has(option.value),
   );
   const hasOverride =
     optionId !== null &&
@@ -273,8 +272,8 @@ export function GroupEffortRow(props: {
         status={
           <span className="text-muted-foreground">
             {selectedProviderModelsLoading
-              ? "Checking effort support…"
-              : `Not available for ${props.selection.model}.`}
+              ? t("workspace:checkingEffortSupport")
+              : t("workspace:notAvailableFor", { value0: props.selection.model })}
           </span>
         }
       />

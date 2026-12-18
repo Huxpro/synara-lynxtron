@@ -17,6 +17,7 @@ import { positiveFiniteNumber } from "./tokenUsage.ts";
 
 export const CLAUDE_CONTEXT_WINDOW_MAX_TOKENS = {
   "200k": 200_000,
+  "400k": 400_000,
   "1m": 1_000_000,
 } as const;
 
@@ -180,8 +181,6 @@ export function resolveSelectedClaudeAutoCompactWindow(
 ): number | undefined {
   const caps = getModelCapabilities("claudeAgent", model);
   const selected = trimOrNull(selectedAutoCompactWindow);
-  // Only an explicit override is pinned; the model-native window is left to
-  // Claude Code's own resolution (server tuning, settings.json, env override).
   if (
     !selected ||
     selected === getDefaultAutoCompactWindow(caps) ||

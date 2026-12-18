@@ -1,16 +1,15 @@
-// FILE: SidebarGroupsSurface.tsx
-// Purpose: Groups sidebar surface — a "New group" action plus one expandable row per
-//          group container (coordinator row first, then the group's chats). Threads in a
-//          group are started by its coordinator. Replaces the old flat Studio list.
-// Layer: Web component
-// Exports: SidebarGroupsSurface
-
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import type { ProjectId, ThreadId } from "@synara/contracts";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Textarea } from "./ui/textarea";
+import {
+  buildGroupConfigureInput,
+  buildGroupSettingsBaseline,
+  GROUP_NAME_MAX_CHARS,
+} from "./chat/group/groupSettingsDialog.logic";
+import type { ModelSelection, ProjectId, ThreadId } from "@synara/contracts";
 
 import { createGroupProject, findLegacyStudioContainerForAdoption } from "../lib/groupProjects";
-import { FolderOpenIcon, NewThreadIcon } from "../lib/icons";
-import { newCommandId } from "../lib/utils";
+import { NewThreadIcon, SettingsIcon } from "../lib/icons";
+import { newCommandId, newProjectId } from "../lib/utils";
 import { readNativeApi } from "../nativeApi";
 import { usePinnedProjectAgentsStore } from "../pinnedProjectAgentsStore";
 import { useStore } from "../store";
@@ -19,9 +18,12 @@ import { cn } from "../lib/utils";
 import { useWorkspacePathsStore } from "../workspacePathsStore";
 
 import { resolveSidebarProjectRowLabel, type SidebarDerivedProjectData } from "./Sidebar.logic";
-import { ChatSortMenu } from "./Sidebar";
+import { ChatSortMenu, type ThreadSortMenuProps } from "./Sidebar";
+import { SidebarIconButton } from "./SidebarIconButton";
+import { SidebarLeadingIcon } from "./SidebarLeadingIcon";
+import { SidebarCollapsibleSection } from "./SidebarListSection";
 import { SidebarPrimaryAction } from "./SidebarPrimaryAction";
-import { SidebarRowHoverActions } from "./SidebarRowHoverActions";
+import { SidebarSectionToolbar } from "./SidebarSectionToolbar";
 import { ThreadPinToggleButton } from "./ThreadPinToggleButton";
 import {
   resolveGroupCoordinatorRowLabel,
@@ -41,6 +43,7 @@ import {
   SidebarGroup,
   SidebarMenu,
   SidebarMenuButton,
+  SidebarMenuItem,
   SidebarMenuSub,
   SidebarMenuSubButton,
   SidebarMenuSubItem,
@@ -50,55 +53,74 @@ import { RenameDialog } from "./RenameDialog";
 import { toastManager } from "./ui/toast";
 import type { Project } from "../types";
 import {
+  sidebarHoverRevealHideClassName,
+  SIDEBAR_HEADER_LEADING_ACTION_CLASS_NAME,
+  SIDEBAR_HEADER_LEADING_ACTION_REVEAL_CLASS_NAME,
   SIDEBAR_HEADER_ROW_CLASS_NAME,
   SIDEBAR_NESTED_LIST_GAP_CLASS_NAME,
+  SIDEBAR_NESTED_LIST_OFFSET_CLASS_NAME,
+  SIDEBAR_PROJECT_NAME_CLASS_NAME,
   SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME,
+  SIDEBAR_EMPTY_STATE_CLASS_NAME,
 } from "../sidebarRowStyles";
-import type { SidebarThreadSortOrder } from "../appSettings";
+import { useTranslation } from "~/i18n";
 
-// Rename fires once per project per session; the effect re-runs on every snapshot
-// while the server has not yet echoed the new title. `inFlight` only dedupes the
-// outstanding call — an id moves into the done set once the dispatch resolves, so a
-// transient failure retries on the next snapshot instead of being swallowed.
+const HUB_ROW_TOOLBAR_RESERVE_CLASS_NAME =
+  "group-hover/project-header:pr-[3.25rem] project-header-focus:pr-[3.25rem]";
+
+// Rename fires once per project per session; inFlight only dedupes the outstanding call, so a failure retries on the next snapshot.
 const studioAdoptionDispatchedIds = new Set<string>();
 const studioAdoptionInFlightIds = new Set<string>();
 
-// Browser tests remount the surface inside one test and must start from a clean
-// slate — the module-level set otherwise leaks "already dispatched" across mounts.
+// Browser tests remount the surface inside one test; the module-level set otherwise leaks "already dispatched" across mounts.
 export function resetStudioAdoptionDispatchedIdsForTests(): void {
   studioAdoptionDispatchedIds.clear();
   studioAdoptionInFlightIds.clear();
 }
 
+async function unarchiveGroup(projectId: ProjectId) {
+  const api = readNativeApi();
+  if (!api?.projectAgent) return;
+  const overview = await api.projectAgent
+    .unarchiveGroup({ requestId: crypto.randomUUID(), projectId })
+    .catch(() => null);
+  if (overview) {
+    useProjectAgentSummariesStore.getState().applyOverview(overview);
+  }
+}
+
 export function SidebarGroupsSurface({
   groupProjects,
+  remoteProjects,
   projectSidebarDataById,
   threadsHydrated,
   visualActiveThreadId,
-  threadSortOrder,
-  onThreadSortOrderChange,
+  threadSortMenuProps,
   renderThreadRow,
   renderListSectionHeader,
   renderPinnedThreadsSection,
+  onCreated,
+  defaultModelSelection,
   onOpenThread,
   onOpenGroupSettings,
   onProjectContextMenu,
 }: {
   readonly groupProjects: readonly Project[];
+  readonly remoteProjects?: readonly ReactNode[];
   readonly projectSidebarDataById: ReadonlyMap<ProjectId, SidebarDerivedProjectData>;
   readonly threadsHydrated: boolean;
   readonly visualActiveThreadId: ThreadId | null;
-  readonly threadSortOrder: SidebarThreadSortOrder;
-  readonly onThreadSortOrderChange: (sortOrder: SidebarThreadSortOrder) => void;
+  readonly threadSortMenuProps: ThreadSortMenuProps;
   readonly renderThreadRow: (
     thread: SidebarThreadSummary,
     orderedProjectThreadIds: readonly ThreadId[],
-    depth?: number,
     topLevel?: boolean,
     projectContextLabel?: string,
   ) => ReactNode;
   readonly renderListSectionHeader: (label: string, toolbar: ReactNode) => ReactNode;
   readonly renderPinnedThreadsSection: () => ReactNode;
+  readonly onCreated?: (threadId: ThreadId) => void;
+  readonly defaultModelSelection?: ModelSelection;
   readonly onOpenThread: (threadId: ThreadId) => void;
   readonly onOpenGroupSettings: (
     projectId: ProjectId,
@@ -107,6 +129,8 @@ export function SidebarGroupsSurface({
   ) => void;
   readonly onProjectContextMenu: (projectId: ProjectId, position: { x: number; y: number }) => void;
 }) {
+  const { t } = useTranslation();
+
   const homeDir = useWorkspacePathsStore((store) => store.homeDir);
   const chatWorkspaceRoot = useWorkspacePathsStore((store) => store.chatWorkspaceRoot);
   const studioWorkspaceRoot = useWorkspacePathsStore((store) => store.studioWorkspaceRoot);
@@ -122,8 +146,6 @@ export function SidebarGroupsSurface({
     }
     return map;
   }, [projects]);
-  // One shared selector answers "which groups have a thread Waiting on you" for
-  // every row — the chat-header Group toggle reads the same result.
   const attentionGroups = useMemo(() => {
     const groups = new Map<ProjectId, GroupNeedsAttentionGroup>();
     for (const project of groupProjects) {
@@ -157,22 +179,7 @@ export function SidebarGroupsSurface({
     (project) => summariesByProjectId.get(project.id)?.archivedAt != null,
   );
 
-  const unarchiveGroup = async (projectId: ProjectId) => {
-    const api = readNativeApi();
-    if (!api?.projectAgent) return;
-    const overview = await api.projectAgent
-      .unarchiveGroup({ requestId: crypto.randomUUID(), projectId })
-      .catch(() => null);
-    if (overview) {
-      useProjectAgentSummariesStore.getState().applyOverview(overview);
-    }
-  };
-
-  // Adopt the legacy Studio container in place: retitle it "Hubs" once so its
-  // existing chats stay under it. Idempotent — the row stops matching once renamed.
-  // threadsHydrated doubles as the connected-api signal: the hydrated snapshot only
-  // lands after the API negotiated, so gating on it retries adoption once the
-  // transport is live instead of silently returning on a null api.
+  // threadsHydrated doubles as the connected-api signal, so adoption retries once the transport is live instead of returning on a null api.
   useEffect(() => {
     if (!threadsHydrated) {
       return;
@@ -200,7 +207,7 @@ export function SidebarGroupsSurface({
         type: "project.meta.update",
         commandId: newCommandId(),
         projectId: legacy.id,
-        title: "Hubs",
+        title: t("common:hubs"),
       })
       .then(() => {
         studioAdoptionDispatchedIds.add(legacy.id);
@@ -217,36 +224,106 @@ export function SidebarGroupsSurface({
     groupsWorkspaceRoot,
     homeDir,
     studioWorkspaceRoot,
+    t,
     threadsHydrated,
   ]);
 
+  const [goal, setGoal] = useState("");
+  const [instructions, setInstructions] = useState("");
+  const creating = useRef(false);
+  const attempt = useRef<{
+    title: string;
+    projectId: ProjectId;
+    requestId: string;
+    fingerprint: string;
+    created: boolean;
+    projectTitle: string | null;
+  } | null>(null);
   const createGroup = async (title: string) => {
     const trimmed = title.trim();
     if (trimmed.length === 0) {
       return;
     }
-    let projectId: ProjectId | null = null;
-    try {
-      projectId = await createGroupProject({ title: trimmed });
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: "Unable to create hub",
-        description: error instanceof Error ? error.message : "An error occurred.",
+    if (creating.current) return;
+    const api = readNativeApi()?.projectAgent;
+    if (!api || !defaultModelSelection) throw new Error("Missing Hub defaults");
+    creating.current = true;
+    const fingerprint = JSON.stringify([trimmed, goal, instructions, defaultModelSelection]);
+    const previous = attempt.current;
+    // A project that already exists is the one to finish, whatever the name is now:
+    // a new id would leave it half set up next to a second Hub.
+    const projectId =
+      previous && (previous.created || previous.title === trimmed)
+        ? previous.projectId
+        : newProjectId();
+    const requestId =
+      previous?.projectId === projectId && previous.fingerprint === fingerprint
+        ? previous.requestId
+        : crypto.randomUUID();
+    let created = previous?.projectId === projectId && previous.created;
+    const currentAttempt = {
+      title: trimmed,
+      projectId,
+      requestId,
+      fingerprint,
+      created,
+      projectTitle: created ? (previous?.projectTitle ?? null) : null,
+    };
+    attempt.current = currentAttempt;
+    const submit = async () => {
+      const id = created ? projectId : await createGroupProject({ title: trimmed, projectId });
+      if (!id) throw new Error(t("workspace:theHubsWorkspaceIsNotReadyYetTryAgain"));
+      if (id !== projectId) throw new Error(t("workspace:hubDuplicate"));
+      if (api !== readNativeApi()?.projectAgent) return;
+      if (!created) currentAttempt.projectTitle = trimmed;
+      created = true;
+      currentAttempt.created = true;
+      if (currentAttempt.projectTitle !== trimmed) {
+        const orchestration = readNativeApi()?.orchestration;
+        if (!orchestration) throw new Error(t("workspace:theHubsWorkspaceIsNotReadyYetTryAgain"));
+        await orchestration.dispatchCommand({
+          type: "project.meta.update",
+          commandId: newCommandId(),
+          projectId,
+          title: trimmed,
+        });
+        currentAttempt.projectTitle = trimmed;
+      }
+      const baseline = buildGroupSettingsBaseline({
+        config: null,
+        projectName: trimmed,
+        defaultModelSelection,
       });
-      // Re-throw so the dialog stays open for a retry instead of closing silently.
-      throw error;
-    }
-    if (!projectId) {
-      toastManager.add({
-        type: "error",
-        title: "Unable to create hub",
-        description: "The Hubs workspace is not ready yet — try again in a moment.",
+      const overview = await api.configure(
+        buildGroupConfigureInput({
+          projectId,
+          mode: "onboarding",
+          requestId,
+          baseline,
+          draft: { ...baseline.draft, goal: goal.trim() },
+          expectedRevision: 0,
+          importedInstructions: instructions.trim(),
+        }),
+      );
+      if (api !== readNativeApi()?.projectAgent) return;
+      useProjectAgentSummariesStore.getState().applyOverview(overview);
+      if (attempt.current === currentAttempt) attempt.current = null;
+      if (overview.config) (onCreated ?? onOpenThread)(overview.config.coordinatorThreadId);
+      else onOpenGroupSettings(projectId, "onboarding");
+    };
+    return submit()
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: t(created ? "workspace:hubSetupIncomplete" : "workspace:unableToCreateHub"),
+          description:
+            error instanceof Error ? error.message : t("common:proposedPlan_unknownError"),
+        });
+        throw error;
+      })
+      .finally(() => {
+        creating.current = false;
       });
-      throw new Error("Hub creation is not ready yet.");
-    }
-    // This dialog opening just created the group — Cancel may offer discard.
-    onOpenGroupSettings(projectId, "onboarding", { discardable: true });
   };
 
   const emptyState = resolveGroupsListEmptyState({
@@ -261,9 +338,8 @@ export function SidebarGroupsSurface({
           <SidebarPrimaryAction
             icon={NewThreadIcon}
             iconClassName="size-3.5"
-            label="New hub"
-            // The /hubs route gates on the same root: without it
-            // createGroupProject can only fail, so hold the action off.
+            label={t("workspace:newHub")}
+            // The /hubs route gates on the same root; without it createGroupProject can only fail, so hold the action off.
             disabled={!groupsWorkspaceRoot}
             onClick={() => {
               setNewGroupDialogOpen(true);
@@ -273,14 +349,8 @@ export function SidebarGroupsSurface({
       </SidebarGroup>
       <SidebarGroup className="px-1.5 py-1.5">
         {renderPinnedThreadsSection()}
-        {renderListSectionHeader(
-          "Hubs",
-          <ChatSortMenu
-            threadSortOrder={threadSortOrder}
-            onThreadSortOrderChange={onThreadSortOrderChange}
-          />,
-        )}
-        <SidebarMenu className="gap-1">
+        {renderListSectionHeader("Hubs", <ChatSortMenu {...threadSortMenuProps} />)}
+        <SidebarMenu className="gap-3">
           {activeGroups.length > 0 ? (
             activeGroups.map((project) => {
               const projectSidebarData = projectSidebarDataById.get(project.id);
@@ -315,160 +385,192 @@ export function SidebarGroupsSurface({
               };
               const groupThreadEntries = projectSidebarData?.visibleEntries ?? [];
               const hasGroupThreads = (projectSidebarData?.allProjectThreadCount ?? 0) > 0;
-              const toggleLabel = project.expanded ? "Hide threads" : "Show threads";
+              const groupLabel = resolveSidebarProjectRowLabel(project);
+              const toggleLabel = project.expanded
+                ? t("workspace:hideThreads")
+                : t("workspace:showThreads");
               return (
-                <div key={project.id} className="group/collapsible">
-                  {/* The coordinator IS the group's row: clicking opens its chat,
-                      the chevron shows or hides the group's threads beneath it. */}
-                  <div className="group/group-header group/thread-row relative flex items-center">
-                    <button
-                      type="button"
-                      className={cn(
-                        "absolute left-1 top-1/2 z-10 flex size-4 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground/70 hover:text-foreground",
-                        hasGroupThreads ? null : "invisible",
-                      )}
-                      aria-label={`${toggleLabel} in ${resolveSidebarProjectRowLabel(project)}`}
-                      aria-expanded={project.expanded}
-                      tabIndex={hasGroupThreads ? 0 : -1}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        toggleProject(project.id);
-                      }}
-                    >
-                      <DisclosureChevron open={project.expanded} className="size-3 shrink-0" />
-                    </button>
-                    <SidebarMenuButton
-                      size="sm"
-                      isActive={coordinatorThreadActive}
-                      data-thread-selection-safe
-                      className={cn(
-                        SIDEBAR_HEADER_ROW_CLASS_NAME,
-                        "cursor-pointer pl-6 hover:bg-[var(--sidebar-accent)] group-hover/group-header:bg-[var(--sidebar-accent)] group-hover/group-header:text-[var(--sidebar-accent-foreground)]",
-                        coordinatorThreadActive ? "bg-[var(--sidebar-accent)]" : null,
-                        coordinatorConfigured ? "pr-7" : null,
-                      )}
-                      aria-label={
-                        coordinatorConfigured
-                          ? `Open ${coordinatorRowLabel}`
-                          : `Set up coordinator for ${resolveSidebarProjectRowLabel(project)}`
-                      }
-                      onClick={activateCoordinatorRow}
-                      onContextMenu={(event) => {
-                        event.preventDefault();
-                        onProjectContextMenu(project.id, {
-                          x: event.clientX,
-                          y: event.clientY,
-                        });
-                      }}
-                    >
-                      <CoordinatorGlyph
-                        className={cn("size-3.5 shrink-0", coordinatorAppearance.iconClassName)}
-                      />
-                      <span
+                <SidebarMenuItem key={project.id} className="rounded-md">
+                  <div className="group/collapsible">
+                    <div className="group/project-header relative">
+                      <SidebarMenuButton
+                        size="sm"
+                        isActive={coordinatorThreadActive}
+                        data-thread-selection-safe
                         className={cn(
-                          "min-w-0 flex-1 truncate font-system-ui text-ui font-normal",
-                          SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME,
+                          SIDEBAR_HEADER_ROW_CLASS_NAME,
+                          "cursor-pointer hover:bg-[var(--sidebar-accent)] group-hover/project-header:bg-[var(--sidebar-accent)] group-hover/project-header:text-[var(--sidebar-accent-foreground)]",
+                          coordinatorThreadActive ? "bg-[var(--sidebar-accent)]" : null,
                         )}
+                        aria-label={
+                          coordinatorConfigured
+                            ? t("workspace:open", { value0: coordinatorRowLabel })
+                            : t("workspace:setUpCoordinatorFor", { value0: groupLabel })
+                        }
+                        onClick={activateCoordinatorRow}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          onProjectContextMenu(project.id, {
+                            x: event.clientX,
+                            y: event.clientY,
+                          });
+                        }}
                       >
-                        {coordinatorConfigured
-                          ? coordinatorRowLabel
-                          : resolveSidebarProjectRowLabel(project)}
-                      </span>
-                      {coordinatorConfigured ? null : (
-                        <span className="shrink-0 text-ui-xs text-muted-foreground/70">Set up</span>
-                      )}
-                      {groupNeedsAttention.has(project.id) ? (
-                        <>
-                          <span
-                            className="mr-1 size-1.5 shrink-0 rounded-full bg-amber-500 dark:bg-amber-300/90"
-                            aria-hidden
-                            title="A thread needs you"
+                        <SidebarLeadingIcon
+                          size="sm"
+                          tone={SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME}
+                          className={
+                            hasGroupThreads
+                              ? cn(
+                                  "invisible md:visible",
+                                  sidebarHoverRevealHideClassName("project-header"),
+                                )
+                              : undefined
+                          }
+                        >
+                          <CoordinatorGlyph
+                            className={cn("size-4", coordinatorAppearance.iconClassName)}
                           />
-                          <span className="sr-only">A thread needs you</span>
-                        </>
-                      ) : null}
-                    </SidebarMenuButton>
-                    {coordinatorConfigured ? (
-                      <SidebarRowHoverActions
-                        threadId={coordinatorSummary?.coordinatorThreadId ?? project.id}
+                        </SidebarLeadingIcon>
+                        <div
+                          className={cn(
+                            "flex min-w-0 flex-1 items-center gap-2 overflow-hidden transition-[padding] duration-150 ease-out",
+                            coordinatorConfigured ? HUB_ROW_TOOLBAR_RESERVE_CLASS_NAME : null,
+                          )}
+                        >
+                          <span className={SIDEBAR_PROJECT_NAME_CLASS_NAME}>
+                            {coordinatorConfigured ? coordinatorRowLabel : groupLabel}
+                          </span>
+                        </div>
+                        {coordinatorConfigured ? null : (
+                          <span className="shrink-0 text-ui-xs text-[var(--color-text-foreground-tertiary)]">
+                            {t("computer:setUp")}
+                          </span>
+                        )}
+                        {groupNeedsAttention.has(project.id) ? (
+                          <span
+                            className={cn(
+                              "ml-auto flex shrink-0 items-center",
+                              sidebarHoverRevealHideClassName("project-header"),
+                            )}
+                          >
+                            <span
+                              className="mr-1 size-1.5 shrink-0 rounded-full bg-amber-500 dark:bg-amber-300/90"
+                              aria-hidden
+                              title={t("workspace:aThreadNeedsYou")}
+                            />
+                            <span className="sr-only">{t("workspace:aThreadNeedsYou")}</span>
+                          </span>
+                        ) : null}
+                      </SidebarMenuButton>
+                      <button
+                        type="button"
+                        className={cn(
+                          SIDEBAR_HEADER_LEADING_ACTION_CLASS_NAME,
+                          SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME,
+                          hasGroupThreads
+                            ? cn(
+                                SIDEBAR_HEADER_LEADING_ACTION_REVEAL_CLASS_NAME,
+                                "pointer-events-auto opacity-100 md:pointer-events-none md:opacity-0",
+                              )
+                            : "invisible",
+                        )}
+                        aria-label={t("workspace:in2", {
+                          value0: toggleLabel,
+                          value1: groupLabel,
+                        })}
+                        aria-expanded={project.expanded}
+                        tabIndex={hasGroupThreads ? 0 : -1}
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                        }}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          toggleProject(project.id);
+                        }}
                       >
-                        <div className="pointer-events-auto inline-flex items-center">
+                        <DisclosureChevron open={project.expanded} className="size-3.5 shrink-0" />
+                      </button>
+                      {coordinatorConfigured ? (
+                        <SidebarSectionToolbar placement="overlay" revealOnHover>
                           <ThreadPinToggleButton
                             pinned={coordinatorPinned}
                             presentation="inline"
                             targetLabel="coordinator"
-                            toneClassName="text-muted-foreground/42"
+                            toneClassName="text-[var(--color-text-foreground-tertiary)]"
                             onToggle={(event) => {
                               event.preventDefault();
                               event.stopPropagation();
                               toggleProjectAgentPinned(project.id);
                             }}
                           />
-                        </div>
-                      </SidebarRowHoverActions>
-                    ) : null}
-                  </div>
-                  <DisclosureRegion open={project.expanded} className="pt-0.5">
-                    <SidebarMenuSub
-                      className={cn(
-                        "mx-0 my-0 w-full translate-x-0 border-l-0 px-0 py-0",
-                        SIDEBAR_NESTED_LIST_GAP_CLASS_NAME,
-                      )}
+                          <SidebarIconButton
+                            icon={SettingsIcon}
+                            label={t("workspace:hubSettingsFor", { value0: groupLabel })}
+                            tooltip={t("workspace:hubSettings")}
+                            tooltipSide="top"
+                            onClick={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              onOpenGroupSettings(project.id, "edit");
+                            }}
+                          />
+                        </SidebarSectionToolbar>
+                      ) : null}
+                    </div>
+                    <DisclosureRegion
+                      open={project.expanded}
+                      className={SIDEBAR_NESTED_LIST_OFFSET_CLASS_NAME}
                     >
-                      {groupThreadEntries.map((entry) =>
-                        renderThreadRow(
-                          entry.thread,
-                          projectSidebarData?.orderedProjectThreadIds ?? [],
-                          entry.depth,
-                          false,
-                          entry.thread.projectId !== project.id
-                            ? (projectLabelById.get(entry.thread.projectId) ?? undefined)
-                            : undefined,
-                        ),
-                      )}
-                    </SidebarMenuSub>
-                  </DisclosureRegion>
-                </div>
+                      <SidebarMenuSub
+                        className={cn(
+                          "mx-0 my-0 w-full translate-x-0 border-l-0 px-0 py-0",
+                          SIDEBAR_NESTED_LIST_GAP_CLASS_NAME,
+                        )}
+                      >
+                        {groupThreadEntries.map((entry) =>
+                          renderThreadRow(
+                            entry.thread,
+                            projectSidebarData?.orderedProjectThreadIds ?? [],
+                            false,
+                            entry.thread.projectId !== project.id
+                              ? (projectLabelById.get(entry.thread.projectId) ?? undefined)
+                              : undefined,
+                          ),
+                        )}
+                      </SidebarMenuSub>
+                    </DisclosureRegion>
+                  </div>
+                </SidebarMenuItem>
               );
             })
-          ) : (
-            <div className="px-2 pt-4 text-center text-ui text-muted-foreground/58">
-              {emptyState === "loading" ? "Loading hubs…" : "No hubs yet"}
+          ) : !remoteProjects?.length ? (
+            <div className={SIDEBAR_EMPTY_STATE_CLASS_NAME}>
+              {emptyState === "loading" ? t("workspace:loadingHubs") : t("common:noHubsYet")}
             </div>
-          )}
+          ) : null}
+          {remoteProjects}
         </SidebarMenu>
         {archivedGroups.length > 0 ? (
-          <div className="group/archived-collapsible pt-1">
-            <SidebarMenuButton
-              size="sm"
+          <SidebarCollapsibleSection
+            label={t("workspace:archivedHubs")}
+            open={archivedGroupsOpen}
+            onToggle={() => setArchivedGroupsOpen((open) => !open)}
+            className="pt-3"
+          >
+            <SidebarMenuSub
               className={cn(
-                SIDEBAR_HEADER_ROW_CLASS_NAME,
-                "cursor-pointer hover:bg-[var(--sidebar-accent)]",
+                "mx-0 my-0 w-full translate-x-0 border-l-0 px-0 py-0",
+                SIDEBAR_NESTED_LIST_GAP_CLASS_NAME,
               )}
-              aria-expanded={archivedGroupsOpen}
-              onClick={() => setArchivedGroupsOpen((open) => !open)}
             >
-              <DisclosureChevron
-                open={archivedGroupsOpen}
-                className="size-3 shrink-0 text-muted-foreground/70"
-              />
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate font-system-ui text-ui font-normal text-muted-foreground",
-                  SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME,
-                )}
-              >
-                Archived hubs
-              </span>
-            </SidebarMenuButton>
-            <DisclosureRegion open={archivedGroupsOpen} className="pt-0.5">
-              <SidebarMenuSub
-                className={cn(
-                  "mx-0 my-0 w-full translate-x-0 border-l-0 px-0 py-0",
-                  SIDEBAR_NESTED_LIST_GAP_CLASS_NAME,
-                )}
-              >
-                {archivedGroups.map((project) => (
+              {archivedGroups.map((project) => {
+                const ArchivedGlyph = resolveCoordinatorAppearance({
+                  coordinatorIcon: summariesByProjectId.get(project.id)?.coordinatorIcon,
+                }).Icon;
+                return (
                   <SidebarMenuSubItem
                     key={project.id}
                     className="group/archived-row relative w-full"
@@ -477,7 +579,9 @@ export function SidebarGroupsSurface({
                       render={<div role="button" tabIndex={0} />}
                       size="sm"
                       className={cn("text-muted-foreground", SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME)}
-                      aria-label={`Archived hub ${resolveSidebarProjectRowLabel(project)}`}
+                      aria-label={t("workspace:archivedHub", {
+                        value0: resolveSidebarProjectRowLabel(project),
+                      })}
                       onContextMenu={(event) => {
                         event.preventDefault();
                         onProjectContextMenu(project.id, {
@@ -486,7 +590,7 @@ export function SidebarGroupsSurface({
                         });
                       }}
                     >
-                      <FolderOpenIcon className="size-3.5 shrink-0" />
+                      <ArchivedGlyph className="size-3.5 shrink-0" />
                       <span className="min-w-0 flex-1 truncate">
                         {resolveSidebarProjectRowLabel(project)}
                       </span>
@@ -497,32 +601,73 @@ export function SidebarGroupsSurface({
                         "sidebar-icon-button absolute right-1.5 top-1/2 z-20 -translate-y-1/2 cursor-pointer rounded-sm px-1 text-ui-xs text-muted-foreground transition-opacity hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring",
                         "pointer-events-none opacity-0 md:group-hover/archived-row:pointer-events-auto md:group-hover/archived-row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100",
                       )}
-                      aria-label={`Unarchive ${resolveSidebarProjectRowLabel(project)}`}
+                      aria-label={t("workspace:unarchive", {
+                        value0: resolveSidebarProjectRowLabel(project),
+                      })}
                       onClick={(event) => {
                         event.preventDefault();
                         event.stopPropagation();
                         void unarchiveGroup(project.id);
                       }}
                     >
-                      Unarchive
+                      {t("workspace:detail_unarchive")}
                     </button>
                   </SidebarMenuSubItem>
-                ))}
-              </SidebarMenuSub>
-            </DisclosureRegion>
-          </div>
+                );
+              })}
+            </SidebarMenuSub>
+          </SidebarCollapsibleSection>
         ) : null}
       </SidebarGroup>
       <RenameDialog
         open={newGroupDialogOpen}
-        title="New hub"
-        description="Create a hub container for coordinated work."
+        title={t("workspace:newHub")}
+        description={t("workspace:createAHubContainerForCoordinatedWork")}
         initialValue=""
-        placeholder="Hub name"
-        saveLabel="Create hub"
-        onOpenChange={setNewGroupDialogOpen}
+        placeholder={t("workspace:hubName")}
+        saveLabel={t("workspace:createHub")}
+        maxLength={GROUP_NAME_MAX_CHARS}
+        isValueValid={() => Boolean(defaultModelSelection)}
+        onOpenChange={(open) => {
+          if (creating.current) return;
+          setNewGroupDialogOpen(open);
+          if (!open) {
+            attempt.current = null;
+            setGoal("");
+            setInstructions("");
+          }
+        }}
         onSave={createGroup}
-      />
+      >
+        <div className="mt-3 grid gap-3">
+          <label className="grid gap-1 text-ui-sm font-medium">
+            {t("workspace:optionalHubGoal")}
+            <Textarea
+              rows={2}
+              maxLength={8000}
+              aria-label={t("workspace:optionalHubGoal")}
+              placeholder={t("workspace:hubGoalHint")}
+              value={goal}
+              onChange={(event) => setGoal(event.target.value)}
+            />
+          </label>
+          <label className="grid gap-1 text-ui-sm font-medium">
+            {t("workspace:optionalHubInstructions")}
+            <Textarea
+              rows={3}
+              maxLength={16000}
+              aria-label={t("workspace:optionalHubInstructions")}
+              placeholder={t("workspace:instructionsEveryThreadInThisHubFollows")}
+              value={instructions}
+              onChange={(event) => setInstructions(event.target.value)}
+            />
+          </label>
+          <p className="text-ui-sm text-muted-foreground">
+            {t("workspace:coordinatorModel")} ·{" "}
+            {defaultModelSelection?.model ?? t("workspace:missingHubModel")}
+          </p>
+        </div>
+      </RenameDialog>
     </>
   );
 }

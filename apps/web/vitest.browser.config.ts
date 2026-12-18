@@ -10,7 +10,9 @@ export default mergeConfig(
   viteConfig,
   defineConfig({
     // Prebundle direct hook dependencies so restored caches cannot reload tests mid-run.
-    optimizeDeps: { include: ["react-dom/client", "zustand/vanilla/shallow"] },
+    optimizeDeps: {
+      include: ["react-dom/client", "zustand/vanilla/shallow", "@lexical/react/useLexicalEditable"],
+    },
     resolve: {
       alias: {
         "~": srcPath,
@@ -34,9 +36,7 @@ export default mergeConfig(
         instances: [{ browser: "chromium" }],
         headless: true,
         api: {
-          // Vitest's default 63315 falls inside common Windows/Hyper-V
-          // excluded-port ranges. Keep the local browser harness on IPv4 and
-          // allow CI or developers to override the fallback port.
+          // Vitest's default port 63315 falls inside common Windows/Hyper-V excluded ranges; stay on IPv4 with an overridable port.
           host: process.env.VITEST_BROWSER_API_HOST ?? "127.0.0.1",
           port: Number(process.env.VITEST_BROWSER_API_PORT ?? 51_100),
         },

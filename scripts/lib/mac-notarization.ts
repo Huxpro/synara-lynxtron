@@ -1,4 +1,3 @@
-// Keep Apple submission state beside the exact payload, never in shared caches.
 import { spawn, spawnSync } from "node:child_process";
 import { hashFile } from "./file-digest.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -12,9 +11,21 @@ export interface NotarySubmission {
   stapledSha256?: string;
 }
 export const payloadDigest = hashFile;
+/** Level 1 archived the 850 MB app in 6.8 s versus 18.3 s at default for a 9% larger file; the shipped update ZIP keeps default. */
+export function appNotaryArchiveArgs(app: string, archive: string): string[] {
+  return [
+    "-c",
+    "-k",
+    "--sequesterRsrc",
+    "--keepParent",
+    "--zlibCompressionLevel",
+    "1",
+    app,
+    archive,
+  ];
+}
 export function appNotaryStateDirectory(app: string): string {
-  // Bundle discovery treats a directory ending in .app as executable content.
-  // Retained submission state must never masquerade as another app bundle.
+  // Bundle discovery treats a directory ending in .app as executable content, so retained state must not look like one.
   return join(dirname(app), `.app-notary-${basename(app)}-state`);
 }
 export function reusableSubmission(state: NotarySubmission, digest: string): boolean {
@@ -38,10 +49,40 @@ function credentialsArgs(credentials: MacDmgNotaryCredentials): string[] {
 
 export function runMacCommand(command: string, args: readonly string[], stage: string): void {
   timeBuildStage(stage, () => {
-    const result = spawnSync(command, [...args], { stdio: "inherit" });
-    if (result.error) throw result.error;
-    if (result.status !== 0)
-      throw new Error(`${stage} failed with exit code ${result.status ?? "unknown"}.`);
+    const isStapler =
+      command === "xcrun" &&
+      args[0] === "stapler" &&
+      (args[1] === "staple" || args[1] === "validate");
+    const retryDelaysMs = [5_000, 15_000, 30_000];
+    for (let attempt = 0; ; attempt += 1) {
+      const result = spawnSync(
+        command,
+        [...args],
+        isStapler
+          ? { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["inherit", "pipe", "pipe"] }
+          : { stdio: "inherit" },
+      );
+      if (isStapler) {
+        if (result.stdout) process.stdout.write(result.stdout);
+        if (result.stderr) process.stderr.write(result.stderr);
+      }
+      if (result.error) throw result.error;
+      if (result.status === 0) return;
+      const delayMs = retryDelaysMs[attempt];
+      if (
+        !isStapler ||
+        result.signal ||
+        result.status !== 68 ||
+        !/NSURLErrorDomain\s+Code=-1005\b/.test(`${result.stdout ?? ""}\n${result.stderr ?? ""}`) ||
+        delayMs === undefined
+      ) {
+        throw new Error(`${stage} failed with exit code ${result.status ?? "unknown"}.`);
+      }
+      console.warn(
+        `[notarization] ${stage}: ticket connection lost; retry ${attempt + 1}/3 in ${delayMs / 1000}s.`,
+      );
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+    }
   });
 }
 
@@ -91,8 +132,7 @@ export async function notarizeMacPayload(
   let waitError: unknown;
   try {
     await new Promise<void>((resolve, reject) => {
-      // Human-readable output is deliberately inherited: --output-format json
-      // suppresses progress. A failed wait keeps Apple's submission ID intact.
+      // Output is inherited because --output-format json suppresses progress; a failed wait keeps Apple's submission ID.
       const child = spawn("xcrun", ["notarytool", "wait", state.id, ...auth], { stdio: "inherit" });
       child.once("error", reject);
       child.once("exit", (code) =>
@@ -110,7 +150,6 @@ export async function notarizeMacPayload(
   } catch (error) {
     throw waitError ?? error;
   }
-  // Save Apple's diagnostics on success and failure, without credentials.
   const logPath = join(stateDir, `${state.id}.log.json`);
   try {
     runMacCommand(

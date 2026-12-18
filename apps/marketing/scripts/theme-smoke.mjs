@@ -1,6 +1,3 @@
-// Runs the actual inline theme initializer in isolated Chromium documents.
-// node apps/marketing/scripts/theme-smoke.mjs [ThemeScript.tsx] [report.json]
-// SYNARA_PERF=1 records an older baseline without asserting idle behavior.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { chromium } from "@playwright/test";
@@ -46,7 +43,17 @@ try {
               metrics.timerCallbacks += 1;
               callback(...args);
             }, delay);
-          (0, eval)(script);
+          // An inline script's exception goes to window "error", not to this call, so capture it and rethrow.
+          let scriptError = null;
+          const onScriptError = (event) => {
+            scriptError = event.error ?? new Error(event.message);
+          };
+          window.addEventListener("error", onScriptError);
+          const element = document.createElement("script");
+          element.textContent = script;
+          document.head.append(element);
+          window.removeEventListener("error", onScriptError);
+          if (scriptError) throw scriptError;
           window.dispatchEvent(new Event("load"));
         },
         { script, key, stored },

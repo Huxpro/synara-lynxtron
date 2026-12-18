@@ -2,23 +2,8 @@ import { beforeEach, describe, expect, it } from "@rstest/core";
 import { readFileSync } from "node:fs";
 import { fireEvent, render, waitFor } from "@lynx-js/react/testing-library";
 
+import { buildFeedbackReport } from "../../logic/feedbackDelivery";
 import { FeedbackDialogLynx } from "./FeedbackDialog.lynx";
-
-const context = {
-  provider: "codex",
-  model: "gpt-5.6-sol",
-  projectKind: "project",
-  environmentMode: "local",
-  runtimeMode: "full-access",
-  interactionMode: "default",
-  sessionStatus: "ready",
-  latestTurnState: "completed",
-  messageCount: 2,
-  activityCount: 1,
-  hasPendingApproval: false,
-  hasPendingUserInput: false,
-  hasThreadError: false,
-};
 
 beforeEach(() => {
   Object.assign(lynx, {
@@ -46,18 +31,15 @@ describe("Native Feedback dialog parity", () => {
     const styles = readFileSync(new URL("./feedback-dialog.css", import.meta.url), "utf8");
 
     expect(source).toContain("FEEDBACK_CATEGORIES.map");
-    expect(source).toContain("buildFeedbackSubmission({");
-    expect(source).toContain('await bridgeCall("feedbackSubmit", {');
-    expect(source).toContain("await bridgeCall<{");
-    expect(source).toContain('>("windowGetViewport");');
+    // Category and details only, as upstream sends since v2.3.0: no session diagnostics.
+    expect(source).toContain(
+      'await bridgeCall("feedbackSubmit", { submission: { category, details } });',
+    );
+    expect(source).not.toContain("windowGetViewport");
+    expect(source).not.toContain("getThreadDetailSnapshot");
     expect(source).toContain('placeholder: "Share details (required)"');
     expect(source).toContain("maxlength: 5000");
-    expect(source).toContain("Diagnostics include app version");
-    expect(source).toContain(
-      ".orchestration.getThreadDetailSnapshot({ threadId: props.activeThreadId as ThreadId })",
-    );
-    expect(source).toContain("messageCount: thread.messages.length");
-    expect(source).toContain("activityCount: thread.activities.length");
+    expect(source).toContain('t("common:feedbackSendsCategoryAndDetails")');
     expect(source).toContain("props.onOpenChange(false);");
     const hostSource = readFileSync(
       new URL("../../main/desktop/hostServices.ts", import.meta.url),
@@ -68,7 +50,7 @@ describe("Native Feedback dialog parity", () => {
       "utf8",
     );
     expect(hostSource).toContain('case "feedbackSubmit":');
-    expect(hostSource).toContain("await submitFeedbackPayload(submission);");
+    expect(hostSource).toContain("buildFeedbackReport({ category: submission.category");
     expect(desktopSource).toContain('name === "feedbackSubmit" ||');
     expect(styles).toMatch(
       /\.FeedbackDialogLynx\s*\{[^}]*width:\s*576px;[^}]*border-radius:\s*18px;/s,
@@ -89,11 +71,10 @@ describe("Native Feedback dialog parity", () => {
 
     expect(paletteSource).toContain("onOpenFeedback={() => setFeedbackOpen(true)}");
     expect(paletteSource).toContain("<FeedbackDialogLynx");
-    expect(paletteSource).toContain("activeThreadId={props.activeThreadId}");
   });
 
   it("renders Electron-equivalent categories and a gated submit action", async () => {
-    render(<FeedbackDialogLynx open fallbackContext={context} onOpenChange={() => undefined} />);
+    render(<FeedbackDialogLynx open onOpenChange={() => undefined} />);
 
     await waitFor(() =>
       expect(elementTree.root?.querySelector(".FeedbackDialogLynx")).toBeTruthy(),
@@ -112,5 +93,36 @@ describe("Native Feedback dialog parity", () => {
     if (!bug) throw new Error("expected Bug category");
     fireEvent.tap(bug);
     expect(bug.getAttribute("class")).toContain("FeedbackCategoryChip--selected");
+  });
+
+  it("opens as upstream's bug report when the rail button asks for the bug category", async () => {
+    render(<FeedbackDialogLynx open onOpenChange={() => undefined} initialCategory="bug" />);
+
+    await waitFor(() =>
+      expect(elementTree.root?.querySelector(".FeedbackDialogTitle")?.textContent).toBe(
+        "Report a bug",
+      ),
+    );
+    expect(
+      elementTree.root
+        ?.querySelector('[accessibility-label="Bug feedback"]')
+        ?.getAttribute("class"),
+    ).toContain("FeedbackCategoryChip--selected");
+
+    const railSource = readFileSync(new URL("./AppRailHelp.lynx.tsx", import.meta.url), "utf8");
+    expect(railSource).toContain("useFeedbackDialogStore((state) => state.openBugReport)");
+    expect(railSource).toContain("<AppRailBugReport onOpen={openBugReport} />");
+  });
+
+  it("sends the category and redacted details, and nothing about the session", () => {
+    const report = buildFeedbackReport({
+      category: "bug",
+      details: "Crash with token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789",
+      provider: "codex",
+    } as { category: string; details: string });
+    expect(Object.keys(report).sort()).toEqual(["category", "details"]);
+    expect(report.category).toBe("bug");
+    expect(report.details).not.toContain("abcdefghijklmnopqrstuvwxyz0123456789");
+    expect(buildFeedbackReport({ details: "x" }).category).toBeNull();
   });
 });

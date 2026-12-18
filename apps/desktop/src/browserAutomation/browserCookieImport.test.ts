@@ -40,6 +40,9 @@ vi.mock("betterwright", () => ({
       })());
   },
 }));
+vi.mock("betterwright/guard-proxy", () => ({
+  createGuardProxy: () => ({ ensure: async () => 4321, close: async () => {} }),
+}));
 vi.mock("./betterwrightConnection", () => ({ openBetterwrightConnection: mocks.connect }));
 import { BrowserCookieImport } from "./browserCookieImport";
 
@@ -304,6 +307,24 @@ describe("human-only cookie import", () => {
     });
     expect(mocks.sync.mock.calls[0]![0]).not.toHaveProperty("domains");
     expect(rememberSessionImport).toHaveBeenCalledWith(["example.test"]);
+  });
+
+  it("reports the import owner watchdog as timed out", async () => {
+    vi.useFakeTimers();
+    try {
+      const { importer } = fixture();
+      mocks.sync.mockImplementation(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+        throw new Error("synthetic-aborted-sync");
+      });
+      await expect(importer.import(input)).resolves.toMatchObject({
+        ok: false,
+        code: "timed_out",
+      });
+      expect(mocks.closeConnection).toHaveBeenCalledWith(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([

@@ -201,19 +201,32 @@
   background-color: var(--background);
 }
 
+/* Upstream rail layout `--app-rail-card-radii`. */
 .SliceRoot--viewport-md-up .AppMain--sidebar-open {
-  border-top-left-radius: 14.4px;
-  border-bottom-left-radius: 14.4px;
-  box-shadow:
-    inset 1px 0 0 rgba(0, 0, 0, 0.08),
-    -6.5px 0 12px -10px rgba(0, 0, 0, 0.1);
+  border-bottom-right-radius: 13px;
   overflow: hidden;
 }
 
-.SliceRoot--theme-dark.SliceRoot--viewport-md-up .AppMain--sidebar-open {
-  box-shadow:
-    inset 1px 0 0 rgba(255, 255, 255, 0.03),
-    -6.5px 0 12px -10px rgba(0, 0, 0, 0.36);
+/* Upstream `.chat-content-card::after`: a hairline frame around the content block below the
+   44px top strip (`--app-rail-inset-border`, `--app-rail-block-radii`). Lynx has no
+   pseudo-elements, so the frame is its own non-interactive view. */
+.AppMainInsetFrame {
+  position: absolute;
+  top: 44px;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 30;
+  border: 0.5px solid rgba(0, 0, 0, 0.1);
+  border-radius: 0 13px 13px 0;
+}
+
+.SliceRoot--theme-dark .AppMainInsetFrame {
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.AppMain--sidebar-closed .AppMainInsetFrame {
+  border-radius: 13px;
 }
 
 .AppMain--sidebar-closed .AppWindowDragRegion--padded,
@@ -406,60 +419,6 @@
   box-shadow: 0 4px 18px -6px rgba(0, 0, 0, 0.3);
 }
 
-.LxDialogPopup.AppSnapWelcomeDialog {
-  width: 420px;
-  max-width: calc(100vw - 32px);
-  border-radius: 20px;
-  padding: 0;
-}
-
-.AppSnapWelcomeBody {
-  display: flex;
-  flex-direction: column;
-  padding: 20px;
-}
-
-.AppSnapWelcomeHero {
-  display: flex;
-  width: 64px;
-  height: 64px;
-  margin-bottom: 32px;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background-color: var(--muted);
-}
-
-.AppSnapWelcomeHeroIcon {
-  width: 32px;
-  height: 32px;
-}
-
-.AppSnapWelcomeHeader {
-  gap: 8px;
-  padding: 0;
-}
-
-.AppSnapWelcomeTitle {
-  font-size: 19px;
-  line-height: 24px;
-}
-
-.AppSnapWelcomeDescription {
-  font-size: var(--app-font-size-ui-lg, 14px);
-  line-height: 19.5px;
-}
-
-.AppSnapWelcomeFooter {
-  gap: 8px;
-  padding: 12px 0 0;
-}
-
-.AppSnapWelcomeFooter .LxButton {
-  border-radius: 10px;
-}
-
 .SliceRoot--theme-light .ProviderUpdatePrompt {
   border-color: color-mix(in srgb, var(--color-text-accent) 14%, transparent);
   background-color: color-mix(in srgb, var(--color-text-accent) 8%, var(--background));
@@ -628,6 +587,7 @@
 }
 
 .ThreadsLandingBody {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -751,6 +711,18 @@
   background-repeat: no-repeat;
   background-position: left bottom;
   background-size: 100% 1px;
+}
+
+/* Upstream `[data-sidebar-layout="rail"] .app-top-bar { background-image: none }`: a route's
+   top bar has no divider of its own; the content frame's top edge is the line. */
+.AppMain .ThreadPageHeader,
+.AppMain .ThreadsLandingHeader,
+.AppMain .AutomationsHeader,
+.AppMain .AutomationDetailHeader,
+.AppMain .AutomationDetailNotFoundHeader,
+.AppMain .AutomationDetailActionsHeader,
+.AppMain .SharedKanbanRouteHeader {
+  background-image: none;
 }
 
 .Page {
@@ -1144,7 +1116,8 @@
   flex-shrink: 0;
   flex-direction: column;
   margin-top: -20px;
-  padding-bottom: 16px;
+  /* Upstream's composer column under a thread: `pb-1.5`. */
+  padding-bottom: 6px;
 }
 
 .SliceRoot--viewport-short-height .ThreadTranscriptColumn {

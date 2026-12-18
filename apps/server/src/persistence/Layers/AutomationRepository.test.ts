@@ -9,7 +9,12 @@ import {
   ThreadId,
   TurnId,
   type AutomationCreateInput,
+  type AutomationRunStatus,
 } from "@synara/contracts";
+import {
+  AUTOMATION_RUN_TRANSITIONS,
+  canTransitionAutomationRun,
+} from "@synara/shared/automationRunLifecycle";
 import { Effect, Layer, Option } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -96,6 +101,74 @@ layer("AutomationRepository", (it) => {
       const reloaded = Option.getOrThrow(yield* repository.getDefinitionById({ id: created.id }));
       assert.strictEqual(reloaded.name, created.name);
       assert.strictEqual(reloaded.iterationCount, 1);
+    }),
+  );
+
+  it.effect("stores a watch gate's state apart from edits and resets it with the gate", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      yield* runMigrations();
+      const gate = { type: "branch-head" as const, branch: "main" };
+      const state = {
+        value: { head: "abc123" },
+        checkedAt: "2026-06-16T10:05:00.000Z",
+        lastChange: null,
+        wakeDay: "2026-06-16",
+        wakesOnDay: 0,
+        consecutiveErrors: 0,
+        lastError: null,
+      };
+      const plain = yield* repository.createDefinition({
+        id: AutomationId.makeUnsafe("automation-ungated"),
+        input: createInputForProject("project-watch-gate"),
+        now: "2026-06-16T10:00:00.000Z",
+      });
+      const created = yield* repository.createDefinition({
+        id: AutomationId.makeUnsafe("automation-watch-gate"),
+        input: { ...createInputForProject("project-watch-gate"), watchGate: gate },
+        now: "2026-06-16T10:00:00.000Z",
+      });
+      const load = () =>
+        repository
+          .getDefinitionById({ id: created.id })
+          .pipe(Effect.map((definition) => Option.getOrThrow(definition)));
+
+      yield* repository.setWatchGateState({ id: created.id, gate, state });
+      const recorded = yield* load();
+      yield* repository.setWatchGateState({
+        id: created.id,
+        gate: { type: "branch-head", branch: "other" },
+        state: { ...state, value: { head: "fff" } },
+      });
+      const afterStale = yield* load();
+      const renamed = yield* repository.saveDefinition({
+        definition: { ...recorded, name: "Renamed", updatedAt: "2026-06-16T10:06:00.000Z" },
+        expectedUpdatedAt: recorded.updatedAt,
+      });
+      const afterRename = yield* load();
+      yield* repository.saveDefinition({
+        definition: {
+          ...afterRename,
+          watchGate: { type: "branch-head", branch: "release" },
+          updatedAt: "2026-06-16T10:07:00.000Z",
+        },
+        expectedUpdatedAt: afterRename.updatedAt,
+      });
+      const afterGateChange = yield* load();
+      const reloadedPlain = Option.getOrThrow(
+        yield* repository.getDefinitionById({ id: plain.id }),
+      );
+
+      assert.isFalse("watchGate" in reloadedPlain);
+      assert.deepStrictEqual(created.watchGate, gate);
+      assert.strictEqual(created.watchGateState, null);
+      assert.deepStrictEqual(recorded.watchGateState, state);
+      assert.strictEqual(recorded.updatedAt, created.updatedAt);
+      assert.deepStrictEqual(afterStale.watchGateState, state);
+      assert.isTrue(Option.isSome(renamed));
+      assert.deepStrictEqual(afterRename.watchGateState, state);
+      assert.deepStrictEqual(afterGateChange.watchGate, { type: "branch-head", branch: "release" });
+      assert.strictEqual(afterGateChange.watchGateState, null);
     }),
   );
 
@@ -713,6 +786,61 @@ layer("AutomationRepository", (it) => {
     }),
   );
 
+  it.effect("commits the stop notice with the failure and rejects late run results", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+      const automationId = AutomationId.makeUnsafe("atomic-stop");
+      const id = AutomationRunId.makeUnsafe("atomic-stop-run");
+      const now = "2026-06-16T10:00:00.000Z";
+      const finishedAt = "2026-06-16T10:01:00.000Z";
+      yield* repository.createDefinition({
+        id: automationId,
+        input: { ...createInput, stopAfterConsecutiveFailures: 1 },
+        now,
+      });
+      const run = yield* repository.createRun({
+        id,
+        automationId,
+        projectId: createInput.projectId,
+        threadId: null,
+        trigger: { type: "manual" },
+        scheduledFor: now,
+        permissionSnapshot,
+        now,
+      });
+      const failure = { id, error: "offline", finishedAt };
+      // Simulate storage refusing the notice. Neither the run nor its threshold may advance.
+      yield* sql`CREATE TRIGGER reject_notice BEFORE UPDATE OF result_json ON automation_runs
+        WHEN NEW.run_id = 'atomic-stop-run' AND NEW.status = 'failed'
+        BEGIN SELECT RAISE(ABORT, 'notice rejected'); END`;
+      const rejected = yield* repository
+        .markRunFailed(failure)
+        .pipe(Effect.result, Effect.ensuring(sql`DROP TRIGGER reject_notice`.pipe(Effect.orDie)));
+      assert.strictEqual(rejected._tag, "Failure");
+      const stillEnabled = Option.getOrThrow(
+        yield* repository.getDefinitionById({ id: automationId }),
+      );
+      assert.isTrue(stillEnabled.enabled);
+      assert.strictEqual(stillEnabled.consecutiveFailureCount, 0);
+      const stopped = yield* repository.markRunFailed(failure);
+      assert.isTrue(stopped.transitioned);
+      assert.match(stopped.run.result?.summary ?? "", /^offline\n\nAutomation was stopped/);
+      const stale = { id, expectedStatus: run.status, result: null, updatedAt: now };
+      const late = yield* repository.markRunResult(stale);
+      const delayed = yield* repository.markRunResultPreservingTriage({
+        ...stale,
+        result: { outcome: "unknown" as const, summary: "late", unread: true, archivedAt: null },
+      });
+      assert.deepStrictEqual(late, stopped.run);
+      assert.deepStrictEqual(delayed, stopped.run);
+      const archived = yield* repository.archiveRun({ runId: id, archived: true, now: finishedAt });
+      assert.strictEqual(archived.result?.summary, stopped.run.result?.summary);
+      assert.strictEqual(archived.result?.unread, false);
+    }),
+  );
+
   it.effect("transitions a run through the terminal mark helpers", () =>
     Effect.gen(function* () {
       const repository = yield* AutomationRepository;
@@ -789,7 +917,6 @@ layer("AutomationRepository", (it) => {
       });
       assert.strictEqual(waiting.status, "waiting-for-approval");
       assert.strictEqual(waiting.turnId, TurnId.makeUnsafe("turn-waiting"));
-      // waiting-for-approval is non-terminal: no finished_at is recorded.
       assert.strictEqual(waiting.finishedAt, null);
 
       yield* seedRun("failed");
@@ -812,7 +939,6 @@ layer("AutomationRepository", (it) => {
       assert.strictEqual(failed.status, "failed");
       assert.strictEqual(failed.error, "boom");
       assert.strictEqual(failed.finishedAt, "2026-06-16T10:13:00.000Z");
-      // The lease is released so the run is no longer claimed by anyone.
       assert.strictEqual(failed.claimedBy, null);
       assert.strictEqual(failed.leaseExpiresAt, null);
       const repeatedFailure = yield* repository.markRunFailed({
@@ -923,9 +1049,7 @@ layer("AutomationRepository", (it) => {
           now,
         });
 
-      // pending
       yield* makeRun("pending", "2026-06-16T10:00:00.000Z");
-      // running
       yield* makeRun("running", "2026-06-16T10:00:01.000Z");
       yield* repository.markRunStarted({
         id: AutomationRunId.makeUnsafe("run-count-running"),
@@ -935,14 +1059,12 @@ layer("AutomationRepository", (it) => {
         turnStartCommandId: CommandId.makeUnsafe("cmd-count-running"),
         startedAt: "2026-06-16T10:00:02.000Z",
       });
-      // waiting-for-approval
       yield* makeRun("waiting", "2026-06-16T10:00:03.000Z");
       yield* repository.markRunWaitingForApproval({
         id: AutomationRunId.makeUnsafe("run-count-waiting"),
         turnId: null,
         updatedAt: "2026-06-16T10:00:04.000Z",
       });
-      // succeeded (NOT active)
       yield* makeRun("done", "2026-06-16T10:00:05.000Z");
       yield* repository.markRunSucceeded({
         id: AutomationRunId.makeUnsafe("run-count-done"),
@@ -1197,7 +1319,6 @@ layer("AutomationRepository", (it) => {
         now: "2026-06-16T10:00:01.000Z",
       });
 
-      // Two distinct rows survive even though they share automation + scheduledFor.
       assert.notStrictEqual(first.id, second.id);
       assert.strictEqual(first.id, AutomationRunId.makeUnsafe("run-manual-1"));
       assert.strictEqual(second.id, AutomationRunId.makeUnsafe("run-manual-2"));
@@ -1254,7 +1375,6 @@ layer("AutomationRepository", (it) => {
           id: AutomationId.makeUnsafe("automation-standalone-stop-policy"),
         }),
       );
-      // Stop conditions are mode-independent; only the continuation thread is mode-gated.
       assert.deepStrictEqual(created.completionPolicy, policy);
       assert.deepStrictEqual(reloaded.completionPolicy, policy);
       assert.strictEqual(reloaded.targetThreadId, null);
@@ -1274,7 +1394,6 @@ layer("AutomationRepository", (it) => {
         input: {
           ...createInputForProject("project-dedicated-thread"),
           mode: "dedicated",
-          // A caller-supplied thread belongs to heartbeat only.
           targetThreadId: ThreadId.makeUnsafe("someone-elses-thread"),
         },
         now: "2026-06-16T10:00:00.000Z",
@@ -1286,7 +1405,6 @@ layer("AutomationRepository", (it) => {
         threadId: firstThreadId,
         updatedAt: "2026-06-16T10:05:00.000Z",
       });
-      // A concurrent first run must not repoint the automation at the loser's thread.
       const reattached = yield* repository.attachDefinitionThread({
         id,
         threadId: secondThreadId,
@@ -1477,6 +1595,7 @@ layer("AutomationRepository", (it) => {
       );
 
       yield* repository.markRunResult({
+        expectedStatus: "succeeded",
         id: currentRun.id,
         result: {
           outcome: "unknown",
@@ -1521,6 +1640,7 @@ layer("AutomationRepository", (it) => {
       });
 
       const withResult = yield* repository.markRunResult({
+        expectedStatus: run.status,
         id: run.id,
         result: {
           outcome: "needs-attention",
@@ -1587,7 +1707,6 @@ layer("AutomationRepository", (it) => {
         accountedAt: "2026-06-16T10:10:00.000Z",
       });
 
-      // A user archives the run (which also marks it read).
       const archivedAt = "2026-06-16T10:11:00.000Z";
       yield* repository.archiveRun({
         runId: AutomationRunId.makeUnsafe("run-completion-merge"),
@@ -1595,9 +1714,8 @@ layer("AutomationRepository", (it) => {
         now: archivedAt,
       });
 
-      // A background completion evaluation lands afterwards, carrying stale triage
-      // fields (unarchived / unread) in its result payload.
       const merged = yield* repository.markRunResultPreservingTriage({
+        expectedStatus: "succeeded",
         id: AutomationRunId.makeUnsafe("run-completion-merge"),
         result: {
           outcome: "no-findings",
@@ -1613,7 +1731,6 @@ layer("AutomationRepository", (it) => {
         updatedAt: "2026-06-16T10:12:00.000Z",
       });
 
-      // Archive/read state survives; the completion fields are updated.
       assert.strictEqual(merged.result?.archivedAt, archivedAt);
       assert.strictEqual(merged.result?.unread, false);
       assert.strictEqual(merged.result?.outcome, "no-findings");
@@ -1744,6 +1861,7 @@ layer("AutomationRepository", (it) => {
       assert.strictEqual(pendingEarliest, "2020-01-01T10:00:30.000Z");
 
       yield* repository.markRunResult({
+        expectedStatus: "succeeded",
         id: runId,
         result: {
           outcome: "no-findings",
@@ -1875,7 +1993,6 @@ layer("AutomationRepository", (it) => {
 
       const sharedSlot = "2026-06-16T10:05:00.000Z";
 
-      // A manual run lands first, sharing the slot the scheduled occurrence will use.
       const manual = yield* repository.createRun({
         id: AutomationRunId.makeUnsafe("run-occurrence-manual"),
         automationId: AutomationId.makeUnsafe("automation-occurrence"),
@@ -1887,8 +2004,6 @@ layer("AutomationRepository", (it) => {
         now: "2026-06-16T10:00:00.000Z",
       });
 
-      // The scheduled occurrence must read back its OWN row, not the manual one, so the
-      // scheduler does not mistake the manual run for a completed scheduled occurrence.
       const scheduled = yield* repository.createRun({
         id: AutomationRunId.makeUnsafe("run-occurrence-scheduled"),
         automationId: AutomationId.makeUnsafe("automation-occurrence"),
@@ -1935,7 +2050,6 @@ layer("AutomationRepository", (it) => {
         accountedAt: "2026-06-16T10:01:00.000Z",
       });
 
-      // Cancelling an already-succeeded run is a no-op, not a clobber of its outcome.
       const cancelled = yield* repository.cancelRun({
         runId: AutomationRunId.makeUnsafe("run-cancel-done"),
         now: "2026-06-16T10:05:00.000Z",
@@ -1943,6 +2057,146 @@ layer("AutomationRepository", (it) => {
 
       assert.strictEqual(cancelled.status, "succeeded");
       assert.strictEqual(cancelled.finishedAt, "2026-06-16T10:01:00.000Z");
+    }),
+  );
+
+  it.effect("finds active work before a recovery limit even after its definition is archived", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      yield* runMigrations();
+      const automationId = AutomationId.makeUnsafe("automation-desktop-update-admission");
+      const projectId = ProjectId.makeUnsafe("project-desktop-update-admission");
+      yield* repository.createDefinition({
+        id: automationId,
+        input: createInputForProject(projectId),
+        now: "1900-01-01T00:00:00.000Z",
+      });
+      const runs = [];
+      for (const [suffix, at] of [
+        ["older-terminal", "1900-01-01T00:00:00.000Z"],
+        ["active", "1901-01-01T00:00:00.000Z"],
+        ["newer-terminal", "1902-01-01T00:00:00.000Z"],
+      ] as const) {
+        const run = yield* repository.createRun({
+          id: AutomationRunId.makeUnsafe(`run-desktop-update-${suffix}`),
+          automationId,
+          projectId,
+          threadId: null,
+          trigger: { type: "manual" },
+          scheduledFor: at,
+          permissionSnapshot,
+          now: at,
+        });
+        runs.push(run);
+        if (suffix !== "active")
+          yield* repository.markRunSucceeded({
+            id: run.id,
+            turnId: null,
+            result: null,
+            finishedAt: at,
+            accountedAt: at,
+          });
+      }
+      const activeId = runs[1]!.id;
+      yield* repository.markRunStarted({
+        id: activeId,
+        threadId: ThreadId.makeUnsafe("thread-desktop-update-active"),
+        messageId: MessageId.makeUnsafe("message-desktop-update-active"),
+        threadCreateCommandId: null,
+        turnStartCommandId: CommandId.makeUnsafe("command-desktop-update-active"),
+        startedAt: "1901-01-01T00:00:01.000Z",
+      });
+      assert.deepStrictEqual(
+        (yield* repository.listRecoverableRuns({ limit: 1 })).map((run) => run.id),
+        [activeId],
+      );
+      yield* repository.archiveDefinition({
+        id: automationId,
+        archivedAt: "1903-01-01T00:00:00.000Z",
+      });
+      assert.isEmpty((yield* repository.list({ projectId })).runs);
+      assert.deepStrictEqual(
+        (yield* repository.listRecoverableRuns({ limit: 1 })).map((run) => run.id),
+        [activeId],
+      );
+    }),
+  );
+
+  it.effect("moves a run only along the declared lifecycle transitions", () =>
+    Effect.gen(function* () {
+      const repository = yield* AutomationRepository;
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+
+      const automationId = AutomationId.makeUnsafe("automation-lifecycle");
+      const projectId = ProjectId.makeUnsafe("project-lifecycle");
+      yield* repository.createDefinition({
+        id: automationId,
+        input: createInputForProject("project-lifecycle"),
+        now: "2026-06-16T10:00:00.000Z",
+      });
+
+      const at = "2026-06-16T10:30:00.000Z";
+      const helpers = {
+        running: (id, suffix) =>
+          repository.markRunStarted({
+            id,
+            threadId: ThreadId.makeUnsafe(`thread-lifecycle-${suffix}`),
+            messageId: MessageId.makeUnsafe(`message-lifecycle-${suffix}`),
+            threadCreateCommandId: null,
+            turnStartCommandId: CommandId.makeUnsafe(`cmd-lifecycle-${suffix}`),
+            startedAt: at,
+          }),
+        "waiting-for-approval": (id) =>
+          repository.markRunWaitingForApproval({ id, turnId: null, updatedAt: at }),
+        succeeded: (id) =>
+          repository
+            .markRunSucceeded({ id, turnId: null, result: null, finishedAt: at, accountedAt: at })
+            .pipe(Effect.map((result) => result.run)),
+        failed: (id) =>
+          repository
+            .markRunFailed({ id, error: "boom", finishedAt: at })
+            .pipe(Effect.map((result) => result.run)),
+        cancelled: (id) => repository.cancelRun({ runId: id, now: at }),
+        interrupted: (id) => repository.markRunInterrupted({ id, turnId: null, finishedAt: at }),
+        skipped: (id) => repository.markRunSkipped({ id, reason: "missed", finishedAt: at }),
+      } satisfies Partial<
+        Record<
+          AutomationRunStatus,
+          (
+            id: AutomationRunId,
+            suffix: string,
+          ) => Effect.Effect<{ status: AutomationRunStatus }, unknown>
+        >
+      >;
+
+      const statuses = Object.keys(AUTOMATION_RUN_TRANSITIONS) as AutomationRunStatus[];
+      const targets = Object.keys(helpers) as Array<keyof typeof helpers>;
+      for (const from of statuses) {
+        for (const to of targets) {
+          const suffix = `${from}-to-${to}`;
+          const id = AutomationRunId.makeUnsafe(`run-lifecycle-${suffix}`);
+          yield* repository.createRun({
+            id,
+            automationId,
+            projectId,
+            threadId: ThreadId.makeUnsafe(`thread-lifecycle-${suffix}`),
+            trigger: { type: "manual" },
+            scheduledFor: "2026-06-16T10:05:00.000Z",
+            permissionSnapshot,
+            now: "2026-06-16T10:00:00.000Z",
+          });
+          yield* sql`UPDATE automation_runs SET status = ${from} WHERE run_id = ${id}`;
+
+          const after = yield* helpers[to](id, suffix);
+
+          assert.strictEqual(
+            after.status,
+            canTransitionAutomationRun(from, to) ? to : from,
+            `${from} -> ${to}`,
+          );
+        }
+      }
     }),
   );
 });

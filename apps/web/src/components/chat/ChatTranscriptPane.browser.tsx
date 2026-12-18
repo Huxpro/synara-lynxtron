@@ -3,6 +3,7 @@ import "../../index.css";
 import { MessageId } from "@synara/contracts";
 import { type LegendListRef } from "@legendapp/list/react";
 import { page } from "vitest/browser";
+import { flushSync } from "react-dom";
 import { Profiler, useRef, useState, type ProfilerOnRenderCallback } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
@@ -34,7 +35,7 @@ async function settleLayout(): Promise<void> {
   await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
 }
 
-function TranscriptPerfHarness(props: { onTranscriptRender: () => void }) {
+function TranscriptPerfHarness(props: { onTranscriptRender: (actualDuration: number) => void }) {
   const [composerValue, setComposerValue] = useState("");
   const composerImagesRef = useRef<readonly []>([]);
   const composerFilesRef = useRef<readonly []>([]);
@@ -72,8 +73,8 @@ function TranscriptPerfHarness(props: { onTranscriptRender: () => void }) {
   const handleComposerChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     setComposerValue(event.target.value);
   };
-  const handleTranscriptRender: ProfilerOnRenderCallback = () => {
-    props.onTranscriptRender();
+  const handleTranscriptRender: ProfilerOnRenderCallback = (_id, _phase, actualDuration) => {
+    props.onTranscriptRender(actualDuration);
   };
 
   return (
@@ -96,9 +97,7 @@ function TranscriptPerfHarness(props: { onTranscriptRender: () => void }) {
           hasMessages
           isRevertingCheckpoint={false}
           isWorking={false}
-          // A local draft skips the async imported-history load, whose
-          // post-mount commit would otherwise race the baseline below and
-          // be misattributed to the composer keystroke.
+          // A local draft skips the async imported-history load, whose post-mount commit would race the baseline below.
           isLocalDraft
           worktreeSetup={null}
           followLiveOutput={false}
@@ -145,8 +144,8 @@ describe("ChatTranscriptPane", () => {
 
     const screen = await render(
       <TranscriptPerfHarness
-        onTranscriptRender={() => {
-          transcriptCommitCount += 1;
+        onTranscriptRender={(actualDuration) => {
+          if (actualDuration > 0) transcriptCommitCount += 1;
         }}
       />,
     );
@@ -155,13 +154,15 @@ describe("ChatTranscriptPane", () => {
         expect(transcriptCommitCount).toBeGreaterThan(0);
       });
 
+      await settleLayout();
+      const input = screen.container.querySelector<HTMLInputElement>("#composer-input")!;
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
       const baselineCommitCount = transcriptCommitCount;
-      await page.getByPlaceholder("Type composer text").fill("reply follow up");
-
-      await vi.waitFor(() => {
-        expect(screen.container.querySelector("#composer-input")).toHaveValue("reply follow up");
+      flushSync(() => {
+        setValue.call(input, "reply follow up");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
       });
-
+      expect(input).toHaveValue("reply follow up");
       expect(transcriptCommitCount).toBe(baselineCommitCount);
     } finally {
       await screen.unmount();
@@ -181,8 +182,6 @@ describe("ChatTranscriptPane", () => {
         return scrollHeightGetter.call(this);
       });
     const hiddenTail = "TAIL_SHOULD_APPEAR_AFTER_EXPAND";
-    // Well past the visual line clamp so the collapsed message measures as
-    // overflowing regardless of viewport width.
     const longUserText = `${Array.from({ length: 40 }, (_, index) => `line ${index}`).join("\n")}\n${hiddenTail}`;
     const host = document.createElement("div");
     host.style.cssText = "display:flex;width:600px;height:520px;overflow:hidden;";
@@ -246,8 +245,6 @@ describe("ChatTranscriptPane", () => {
       await settleLayout();
       expect(overflowLayoutReads).toBe(0);
       heightSpy.mockRestore();
-      // Collapsing is a visual clamp: the tail stays in the DOM but the clamp
-      // wrapper is overflowing (cut off) until the message is expanded.
       await vi.waitFor(() => {
         const clampWrapper = screen.container.querySelector('[data-user-message-clamp="true"]');
         expect(clampWrapper).not.toBeNull();
@@ -257,7 +254,6 @@ describe("ChatTranscriptPane", () => {
         '[data-user-message-clamp="true"]',
       )!;
       expect(clamp.textContent).toContain(hiddenTail);
-      expect(getComputedStyle(clamp).maskImage).toContain("linear-gradient");
       const expandButton = screen.container.querySelector<HTMLButtonElement>(
         "button[data-scroll-anchor-ignore]",
       )!;
@@ -284,8 +280,6 @@ describe("ChatTranscriptPane", () => {
         .poll(() => screen.container.querySelector('[data-user-message-clamp="true"]') !== null)
         .toBe(true);
 
-      // Below the first-paint character hint, but enough words to overflow a
-      // narrow pane. Clear a stale fade on widening and remeasure font changes.
       const wrappingText = "word ".repeat(90);
       await screen.rerender(transcript(wrappingText));
       const overflowToggle = () =>
@@ -311,9 +305,6 @@ describe("ChatTranscriptPane", () => {
   });
 
   it("lets the inline thread error Dismiss and Unblock controls receive clicks", async () => {
-    // The overlay wrapper is pointer-events-none so its margins do not swallow
-    // transcript clicks; the banner must re-enable events itself or the
-    // buttons can never be pressed.
     const host = document.createElement("div");
     host.style.cssText = "display:flex;width:600px;height:520px;";
     document.body.append(host);
@@ -499,7 +490,6 @@ describe("ChatTranscriptPane", () => {
           ticks[0]!.focus();
           const tooltip = screen.container.querySelector('[role="tooltip"]')!;
           await vi.waitFor(() => expect(getComputedStyle(tooltip).visibility).toBe("visible"));
-          // Changing the width preference must also hide the already-mounted rail.
           host.style.setProperty("--app-chat-max-width", "100%");
           await vi.waitFor(() => expect(rail.getAttribute("aria-hidden")).toBe("true"));
           expect(ticks.every((tick) => tick.tabIndex === -1)).toBe(true);

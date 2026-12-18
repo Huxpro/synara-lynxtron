@@ -2,6 +2,7 @@ import {
   copyFileSync,
   existsSync,
   lstatSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -12,8 +13,10 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { parse as parseToml } from "smol-toml";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -21,10 +24,12 @@ import {
   buildCodexAppServerArgs,
   buildCodexProcessLaunchContext,
   buildCodexProcessEnv,
+  codexBackgroundCompactionArgs,
   disableCodexConfigSections,
   hydrateCodexProviderCredentialEnvironment,
   isCodexSharedContinuationStatePrepared,
   linkOrCopyCodexOverlayEntry,
+  mergeShellEnvPolicyExclude,
   prioritizeCodexOverlayEntries,
   readCodexSharedContinuationGeneration,
   type CodexOverlayEntryLinker,
@@ -33,6 +38,30 @@ import {
 import { isProviderCredentialKey } from "./providerChildEnvironment.ts";
 import { buildCodexMcpConfigToml } from "./agentGateway/mcpInjection.ts";
 import { resolveActiveCodexHomeWritePath } from "./codexHomePaths.ts";
+
+vi.mock("node:fs/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof fs>()),
+}));
+
+describe("codexBackgroundCompactionArgs", () => {
+  it("requires Codex 0.169.0 or newer", () => {
+    expect(codexBackgroundCompactionArgs(undefined, "")).toEqual([]);
+    expect(codexBackgroundCompactionArgs("0.168.0", "")).toEqual([]);
+    expect(codexBackgroundCompactionArgs("0.169.0", "")).toEqual([
+      "--config",
+      "features.async_compaction=true",
+    ]);
+  });
+
+  it.each([
+    "features.async_compaction=false",
+    "features.async_compaction=true",
+    "[features.async_compaction]\nenabled=true",
+    'profile="dev"\n[profiles.dev.features]\nasync_compaction=false',
+  ])("respects an explicit setting in %s", (config) => {
+    expect(codexBackgroundCompactionArgs("0.177.4", config)).toEqual([]);
+  });
+});
 
 describe("hydrateCodexProviderCredentialEnvironment", () => {
   it("hydrates only missing provider credentials without trusting shell PATH", () => {
@@ -68,6 +97,25 @@ describe("hydrateCodexProviderCredentialEnvironment", () => {
 });
 
 describe("writeCodexOverlayConfigAtomically", () => {
+  it("leaves an unchanged private config in place across repeated preparations", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "synara-codex-config-stable-"));
+    const targetPath = path.join(root, "config.toml");
+    const contents = 'model = "same"\n';
+    try {
+      await writeCodexOverlayConfigAtomically(targetPath, contents);
+      const original = lstatSync(targetPath, { bigint: true });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await writeCodexOverlayConfigAtomically(targetPath, contents);
+        const current = lstatSync(targetPath, { bigint: true });
+        expect(current.ino).toBe(original.ino);
+        expect(current.mtimeNs).toBe(original.mtimeNs);
+      }
+      expect(readFileSync(targetPath, "utf8")).toBe(contents);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the old complete config when publication is interrupted", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "synara-codex-config-publish-"));
     const targetPath = path.join(root, "config.toml");
@@ -97,11 +145,35 @@ describe("writeCodexOverlayConfigAtomically", () => {
       expect(readFileSync(targetPath, "utf8")).toBe('model = "new"\n');
       if (process.platform !== "win32") {
         expect(lstatSync(targetPath).mode & 0o777).toBe(0o600);
+        chmodSync(targetPath, 0o644);
+        await writeCodexOverlayConfigAtomically(targetPath, 'model = "new"\n');
+        expect(lstatSync(targetPath).mode & 0o777).toBe(0o600);
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it.each(process.platform === "win32" ? ["hardlink"] : ["hardlink", "symlink"])(
+    "replaces a config %s even when its contents match",
+    async (linkType) => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "synara-codex-config-link-"));
+      const sourcePath = path.join(root, "source.toml");
+      const targetPath = path.join(root, "config.toml");
+      const contents = 'model = "same"\n';
+      try {
+        writeFileSync(sourcePath, contents, { mode: 0o600 });
+        (linkType === "hardlink" ? linkSync : symlinkSync)(sourcePath, targetPath);
+        await writeCodexOverlayConfigAtomically(targetPath, contents);
+        expect(lstatSync(targetPath).isSymbolicLink()).toBe(false);
+        expect(lstatSync(targetPath).nlink).toBe(1);
+        expect(readFileSync(targetPath, "utf8")).toBe(contents);
+        expect(readFileSync(sourcePath, "utf8")).toBe(contents);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("preserves both publication and cleanup errors", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "synara-codex-config-cleanup-"));
@@ -198,6 +270,20 @@ describe("prioritizeCodexOverlayEntries", () => {
 describe("disableCodexConfigSections", () => {
   const canonicalHeader = '[plugins."computer-use@openai-bundled"]';
 
+  it("rejects an unsupported multiline plugin flag instead of corrupting its TOML", () => {
+    const source = `${canonicalHeader}\nenabled = """\ntrue\n"""\n`;
+    expect(() => disableCodexConfigSections(source, [canonicalHeader], true)).toThrow(
+      /enabled.*boolean/,
+    );
+  });
+
+  it.each(['"enabled"', "'enabled'"])("disables a quoted %s flag without duplicates", (key) => {
+    const source = `${canonicalHeader}\n${key} = true\n`;
+    expect(parseToml(disableCodexConfigSections(source, [canonicalHeader], true)).plugins).toEqual({
+      "computer-use@openai-bundled": { enabled: false },
+    });
+  });
+
   it.each([
     ["literal-quoted", "[plugins.'computer-use@openai-bundled']"],
     ["whitespace-varied", '[ plugins . "computer-use@openai-bundled" ]'],
@@ -214,6 +300,47 @@ describe("disableCodexConfigSections", () => {
     expect(result.match(/enabled = false/g)).toHaveLength(1);
     expect(result).not.toContain(canonicalHeader);
   });
+});
+
+describe("mergeShellEnvPolicyExclude", () => {
+  it.each(['"exclude"', "'exclude'", String.raw`"excl\u0075de"`])(
+    "merges a quoted %s key without duplicating it",
+    (key) => {
+      const source = `[shell_environment_policy]\n${key} = ["USER_SECRET"]\n`;
+      const merged = mergeShellEnvPolicyExclude(source, "SYNARA_AGENT_GATEWAY_TOKEN");
+      expect(parseToml(merged).shell_environment_policy).toEqual({
+        exclude: ["SYNARA_AGENT_GATEWAY_TOKEN", "USER_SECRET"],
+      });
+      expect(mergeShellEnvPolicyExclude(merged, "SYNARA_AGENT_GATEWAY_TOKEN")).toBe(merged);
+    },
+  );
+
+  it.each(['"""', "'''"])(
+    "preserves %s multiline exclusion values and ignores keys in instruction strings",
+    (delimiter) => {
+      const source = [
+        "[shell_environment_policy]",
+        `notes = ${delimiter}`,
+        'exclude = ["EXAMPLE_ONLY"]',
+        delimiter,
+        "exclude = [",
+        `${delimiter}keep "SYNARA_AGENT_GATEWAY_TOKEN" inside this larger`,
+        `pattern${delimiter},`,
+        '"USER_SECRET",',
+        "]",
+      ].join("\n");
+      const merged = mergeShellEnvPolicyExclude(source, "SYNARA_AGENT_GATEWAY_TOKEN");
+      expect(parseToml(merged).shell_environment_policy).toEqual({
+        notes: 'exclude = ["EXAMPLE_ONLY"]\n',
+        exclude: [
+          "SYNARA_AGENT_GATEWAY_TOKEN",
+          'keep "SYNARA_AGENT_GATEWAY_TOKEN" inside this larger\npattern',
+          "USER_SECRET",
+        ],
+      });
+      expect(mergeShellEnvPolicyExclude(merged, "SYNARA_AGENT_GATEWAY_TOKEN")).toBe(merged);
+    },
+  );
 });
 
 describe("buildCodexProcessEnv", () => {
@@ -237,7 +364,6 @@ describe("buildCodexProcessEnv", () => {
       const env = await buildCodexProcessEnv({ ...input, appendConfigToml: managedConfig });
       const overlayConfigPath = path.join(env.CODEX_HOME!, "config.toml");
       const cleanConfig = readFileSync(overlayConfigPath, "utf8");
-      // An external MCP registration can leave stdio fields in the saved HTTP block.
       writeFileSync(
         overlayConfigPath,
         cleanConfig
@@ -577,6 +703,338 @@ describe("buildCodexProcessEnv", () => {
       rmSync(runtimeHome, { recursive: true, force: true });
     }
   });
+
+  it("replaces the managed MCP endpoint inherited from another Synara overlay", async () => {
+    const sourceHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-parent-overlay-"));
+    const runtimeHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-child-runtime-"));
+    const sourceConfig = [
+      'model = "gpt-5.6-sol"',
+      "",
+      "# >>> synara managed config >>>",
+      "[mcp_servers.synara]",
+      'url = "http://127.0.0.1:61240/mcp"',
+      'bearer_token_env_var = "SYNARA_AGENT_GATEWAY_TOKEN"',
+      "",
+      "[shell_environment_policy]",
+      'exclude = ["SYNARA_AGENT_GATEWAY_TOKEN"]',
+      "# <<< synara managed config <<<",
+    ].join("\n");
+    writeFileSync(path.join(sourceHome, "config.toml"), sourceConfig, "utf8");
+
+    try {
+      const env = await buildCodexProcessEnv({
+        env: { SYNARA_HOME: runtimeHome, CODEX_HOME: sourceHome },
+        platform: "darwin",
+        appendConfigToml: [
+          "[mcp_servers.synara]",
+          'url = "http://127.0.0.1:64449/mcp"',
+          'bearer_token_env_var = "SYNARA_AGENT_GATEWAY_TOKEN"',
+          "",
+          "[shell_environment_policy]",
+          'exclude = ["SYNARA_AGENT_GATEWAY_TOKEN"]',
+        ].join("\n"),
+      });
+      const overlayHome = env.CODEX_HOME;
+      if (!overlayHome) throw new Error("Expected a child Synara Codex home overlay.");
+      const overlayConfig = readFileSync(path.join(overlayHome, "config.toml"), "utf8");
+
+      expect(overlayConfig).toContain('url = "http://127.0.0.1:64449/mcp"');
+      expect(overlayConfig).not.toContain("http://127.0.0.1:61240/mcp");
+      expect(overlayConfig.match(/^# >>> synara managed config >>>$/gm)).toHaveLength(1);
+      expect(overlayConfig.match(/^\[mcp_servers\.synara\]$/gm)).toHaveLength(1);
+      expect(readFileSync(path.join(sourceHome, "config.toml"), "utf8")).toBe(sourceConfig);
+    } finally {
+      rmSync(sourceHome, { recursive: true, force: true });
+      rmSync(runtimeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("drops an inherited managed block when a probe appends no section", async () => {
+    const sourceHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-parent-probe-"));
+    const runtimeHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-child-probe-"));
+    const sourceConfig = [
+      'model = "gpt-5.6-sol"',
+      "",
+      "# >>> synara managed config >>>",
+      "[mcp_servers.synara]",
+      'url = "http://127.0.0.1:61240/mcp"',
+      'bearer_token_env_var = "SYNARA_AGENT_GATEWAY_TOKEN"',
+      "# <<< synara managed config <<<",
+    ].join("\n");
+    writeFileSync(path.join(sourceHome, "config.toml"), sourceConfig, "utf8");
+
+    try {
+      const env = await buildCodexProcessEnv({
+        env: { SYNARA_HOME: runtimeHome, CODEX_HOME: sourceHome },
+        platform: "darwin",
+      });
+      const overlayHome = env.CODEX_HOME;
+      if (!overlayHome) throw new Error("Expected a child Synara Codex home overlay.");
+      const overlayConfig = readFileSync(path.join(overlayHome, "config.toml"), "utf8");
+
+      expect(overlayConfig).toContain('model = "gpt-5.6-sol"');
+      expect(overlayConfig).not.toContain("http://127.0.0.1:61240/mcp");
+      expect(overlayConfig).not.toContain("# >>> synara managed config >>>");
+    } finally {
+      rmSync(sourceHome, { recursive: true, force: true });
+      rmSync(runtimeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores managed marker text embedded in TOML string values", async () => {
+    const sourceHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-marker-text-"));
+    const runtimeHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-marker-runtime-"));
+    const sourceConfig = [
+      'notes = "wrap overlays with # >>> synara managed config >>> and # <<< synara managed config <<< markers"',
+      'guide = """',
+      "  # >>> synara managed config >>>",
+      "  keep this indented text intact",
+      "  # <<< synara managed config <<<",
+      '"""',
+      "",
+      "# >>> synara managed config >>>",
+      "[mcp_servers.synara]",
+      'url = "http://127.0.0.1:61240/mcp"',
+      "# <<< synara managed config <<<",
+    ].join("\n");
+    writeFileSync(path.join(sourceHome, "config.toml"), sourceConfig, "utf8");
+
+    try {
+      const env = await buildCodexProcessEnv({
+        env: { SYNARA_HOME: runtimeHome, CODEX_HOME: sourceHome },
+        platform: "darwin",
+        appendConfigToml: ["[mcp_servers.synara]", 'url = "http://127.0.0.1:64449/mcp"'].join("\n"),
+      });
+      const overlayHome = env.CODEX_HOME;
+      if (!overlayHome) throw new Error("Expected a child Synara Codex home overlay.");
+      const overlayConfig = readFileSync(path.join(overlayHome, "config.toml"), "utf8");
+
+      expect(overlayConfig).toContain(
+        'notes = "wrap overlays with # >>> synara managed config >>> and # <<< synara managed config <<< markers"',
+      );
+      expect(overlayConfig).toContain("  keep this indented text intact");
+      expect(overlayConfig).toContain("  # >>> synara managed config >>>");
+      expect(overlayConfig).toContain('url = "http://127.0.0.1:64449/mcp"');
+      expect(overlayConfig).not.toContain("http://127.0.0.1:61240/mcp");
+      expect(overlayConfig.match(/^# >>> synara managed config >>>$/gm)).toHaveLength(1);
+    } finally {
+      rmSync(sourceHome, { recursive: true, force: true });
+      rmSync(runtimeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps unindented marker lines inside TOML multiline strings", async () => {
+    const sourceHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-marker-multiline-"));
+    const runtimeHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-marker-multiline-rt-"));
+    const sourceConfig = [
+      'basic = """',
+      "# >>> synara managed config >>>",
+      "basic string content stays",
+      "# <<< synara managed config <<<",
+      '"""',
+      "literal = '''",
+      "# >>> synara managed config >>>",
+      "literal string content stays",
+      '# <<< synara managed config <<< """ still literal',
+      "'''",
+      'inline = """one""" # a comment mentioning """',
+      "",
+      "# >>> synara managed config >>>",
+      "[mcp_servers.synara]",
+      'url = "http://127.0.0.1:61240/mcp"',
+      "# <<< synara managed config <<<",
+      "",
+      "[tail]",
+      'kept = "after the managed block"',
+    ].join("\n");
+    writeFileSync(path.join(sourceHome, "config.toml"), sourceConfig, "utf8");
+
+    try {
+      const env = await buildCodexProcessEnv({
+        env: { SYNARA_HOME: runtimeHome, CODEX_HOME: sourceHome },
+        platform: "darwin",
+        appendConfigToml: ["[mcp_servers.synara]", 'url = "http://127.0.0.1:64449/mcp"'].join("\n"),
+      });
+      const overlayHome = env.CODEX_HOME;
+      if (!overlayHome) throw new Error("Expected a child Synara Codex home overlay.");
+      const overlayConfig = readFileSync(path.join(overlayHome, "config.toml"), "utf8");
+
+      expect(overlayConfig).toContain("basic string content stays");
+      expect(overlayConfig).toContain("literal string content stays");
+      expect(overlayConfig).toContain('# <<< synara managed config <<< """ still literal');
+      expect(overlayConfig).toContain('kept = "after the managed block"');
+      expect(overlayConfig).toContain('url = "http://127.0.0.1:64449/mcp"');
+      expect(overlayConfig).not.toContain("http://127.0.0.1:61240/mcp");
+      expect(overlayConfig.match(/^# >>> synara managed config >>>$/gm)).toHaveLength(3);
+      expect(overlayConfig.match(/^\[mcp_servers\.synara\]$/gm)).toHaveLength(1);
+    } finally {
+      rmSync(sourceHome, { recursive: true, force: true });
+      rmSync(runtimeHome, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['"""', "'''"])(
+    "preserves complete TOML examples inside %s instructions while replacing inherited MCP config",
+    async (delimiter) => {
+      const sourceHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-toml-example-"));
+      const runtimeHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-toml-example-rt-"));
+      const instructions = [
+        "# >>> synara managed config >>>",
+        "[mcp_servers.synara]",
+        'url = "https://example.test/documentation"',
+        "[shell_environment_policy]",
+        'exclude = ["EXAMPLE_ONLY"]',
+        '[plugins."browser@openai-bundled"]',
+        "enabled = true",
+        "# <<< synara managed config <<<",
+      ].join("\n");
+      const sourceConfig = [
+        'profile = "work"',
+        `instructions = ${delimiter}`,
+        instructions,
+        delimiter,
+        "# >>> synara managed config >>>",
+        "[mcp_servers.synara]",
+        'url = "http://127.0.0.1:61240/mcp"',
+        "# <<< synara managed config <<<",
+        "[profiles.work]",
+        'model = "gpt-5.6-sol"',
+        "[shell_environment_policy]",
+        'inherit = "core"',
+        `notes = ${delimiter}`,
+        'exclude = ["EXAMPLE_ONLY"]',
+        delimiter,
+        'exclude = ["USER_SECRET"]',
+      ].join("\n");
+      writeFileSync(path.join(sourceHome, "config.toml"), sourceConfig, "utf8");
+      const original = parseToml(sourceConfig);
+
+      try {
+        const env = await buildCodexProcessEnv({
+          env: { SYNARA_HOME: runtimeHome, CODEX_HOME: sourceHome },
+          platform: "win32",
+          appendConfigToml: buildCodexMcpConfigToml("http://127.0.0.1:64449/mcp"),
+        });
+        const overlayConfig = readFileSync(path.join(env.CODEX_HOME!, "config.toml"), "utf8");
+        expect(overlayConfig).toContain(instructions);
+        const parsed = parseToml(overlayConfig);
+        expect(parsed.instructions).toBe(original.instructions);
+        expect(parsed.profile).toBe("work");
+        expect(parsed.profiles).toEqual(original.profiles);
+        expect(parsed.mcp_servers).toEqual({
+          synara: {
+            url: "http://127.0.0.1:64449/mcp",
+            bearer_token_env_var: "SYNARA_AGENT_GATEWAY_TOKEN",
+          },
+        });
+        expect(parsed.shell_environment_policy).toEqual({
+          inherit: "core",
+          notes: 'exclude = ["EXAMPLE_ONLY"]\n',
+          exclude: ["SYNARA_AGENT_GATEWAY_TOKEN", "USER_SECRET"],
+        });
+        expect(parsed.plugins).toMatchObject({ "browser@openai-bundled": { enabled: false } });
+        expect(readFileSync(path.join(sourceHome, "config.toml"), "utf8")).toBe(sourceConfig);
+      } finally {
+        rmSync(sourceHome, { recursive: true, force: true });
+        rmSync(runtimeHome, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("preserves user tables between an unmatched begin and a later complete managed block", async () => {
+    const sourceHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-truncated-parent-"));
+    const parentRuntimeHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-truncated-rt-"));
+    const inheritedConfigHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-inherited-"));
+    const childRuntimeHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-truncated-child-"));
+    const sourceConfig = [
+      'profile = "work"',
+      "# >>> synara managed config >>>",
+      "[mcp_servers.synara]",
+      'url = "http://127.0.0.1:60000/mcp"',
+      "[profiles.work]",
+      'model = "gpt-5.6-sol"',
+      "[user_table]",
+      'kept = "after the truncated block"',
+    ].join("\n");
+    writeFileSync(path.join(sourceHome, "config.toml"), sourceConfig, "utf8");
+
+    try {
+      const parentEnv = await buildCodexProcessEnv({
+        env: { SYNARA_HOME: parentRuntimeHome, CODEX_HOME: sourceHome },
+        platform: "win32",
+        appendConfigToml: buildCodexMcpConfigToml("http://127.0.0.1:61240/mcp"),
+      });
+      const parentConfig = readFileSync(path.join(parentEnv.CODEX_HOME!, "config.toml"), "utf8");
+      writeFileSync(path.join(inheritedConfigHome, "config.toml"), parentConfig, "utf8");
+      const childEnv = await buildCodexProcessEnv({
+        env: { SYNARA_HOME: childRuntimeHome, CODEX_HOME: inheritedConfigHome },
+        platform: "win32",
+        appendConfigToml: buildCodexMcpConfigToml("http://127.0.0.1:64449/mcp"),
+      });
+      const childConfigPath = path.join(childEnv.CODEX_HOME!, "config.toml");
+      const childConfig = readFileSync(childConfigPath, "utf8");
+      const parsed = parseToml(childConfig);
+      expect(parsed.user_table).toEqual({ kept: "after the truncated block" });
+      expect(parsed.profiles).toEqual({ work: { model: "gpt-5.6-sol" } });
+      expect(parsed.profile).toBe("work");
+      expect(childConfig).toContain('url = "http://127.0.0.1:64449/mcp"');
+      expect(childConfig).not.toContain("http://127.0.0.1:61240/mcp");
+      expect(childConfig.match(/^\[mcp_servers\.synara\]$/gm)).toHaveLength(1);
+      expect(readFileSync(path.join(parentEnv.CODEX_HOME!, "config.toml"), "utf8")).toBe(
+        parentConfig,
+      );
+      expect(readFileSync(path.join(sourceHome, "config.toml"), "utf8")).toBe(sourceConfig);
+      await buildCodexProcessEnv({
+        env: { SYNARA_HOME: childRuntimeHome, CODEX_HOME: inheritedConfigHome },
+        platform: "win32",
+      });
+      expect(readFileSync(childConfigPath, "utf8")).toBe(childConfig);
+    } finally {
+      rmSync(sourceHome, { recursive: true, force: true });
+      rmSync(parentRuntimeHome, { recursive: true, force: true });
+      rmSync(inheritedConfigHome, { recursive: true, force: true });
+      rmSync(childRuntimeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves config after an unmatched managed begin marker", async () => {
+    const sourceHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-marker-truncated-"));
+    const runtimeHome = mkdtempSync(path.join(os.tmpdir(), "synara-codex-marker-truncated-rt-"));
+    const sourceConfig = [
+      'model = "gpt-5.6-sol"',
+      "",
+      "# >>> synara managed config >>>",
+      "[mcp_servers.synara]",
+      'url = "http://127.0.0.1:61240/mcp"',
+      "",
+      "[user_table]",
+      'kept = "after the truncated block"',
+    ].join("\n");
+    writeFileSync(path.join(sourceHome, "config.toml"), sourceConfig, "utf8");
+
+    try {
+      const env = await buildCodexProcessEnv({
+        env: { SYNARA_HOME: runtimeHome, CODEX_HOME: sourceHome },
+        platform: "darwin",
+        appendConfigToml: ["[mcp_servers.synara]", 'url = "http://127.0.0.1:64449/mcp"'].join("\n"),
+      });
+      const overlayHome = env.CODEX_HOME;
+      if (!overlayHome) throw new Error("Expected a child Synara Codex home overlay.");
+      const overlayConfig = readFileSync(path.join(overlayHome, "config.toml"), "utf8");
+
+      expect(overlayConfig).toContain('model = "gpt-5.6-sol"');
+      expect(overlayConfig).toContain("[user_table]");
+      expect(overlayConfig).toContain('kept = "after the truncated block"');
+      expect(overlayConfig).toContain('url = "http://127.0.0.1:64449/mcp"');
+      expect(overlayConfig).not.toContain("http://127.0.0.1:61240/mcp");
+      expect(overlayConfig.match(/^# <<< synara managed config <<<$/gm)).toHaveLength(1);
+      expect(overlayConfig.match(/^\[mcp_servers\.synara\]$/gm)).toHaveLength(1);
+      expect(readFileSync(path.join(sourceHome, "config.toml"), "utf8")).toBe(sourceConfig);
+    } finally {
+      rmSync(sourceHome, { recursive: true, force: true });
+      rmSync(runtimeHome, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("buildCodexProcessEnv account overlays", () => {
@@ -649,36 +1107,127 @@ describe("buildCodexProcessEnv account overlays", () => {
     }
   });
 
-  it("preserves legacy-only continuation state and requires an explicit migration", async () => {
+  it("serializes continuation preparation when ownership metadata writes are slow", async () => {
     const fixture = makeAccountFixture();
+    const personalShadowHomePath = path.join(fixture.root, "codex-shadow-personal");
+    mkdirSync(personalShadowHomePath, { recursive: true });
+    writeFileSync(path.join(personalShadowHomePath, "auth.json"), '{"account":"personal"}', "utf8");
     writeFileSync(path.join(fixture.shadowHomePath, "auth.json"), '{"account":"work"}', "utf8");
-    const overlayHomePath = resolveActiveCodexHomeWritePath({
-      env: fixture.env,
-      homePath: fixture.homePath,
-      shadowHomePath: fixture.shadowHomePath,
-      accountId: "work",
+
+    const realNow = Date.now;
+    let nowOffsetMs = 0;
+    const time = vi.spyOn(Date, "now").mockImplementation(() => realNow() + nowOffsetMs);
+    let startFirstOwnerWrite!: () => void;
+    let releaseFirstOwnerWrite!: () => void;
+    const firstOwnerWriteStarted = new Promise<void>((resolve) => {
+      startFirstOwnerWrite = resolve;
     });
-    mkdirSync(path.join(overlayHomePath, "sessions"), { recursive: true });
-    writeFileSync(path.join(overlayHomePath, "sessions", "legacy.jsonl"), "legacy", "utf8");
+    const firstOwnerWriteGate = new Promise<void>((resolve) => {
+      releaseFirstOwnerWrite = resolve;
+    });
+    const writeFile = fs.writeFile;
+    let interceptFirstOwnerWrite = true;
+    const writeSpy = vi.spyOn(fs, "writeFile").mockImplementation((file, data, options) => {
+      if (!interceptFirstOwnerWrite || path.basename(String(file)) !== "owner.json") {
+        return writeFile(file as never, data as never, options as never) as never;
+      }
+      interceptFirstOwnerWrite = false;
+      startFirstOwnerWrite();
+      return firstOwnerWriteGate.then(() =>
+        writeFile(file as never, data as never, options as never),
+      ) as never;
+    });
 
     try {
-      await expect(
-        buildCodexProcessEnv({
+      const workPreparation = buildCodexProcessEnv({
+        env: fixture.env,
+        homePath: fixture.homePath,
+        shadowHomePath: fixture.shadowHomePath,
+        accountId: "work",
+        platform: "win32",
+      });
+      await firstOwnerWriteStarted;
+
+      nowOffsetMs += 5_000;
+      await buildCodexProcessEnv({
+        env: fixture.env,
+        homePath: fixture.homePath,
+        shadowHomePath: personalShadowHomePath,
+        accountId: "personal",
+        platform: "win32",
+      });
+
+      releaseFirstOwnerWrite();
+      await expect(workPreparation).resolves.toMatchObject({
+        CODEX_HOME: expect.any(String),
+        CODEX_SQLITE_HOME: fixture.homePath,
+      });
+      expect(existsSync(path.join(fixture.homePath, ".synara-shared-continuation-v1.lock"))).toBe(
+        false,
+      );
+    } finally {
+      releaseFirstOwnerWrite();
+      writeSpy.mockRestore();
+      time.mockRestore();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])(
+    "preserves legacy-only state and reports the migration error (release fails: %s)",
+    async (releaseFails) => {
+      const fixture = makeAccountFixture();
+      writeFileSync(path.join(fixture.shadowHomePath, "auth.json"), '{"account":"work"}', "utf8");
+      const overlayHomePath = resolveActiveCodexHomeWritePath({
+        env: fixture.env,
+        homePath: fixture.homePath,
+        shadowHomePath: fixture.shadowHomePath,
+        accountId: "work",
+      });
+      mkdirSync(path.join(overlayHomePath, "sessions"), { recursive: true });
+      writeFileSync(path.join(overlayHomePath, "sessions", "legacy.jsonl"), "legacy", "utf8");
+
+      const rename = fs.rename;
+      const release = releaseFails
+        ? vi.spyOn(fs, "rename").mockImplementation((from, to) => {
+            if (
+              String(from) === path.join(fixture.homePath, ".synara-shared-continuation-v1.lock")
+            ) {
+              return Promise.reject(new Error("Fixture lock release denied"));
+            }
+            return rename(from, to);
+          })
+        : undefined;
+      try {
+        const preparation = buildCodexProcessEnv({
           env: fixture.env,
           homePath: fixture.homePath,
           shadowHomePath: fixture.shadowHomePath,
           accountId: "work",
           platform: "win32",
-        }),
-      ).rejects.toThrow(/refusing to migrate legacy state automatically/);
-      expect(readFileSync(path.join(overlayHomePath, "sessions", "legacy.jsonl"), "utf8")).toBe(
-        "legacy",
-      );
-      expect(() => lstatSync(path.join(fixture.homePath, "sessions"))).toThrow();
-    } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
-  });
+        });
+        if (releaseFails) {
+          await expect(preparation).rejects.toMatchObject({
+            message: expect.stringContaining("Fixture lock release denied"),
+            cause: {
+              message: expect.stringContaining("refusing to migrate legacy state automatically"),
+            },
+          });
+        } else {
+          await expect(preparation).rejects.toThrow(
+            /refusing to migrate legacy state automatically/,
+          );
+        }
+        expect(readFileSync(path.join(overlayHomePath, "sessions", "legacy.jsonl"), "utf8")).toBe(
+          "legacy",
+        );
+        expect(() => lstatSync(path.join(fixture.homePath, "sessions"))).toThrow();
+      } finally {
+        release?.mockRestore();
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("links account-private auth from the shadow home instead of the shared home", async () => {
     const fixture = makeAccountFixture();
@@ -1035,7 +1584,6 @@ describe("buildCodexProcessEnv account overlays", () => {
       });
       const overlayHomePath = firstEnv.CODEX_HOME;
       expect(overlayHomePath).toBeTruthy();
-      // Simulate legacy overlay state that symlinked shared private files in.
       for (const entry of ["auth.json", "models_cache.json"]) {
         symlinkSync(path.join(fixture.homePath, entry), path.join(overlayHomePath!, entry));
       }
@@ -1050,7 +1598,6 @@ describe("buildCodexProcessEnv account overlays", () => {
         expect(() => lstatSync(path.join(overlayHomePath!, entry))).toThrow();
       }
 
-      // The account's own real private files must survive re-preparation.
       writeFileSync(path.join(overlayHomePath!, "auth.json"), '{"account":"work"}', "utf8");
       writeFileSync(path.join(overlayHomePath!, "models_cache.json"), '{"models":[]}', "utf8");
       const thirdEnv = await buildCodexProcessEnv({

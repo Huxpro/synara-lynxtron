@@ -157,14 +157,17 @@ async function removeEmptyLockDirectory(targetPath: string): Promise<boolean> {
     } else if (entries.length !== 0) {
       return false;
     }
-    // Never recursively remove an unowned path. Owners publish a complete,
-    // nonempty directory atomically, so rmdir refuses if another contender
-    // has already published its owner.json. It also refuses directory links.
+    // Never recursively remove an unowned path; owners publish nonempty directories atomically, so rmdir refuses a published owner or link.
     await fs.rmdir(targetPath);
     return true;
   } catch {
     return false;
   }
+}
+
+function isDirectoryRenameContention(cause: unknown): boolean {
+  const code = errnoCode(cause);
+  return code === "EEXIST" || code === "ENOTEMPTY";
 }
 
 async function tryPublishOwnedDirectory(
@@ -177,13 +180,16 @@ async function tryPublishOwnedDirectory(
     await fs.rename(stagingPath, targetPath);
     published = true;
   } catch (cause) {
-    if (!(await pathExists(targetPath))) throw cause;
+    // A competing owner can release after rename rejects, before lstat observes it.
+    if (!isDirectoryRenameContention(cause) && !(await pathExists(targetPath))) throw cause;
     if (await removeEmptyLockDirectory(targetPath)) {
       try {
         await fs.rename(stagingPath, targetPath);
         published = true;
       } catch (retryCause) {
-        if (!(await pathExists(targetPath))) throw retryCause;
+        if (!isDirectoryRenameContention(retryCause) && !(await pathExists(targetPath))) {
+          throw retryCause;
+        }
       }
     }
   } finally {
@@ -305,7 +311,13 @@ async function reapDeadOwner(
   const guard = await acquireReaperGuard(dbPath, lockPath);
 
   try {
-    const currentOwner = await readOwner(lockPath);
+    let currentOwner: DatabaseLifecycleLockOwner;
+    try {
+      currentOwner = await readOwner(lockPath);
+    } catch (cause) {
+      if (errnoCode(cause) === "ENOENT") return;
+      throw cause;
+    }
     if (
       currentOwner.token !== observedOwner.token ||
       ownerProcessState(currentOwner.pid) !== "dead"

@@ -1,7 +1,3 @@
-// FILE: useProviderUsageSummary.ts
-// Purpose: Merge usage signals from thread activities, server-side local archives,
-// and provider-specific snapshots into one UI-friendly summary.
-
 import type {
   OrchestrationThread,
   ProviderInstanceId,
@@ -115,6 +111,7 @@ export function useProviderUsageSummary(input: {
   const allProviderUsageQuery = useQuery(
     serverAllProviderUsageQueryOptions({
       enabled: shouldFetchLiveProviderUsage,
+      scope: provider === "antigravity" ? "antigravity" : "other",
     }),
   );
   const liveProviderSnapshot = (allProviderUsageQuery.data ?? []).find(
@@ -124,8 +121,7 @@ export function useProviderUsageSummary(input: {
   );
   const authoritativeLiveSnapshot =
     input.providerSnapshot !== undefined ? input.providerSnapshot : (liveProviderSnapshot ?? null);
-  // Thread, local and OpenUsage fallbacks identify only the driver. They cannot be
-  // attributed to a selected account, even when that account is the default one.
+  // Thread, local and OpenUsage fallbacks identify only the driver, so they cannot be attributed to a selected account.
   const accountScoped =
     instanceId !== undefined || authoritativeLiveSnapshot?.instanceId !== undefined;
   const shouldFetchLocalProviderUsage = shouldFetchLiveProviderUsage && !accountScoped;

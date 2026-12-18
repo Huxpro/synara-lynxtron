@@ -1,6 +1,3 @@
-// FILE: storeProjection.test.ts
-// Purpose: Exercises snapshot normalization and normalized projection ownership.
-
 import {
   EventId,
   MessageId,
@@ -8,6 +5,8 @@ import {
   SpaceId,
   ThreadId,
   TurnId,
+  type OrchestrationReadModel,
+  type OrchestrationShellSnapshot,
   type OrchestrationShellStreamEvent,
 } from "@synara/contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -38,6 +37,7 @@ import {
   makeState,
   makeProject,
   makeReadModelThread,
+  makeUsageLimitRecovery,
   makeReadModel,
   makeShellSnapshot,
   makeReadModelProject,
@@ -46,7 +46,268 @@ import {
 import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "./types";
 import { applyOrchestrationEvents } from "./storeEventReducer";
 
+type ShellThread = OrchestrationShellSnapshot["threads"][number];
+type ReadModelSession = NonNullable<OrchestrationReadModel["threads"][number]["session"]>;
+
+const makeTurn = (
+  turnId: TurnId,
+  overrides: Partial<NonNullable<Thread["latestTurn"]>> = {},
+): NonNullable<Thread["latestTurn"]> => ({
+  turnId,
+  state: "running",
+  requestedAt: "2026-02-27T00:00:00.000Z",
+  startedAt: "2026-02-27T00:00:00.000Z",
+  completedAt: null,
+  assistantMessageId: null,
+  ...overrides,
+});
+
+const makeReadModelSession = (
+  threadId: ThreadId,
+  status: ReadModelSession["status"],
+  providerName: string,
+  updatedAt: string,
+  overrides: Partial<ReadModelSession> = {},
+): ReadModelSession => ({
+  threadId,
+  status,
+  providerName,
+  runtimeMode: "full-access",
+  activeTurnId: null,
+  lastError: null,
+  updatedAt,
+  ...overrides,
+});
+
+const makeLiveSession = (
+  provider: NonNullable<Thread["session"]>["provider"],
+  status: "running" | "ready",
+  createdAt: string,
+  updatedAt: string,
+  activeTurnId?: TurnId,
+): NonNullable<Thread["session"]> => ({
+  provider,
+  status,
+  orchestrationStatus: status,
+  ...(activeTurnId ? { activeTurnId } : {}),
+  createdAt,
+  updatedAt,
+});
+
+const makeShellThread = (id: ThreadId, projectId: ProjectId, title: string): ShellThread => ({
+  id,
+  projectId,
+  title,
+  modelSelection: { provider: "codex", model: "gpt-5.3-codex" },
+  runtimeMode: DEFAULT_RUNTIME_MODE,
+  interactionMode: DEFAULT_INTERACTION_MODE,
+  envMode: "local",
+  branch: null,
+  worktreePath: null,
+  forkSourceThreadId: null,
+  sidechatSourceThreadId: null,
+  latestTurn: null,
+  createdAt: "2026-02-27T00:00:00.000Z",
+  updatedAt: "2026-02-27T00:00:30.000Z",
+  handoff: null,
+  session: null,
+});
+
+const makeUpsertedShellThread = (overrides: Partial<ShellThread> = {}): ShellThread => ({
+  ...makeShellThread(ThreadId.makeUnsafe("thread-1"), ProjectId.makeUnsafe("project-1"), "Thread"),
+  associatedWorktreePath: null,
+  associatedWorktreeBranch: null,
+  associatedWorktreeRef: null,
+  createBranchFlowCompleted: false,
+  parentThreadId: null,
+  subagentAgentId: null,
+  subagentNickname: null,
+  subagentRole: null,
+  lastKnownPr: null,
+  updatedAt: "2026-02-27T00:05:00.000Z",
+  archivedAt: null,
+  ...overrides,
+});
+
+const makeBackgroundedState = () =>
+  applyOrchestrationEvents(
+    makeState(
+      makeThread({
+        session: makeLiveSession(
+          "claudeAgent",
+          "ready",
+          "2026-10-11T10:00:00.000Z",
+          "2026-10-11T10:00:00.000Z",
+        ),
+      }),
+    ),
+    [
+      makeDomainEvent("thread.activity-appended", {
+        threadId: ThreadId.makeUnsafe("thread-1"),
+        activity: makeActivity({
+          id: "moved-to-background",
+          kind: "runtime.warning",
+          sequence: 1,
+          payload: {
+            nativeEventType: "background_tasks_changed",
+            data: { tasks: [{ task_id: "task-bg" }] },
+          },
+        }),
+      }),
+    ],
+  );
+
+const at = (minute: number) => `2026-09-17T10:0${minute}:00.000Z`;
+
 describe("store projection", () => {
+  it("drops missed rollback messages while preserving live text within the same revision", () => {
+    const thread = makeReadModelThread({
+      messages: [
+        {
+          id: MessageId.makeUnsafe("rolled-back-stream"),
+          turnId: TurnId.makeUnsafe("rolled-back-turn"),
+          role: "assistant",
+          text: "This reply was removed on the server",
+          streaming: true,
+          source: "native",
+          createdAt: "2026-10-11T10:00:00.000Z",
+          updatedAt: "2026-10-11T10:00:00.000Z",
+          attachments: [],
+        },
+      ],
+    });
+    const initial = syncServerThreadDetailHotPath(makeState(makeThread()), thread, 20, 0);
+    const emptySnapshot = { ...thread, messages: [] };
+    const sameRevision = syncServerThreadDetailHotPath(initial, emptySnapshot, 20, 0);
+    expect(
+      getThreadFromState(sameRevision, thread.id)?.messages.map((message) => message.id),
+    ).toEqual([MessageId.makeUnsafe("rolled-back-stream")]);
+
+    const repaired = syncServerThreadDetailHotPath(sameRevision, emptySnapshot, 25, 24);
+    expect(getThreadFromState(repaired, thread.id)?.messages).toEqual([]);
+    const repeated = syncServerThreadDetailHotPath(repaired, emptySnapshot, 25, 24);
+    expect(getThreadFromState(repeated, thread.id)?.messages).toEqual([]);
+
+    const oldJournalLive = syncServerThreadDetailHotPath(repeated, thread, 30, 24);
+    const newerReset = syncServerThreadDetailHotPath(oldJournalLive, emptySnapshot, 100, 10);
+    expect(getThreadFromState(newerReset, thread.id)?.messages).toEqual([]);
+
+    const restored = syncServerThreadDetailHotPath(repeated, thread, 3, 0);
+    expect(getThreadFromState(restored, thread.id)?.messages).toHaveLength(1);
+    const rolledBackAgain = syncServerThreadDetailHotPath(restored, emptySnapshot, 5, 4);
+    expect(getThreadFromState(rolledBackAgain, thread.id)?.messages).toEqual([]);
+  });
+
+  it("preserves a new live reply when a snapshot follows an already applied rollback", () => {
+    const thread = makeReadModelThread({});
+    const initial = syncServerThreadDetailHotPath(makeState(makeThread()), thread, 20, 0);
+    const live = applyOrchestrationEvents(initial, [
+      makeDomainEvent("thread.reverted", { threadId: thread.id, turnCount: 0 }, { sequence: 24 }),
+      makeDomainEvent(
+        "thread.message-sent",
+        {
+          threadId: thread.id,
+          messageId: MessageId.makeUnsafe("new-live-reply"),
+          turnId: TurnId.makeUnsafe("new-live-turn"),
+          role: "assistant",
+          text: "New reply after rollback",
+          streaming: true,
+          source: "native",
+          createdAt: "2026-10-11T10:05:00.000Z",
+          updatedAt: "2026-10-11T10:05:00.000Z",
+        },
+        { sequence: 26 },
+      ),
+    ]);
+    const reconciled = syncServerThreadDetailHotPath(live, thread, 25, 24);
+    expect(
+      getThreadFromState(reconciled, thread.id)?.messages.map((message) => message.text),
+    ).toEqual(["New reply after rollback"]);
+  });
+
+  it("drops background work derived from detail when that detail is evicted", () => {
+    const backgrounded = makeBackgroundedState();
+    expect(backgrounded.sidebarThreadSummaryById["thread-1"]?.pendingBackgroundWorkCount).toBe(1);
+
+    const evicted = evictThreadDetailFromClientState(backgrounded, ThreadId.makeUnsafe("thread-1"));
+
+    expect(evicted.sidebarThreadSummaryById["thread-1"]?.pendingBackgroundWorkCount).toBe(0);
+  });
+
+  it("projects recovery admission and cancellation into sidebar summaries", () => {
+    const thread = makeReadModelThread({});
+    const shell = makeShellSnapshot(thread).threads[0]!;
+    const initial = syncServerShellSnapshot(makeState(makeThread()), makeShellSnapshot(thread));
+    const recovering = applyShellEvent(initial, {
+      kind: "thread-upserted",
+      sequence: 10,
+      thread: { ...shell, usageLimitRecovery: makeUsageLimitRecovery() },
+    });
+    const cleared = applyShellEvent(recovering, {
+      kind: "thread-upserted",
+      sequence: 11,
+      thread: { ...shell, usageLimitRecovery: null },
+    });
+
+    expect(initial.sidebarThreadSummaryById[thread.id]?.hasUsageLimitRecovery).toBe(false);
+    expect(recovering.sidebarThreadSummaryById[thread.id]?.hasUsageLimitRecovery).toBe(true);
+    expect(cleared.sidebarThreadSummaryById[thread.id]?.hasUsageLimitRecovery).toBe(false);
+  });
+
+  it("trusts the server's background task count over frozen local detail", () => {
+    const frozen = makeBackgroundedState();
+    expect(frozen.sidebarThreadSummaryById["thread-1"]?.pendingBackgroundWorkCount).toBe(1);
+
+    const shell = makeShellSnapshot(
+      makeReadModelThread({
+        session: {
+          threadId: ThreadId.makeUnsafe("thread-1"),
+          status: "ready",
+          providerName: "claudeAgent",
+          runtimeMode: DEFAULT_RUNTIME_MODE,
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: "2026-10-11T10:01:00.000Z",
+        },
+      }),
+    ).threads[0]!;
+    const settled = applyShellEvent(frozen, {
+      kind: "thread-upserted",
+      sequence: 2,
+      thread: { ...shell, pendingBackgroundTaskCount: 0 },
+    });
+
+    expect(settled.sidebarThreadSummaryById["thread-1"]?.pendingBackgroundWorkCount).toBe(0);
+    const resynced = syncServerReadModel(
+      settled,
+      makeReadModel(makeReadModelThread({ session: shell.session })),
+    );
+    expect(getThreadFromState(resynced, ThreadId.makeUnsafe("thread-1"))).toMatchObject({
+      pendingBackgroundTaskCount: 0,
+    });
+  });
+
+  it("carries the server's reply preview into the sidebar and keeps it through detail syncs", () => {
+    const thread = makeReadModelThread({});
+    const shell = makeShellSnapshot(thread).threads[0]!;
+    let state = applyShellEvent(makeState(makeThread()), {
+      kind: "thread-upserted",
+      sequence: 2,
+      thread: { ...shell, latestReplyPreview: "All four PRs are merged into main." },
+    });
+    expect(state.sidebarThreadSummaryById[thread.id]?.latestReplyPreview).toBe(
+      "All four PRs are merged into main.",
+    );
+
+    state = syncServerReadModel(state, makeReadModel(thread));
+    expect(state.sidebarThreadSummaryById[thread.id]?.latestReplyPreview).toBe(
+      "All four PRs are merged into main.",
+    );
+
+    state = applyShellEvent(state, { kind: "thread-upserted", sequence: 3, thread: shell });
+    expect(state.sidebarThreadSummaryById[thread.id]?.latestReplyPreview).toBeUndefined();
+  });
+
   it("retains project-import provenance through shell hydration, detail updates, and eviction", () => {
     const thread = makeReadModelThread({ isProjectImport: true });
     let state = syncServerShellSnapshot(makeState(makeThread()), makeShellSnapshot(thread));
@@ -58,7 +319,6 @@ describe("store projection", () => {
   });
 
   it("retains an active resend timestamp through binding updates and rollback", () => {
-    const at = (minute: number) => `2026-09-17T10:0${minute}:00.000Z`;
     const messageId = MessageId.makeUnsafe("resent");
     const thread = makeThread({
       latestHumanMessageAt: at(1),
@@ -256,6 +516,7 @@ describe("store projection", () => {
     expect(getThreadFromState(restored, threadId)?.claudeCacheReview).toEqual(
       incoming.claudeCacheReview,
     );
+    expect(restored.sidebarThreadSummaryById[threadId]?.hasClaudeCacheReview).toBe(true);
 
     const hydrated = syncServerThreadDetailHotPath(restored, incoming);
     const evicted = evictThreadDetailFromClientState(hydrated, threadId);
@@ -269,6 +530,7 @@ describe("store projection", () => {
       thread: { ...incoming, claudeCacheReview: null },
     });
     expect(getThreadFromState(cleared, threadId)?.claudeCacheReview).toBeNull();
+    expect(cleared.sidebarThreadSummaryById[threadId]?.hasClaudeCacheReview).toBe(false);
   });
 
   it("restores a failed cache review and clears it from an authoritative full snapshot", () => {
@@ -441,27 +703,7 @@ describe("store projection", () => {
     const deletedState = removeDeletedProjectFromClientState(initialState, projectId);
     const afterStaleShellSnapshot = syncServerShellSnapshot(
       deletedState,
-      makeShellSnapshot({
-        id: threadId,
-        projectId,
-        title: "Stale project thread",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5.3-codex",
-        },
-        runtimeMode: DEFAULT_RUNTIME_MODE,
-        interactionMode: DEFAULT_INTERACTION_MODE,
-        envMode: "local",
-        branch: null,
-        worktreePath: null,
-        forkSourceThreadId: null,
-        sidechatSourceThreadId: null,
-        latestTurn: null,
-        createdAt: "2026-02-27T00:00:00.000Z",
-        updatedAt: "2026-02-27T00:00:30.000Z",
-        handoff: null,
-        session: null,
-      }),
+      makeShellSnapshot(makeShellThread(threadId, projectId, "Stale project thread")),
     );
     const afterStaleReadModel = syncServerReadModel(
       deletedState,
@@ -647,46 +889,20 @@ describe("store projection", () => {
     const next = applyShellEvent(initialState, {
       kind: "thread-upserted",
       sequence: 2,
-      thread: {
-        id: threadId,
-        projectId: ProjectId.makeUnsafe("project-1"),
-        title: "Thread",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5.3-codex",
-        },
-        runtimeMode: DEFAULT_RUNTIME_MODE,
-        interactionMode: DEFAULT_INTERACTION_MODE,
+      thread: makeUpsertedShellThread({
         envMode: "worktree",
         branch: "feature/semantic-branch",
         worktreePath: "/tmp/project/.worktrees/semantic-branch",
         associatedWorktreePath: "/tmp/project/.worktrees/semantic-branch",
         associatedWorktreeBranch: "feature/semantic-branch",
         associatedWorktreeRef: "feature/semantic-branch",
-        createBranchFlowCompleted: false,
-        parentThreadId: null,
-        subagentAgentId: null,
-        subagentNickname: null,
-        subagentRole: null,
-        forkSourceThreadId: null,
-        sidechatSourceThreadId: null,
-        lastKnownPr: null,
-        latestTurn: null,
-        createdAt: "2026-02-27T00:00:00.000Z",
-        updatedAt: "2026-02-27T00:05:00.000Z",
-        archivedAt: null,
-        handoff: null,
-        session: null,
-      },
+      }),
     });
 
     expect(next.threadShellById?.[threadId]?.createBranchFlowCompleted).toBe(true);
   });
 
   it("preserves thread annotations through the normalized read-model projection", () => {
-    // Regression: normalized shells used to omit detail annotations. `threadsOf(next)[0]` reads
-    // back through getThreadsFromState, so this asserts detail annotations and shell-owned goals
-    // all survive the round trip.
     const messageId = MessageId.makeUnsafe("assistant-pin-1");
     const pinnedMessages = [
       { messageId, label: null, done: false, pinnedAt: "2026-02-27T00:01:00.000Z" },
@@ -708,9 +924,6 @@ describe("store projection", () => {
   });
 
   it("applies shell goals without clobbering detail annotations", () => {
-    // Shell snapshots carry goals but not pinned messages or notes. A shell upsert must update the
-    // former while preserving detail-only values.
-    const threadId = ThreadId.makeUnsafe("thread-1");
     const messageId = MessageId.makeUnsafe("assistant-pin-3");
     const pinnedMessages = [
       { messageId, label: null, done: true, pinnedAt: "2026-02-27T00:03:00.000Z" },
@@ -731,40 +944,11 @@ describe("store projection", () => {
     const next = applyShellEvent(initialState, {
       kind: "thread-upserted",
       sequence: 2,
-      thread: {
-        id: threadId,
-        projectId: ProjectId.makeUnsafe("project-1"),
-        title: "Thread",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5.3-codex",
-        },
-        runtimeMode: DEFAULT_RUNTIME_MODE,
-        interactionMode: DEFAULT_INTERACTION_MODE,
-        envMode: "local",
-        branch: null,
-        worktreePath: null,
-        associatedWorktreePath: null,
-        associatedWorktreeBranch: null,
-        associatedWorktreeRef: null,
-        createBranchFlowCompleted: false,
-        parentThreadId: null,
-        subagentAgentId: null,
-        subagentNickname: null,
-        subagentRole: null,
-        forkSourceThreadId: null,
-        sidechatSourceThreadId: null,
-        lastKnownPr: null,
-        latestTurn: null,
-        createdAt: "2026-02-27T00:00:00.000Z",
-        updatedAt: "2026-02-27T00:05:00.000Z",
-        archivedAt: null,
-        handoff: null,
+      thread: makeUpsertedShellThread({
         goal: "Use the shell goal",
         goalStartedAt: "2026-02-27T00:03:00.000Z",
         goalPausedAt: null,
-        session: null,
-      },
+      }),
     });
 
     expect(threadsOf(next)[0]?.pinnedMessages).toEqual(pinnedMessages);
@@ -807,9 +991,6 @@ describe("store projection", () => {
     const after = next.sidebarThreadSummaryById[threadId];
 
     expect(after?.creationSource).toBe("automation_run");
-    // The equality function must treat creationSource as significant: a snapshot changing
-    // only this field (the 091 backfill replaying into a live client) must produce a fresh
-    // summary object instead of reusing the stale one.
     expect(after).not.toBe(before);
   });
 
@@ -849,7 +1030,7 @@ describe("store projection", () => {
     expect(threadsOf(evicted).find((thread) => thread.id === threadId)?.messages).toEqual([]);
   });
 
-  it("adds the desktop bridge token to server attachment preview URLs", () => {
+  it("preserves assistant image aliases and authenticated attachment preview and thumbnail URLs", () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
     const testWindow = {
       location: { origin: "synara://app" },
@@ -867,13 +1048,21 @@ describe("store projection", () => {
         messages: [
           {
             id: MessageId.makeUnsafe("message-with-image"),
-            role: "user",
+            role: "assistant",
             text: "see image",
             attachments: [
               {
                 type: "image",
+                sourcePath: "./literal%20.png",
                 id: "thread-1-image",
                 name: "image.png",
+                mimeType: "image/png",
+                sizeBytes: 5,
+              },
+              {
+                type: "image",
+                id: "att_v2_0123456789abcdef0123456789abcdef",
+                name: "screen.png",
                 mimeType: "image/png",
                 sizeBytes: 5,
               },
@@ -892,8 +1081,17 @@ describe("store projection", () => {
     try {
       const next = syncServerReadModel(initialState, readModel);
 
-      expect(threadsOf(next)[0]?.messages[0]?.attachments?.[0]).toMatchObject({
+      const [legacy, managed] = threadsOf(next)[0]?.messages[0]?.attachments ?? [];
+      expect(legacy).toMatchObject({
+        sourcePath: "./literal%20.png",
         previewUrl: "http://127.0.0.1:53036/attachments/thread-1-image?token=desktop-secret",
+      });
+      expect(legacy).not.toHaveProperty("thumbnailUrl");
+      expect(managed).toMatchObject({
+        previewUrl:
+          "http://127.0.0.1:53036/attachments/att_v2_0123456789abcdef0123456789abcdef?token=desktop-secret",
+        thumbnailUrl:
+          "http://127.0.0.1:53036/attachments/att_v2_0123456789abcdef0123456789abcdef?variant=thumbnail&token=desktop-secret",
       });
     } finally {
       if (previousWindow) {
@@ -908,16 +1106,16 @@ describe("store projection", () => {
     const initialState = makeState(makeThread());
     const readModel = makeReadModel(
       makeReadModelThread({
-        session: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          status: "error",
-          providerName: "codex",
-          runtimeMode: "full-access",
-          activeTurnId: null,
-          lastError:
-            "2026-04-12T23:27:41.094760Z ERROR codex_core::tools::router: error=write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open",
-          updatedAt: "2026-02-27T00:00:00.000Z",
-        },
+        session: makeReadModelSession(
+          ThreadId.makeUnsafe("thread-1"),
+          "error",
+          "codex",
+          "2026-02-27T00:00:00.000Z",
+          {
+            lastError:
+              "2026-04-12T23:27:41.094760Z ERROR codex_core::tools::router: error=write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open",
+          },
+        ),
       }),
     );
 
@@ -927,7 +1125,30 @@ describe("store projection", () => {
     expect(threadsOf(next)[0]?.session?.lastError).toBeUndefined();
   });
 
-  it("resolves claude aliases when session provider is claudeAgent", () => {
+  it("resolves versioned claude aliases when session provider is claudeAgent", () => {
+    const initialState = makeState(makeThread());
+    const readModel = makeReadModel(
+      makeReadModelThread({
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "sonnet-4.6",
+        },
+        session: makeReadModelSession(
+          ThreadId.makeUnsafe("thread-1"),
+          "ready",
+          "claudeAgent",
+          "2026-02-27T00:00:00.000Z",
+          { runtimeMode: "approval-required" },
+        ),
+      }),
+    );
+
+    const next = syncServerReadModel(initialState, readModel);
+
+    expect(threadsOf(next)[0]?.modelSelection.model).toBe("claude-sonnet-4-6");
+  });
+
+  it("keeps a bare claude alias for discovery to resolve", () => {
     const initialState = makeState(makeThread());
     const readModel = makeReadModel(
       makeReadModelThread({
@@ -935,21 +1156,19 @@ describe("store projection", () => {
           provider: "claudeAgent",
           model: "sonnet",
         },
-        session: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          status: "ready",
-          providerName: "claudeAgent",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: "2026-02-27T00:00:00.000Z",
-        },
+        session: makeReadModelSession(
+          ThreadId.makeUnsafe("thread-1"),
+          "ready",
+          "claudeAgent",
+          "2026-02-27T00:00:00.000Z",
+          { runtimeMode: "approval-required" },
+        ),
       }),
     );
 
     const next = syncServerReadModel(initialState, readModel);
 
-    expect(threadsOf(next)[0]?.modelSelection.model).toBe("claude-sonnet-5");
+    expect(threadsOf(next)[0]?.modelSelection.model).toBe("sonnet");
   });
 
   it("preserves OpenCode as the active session provider", () => {
@@ -960,38 +1179,23 @@ describe("store projection", () => {
           provider: "opencode",
           model: "openrouter/gpt-oss-120b:free",
         },
-        session: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          status: "ready",
-          providerName: "opencode",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: "2026-02-27T00:00:00.000Z",
-        },
+        session: makeReadModelSession(
+          ThreadId.makeUnsafe("thread-1"),
+          "ready",
+          "opencode",
+          "2026-02-27T00:00:00.000Z",
+          { runtimeMode: "approval-required" },
+        ),
       }),
     );
 
     const next = syncServerReadModel(initialState, readModel);
 
-    expect(threadsOf(next)[0]?.modelSelection.provider).toBe("opencode");
+    expect(threadsOf(next)[0]?.modelSelection).toEqual({
+      provider: "opencode",
+      model: "openrouter/gpt-oss-120b:free",
+    });
     expect(threadsOf(next)[0]?.session?.provider).toBe("opencode");
-  });
-
-  it("preserves exact OpenCode thread model slugs from the read model", () => {
-    const initialState = makeState(makeThread());
-    const readModel = makeReadModel(
-      makeReadModelThread({
-        modelSelection: {
-          provider: "opencode",
-          model: "openai/gpt-5.4",
-        },
-      }),
-    );
-
-    const next = syncServerReadModel(initialState, readModel);
-
-    expect(threadsOf(next)[0]?.modelSelection.model).toBe("openai/gpt-5.4");
   });
 
   it("preserves exact OpenCode project default model slugs from the read model", () => {
@@ -1024,22 +1228,14 @@ describe("store projection", () => {
           provider: "claudeAgent",
           model: "claude-opus-4-7",
         },
-        session: {
-          provider: "claudeAgent",
-          status: "running",
-          orchestrationStatus: "running",
-          activeTurnId: turnId,
-          createdAt: "2026-02-27T00:00:00.000Z",
-          updatedAt: "2026-02-27T00:00:02.000Z",
-        },
-        latestTurn: {
+        session: makeLiveSession(
+          "claudeAgent",
+          "running",
+          "2026-02-27T00:00:00.000Z",
+          "2026-02-27T00:00:02.000Z",
           turnId,
-          state: "running",
-          requestedAt: "2026-02-27T00:00:00.000Z",
-          startedAt: "2026-02-27T00:00:00.000Z",
-          completedAt: null,
-          assistantMessageId: assistantId,
-        },
+        ),
+        latestTurn: makeTurn(turnId, { assistantMessageId: assistantId }),
         messages: [
           {
             id: MessageId.makeUnsafe("user-hot-path"),
@@ -1070,14 +1266,7 @@ describe("store projection", () => {
           provider: "claudeAgent",
           model: "claude-opus-4-7",
         },
-        latestTurn: {
-          turnId,
-          state: "running",
-          requestedAt: "2026-02-27T00:00:00.000Z",
-          startedAt: "2026-02-27T00:00:00.000Z",
-          completedAt: null,
-          assistantMessageId: null,
-        },
+        latestTurn: makeTurn(turnId),
         updatedAt: "2026-02-27T00:00:02.000Z",
         messages: [
           {
@@ -1092,15 +1281,13 @@ describe("store projection", () => {
             attachments: [],
           },
         ],
-        session: {
+        session: makeReadModelSession(
           threadId,
-          status: "running",
-          providerName: "claudeAgent",
-          runtimeMode: "full-access",
-          activeTurnId: turnId,
-          lastError: null,
-          updatedAt: "2026-02-27T00:00:02.000Z",
-        },
+          "running",
+          "claudeAgent",
+          "2026-02-27T00:00:02.000Z",
+          { activeTurnId: turnId },
+        ),
       }),
     );
 
@@ -1123,14 +1310,11 @@ describe("store projection", () => {
     const liveState = makeState(
       makeThread({
         id: threadId,
-        latestTurn: {
-          turnId,
+        latestTurn: makeTurn(turnId, {
           state: "completed",
-          requestedAt: "2026-02-27T00:00:00.000Z",
-          startedAt: "2026-02-27T00:00:00.000Z",
           completedAt: "2026-02-27T00:00:09.000Z",
           assistantMessageId: assistantId,
-        },
+        }),
         messages: [
           {
             id: assistantId,
@@ -1147,19 +1331,11 @@ describe("store projection", () => {
       }),
     );
 
-    // A lagging snapshot still has the message mid-stream with two segments.
     const next = syncServerThreadDetailHotPath(
       liveState,
       makeReadModelThread({
         id: threadId,
-        latestTurn: {
-          turnId,
-          state: "running",
-          requestedAt: "2026-02-27T00:00:00.000Z",
-          startedAt: "2026-02-27T00:00:00.000Z",
-          completedAt: null,
-          assistantMessageId: assistantId,
-        },
+        latestTurn: makeTurn(turnId, { assistantMessageId: assistantId }),
         messages: [
           {
             id: assistantId,
@@ -1194,7 +1370,6 @@ describe("store projection", () => {
       ?.messages.find((entry) => entry.id === assistantId);
     expect(message?.text).toBe(finalText);
     expect(message?.streaming).toBe(false);
-    // Segments that cover only part of the retained text would hide its tail.
     expect(message?.textSegments).toBeUndefined();
   });
 
@@ -1260,22 +1435,14 @@ describe("store projection", () => {
           provider: "codex",
           model: "gpt-5-codex",
         },
-        session: {
-          provider: "codex",
-          status: "running",
-          orchestrationStatus: "running",
-          activeTurnId: turnId,
-          createdAt: "2026-02-27T00:00:00.000Z",
-          updatedAt: "2026-02-27T00:00:02.000Z",
-        },
-        latestTurn: {
+        session: makeLiveSession(
+          "codex",
+          "running",
+          "2026-02-27T00:00:00.000Z",
+          "2026-02-27T00:00:02.000Z",
           turnId,
-          state: "running",
-          requestedAt: "2026-02-27T00:00:00.000Z",
-          startedAt: "2026-02-27T00:00:00.000Z",
-          completedAt: null,
-          assistantMessageId: assistantId,
-        },
+        ),
+        latestTurn: makeTurn(turnId, { assistantMessageId: assistantId }),
         messages: [
           {
             id: MessageId.makeUnsafe("user-hot-path-settled"),
@@ -1340,15 +1507,7 @@ describe("store projection", () => {
             attachments: [],
           },
         ],
-        session: {
-          threadId,
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "full-access",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: completedAt,
-        },
+        session: makeReadModelSession(threadId, "ready", "codex", completedAt),
       }),
     );
 
@@ -1374,22 +1533,14 @@ describe("store projection", () => {
           provider: "codex",
           model: "gpt-5-codex",
         },
-        session: {
-          provider: "codex",
-          status: "running",
-          orchestrationStatus: "running",
-          activeTurnId: staleTurnId,
-          createdAt: "2026-02-27T00:00:00.000Z",
-          updatedAt: "2026-02-27T00:00:02.000Z",
-        },
-        latestTurn: {
-          turnId: staleTurnId,
-          state: "running",
-          requestedAt: "2026-02-27T00:00:00.000Z",
-          startedAt: "2026-02-27T00:00:00.000Z",
-          completedAt: null,
-          assistantMessageId: assistantId,
-        },
+        session: makeLiveSession(
+          "codex",
+          "running",
+          "2026-02-27T00:00:00.000Z",
+          "2026-02-27T00:00:02.000Z",
+          staleTurnId,
+        ),
+        latestTurn: makeTurn(staleTurnId, { assistantMessageId: assistantId }),
         messages: [
           {
             id: assistantId,
@@ -1423,15 +1574,7 @@ describe("store projection", () => {
         },
         updatedAt: completedAt,
         messages: [],
-        session: {
-          threadId,
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "full-access",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: completedAt,
-        },
+        session: makeReadModelSession(threadId, "ready", "codex", completedAt),
       }),
     );
 
@@ -1457,22 +1600,18 @@ describe("store projection", () => {
           provider: "codex",
           model: "gpt-5-codex",
         },
-        session: {
-          provider: "codex",
-          status: "running",
-          orchestrationStatus: "running",
-          activeTurnId: liveTurnId,
-          createdAt: "2026-02-27T00:00:00.000Z",
-          updatedAt: sharedUpdatedAt,
-        },
-        latestTurn: {
-          turnId: liveTurnId,
-          state: "running",
+        session: makeLiveSession(
+          "codex",
+          "running",
+          "2026-02-27T00:00:00.000Z",
+          sharedUpdatedAt,
+          liveTurnId,
+        ),
+        latestTurn: makeTurn(liveTurnId, {
           requestedAt: sharedUpdatedAt,
           startedAt: sharedUpdatedAt,
-          completedAt: null,
           assistantMessageId: assistantId,
-        },
+        }),
         messages: [
           {
             id: assistantId,
@@ -1495,25 +1634,10 @@ describe("store projection", () => {
           provider: "codex",
           model: "gpt-5-codex",
         },
-        latestTurn: {
-          turnId: priorTurnId,
-          state: "completed",
-          requestedAt: "2026-02-27T00:00:00.000Z",
-          startedAt: "2026-02-27T00:00:00.000Z",
-          completedAt: sharedUpdatedAt,
-          assistantMessageId: null,
-        },
+        latestTurn: makeTurn(priorTurnId, { state: "completed", completedAt: sharedUpdatedAt }),
         updatedAt: sharedUpdatedAt,
         messages: [],
-        session: {
-          threadId,
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "full-access",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: sharedUpdatedAt,
-        },
+        session: makeReadModelSession(threadId, "ready", "codex", sharedUpdatedAt),
       }),
     );
 
@@ -1560,14 +1684,9 @@ describe("store projection", () => {
       makeReadModelThread({
         id: threadId,
         title: "Visible while running",
-        latestTurn: {
-          turnId: TurnId.makeUnsafe("turn-detail-before-shell"),
-          state: "running",
-          requestedAt: "2026-02-27T00:00:00.000Z",
+        latestTurn: makeTurn(TurnId.makeUnsafe("turn-detail-before-shell"), {
           startedAt: "2026-02-27T00:00:01.000Z",
-          completedAt: null,
-          assistantMessageId: null,
-        },
+        }),
         updatedAt: "2026-02-27T00:00:01.000Z",
       }),
     );
@@ -1766,27 +1885,9 @@ describe("store projection", () => {
     const deletedState = removeDeletedThreadFromClientState(initialState, threadId);
     const next = syncServerShellSnapshot(
       deletedState,
-      makeShellSnapshot({
-        id: threadId,
-        projectId: ProjectId.makeUnsafe("project-1"),
-        title: "Stale resurrected thread",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5.3-codex",
-        },
-        runtimeMode: DEFAULT_RUNTIME_MODE,
-        interactionMode: DEFAULT_INTERACTION_MODE,
-        envMode: "local",
-        branch: null,
-        worktreePath: null,
-        forkSourceThreadId: null,
-        sidechatSourceThreadId: null,
-        latestTurn: null,
-        createdAt: "2026-02-27T00:00:00.000Z",
-        updatedAt: "2026-02-27T00:00:30.000Z",
-        handoff: null,
-        session: null,
-      }),
+      makeShellSnapshot(
+        makeShellThread(threadId, ProjectId.makeUnsafe("project-1"), "Stale resurrected thread"),
+      ),
     );
 
     expect(next.deletedThreadIdsById?.[threadId]).toEqual(expect.any(Number));
@@ -1815,27 +1916,13 @@ describe("store projection", () => {
     } satisfies OrchestrationShellStreamEvent);
     const next = syncServerShellSnapshot(
       removedState,
-      makeShellSnapshot({
-        id: threadId,
-        projectId: ProjectId.makeUnsafe("project-1"),
-        title: "Rehydrated shell removed thread",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5.3-codex",
-        },
-        runtimeMode: DEFAULT_RUNTIME_MODE,
-        interactionMode: DEFAULT_INTERACTION_MODE,
-        envMode: "local",
-        branch: null,
-        worktreePath: null,
-        forkSourceThreadId: null,
-        sidechatSourceThreadId: null,
-        latestTurn: null,
-        createdAt: "2026-02-27T00:00:00.000Z",
-        updatedAt: "2026-02-27T00:00:30.000Z",
-        handoff: null,
-        session: null,
-      }),
+      makeShellSnapshot(
+        makeShellThread(
+          threadId,
+          ProjectId.makeUnsafe("project-1"),
+          "Rehydrated shell removed thread",
+        ),
+      ),
     );
 
     expect(removedState.deletedThreadIdsById?.[threadId]).toBeUndefined();
@@ -1905,19 +1992,19 @@ describe("thread detail sync state", () => {
   });
 });
 
+function makeEmptyShellSnapshot(snapshotSequence: number) {
+  return {
+    snapshotSequence,
+    updatedAt: "2026-02-27T00:10:00.000Z",
+    spaces: [],
+    projects: [],
+    threads: [],
+  };
+}
+
 describe("deletion tombstone retirement", () => {
   const projectId = ProjectId.makeUnsafe("project-1");
   const deletedThreadId = ThreadId.makeUnsafe("thread-1");
-
-  function makeEmptyShellSnapshot(snapshotSequence: number) {
-    return {
-      snapshotSequence,
-      updatedAt: "2026-02-27T00:10:00.000Z",
-      spaces: [],
-      projects: [],
-      threads: [],
-    };
-  }
 
   function makeShellSnapshotListingDeletedThread(snapshotSequence: number, title: string) {
     return {
@@ -1954,7 +2041,6 @@ describe("deletion tombstone retirement", () => {
   it("keeps a thread tombstone when the confirming snapshot predates the deletion", () => {
     const deletedState = makeDeletedThreadState(5);
 
-    // Sequence 3 was generated before the delete was recorded, so its silence proves nothing.
     const next = syncServerShellSnapshot(deletedState, makeEmptyShellSnapshot(3));
 
     expect(next.deletedThreadIdsById?.[deletedThreadId]).toBe(5);
@@ -2018,14 +2104,12 @@ describe("deletion tombstone retirement", () => {
 
   it("does not let a snapshot older than the newest integrated one retire anything", () => {
     const deletedState = makeDeletedThreadState(1);
-    // Integrate a newer snapshot that still lists the thread, so the tombstone survives...
     const afterNewSnapshot = syncServerShellSnapshot(
       deletedState,
       makeShellSnapshotListingDeletedThread(20, "Still listed"),
     );
     expect(afterNewSnapshot.deletedThreadIdsById?.[deletedThreadId]).toBe(1);
 
-    // ...and a late-arriving older snapshot must not be trusted to retire it either.
     const next = syncServerShellSnapshot(afterNewSnapshot, makeEmptyShellSnapshot(10));
 
     expect(next.deletedThreadIdsById?.[deletedThreadId]).toBe(1);
@@ -2034,13 +2118,10 @@ describe("deletion tombstone retirement", () => {
   it("does not let a stale shell snapshot resurrect a thread whose tombstone was already retired", () => {
     const deletedState = makeDeletedThreadState(5);
 
-    // Sequence 9 confirms the thread is gone, which legitimately retires the tombstone.
     const retired = syncServerShellSnapshot(deletedState, makeEmptyShellSnapshot(9));
     expect(retired.deletedThreadIdsById?.[deletedThreadId]).toBeUndefined();
     expect(retired.shellSnapshotSequence).toBe(9);
 
-    // A snapshot generated before the delete now has nothing filtering it. Merging it would bring
-    // the thread back, so the whole stale payload has to be rejected.
     const next = syncServerShellSnapshot(
       retired,
       makeShellSnapshotListingDeletedThread(4, "Late stale snapshot"),
@@ -2083,8 +2164,6 @@ describe("deletion tombstone retirement", () => {
       makeReadModel(makeReadModelThread({ id: deletedThreadId, projectId })),
     );
 
-    // Identity, not just equality: consumers memoize on this array, and the "nothing changed"
-    // fast path in syncServerReadModel is gated on this exact reference surviving.
     expect(resynced.threadIds).toBe(hydrated.threadIds);
     expect(resynced).toBe(hydrated);
   });
@@ -2104,24 +2183,7 @@ describe("deletion tombstone retirement", () => {
     snapshotSequence: number,
     threads: readonly { readonly id: string; readonly title: string }[],
   ) {
-    const base = makeShellSnapshot({
-      id: deletedThreadId,
-      projectId,
-      title: "Base",
-      modelSelection: { provider: "codex", model: "gpt-5.3-codex" },
-      runtimeMode: DEFAULT_RUNTIME_MODE,
-      interactionMode: DEFAULT_INTERACTION_MODE,
-      envMode: "local",
-      branch: null,
-      worktreePath: null,
-      forkSourceThreadId: null,
-      sidechatSourceThreadId: null,
-      latestTurn: null,
-      createdAt: "2026-02-27T00:00:00.000Z",
-      updatedAt: "2026-02-27T00:00:30.000Z",
-      handoff: null,
-      session: null,
-    });
+    const base = makeShellSnapshot(makeShellThread(deletedThreadId, projectId, "Base"));
     return {
       ...base,
       snapshotSequence,
@@ -2144,8 +2206,6 @@ describe("deletion tombstone retirement", () => {
       makeShellSnapshotListingDeletedThread(5, "Stable"),
     );
 
-    // The whole point of rebuilding these records in one pass: an unchanged snapshot must not
-    // hand every downstream selector three brand-new dictionaries to re-derive from.
     expect(resynced.threadIds).toBe(hydrated.threadIds);
     expect(resynced.threadShellById).toBe(hydrated.threadShellById);
     expect(resynced.threadSessionById).toBe(hydrated.threadSessionById);
@@ -2174,7 +2234,6 @@ describe("deletion tombstone retirement", () => {
     expect(resynced.threadShellById).not.toBe(hydrated.threadShellById);
     expect(resynced.threadShellById?.[threadA]).toBe(hydrated.threadShellById?.[threadA]);
     expect(resynced.threadShellById?.[threadB]?.title).toBe("B renamed");
-    // Only the shells moved, so the sibling records stay put.
     expect(resynced.threadTurnStateById).toBe(hydrated.threadTurnStateById);
   });
 
@@ -2189,21 +2248,16 @@ describe("deletion tombstone retirement", () => {
   });
 
   it("drops the session key on a shell event too, instead of leaving an explicit null", () => {
-    // The two write paths have to agree on the record's *shape*, not just on what it says:
-    // `threadDerivation` reads an absent key and an explicit null back the same way, but two
-    // records that differ in that detail compare unequal, so a snapshot arriving after an event
-    // would replace a record consumers memoize on for no reason at all.
     const threadId = ThreadId.makeUnsafe("thread-1");
     const initialState = makeState(
       makeThread({
         id: threadId,
-        session: {
-          provider: "codex",
-          status: "running",
-          orchestrationStatus: "running",
-          createdAt: "2026-02-27T00:00:00.000Z",
-          updatedAt: "2026-02-27T00:00:02.000Z",
-        },
+        session: makeLiveSession(
+          "codex",
+          "running",
+          "2026-02-27T00:00:00.000Z",
+          "2026-02-27T00:00:02.000Z",
+        ),
       }),
     );
     expect(initialState.threadSessionById?.[threadId]).not.toBeUndefined();
@@ -2211,41 +2265,10 @@ describe("deletion tombstone retirement", () => {
     const next = applyShellEvent(initialState, {
       kind: "thread-upserted",
       sequence: 2,
-      thread: {
-        id: threadId,
-        projectId: ProjectId.makeUnsafe("project-1"),
-        title: "Thread",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5.3-codex",
-        },
-        runtimeMode: DEFAULT_RUNTIME_MODE,
-        interactionMode: DEFAULT_INTERACTION_MODE,
-        envMode: "local",
-        branch: null,
-        worktreePath: null,
-        associatedWorktreePath: null,
-        associatedWorktreeBranch: null,
-        associatedWorktreeRef: null,
-        createBranchFlowCompleted: false,
-        parentThreadId: null,
-        subagentAgentId: null,
-        subagentNickname: null,
-        subagentRole: null,
-        forkSourceThreadId: null,
-        sidechatSourceThreadId: null,
-        lastKnownPr: null,
-        latestTurn: null,
-        createdAt: "2026-02-27T00:00:00.000Z",
-        updatedAt: "2026-02-27T00:05:00.000Z",
-        archivedAt: null,
-        handoff: null,
-        session: null,
-      },
+      thread: makeUpsertedShellThread(),
     });
 
     expect(Object.keys(next.threadSessionById ?? {})).toEqual([]);
-    // And the thread still reads back as sessionless, exactly as it did with the explicit null.
     expect(getThreadFromState(next, threadId)?.session).toBeNull();
   });
 
@@ -2262,8 +2285,6 @@ describe("deletion tombstone retirement", () => {
 
     expect(next.shellSnapshotSequence).toBe(30);
 
-    // The sequence is the lower bound for tombstones created afterwards, so a snapshot that
-    // predates the deletion must not retire it.
     const deleted = removeDeletedThreadFromClientState(next, deletedThreadId, undefined);
     expect(deleted.deletedThreadIdsById?.[deletedThreadId]).toBe(31);
     expect(
@@ -2288,64 +2309,51 @@ describe("resume cursor lifecycle in projection transitions", () => {
     return state;
   }
 
-  it("clears the cursor when the thread's detail is evicted", () => {
-    const state = makeStateWithCursor();
-    evictThreadDetailFromClientState(state, threadId);
-    expect(hasThreadDetailResumeCursor(threadId)).toBe(false);
+  const readModelAt60 = (threads: "retained" | "pruned") => ({
+    ...makeReadModel(makeReadModelThread({ id: threadId, projectId })),
+    snapshotSequence: 60,
+    ...(threads === "pruned" ? { threads: [] } : {}),
   });
 
-  it("clears the cursor when the thread is deleted", () => {
-    const state = makeStateWithCursor();
-    removeDeletedThreadFromClientState(state, threadId);
-    expect(hasThreadDetailResumeCursor(threadId)).toBe(false);
-  });
-
-  it("clears the cursor when the thread's project is deleted", () => {
-    const state = makeStateWithCursor();
-    removeDeletedProjectFromClientState(state, projectId);
-    expect(hasThreadDetailResumeCursor(threadId)).toBe(false);
-  });
-
-  it("clears the cursor when a shell thread-removed event drops the thread", () => {
-    const state = makeStateWithCursor();
-    applyShellEvent(state, { kind: "thread-removed", sequence: 50, threadId });
-    expect(hasThreadDetailResumeCursor(threadId)).toBe(false);
-  });
-
-  it("clears the cursor when a shell snapshot prunes the thread", () => {
-    const state = makeStateWithCursor();
-    syncServerShellSnapshot(state, {
-      snapshotSequence: 60,
-      updatedAt: "2026-02-27T00:10:00.000Z",
-      spaces: [],
-      projects: [],
-      threads: [],
-    });
-    expect(hasThreadDetailResumeCursor(threadId)).toBe(false);
-  });
-
-  it("clears the cursor when a read-model repair prunes the thread", () => {
-    // The "Repair local state" action feeds a full read model through this
-    // path; a pruned thread's cursor must fall with its wiped detail.
-    const state = makeStateWithCursor();
-    syncServerReadModel(state, {
-      ...makeReadModel(makeReadModelThread({ id: threadId, projectId })),
-      snapshotSequence: 60,
-      threads: [],
-    });
-    expect(hasThreadDetailResumeCursor(threadId)).toBe(false);
-  });
-
-  it("clears the cursor when a full read-model sync replaces retained detail", () => {
-    // A retained thread's detail is replaced wholesale by the read model, so a
-    // cursor ahead of the replacement would resume past history the new detail
-    // does not contain. This path is route recovery and "Repair local state"
-    // only, so the cost is one snapshot on an already-degraded path.
-    const state = makeStateWithCursor();
-    syncServerReadModel(state, {
-      ...makeReadModel(makeReadModelThread({ id: threadId, projectId })),
-      snapshotSequence: 60,
-    });
+  it.each([
+    {
+      name: "the thread's detail is evicted",
+      run: (state: AppState) => evictThreadDetailFromClientState(state, threadId),
+    },
+    {
+      name: "the thread is deleted",
+      run: (state: AppState) => removeDeletedThreadFromClientState(state, threadId),
+    },
+    {
+      name: "the thread's project is deleted",
+      run: (state: AppState) => removeDeletedProjectFromClientState(state, projectId),
+    },
+    {
+      name: "a shell thread-removed event drops the thread",
+      run: (state: AppState) =>
+        applyShellEvent(state, { kind: "thread-removed", sequence: 50, threadId }),
+    },
+    {
+      name: "a shell snapshot prunes the thread",
+      run: (state: AppState) =>
+        syncServerShellSnapshot(state, {
+          snapshotSequence: 60,
+          updatedAt: "2026-02-27T00:10:00.000Z",
+          spaces: [],
+          projects: [],
+          threads: [],
+        }),
+    },
+    {
+      name: "a read-model repair prunes the thread",
+      run: (state: AppState) => syncServerReadModel(state, readModelAt60("pruned")),
+    },
+    {
+      name: "a full read-model sync replaces retained detail",
+      run: (state: AppState) => syncServerReadModel(state, readModelAt60("retained")),
+    },
+  ])("clears the cursor when $name", ({ run }) => {
+    run(makeStateWithCursor());
     expect(hasThreadDetailResumeCursor(threadId)).toBe(false);
   });
 
@@ -2361,8 +2369,6 @@ describe("resume cursor lifecycle in projection transitions", () => {
       makeReadModelThread({ id: threadId, projectId }),
     );
 
-    // The tombstone discarded the snapshot instead of applying it, so nothing
-    // may vouch for detail that was never stored.
     expect(next.threadDetailSyncById?.[threadId]).toBeUndefined();
     expect(hasThreadDetailResumeCursor(threadId)).toBe(false);
   });

@@ -1,11 +1,3 @@
-// FILE: SidebarListSection.tsx
-// Purpose: The pieces a sidebar-style list is built from, shared by the sidebar's Activity view
-//          and the code review list: a plain section label, a collapsible section (label +
-//          inline disclosure chevron over the shared disclosure motion), and the "Show more" /
-//          "Show less" paging row. Section-to-section spacing is owned by the parent list.
-// Layer: Sidebar UI primitive
-// Exports: SidebarSectionLabel, SidebarCollapsibleSection, SidebarShowMoreRow
-
 import { Children, type MouseEvent, type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
@@ -13,25 +5,29 @@ import { SIDEBAR_ROW_FOCUS_CLASS_NAME, SIDEBAR_SECTION_LABEL_CLASS_NAME } from "
 import type { SidebarRowContextMenuPosition } from "./sidebarThreadRowGestures";
 import { DisclosureChevron } from "./ui/DisclosureChevron";
 import { DisclosureRegion } from "./ui/DisclosureRegion";
+import { useTranslation } from "~/i18n";
 
-/** A section's title where the section cannot fold (Pinned, date buckets, project blocks). */
 export function SidebarSectionLabel({
   label,
   as: Tag = "div",
   className,
   onContextMenu,
+  action,
 }: {
   label: string;
-  /** "h2" where the label heads a landmark section (the code review list). */
   as?: "div" | "h2";
   className?: string;
-  /** Project blocks carry the same right-click menu as a classic project row. */
   onContextMenu?: (position: SidebarRowContextMenuPosition) => void;
+  action?: ReactNode;
 }) {
   return (
     <Tag
       data-slot="activity-section-label"
-      className={cn("m-0 mb-1.5 px-2 font-normal", className)}
+      className={cn(
+        "m-0 mb-1.5 px-2 font-normal",
+        action ? "flex items-center justify-between gap-2" : null,
+        className,
+      )}
       {...(onContextMenu
         ? {
             onContextMenu: (event: MouseEvent) => {
@@ -43,15 +39,11 @@ export function SidebarSectionLabel({
         : {})}
     >
       <span className={SIDEBAR_SECTION_LABEL_CLASS_NAME}>{label}</span>
+      {action}
     </Tag>
   );
 }
 
-/**
- * A section that folds behind its label (Pinned, Earlier, Done in Activity; the involvement
- * sections of the code review list). The rows stay mounted while folded so a reopen animates and
- * focus is not lost.
- */
 export function SidebarCollapsibleSection({
   label,
   open,
@@ -66,12 +58,9 @@ export function SidebarCollapsibleSection({
   open: boolean;
   onToggle: () => void;
   children: ReactNode;
-  /** Rows kept visible under the header while the section is collapsed (the open thread). */
   revealedChildren?: ReactNode;
   className?: string;
-  /** Aligns the label with rows that pad differently from the sidebar's own. */
   headerClassName?: string;
-  /** Wraps the toggle in a heading where the section is a landmark (the code review list). */
   headingLevel?: 2;
 }) {
   const toggle = (
@@ -86,7 +75,7 @@ export function SidebarCollapsibleSection({
       onClick={onToggle}
     >
       <span className={cn("min-w-0 truncate", SIDEBAR_SECTION_LABEL_CLASS_NAME)}>{label}</span>
-      <DisclosureChevron open={open} className="text-muted-foreground/58" />
+      <DisclosureChevron open={open} className="text-[var(--color-text-foreground-tertiary)]" />
     </button>
   );
   return (
@@ -102,7 +91,6 @@ export function SidebarCollapsibleSection({
   );
 }
 
-/** Pages a section's rows: "Show more" adds a page, "Show less" takes one back. */
 export function SidebarShowMoreRow({
   canShowMore,
   canShowLess,
@@ -114,12 +102,13 @@ export function SidebarShowMoreRow({
   canShowLess: boolean;
   onShowMore: () => void;
   onShowLess: () => void;
-  /** Padding of the buttons, where the rows above pad differently from the sidebar's own. */
   className?: string;
 }) {
+  const { t } = useTranslation();
+
   if (!canShowMore && !canShowLess) return null;
   const buttonClassName = cn(
-    "h-7 cursor-pointer rounded-lg px-2.5 text-left text-ui text-muted-foreground/79 hover:text-foreground",
+    "h-7 cursor-pointer rounded-lg px-2.5 text-left text-ui text-muted-foreground hover:text-foreground",
     SIDEBAR_ROW_FOCUS_CLASS_NAME,
     className,
   );
@@ -127,7 +116,7 @@ export function SidebarShowMoreRow({
     <div className="flex w-full items-center gap-1">
       {canShowMore ? (
         <button type="button" className={cn(buttonClassName, "flex-1")} onClick={onShowMore}>
-          Show more
+          {t("workspace:timeline_showMore")}
         </button>
       ) : null}
       {canShowLess ? (
@@ -136,7 +125,7 @@ export function SidebarShowMoreRow({
           className={cn(buttonClassName, canShowMore ? "flex-none" : "flex-1")}
           onClick={onShowLess}
         >
-          Show less
+          {t("workspace:timeline_showLess")}
         </button>
       ) : null}
     </div>

@@ -11,6 +11,7 @@ import {
   COMPOSER_FOOTER_ROW_CLASS_NAME,
   COMPOSER_INPUT_SHELL_CLASS_NAME,
   COMPOSER_INPUT_SURFACE_CLASS_NAME,
+  COMPOSER_SINGLE_ROW_SURFACE_CLASS_NAME,
 } from "./composerPickerStyles";
 
 interface ComposerHostElementProps {
@@ -20,6 +21,7 @@ interface ComposerHostElementProps {
 export function ComposerInputShellElement(
   props: ComposerHostElementProps & {
     readonly focused: boolean;
+    readonly layout: "block" | "row";
     readonly overflowVisible: boolean;
     readonly providerClassName?: string | undefined;
   },
@@ -27,6 +29,8 @@ export function ComposerInputShellElement(
   return (
     <div
       data-composer-focused={props.focused ? "true" : undefined}
+      data-composer-tray=""
+      data-composer-layout={props.layout === "row" ? "row" : undefined}
       className={cn(
         COMPOSER_INPUT_SHELL_CLASS_NAME,
         props.providerClassName,
@@ -41,15 +45,18 @@ export function ComposerInputShellElement(
 export function ComposerInputSurfaceElement(
   props: ComposerHostElementProps & {
     readonly focused: boolean;
+    readonly layout: "block" | "row";
     readonly overflowVisible: boolean;
     readonly providerClassName?: string | undefined;
   },
 ) {
   return (
     <div
+      data-chat-composer-surface=""
       data-composer-focused={props.focused ? "true" : undefined}
       className={cn(
         COMPOSER_INPUT_SURFACE_CLASS_NAME,
+        props.layout === "row" && COMPOSER_SINGLE_ROW_SURFACE_CLASS_NAME,
         props.providerClassName,
         props.overflowVisible && "overflow-visible",
       )}

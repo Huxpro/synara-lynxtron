@@ -1,4 +1,3 @@
-// Purpose: Shared Local/Worktree chip and menu for the full and floating composers.
 import type { ThreadEnvironmentMode } from "@synara/contracts";
 import type { ReactNode } from "react";
 import { CheckIcon, ChevronDownIcon, HandoffIcon, WorktreeIcon } from "~/lib/icons";
@@ -13,15 +12,10 @@ import {
   EnvironmentRowChevron,
 } from "./environment/EnvironmentRow";
 import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuTrigger } from "../ui/menu";
+import { useTranslation } from "~/i18n";
 
-/** Leading glyph treatment shared by every "Work in" menu row (16px, muted). */
 const ENV_MENU_ICON_CLASS_NAME = "size-3.5 text-muted-foreground";
 
-/**
- * One row of the "Work in" menu: `[glyph] [label …grows] [✓ when selected]`.
- * Centralizes the icon/label/check treatment so the local, worktree, and handoff
- * entries stay on one grid instead of repeating the same class strings per row.
- */
 function WorkInMenuItem({
   icon,
   label,
@@ -77,6 +71,8 @@ export function ComposerEnvironmentPicker({
   onOpenChange,
   children,
 }: ComposerEnvironmentPickerProps) {
+  const { t } = useTranslation();
+
   const envGlyph = (className: string) =>
     environmentPresentation.mode === "local" ? (
       <CentralIcon name="macbook-air" className={className} />
@@ -91,7 +87,9 @@ export function ComposerEnvironmentPicker({
           <button
             type="button"
             className={
-              isPanel ? ENVIRONMENT_ROW_CLASS_NAME : COMPOSER_TOOLBAR_PICKER_TRIGGER_CLASS_NAME
+              isPanel
+                ? ENVIRONMENT_ROW_CLASS_NAME
+                : `${COMPOSER_TOOLBAR_PICKER_TRIGGER_CLASS_NAME} shrink-0`
             }
           />
         }
@@ -118,7 +116,7 @@ export function ComposerEnvironmentPicker({
         className="w-60 min-w-60"
       >
         <MenuGroup>
-          <MenuGroupLabel>Work in</MenuGroupLabel>
+          <MenuGroupLabel>{t("chat:workIn")}</MenuGroupLabel>
           {environmentPresentation.mode === "local" ? (
             <WorkInMenuItem
               icon={<CentralIcon name="macbook-air" className={ENV_MENU_ICON_CLASS_NAME} />}
@@ -135,7 +133,7 @@ export function ComposerEnvironmentPicker({
           {canSwitchToWorktree ? (
             <WorkInMenuItem
               icon={<WorktreeIcon className={ENV_MENU_ICON_CLASS_NAME} />}
-              label="New worktree"
+              label={t("chat:general_newWorktree")}
               onSelect={() => onEnvModeChange("worktree")}
             />
           ) : null}
@@ -149,7 +147,7 @@ export function ComposerEnvironmentPicker({
           {canHandoffToWorktree && onHandoffToWorktree ? (
             <WorkInMenuItem
               icon={<WorktreeIcon className={ENV_MENU_ICON_CLASS_NAME} />}
-              label="Hand off to new worktree"
+              label={t("chat:handOffToNewWorktree")}
               disabled={handoffBusy}
               onSelect={() => onHandoffToWorktree()}
             />
@@ -157,7 +155,7 @@ export function ComposerEnvironmentPicker({
           {canHandoffToLocal && onHandoffToLocal ? (
             <WorkInMenuItem
               icon={<HandoffIcon className={ENV_MENU_ICON_CLASS_NAME} strokeWidth={1.75} />}
-              label="Hand off to local"
+              label={t("chat:handOffToLocal")}
               disabled={handoffBusy}
               onSelect={() => onHandoffToLocal()}
             />

@@ -1,9 +1,4 @@
-// FILE: AppRailUsage.tsx
-// Purpose: Provider usage rings at the bottom of the app rail, above Help: the provider glyph inside a
-//          remaining-quota ring, a hover card with every limit, click opens Settings → Usage.
-// Layer: App shell component
-// Depends on: the shared provider-usage menu model and panel content, so the rail reads the
-//             same numbers as the chat header chip, the Environment panel, and Settings.
+import { rateLimitWindowDisplayLabel } from "~/lib/rateLimits";
 
 import { DEFAULT_SERVER_SETTINGS_VIEW, type ServerProviderUsageSnapshot } from "@synara/contracts";
 import { deriveProviderInstances } from "@synara/shared/providerInstances";
@@ -37,8 +32,8 @@ import {
 } from "./sidebarHoverCardStyles";
 import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "./ui/preview-card";
 import { StatusChip } from "./ui/status-chip";
+import { useTranslation } from "~/i18n";
 
-// Every ring uses the same scale, so its colour alone says how much is left.
 const RING_TONE_CLASS_NAME: Record<RailUsageRingTone, { stroke: string; dot: string }> = {
   healthy: { stroke: "stroke-emerald-500", dot: "bg-emerald-500" },
   fair: { stroke: "stroke-yellow-500", dot: "bg-yellow-500" },
@@ -46,9 +41,6 @@ const RING_TONE_CLASS_NAME: Record<RailUsageRingTone, { stroke: string; dot: str
   critical: { stroke: "stroke-red-500", dot: "bg-red-500" },
 };
 
-// Geometry in px inside the rail's 36px button. Two tracks take a larger box, thinner
-// strokes and a smaller glyph, so the tracks keep a 2.25px gap and the glyph clears the
-// inner one.
 const SINGLE_RING = { size: 28, stroke: 2.5, svgClassName: "size-7", iconClassName: "size-3.5" };
 const DOUBLE_RING = { size: 34, stroke: 2.25, svgClassName: "size-8.5", iconClassName: "size-3" };
 const RING_SPACING = 4.5;
@@ -64,6 +56,8 @@ function AppRailUsageRing({
   window: RailUsageWindow;
   onOpenUsageSettings: () => void;
 }) {
+  const { t } = useTranslation();
+
   const { instance, label } = account;
   const provider = instance.driver;
   const model = useProviderUsageMenuModel(provider, {
@@ -71,20 +65,20 @@ function AppRailUsageRing({
     providerSnapshot: snapshot ?? null,
   });
 
-  // A failed fetch keeps a dimmed, empty ring (its card says why) so a chosen provider does
-  // not vanish on a network blip. Otherwise nothing displayable (still loading, signed out,
-  // or no usage source) means no ring.
   const unavailable = snapshot?.status === "error";
   if (!unavailable && model.rows.length === 0 && model.usageLines.length === 0) {
     return null;
   }
 
-  const summary = resolveEnvironmentProviderUsageSummary({
-    providerName: label,
-    rows: model.rows,
-    snapshot,
-    hasUsageLines: model.usageLines.length > 0,
-  });
+  const summary = resolveEnvironmentProviderUsageSummary(
+    {
+      providerName: label,
+      rows: model.rows,
+      snapshot,
+      hasUsageLines: model.usageLines.length > 0,
+    },
+    t,
+  );
   const rings = selectRailUsageRows(model.rows, model.primaryRow, window).map((row) => ({
     row,
     tone: RING_TONE_CLASS_NAME[railUsageRingTone(row.remainingPercent)],
@@ -99,7 +93,7 @@ function AppRailUsageRing({
         render={
           <button
             type="button"
-            aria-label={`${summary.ariaLabel}. Open usage settings`}
+            aria-label={t("common:openUsageSettings", { value0: summary.ariaLabel })}
             className={cn(
               appRailButtonClassName(false),
               "relative flex shrink-0 items-center justify-center",
@@ -164,7 +158,6 @@ function AppRailUsageRing({
       </PreviewCardTrigger>
       <PreviewCardPopup
         {...SIDEBAR_HOVER_CARD_POPUP_PROPS}
-        // The rings sit at the rail's foot, so the card grows upward from them.
         align="end"
         sideOffset={6}
         className={SIDEBAR_HOVER_CARD_SURFACE_CLASS_NAME}
@@ -180,7 +173,8 @@ function AppRailUsageRing({
             <div className="flex items-center gap-3 text-muted-foreground">
               {rings.map(({ row, tone }, index) => (
                 <StatusChip key={row.id} dotClassName={tone.dot}>
-                  {row.label} · {index === 0 ? "outer" : "inner"}
+                  {rateLimitWindowDisplayLabel(row.label, t)} ·{" "}
+                  {index === 0 ? t("common:outer") : t("common:inner")}
                 </StatusChip>
               ))}
             </div>
@@ -202,8 +196,14 @@ function AppRailUsageRing({
   );
 }
 
-/** Sits above Help: a ring per selected account, with the windows chosen in Settings → Usage. */
-export function AppRailUsage({ onOpenUsageSettings }: { onOpenUsageSettings: () => void }) {
+export function AppRailUsage({
+  onOpenUsageSettings,
+  deferUsage = false,
+}: {
+  onOpenUsageSettings: () => void;
+  deferUsage?: boolean;
+}) {
+  const { t } = useTranslation();
   const { settings } = useAppSettings();
   const settingsQuery = useQuery(serverSettingsQueryOptions());
   const accounts = resolveRailUsageAccounts(
@@ -211,9 +211,21 @@ export function AppRailUsage({ onOpenUsageSettings }: { onOpenUsageSettings: () 
     getRailUsageAccounts(
       deriveProviderInstances(settingsQuery.data ?? DEFAULT_SERVER_SETTINGS_VIEW),
       settings.disabledProviders,
+      t,
     ),
   );
-  const usageQuery = useQuery(serverAllProviderUsageQueryOptions({ enabled: accounts.length > 0 }));
+  const otherUsage = useQuery(
+    serverAllProviderUsageQueryOptions({
+      enabled: !deferUsage && accounts.some(({ instance }) => instance.driver !== "antigravity"),
+      scope: "other",
+    }),
+  );
+  const antigravityUsage = useQuery(
+    serverAllProviderUsageQueryOptions({
+      enabled: !deferUsage && accounts.some(({ instance }) => instance.driver === "antigravity"),
+      scope: "antigravity",
+    }),
+  );
 
   if (accounts.length === 0) {
     return null;
@@ -225,7 +237,10 @@ export function AppRailUsage({ onOpenUsageSettings }: { onOpenUsageSettings: () 
         <AppRailUsageRing
           key={account.instance.instanceId}
           account={account}
-          snapshot={(usageQuery.data ?? []).find(
+          snapshot={(account.instance.driver === "antigravity"
+            ? antigravityUsage.data
+            : otherUsage.data
+          )?.find(
             (entry) =>
               entry.provider === account.instance.driver &&
               (entry.instanceId ?? entry.provider) === account.instance.instanceId,

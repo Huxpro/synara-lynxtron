@@ -1,12 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import {
-  availabilityFromProbe,
-  describeBrokenCapabilities,
-  parseHelperProbe,
-} from "./helperCapabilities.ts";
+import { availabilityFromProbe, parseHelperProbe } from "./helperCapabilities.ts";
 
-/** A probe payload with every capability healthy. */
 const healthyProbe = (overrides: Record<string, unknown> = {}): string =>
   JSON.stringify({
     ok: true,
@@ -56,7 +51,6 @@ describe("parseHelperProbe", () => {
     expect(probe.ok).toBe(false);
     const accessibility = probe.capabilities.find((entry) => entry.id === "accessibility");
     expect(accessibility).toMatchObject({ ok: false, missingSymbol: "AXPTranslator" });
-    // The others are untouched: that separation is the whole point.
     expect(probe.capabilities.filter((entry) => entry.ok)).toHaveLength(3);
   });
 
@@ -65,8 +59,6 @@ describe("parseHelperProbe", () => {
       JSON.stringify({ ok: true, capabilities: { framebuffer: "ok", hid: "ok" } }),
     );
 
-    // An older helper genuinely cannot provide what it never measured; claiming
-    // otherwise would surface as a mystery failure at the point of use.
     expect(probe.capabilities.find((entry) => entry.id === "accessibility")?.ok).toBe(false);
     expect(probe.ok).toBe(false);
   });
@@ -96,7 +88,6 @@ describe("availabilityFromProbe", () => {
       ),
     );
 
-    // Nothing works, so this is not "partly usable" — it is a broken helper.
     expect(availability.kind).toBe("helper-unavailable");
   });
 
@@ -115,21 +106,5 @@ describe("availabilityFromProbe", () => {
     const availability = availabilityFromProbe(parseHelperProbe(JSON.stringify({ ok: true })));
 
     expect(availability).toEqual({ kind: "available" });
-  });
-});
-
-describe("capability failure messages", () => {
-  it("joins several broken capabilities into one phrase", () => {
-    const summary = describeBrokenCapabilities(
-      [
-        { id: "accessibility", ok: false },
-        { id: "hid", ok: false },
-      ],
-      { xcodeVersion: "26.3" },
-    );
-
-    expect(summary).toBe(
-      "accessibility inspection and touch and keyboard input unavailable with Xcode 26.3",
-    );
   });
 });

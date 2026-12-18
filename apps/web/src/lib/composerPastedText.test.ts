@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { t, getFormatLocale } from "~/i18n";
 
 import {
   appendPastedTextToEditablePrompt,
   appendPastedTextsToPrompt,
   createPastedTextDraft,
   extractTrailingPastedTexts,
+  formatPastedTextCountLabel,
   pastedTextTitle,
   shouldCollapsePastedText,
 } from "./composerPastedText";
@@ -91,4 +93,18 @@ describe("appendPastedTextToEditablePrompt", () => {
     expect(appendPastedTextToEditablePrompt("before\n", "after")).toBe("before\nafter");
     expect(appendPastedTextToEditablePrompt("", "after")).toBe("after");
   });
+});
+
+it("formats pasted-text UI counts without changing pasted content", () => {
+  expect(
+    formatPastedTextCountLabel({ lineCount: 25, charCount: 10000 }, t, getFormatLocale()),
+  ).toBe("25 lines");
+  expect(formatPastedTextCountLabel({ lineCount: 1, charCount: 10000 }, t, getFormatLocale())).toBe(
+    "10,000 chars",
+  );
+  const draft = makeDraft("localized", "workspace:today");
+  expect(pastedTextTitle(draft.text, t("chat:pastedText"))).toBe("workspace:today");
+  expect(
+    extractTrailingPastedTexts(appendPastedTextsToPrompt("", [draft])).pastedTexts[0]?.text,
+  ).toBe("workspace:today");
 });

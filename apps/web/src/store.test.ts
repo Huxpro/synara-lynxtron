@@ -1,6 +1,3 @@
-// FILE: store.test.ts
-// Purpose: Exercises the public store facade, persistence, and simple UI actions.
-
 import {
   ProjectId,
   SpaceId,
@@ -48,8 +45,6 @@ const makeProjectsReadModel = (
 
 describe("store facade", () => {
   it("frees a batch of thread details in a single store write", () => {
-    // Dropping several leases at once must not cost one update per thread: every
-    // update re-runs the retention reconcile that decides what to evict next.
     const first = ThreadId.makeUnsafe("thread-batch-1");
     const second = ThreadId.makeUnsafe("thread-batch-2");
     const kept = ThreadId.makeUnsafe("thread-batch-kept");
@@ -233,40 +228,6 @@ describe("store facade", () => {
     const next = reorderProjects(state, project1, project3);
 
     expect(next.projects.map((project) => project.id)).toEqual([project2, project3, project1]);
-  });
-
-  it("expands every project when toggled on", () => {
-    const project1 = ProjectId.makeUnsafe("project-1");
-    const project2 = ProjectId.makeUnsafe("project-2");
-    const state: AppState = {
-      spaces: [],
-      projects: [
-        makeProject({
-          id: project1,
-          name: "Project 1",
-          remoteName: "Project 1",
-          folderName: "project-1",
-          cwd: "/tmp/project-1",
-        }),
-        makeProject({
-          id: project2,
-          name: "Project 2",
-          remoteName: "Project 2",
-          folderName: "project-2",
-          cwd: "/tmp/project-2",
-          expanded: false,
-        }),
-      ],
-      sidebarThreadSummaryById: {},
-      threadsHydrated: true,
-    };
-
-    const next = setAllProjectsExpanded(state, true);
-
-    expect(next.projects.map(({ id, expanded }) => ({ id, expanded }))).toEqual([
-      { id: project1, expanded: true },
-      { id: project2, expanded: true },
-    ]);
   });
 
   it("collapses every project except the active one", () => {

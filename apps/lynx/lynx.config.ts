@@ -11,8 +11,8 @@ import type { CompilerOptions, Config } from "@lynx-js/type-config";
 import { pluginTypeCheck } from "@rsbuild/plugin-type-check";
 import { pluginRspeedyDevReady } from "@lynx-js/lynxtron-dev-plugins/rspeedy";
 import { createRequire } from "node:module";
-import { fileURLToPath, pathToFileURL } from "url";
-import path from "path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import path from "node:path";
 
 // Lynx's template encoder (@lynx-js/tasm) and the Lynxtron runtime honor this page
 // config, but @lynx-js/type-config does not declare it yet.
@@ -60,6 +60,31 @@ export const lynxResourceReplacements: ReadonlyArray<{
     webSource: "contextMenuFallback.ts",
     lynxSource: "src/adapters/contextMenuFallback.lynx.ts",
   },
+  // Upstream's UI message runtime (since v1.1.0) is i18next, which selects plural forms
+  // through `Intl.PluralRules`. The Lynx main thread has no `Intl` and loads every module,
+  // so the runtime is ported; the catalog itself is upstream's.
+  { webSource: "i18n/index.ts", lynxSource: "src/platform/i18n.lynx.ts" },
+  // Upstream's stores persist through a storage scoped to the controlled computer
+  // (v1.5.0), read from `globalThis.localStorage`, which Lynx does not have.
+  // Upstream's transports live in one module that can also connect to another computer
+  // (v1.5.0). Lynx controls only the local one, through the host-owned transport.
+  { webSource: "lib/hosts/activeHost.ts", lynxSource: "src/adapters/activeHost.lynx.ts" },
+  {
+    webSource: "chatRecaps/chatRecapsStore.ts",
+    lynxSource: "src/adapters/chatRecapsStore.lynx.ts",
+  },
+  {
+    webSource: "lib/hosts/ExecutionFolderPicker.tsx",
+    lynxSource: "src/adapters/ExecutionFolderPicker.lynx.ts",
+  },
+  {
+    webSource: "lib/hosts/connectionClients.ts",
+    lynxSource: "src/adapters/connectionClients.lynx.ts",
+  },
+  {
+    webSource: "lib/hosts/executionStorage.ts",
+    lynxSource: "src/platform/executionStorage.lynx.ts",
+  },
 ];
 const webSourceRoot = path.resolve(__dirname, "../web/src");
 const resourceReplacementByWebPath = new Map(
@@ -69,11 +94,16 @@ const resourceReplacementByWebPath = new Map(
   ]),
 );
 // Matches the resolved upstream file (`…/nativeApi.ts`) and the specifiers
-// that can name it (`../nativeApi`, `./platform/events`).
+// that can name it (`../nativeApi`, `./platform/events`; `../i18n` and `.` for
+// `i18n/index.ts`).
 const resourceReplacementPattern = new RegExp(
   `(${lynxResourceReplacements
-    .map((entry) => entry.webSource.replace(/\.ts$/, "").replace(/[.*+?^${}()|[\]\\/]/g, "\\$&"))
-    .join("|")})(\\.ts)?$`,
+    .flatMap((entry) => {
+      const name = entry.webSource.replace(/\.ts$/, "");
+      return name.endsWith("/index") ? [name, name.slice(0, -"/index".length)] : [name];
+    })
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&"))
+    .join("|")})(\\.ts)?$|^\\.\\.?$`,
 );
 // Lynx injects `window` into every background bundle as a wrapper parameter
 // with no value, so a member read on it throws. `wsNativeApi.ts` runs here
@@ -114,7 +144,8 @@ export function createLynxResourceReplacementPlugin(rspack: {
       const target = path.resolve(context, request);
       const replacement =
         resourceReplacementByWebPath.get(target) ??
-        resourceReplacementByWebPath.get(`${target}.ts`);
+        resourceReplacementByWebPath.get(`${target}.ts`) ??
+        resourceReplacementByWebPath.get(path.join(target, "index.ts"));
       if (replacement) data.request = replacement;
       return;
     }
@@ -170,6 +201,34 @@ export const lynxAnnotationUrlRule = {
     modulePath: path.resolve(rootPath, "src/platform/annotationUrl.lynx.ts"),
   },
 };
+// Upstream modules that construct an `Intl` formatter while they load. The Lynx
+// main thread has no `Intl` and loads every module; see `loadTimeIntl.lynx.ts`.
+// Add a file here when a launch stops on "ReferenceError: Intl is not defined".
+export const LOAD_TIME_INTL_WEB_SOURCES: readonly string[] = ["lib/automationForm.ts"];
+export const lynxLoadTimeIntlRule = {
+  test: /\.[cm]?[jt]sx?$/,
+  include: LOAD_TIME_INTL_WEB_SOURCES.map((source) => path.join(webSourceRoot, source)),
+  enforce: "pre" as const,
+  loader: path.resolve(__dirname, "scripts/browser-environment-loader.mjs"),
+  options: {
+    globals: ["Intl"],
+    modulePath: path.resolve(rootPath, "src/platform/loadTimeIntl.lynx.ts"),
+  },
+};
+// The Lynx engine has no Unicode property escapes (`\p{Zs}`): the encoder refuses
+// a main-thread script that holds one, and a `new RegExp` with one throws. An
+// upstream module that builds such expressions while it loads is listed here, and
+// its properties inside character classes are compiled as the code points they
+// hold. Paths are relative to the repository root.
+export const UNICODE_PROPERTY_CLASS_SOURCES: readonly string[] = [
+  "packages/shared/src/diagnosticsRedaction.ts",
+];
+export const lynxUnicodePropertyClassRule = {
+  test: /\.[cm]?[jt]sx?$/,
+  include: UNICODE_PROPERTY_CLASS_SOURCES.map((source) => path.resolve(__dirname, "../..", source)),
+  enforce: "pre" as const,
+  loader: path.resolve(__dirname, "scripts/unicode-property-class-loader.mjs"),
+};
 // Resolve the URL parser's npm punycode implementation, rather than the
 // unsupported Node builtin stub supplied by the Native bundler.
 export const lynxAnnotationPunycodeRule = {
@@ -183,7 +242,7 @@ export const lynxAnnotationPunycodeRule = {
     },
   },
 };
-console.log("rootPath: ", path.resolve(rootPath, "./src/assets"));
+console.log("rootPath:", path.resolve(rootPath, "./src/assets"));
 export default defineConfig({
   server: {
     // 5971 to avoid colliding with other local rspeedy dev servers (5969/5970
@@ -341,7 +400,9 @@ export default defineConfig({
         __dirname,
         "src/adapters/terminalRuntimeRegistry.lynx.ts",
       ),
-      "~/components/SynaraLogo$": path.resolve(__dirname, "src/adapters/SynaraLogo.lynx.tsx"),
+      // Upstream moved its mark into `@synara/profile-ui` (v1.5.0); that module is an
+      // inline DOM `<svg>`, so Lynx keeps its own mark behind the same specifier.
+      "@synara/profile-ui/logo$": path.resolve(__dirname, "src/adapters/SynaraLogo.lynx.tsx"),
       "@assets": path.resolve(rootPath, "./src/assets"),
       // Phase 5 compiler-driven port: import the Web source tree by physical
       // identity. Platform suffixes still resolve Lynx-first.
@@ -498,6 +559,20 @@ export default defineConfig({
         rootPath,
         "./src/adapters/contextMenuFallback.lynx.ts",
       ),
+      "~/i18n$": path.resolve(rootPath, "./src/platform/i18n.lynx.ts"),
+      "~/lib/hosts/activeHost$": path.resolve(rootPath, "./src/adapters/activeHost.lynx.ts"),
+      "~/chatRecaps/chatRecapsStore$": path.resolve(
+        rootPath,
+        "./src/adapters/chatRecapsStore.lynx.ts",
+      ),
+      "~/lib/hosts/connectionClients$": path.resolve(
+        rootPath,
+        "./src/adapters/connectionClients.lynx.ts",
+      ),
+      "~/lib/hosts/executionStorage$": path.resolve(
+        rootPath,
+        "./src/platform/executionStorage.lynx.ts",
+      ),
       // Session sync (generated `EventRouter`, plan Step 2) reaches these two
       // through `~/…`. The draft store is the Lynx facade (the Web store cannot
       // enter the Lynx bundle, plan decision P6-C1).
@@ -553,6 +628,8 @@ export default defineConfig({
       config.module.rules ??= [];
       config.module.rules.push(lynxBrowserEnvironmentRule);
       config.module.rules.push(lynxAnnotationUrlRule);
+      config.module.rules.push(lynxLoadTimeIntlRule);
+      config.module.rules.push(lynxUnicodePropertyClassRule);
       config.module.rules.push(lynxAnnotationPunycodeRule);
       // Lynx has no `localStorage` (the wrapper injects the name with no
       // value). Upstream stores that persist through the bare global, and are

@@ -7,7 +7,8 @@ import {
   TurnId,
   type OrchestrationThreadShell,
 } from "@synara/contracts";
-import { Effect, Exit, FileSystem, Layer, Option, Scope, Stream } from "effect";
+import { ConfigProvider, Effect, Exit, FileSystem, Layer, Option, Scope, Stream } from "effect";
+import { TestClock } from "effect/testing";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
@@ -30,7 +31,7 @@ import { ProviderSessionReaper } from "../Services/ProviderSessionReaper";
 import { ProviderService, type ProviderServiceShape } from "../Services/ProviderService";
 import { makeProviderServiceLive } from "./ProviderService.ts";
 import { ProviderSessionDirectoryLive } from "./ProviderSessionDirectory.ts";
-import { makeProviderSessionReaperLive } from "./ProviderSessionReaper";
+import { makeProviderSessionReaperLive, ProviderSessionReaperLive } from "./ProviderSessionReaper";
 
 const unsupported = () => Effect.die(new Error("Unsupported test call")) as never;
 
@@ -56,15 +57,18 @@ function makeThreadShell(input: {
   } as unknown as OrchestrationThreadShell;
 }
 
-function makeLayer(input: {
-  readonly threadShell: OrchestrationThreadShell;
-  readonly directory: ProviderSessionDirectoryShape;
-  readonly providerService: ProviderServiceShape;
-}) {
-  return makeProviderSessionReaperLive({
+function makeLayer(
+  input: {
+    readonly threadShell: OrchestrationThreadShell;
+    readonly directory: ProviderSessionDirectoryShape;
+    readonly providerService: ProviderServiceShape;
+  },
+  reaperLayer = makeProviderSessionReaperLive({
     inactivityThresholdMs: 1,
     sweepIntervalMs: 60_000,
-  }).pipe(
+  }),
+) {
+  return reaperLayer.pipe(
     Layer.provide(Layer.succeed(ProviderSessionDirectory, input.directory)),
     Layer.provide(Layer.succeed(ProviderService, input.providerService)),
     Layer.provide(
@@ -160,10 +164,90 @@ function makeFakeAdapter(provider: ProviderKind) {
     streamEvents: Stream.never,
   };
 
-  return { adapter, startSession, stopSession };
+  return { adapter, startSession, stopSession, sessions };
 }
 
 describe("ProviderSessionReaperLive", () => {
+  it.each([
+    { setting: undefined, thresholdMs: 1_800_000 },
+    { setting: "", thresholdMs: 1_800_000 },
+    { setting: "-1", thresholdMs: 1_800_000 },
+    { setting: "off", thresholdMs: 1_800_000 },
+    { setting: "3600000", thresholdMs: 3_600_000 },
+    { setting: "0", thresholdMs: null },
+  ])(
+    "applies the reaper threshold with environment value $setting",
+    async ({ setting, thresholdMs }) => {
+      const threadId = ThreadId.makeUnsafe("thread-reaper-config");
+      const lastSeenAt = "2026-01-01T00:00:00.000Z";
+      const listBindings = vi.fn<ProviderSessionDirectoryShape["listBindings"]>(() =>
+        Effect.succeed([
+          {
+            threadId,
+            provider: "codex",
+            providerInstanceId: "codex",
+            status: "running",
+            lastSeenAt,
+          },
+        ]),
+      );
+      const stopRuntimeSession = vi.fn<NonNullable<ProviderServiceShape["stopRuntimeSession"]>>(
+        () => Effect.void,
+      );
+      const layer = makeLayer(
+        {
+          threadShell: makeThreadShell({ threadId, activeTurnId: null }),
+          directory: {
+            upsert: () => unsupported(),
+            getProvider: () => unsupported(),
+            getBinding: () => unsupported(),
+            remove: () => unsupported(),
+            listThreadIds: () => unsupported(),
+            listBindings,
+          },
+          providerService: makeProviderServiceStub({
+            stopSession: () => unsupported(),
+            stopRuntimeSession,
+          }),
+        },
+        ProviderSessionReaperLive,
+      );
+
+      await Effect.gen(function* () {
+        const sweepIntervalMs = 300_000;
+        const boundary = Date.parse(lastSeenAt) + (thresholdMs ?? 1_800_000);
+        yield* TestClock.setTime(boundary - sweepIntervalMs);
+        const reaper = yield* ProviderSessionReaper;
+        yield* reaper.start();
+        yield* TestClock.adjust(sweepIntervalMs - 1);
+        expect(stopRuntimeSession).not.toHaveBeenCalled();
+
+        yield* TestClock.adjust(1);
+        if (thresholdMs === null) {
+          expect(listBindings).not.toHaveBeenCalled();
+          expect(stopRuntimeSession).not.toHaveBeenCalled();
+        } else {
+          expect(stopRuntimeSession).toHaveBeenCalledExactlyOnceWith({
+            threadId,
+            onlyIfIdleSince: lastSeenAt,
+          });
+        }
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: setting === undefined ? {} : { SYNARA_PROVIDER_SESSION_REAPER_MS: setting },
+            }),
+          ),
+        ),
+        Effect.provide(TestClock.layer()),
+        Effect.scoped,
+        Effect.runPromise,
+      );
+    },
+  );
+
   it("skips stale sessions with active turns", async () => {
     const threadId = ThreadId.makeUnsafe("thread-reaper-active");
     const turnId = TurnId.makeUnsafe("turn-reaper-active");
@@ -262,11 +346,22 @@ describe("ProviderSessionReaperLive", () => {
   it("keeps the Codex resume cursor after an idle reaper sweep of a pre-warmed running session", async () => {
     await assertIdleReaperPreservesResumeCursor("codex", "thread-reaper-idle-codex");
   });
+
+  it.each([
+    "live-turn",
+    "running",
+    "connecting",
+    "recent-activity",
+    "live-recent-activity",
+  ] as const)("preserves %s when the idle sweep sees a lagging projection", async (scenario) => {
+    await assertIdleReaperPreservesResumeCursor("codex", `thread-reaper-${scenario}`, scenario);
+  });
 });
 
 async function assertIdleReaperPreservesResumeCursor(
   provider: ProviderKind,
   threadIdValue: string,
+  scenario?: "live-turn" | "running" | "connecting" | "recent-activity" | "live-recent-activity",
 ): Promise<void> {
   const threadId = ThreadId.makeUnsafe(threadIdValue);
   const fake = makeFakeAdapter(provider);
@@ -289,7 +384,6 @@ async function assertIdleReaperPreservesResumeCursor(
       const runtimeHome = join(root, "synara");
       yield* fs.makeDirectory(homePath);
       yield* fs.writeFileString(join(homePath, "config.toml"), "");
-      // Real adapters prepare this state before returning a resumable session.
       yield* Effect.promise(() =>
         buildCodexProcessEnv({
           env: { ...process.env, SYNARA_HOME: runtimeHome },
@@ -371,10 +465,59 @@ async function assertIdleReaperPreservesResumeCursor(
 
     yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
     const adapterStopsBeforeSweep = fake.stopSession.mock.calls.length;
-    yield* reaper.start();
-    yield* Effect.promise(() =>
-      waitFor(() => fake.stopSession.mock.calls.length === adapterStopsBeforeSweep + 1),
+    const activeTurnId = TurnId.makeUnsafe("live-turn-missing-from-projection");
+    if (scenario === "live-recent-activity") {
+      const hasSession = fake.adapter.hasSession;
+      vi.spyOn(fake.adapter, "hasSession").mockImplementationOnce((id) =>
+        Effect.sync(() => {
+          fake.sessions.set(threadId, {
+            ...prewarmed,
+            status: "ready",
+            updatedAt: new Date().toISOString(),
+          });
+        }).pipe(Effect.andThen(hasSession(id))),
+      );
+    } else if (scenario && scenario !== "recent-activity") {
+      fake.sessions.set(threadId, {
+        ...prewarmed,
+        status: scenario === "connecting" ? "connecting" : "running",
+        ...(scenario === "live-turn" ? { activeTurnId } : {}),
+      });
+    } else if (scenario === "recent-activity") {
+      const hasSession = fake.adapter.hasSession;
+      vi.spyOn(fake.adapter, "hasSession").mockImplementationOnce((id) =>
+        Effect.gen(function* () {
+          yield* directory.upsert({ threadId, provider }).pipe(Effect.orDie);
+          return yield* hasSession(id);
+        }),
+      );
+    }
+    let sweepStopSettled = false;
+    const originalStop = providerService.stopRuntimeSession;
+    vi.spyOn(providerService, "stopRuntimeSession").mockImplementation((input) =>
+      originalStop(input).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            sweepStopSettled = true;
+          }),
+        ),
+      ),
     );
+    yield* reaper.start();
+    yield* Effect.promise(() => waitFor(() => sweepStopSettled));
+
+    if (scenario) {
+      expect(fake.stopSession.mock.calls.length).toBe(adapterStopsBeforeSweep);
+      expect(fake.sessions.has(threadId)).toBe(true);
+      if (scenario === "live-turn")
+        expect(fake.sessions.get(threadId)?.activeTurnId).toBe(activeTurnId);
+      const binding = Option.getOrUndefined(yield* directory.getBinding(threadId));
+      expect(binding?.status).toBe(prewarmedBinding?.status);
+      expect(binding?.lifecycleGeneration).toBe(prewarmedBinding?.lifecycleGeneration);
+      expect(binding?.resumeCursor).toEqual(prewarmedBinding?.resumeCursor);
+      return;
+    }
+    expect(fake.stopSession.mock.calls.length).toBe(adapterStopsBeforeSweep + 1);
 
     const afterSweep = Option.getOrUndefined(yield* directory.getBinding(threadId));
     expect(afterSweep).toBeDefined();

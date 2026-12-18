@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { readClaudeSessionMessagePageInEnvironment } from "./importThreadRoute";
+import { readClaudeSessionMessagePageInEnvironment } from "../provider/claudeSessionStore";
 
 it("pages the SDK-selected Claude chain in an isolated account without transferring huge tool results", async () => {
   const configDir = await mkdtemp(path.join(tmpdir(), "synara-claude-history-page-"));
@@ -56,7 +56,6 @@ it("pages the SDK-selected Claude chain in an isolated account without transferr
     expect(recent.messages[0]?.message).toEqual({ content: "Message 6" });
     expect(recent.messages.at(-1)?.message).toEqual({ content: "Message 25" });
     expect(Buffer.byteLength(JSON.stringify(recent))).toBeLessThan(16_000);
-    // A concurrent continuation cannot shift an ID-based older-page boundary.
     rows.push({
       type: "assistant",
       uuid: randomUUID(),

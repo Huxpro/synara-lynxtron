@@ -2,6 +2,7 @@ import { describe, expect, it } from "@rstest/core";
 import { render } from "@lynx-js/react/testing-library";
 
 import { FileEntryIcon } from "./FileEntryIcon.lynx";
+import { DEFAULT_LIGHT_ICON_SECONDARY } from "../adapters/defaultThemePaint.testUtils";
 
 function renderIcon(pathValue: string) {
   render(<FileEntryIcon className="TestFileIcon" pathValue={pathValue} />);
@@ -38,7 +39,7 @@ describe("Lynx file entry icon", () => {
       />,
     );
     const icon = elementTree.root?.querySelector(".AttachmentIcon");
-    expect(icon?.getAttribute("content")).toContain('stroke="rgba(13, 13, 13, 0.598)"');
+    expect(icon?.getAttribute("content")).toContain(`stroke="${DEFAULT_LIGHT_ICON_SECONDARY}"`);
     expect(icon?.getAttribute("content")).toContain("M3.75 20.25V14.75H5.75");
     expect(icon?.getAttribute("content")).not.toContain("M9.75 20.25L14.25 3.75");
   });

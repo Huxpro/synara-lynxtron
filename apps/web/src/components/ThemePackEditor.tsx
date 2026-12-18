@@ -1,8 +1,4 @@
-// FILE: ThemePackEditor.tsx
-// Purpose: Per-variant theme card matching the Codex appearance settings layout.
-// Layer: Web settings UI
-// Exports: ThemePackEditor
-
+import { COARSE_HIT_AREA_TALL_CLASS_NAME, FOCUS_RING_CLASS_NAME } from "~/touchTargetStyles";
 import { DESKTOP_WINDOW_BLUR_RADIUS_MAX, DESKTOP_WINDOW_BLUR_RADIUS_MIN } from "@synara/contracts";
 import { type CSSProperties, useEffect, useId, useMemo, useRef, useState } from "react";
 import { HexColorPicker } from "react-colorful";
@@ -28,6 +24,7 @@ import { SettingsSegmentedControl } from "./settings/SettingControls";
 import { SettingsCard, SettingsSelectPopup } from "./settings/SettingsPanelPrimitives";
 import { copyTextToClipboard } from "../hooks/useCopyToClipboard";
 import { type ChromeTheme, type ThemeMode, type ThemeVariant, useTheme } from "../hooks/useTheme";
+import { readDesktopWindowTranslucency } from "../lib/desktopWindowTranslucency";
 import { cn } from "../lib/utils";
 import {
   SETTINGS_CARD_ROW_CLASS_NAME,
@@ -45,6 +42,8 @@ import {
   getCodeThemeSeed,
   resolveThemePack,
 } from "../theme/theme.logic";
+import { useTranslation } from "~/i18n";
+import { Translation } from "~/i18n/Translation";
 
 type ThemePackEditorProps = {
   isActive?: boolean;
@@ -54,15 +53,24 @@ type ThemePackEditorProps = {
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const WINDOW_MATERIAL_OPTIONS = [
-  { value: "solid", label: "Solid" },
-  { value: "translucent", label: "Translucent" },
+  { value: "solid", label: "common:solid" },
+  { value: "translucent", label: "common:translucent" },
 ] as const;
 const COLOR_PICKER_COMMIT_DELAY_MS = 220;
 
-/** Borderless text action in the editor's header chrome (Copy, Import). */
+function clearCommitTimer(timerRef: { current: number | null }): void {
+  if (timerRef.current === null) {
+    return;
+  }
+  window.clearTimeout(timerRef.current);
+  timerRef.current = null;
+}
+
 const EDITOR_TEXT_ACTION_CLASS_NAME = cn(
-  "rounded-md px-2 py-1 text-ui leading-snug text-[var(--color-text-foreground-secondary)]",
+  "rounded-md px-2 py-1 text-ui leading-snug text-muted-foreground",
   ELEVATED_HOVER_SURFACE_RAISED_TEXT_CLASS_NAME,
+  FOCUS_RING_CLASS_NAME,
+  COARSE_HIT_AREA_TALL_CLASS_NAME,
 );
 
 export function ThemePackEditor({
@@ -70,6 +78,8 @@ export function ThemePackEditor({
   isActive: isActiveProp,
   mode: modeProp,
 }: ThemePackEditorProps) {
+  const { t } = useTranslation();
+
   const {
     darkTheme,
     lightTheme,
@@ -111,28 +121,28 @@ export function ThemePackEditor({
   const codeThemeLabel =
     CODE_THEME_OPTIONS.find((option) => option.id === pack.codeThemeId)?.label ?? pack.codeThemeId;
   const isPristine = isDefaultThemePack(variant);
-  const titleLabel = variant === "dark" ? "Dark theme" : "Light theme";
+  const titleLabel = variant === "dark" ? t("common:darkTheme") : t("common:lightTheme");
   const contextLabel = isActive
     ? mode === "system"
-      ? `System is currently using this ${variant} slot.`
-      : "This is the active theme right now."
+      ? t("common:systemIsCurrentlyUsingThisSlot", { value0: variant })
+      : t("common:thisIsTheActiveThemeRightNow")
     : mode === "system"
-      ? `Used when your system switches to ${variant}.`
-      : `Inactive while the app is locked to ${mode}.`;
+      ? t("common:usedWhenYourSystemSwitchesTo", { value0: variant })
+      : t("common:inactiveWhileTheAppIsLockedTo", { value0: mode });
 
   const handleCopy = async () => {
     try {
       await copyTextToClipboard(exportThemeString(variant));
       toastManager.add({
         type: "success",
-        title: "Theme copied",
-        description: `Copied the ${variant} theme share string.`,
+        title: t("common:themeCopied"),
+        description: t("common:copiedTheThemeShareString", { value0: variant }),
       });
     } catch {
       toastManager.add({
         type: "error",
-        title: "Copy failed",
-        description: "Unable to copy the theme share string.",
+        title: t("common:theme_copyFailed"),
+        description: t("common:unableToCopyTheThemeShareString"),
       });
     }
   };
@@ -143,7 +153,6 @@ export function ThemePackEditor({
 
   return (
     <SettingsCard divided={false}>
-      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:py-3.5">
         <div className="flex items-center gap-2">
           <h3 className="text-ui-lg font-medium text-foreground">{titleLabel}</h3>
@@ -152,22 +161,22 @@ export function ThemePackEditor({
               type="button"
               onClick={() => resetThemeVariant(variant)}
               className={cn(
-                "rounded-md px-1.5 py-0.5 text-ui-sm text-[var(--color-text-foreground-secondary)]",
+                "rounded-md px-1.5 py-0.5 text-ui-sm text-muted-foreground",
                 ELEVATED_HOVER_SURFACE_RAISED_TEXT_CLASS_NAME,
               )}
             >
-              Reset
+              {t("common:theme_reset")}
             </button>
           ) : null}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex w-full min-w-0 items-center gap-1 sm:w-auto">
           <ImportThemeDialog variant={variant} onImport={handleImport} />
           <button
             type="button"
             onClick={() => void handleCopy()}
             className={EDITOR_TEXT_ACTION_CLASS_NAME}
           >
-            Copy
+            {t("workspace:share_copy")}
           </button>
           <Select
             value={pack.codeThemeId}
@@ -178,8 +187,11 @@ export function ThemePackEditor({
           >
             <SelectTrigger
               size="sm"
-              className={cn(SETTINGS_CONTROL_RADIUS_CLASS_NAME, "ml-1 min-w-52 gap-2")}
-              aria-label={`${titleLabel} code theme`}
+              className={cn(
+                SETTINGS_CONTROL_RADIUS_CLASS_NAME,
+                "ml-1 min-w-0 flex-1 gap-2 sm:min-w-52 sm:flex-none",
+              )}
+              aria-label={t("common:codeTheme", { value0: titleLabel })}
             >
               <SelectValue className="flex-1 text-left">
                 <CodeThemeSelectOption label={codeThemeLabel} theme={theme} />
@@ -200,18 +212,21 @@ export function ThemePackEditor({
           </Select>
         </div>
       </div>
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 pb-3 text-ui-sm text-[var(--color-text-foreground-secondary)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 pb-3 text-ui-sm text-muted-foreground">
         <span>{contextLabel}</span>
         {!isActive ? (
           <Button variant="outline" size="xs" onClick={() => setTheme(variant)}>
-            Use {variant} theme
+            {t("common:use")} {variant} {t("workspace:theme")}
           </Button>
         ) : null}
       </div>
       <div className="border-b border-[color:var(--color-border)] px-4 pb-3">
         <div
           role="img"
-          aria-label={`${titleLabel} preview: ${codeThemeLabel}`}
+          aria-label={t("common:preview", {
+            value0: titleLabel,
+            value1: codeThemeLabel,
+          })}
           className="flex items-center justify-between gap-3 rounded-lg border p-3"
           style={
             {
@@ -231,16 +246,16 @@ export function ThemePackEditor({
               color: "var(--color-text-accent)",
             }}
           >
-            Accent preview
+            {t("common:accentPreview")}
           </span>
         </div>
       </div>
 
       <div className={SETTINGS_STACKED_ROWS_DIVIDER_CLASS_NAME}>
-        <ThemeRow label="Accent">
+        <ThemeRow label={t("common:theme_accent")}>
           <ColorPill
             color={theme.accent}
-            ariaLabel={`${titleLabel} accent color`}
+            ariaLabel={t("common:accentColor", { value0: titleLabel })}
             onChange={(next) => updateThemePack(variant, { accent: next })}
             onReset={
               theme.accent !== defaultTheme.accent
@@ -253,10 +268,10 @@ export function ThemePackEditor({
           />
         </ThemeRow>
 
-        <ThemeRow label="Background">
+        <ThemeRow label={t("common:theme_background")}>
           <ColorPill
             color={theme.surface}
-            ariaLabel={`${titleLabel} background color`}
+            ariaLabel={t("common:backgroundColor", { value0: titleLabel })}
             onChange={(next) => updateThemePack(variant, { surface: next })}
             onReset={
               theme.surface !== defaultTheme.surface
@@ -269,10 +284,10 @@ export function ThemePackEditor({
           />
         </ThemeRow>
 
-        <ThemeRow label="Foreground">
+        <ThemeRow label={t("common:theme_foreground")}>
           <ColorPill
             color={theme.ink}
-            ariaLabel={`${titleLabel} foreground color`}
+            ariaLabel={t("common:foregroundColor", { value0: titleLabel })}
             onChange={(next) => updateThemePack(variant, { ink: next })}
             onReset={
               theme.ink !== defaultTheme.ink
@@ -285,28 +300,28 @@ export function ThemePackEditor({
           />
         </ThemeRow>
 
-        <ThemeRow label="UI font">
-          <div className="flex flex-col items-end gap-1">
+        <ThemeRow label={t("common:theme_uiFont")}>
+          <div className="flex min-w-0 flex-col items-end gap-1">
             <FontInput
               value={theme.fonts.ui ?? ""}
-              placeholder="System default"
-              ariaLabel={`${titleLabel} UI font`}
+              placeholder={t("common:theme_systemDefault")}
+              ariaLabel={t("common:uIFont", { value0: titleLabel })}
               onChange={(next) => updateThemeFonts(variant, { ui: next.length > 0 ? next : null })}
             />
             {systemUiFont ? (
-              <span className="text-ui-sm text-muted-foreground">
-                Use system UI font is on; theme fonts are not applied.
+              <span className="max-w-44 text-end text-ui-sm break-words text-muted-foreground sm:max-w-none sm:whitespace-nowrap">
+                {t("common:useSystemUIFontIsOnThemeFontsAre")}
               </span>
             ) : null}
           </div>
         </ThemeRow>
 
-        <ThemeRow label="Code font">
+        <ThemeRow label={t("common:theme_codeFont")}>
           <div className="flex flex-col items-end gap-1">
             <FontInput
               value={theme.fonts.code ?? ""}
-              placeholder='"JetBrains Mono"'
-              ariaLabel={`${titleLabel} code font`}
+              placeholder={t("common:jetBrainsMono")}
+              ariaLabel={t("common:codeFont", { value0: titleLabel })}
               mono
               onChange={(next) =>
                 updateThemeFonts(variant, { code: next.length > 0 ? next : null })
@@ -316,13 +331,13 @@ export function ThemePackEditor({
         </ThemeRow>
 
         <div>
-          <ThemeRow label="Window">
+          <ThemeRow label={t("common:sessionStatus_window")}>
             <SettingsSegmentedControl
               value={theme.opaqueWindows ? "solid" : "translucent"}
               onValueChange={(value) =>
                 updateThemePack(variant, { opaqueWindows: value === "solid" })
               }
-              ariaLabel={`${titleLabel} window material`}
+              ariaLabel={t("common:windowMaterial", { value0: titleLabel })}
               options={WINDOW_MATERIAL_OPTIONS}
             />
           </ThemeRow>
@@ -333,63 +348,75 @@ export function ThemePackEditor({
                 "border-t border-[color:var(--color-border)]",
               )}
             >
-              <ThemeRow label="Sidebar only">
+              <ThemeRow label={t("common:sidebarOnly")}>
                 <Switch
                   checked={translucency.sidebarOnly}
                   onCheckedChange={(checked) =>
                     setWindowTranslucency(variant, { sidebarOnly: checked })
                   }
-                  aria-label={`${titleLabel} translucent sidebar only`}
+                  aria-label={t("common:translucentSidebarOnly", { value0: titleLabel })}
                 />
               </ThemeRow>
-              <ThemeRow label="Opacity">
+              <ThemeRow label={t("common:opacity")}>
                 <ThemeSlider
                   value={translucency.opacity}
                   min={WINDOW_TRANSLUCENCY_OPACITY_MIN}
                   max={100}
                   suffix="%"
                   onChange={(next) => setWindowTranslucency(variant, { opacity: next })}
-                  ariaLabel={`${titleLabel} translucency opacity`}
+                  ariaLabel={t("common:translucencyOpacity", { value0: titleLabel })}
                 />
               </ThemeRow>
-              <ThemeRow label="Blur">
-                {translucency.blur !== null ? (
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onClick={() => setWindowTranslucency(variant, { blur: null })}
-                    aria-label={`${titleLabel} automatic background blur`}
-                  >
-                    {isActive && desktopBlurUnavailable ? "Unavailable, use Auto" : "Auto"}
-                  </Button>
-                ) : null}
-                <ThemeSlider
-                  value={translucency.blur ?? VIBRANCY_EQUIVALENT_BLUR_RADIUS}
-                  {...(translucency.blur === null ? { valueLabel: "Auto" } : {})}
-                  min={DESKTOP_WINDOW_BLUR_RADIUS_MIN}
-                  max={DESKTOP_WINDOW_BLUR_RADIUS_MAX}
-                  onChange={(next) => setWindowTranslucency(variant, { blur: next })}
-                  ariaLabel={`${titleLabel} background blur`}
-                />
+              <ThemeRow label={t("common:blur")}>
+                {readDesktopWindowTranslucency() === "compositor" ? (
+                  // Hyprland blurs the transparent window with its own `decoration:blur`
+                  // settings; there is no per-window radius for the app to set.
+                  <span className="text-ui-sm text-muted-foreground">
+                    {t("settings:compositorControlsBlur")}
+                  </span>
+                ) : (
+                  <>
+                    {translucency.blur !== null ? (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={() => setWindowTranslucency(variant, { blur: null })}
+                        aria-label={t("common:automaticBackgroundBlur", { value0: titleLabel })}
+                      >
+                        {isActive && desktopBlurUnavailable
+                          ? t("common:unavailableUseAuto")
+                          : t("common:worktreeMode_auto")}
+                      </Button>
+                    ) : null}
+                    <ThemeSlider
+                      value={translucency.blur ?? VIBRANCY_EQUIVALENT_BLUR_RADIUS}
+                      {...(translucency.blur === null
+                        ? { valueLabel: t("common:worktreeMode_auto") }
+                        : {})}
+                      min={DESKTOP_WINDOW_BLUR_RADIUS_MIN}
+                      max={DESKTOP_WINDOW_BLUR_RADIUS_MAX}
+                      onChange={(next) => setWindowTranslucency(variant, { blur: next })}
+                      ariaLabel={t("common:backgroundBlur", { value0: titleLabel })}
+                    />
+                  </>
+                )}
               </ThemeRow>
             </div>
           </DisclosureRegion>
         </div>
 
-        <ThemeRow label="Contrast">
+        <ThemeRow label={t("common:theme_contrast")}>
           <ThemeSlider
             value={theme.contrast}
             max={100}
             onChange={(next) => updateThemePack(variant, { contrast: next })}
-            ariaLabel={`${titleLabel} contrast`}
+            ariaLabel={t("common:contrast", { value0: titleLabel })}
           />
         </ThemeRow>
       </div>
     </SettingsCard>
   );
 }
-
-// ── Row primitive ─────────────────────────────────────────────────────────
 
 function ThemeRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -399,31 +426,32 @@ function ThemeRow({ label, children }: { label: string; children: React.ReactNod
         "flex min-h-12 items-center justify-between gap-3",
       )}
     >
-      <span className="text-ui leading-snug text-foreground/90">{label}</span>
+      <span className="text-ui leading-snug text-foreground">{label}</span>
       <div className="flex shrink-0 items-center gap-2">{children}</div>
     </div>
   );
 }
 
-// ── Color pill ────────────────────────────────────────────────────────────
-
-function ColorPill({
+export function ColorPill({
   color,
   ariaLabel,
   onChange,
   onReset,
+  immediate = false,
 }: {
   color: string;
   ariaLabel: string;
   onChange: (next: string) => void;
   onReset?: (() => void) | undefined;
+  immediate?: boolean;
 }) {
+  const { t } = useTranslation();
+
   const commitTimerRef = useRef<number | null>(null);
   const pendingCommitRef = useRef<string | null>(null);
   const colorRef = useRef(color);
   const [draftHexRaw, setDraftHex] = useState<string | null>(null);
-  // Derived: once the committed color catches up to the draft (commit round-
-  // trip), the draft dissolves in the same render — no state-clearing effect.
+  // Derived: once the committed color catches up to the draft, the draft dissolves in the same render with no clearing effect.
   const draftHex = draftHexRaw === color ? null : draftHexRaw;
   const [isOpen, setIsOpen] = useState(false);
   const normalizedDraftHex = draftHex?.trim().toLowerCase() ?? null;
@@ -437,19 +465,11 @@ function ColorPill({
     colorRef.current = color;
   }, [color]);
 
-  const clearCommitTimer = () => {
-    if (commitTimerRef.current === null) {
-      return;
-    }
-    window.clearTimeout(commitTimerRef.current);
-    commitTimerRef.current = null;
-  };
-
   // Explicit undefined check instead of a ref-reading default parameter,
   // which React Compiler does not support yet (it would skip this component).
   const commitColor = (nextInput?: string | null) => {
     const next = nextInput === undefined ? pendingCommitRef.current : nextInput;
-    clearCommitTimer();
+    clearCommitTimer(commitTimerRef);
     pendingCommitRef.current = null;
     if (!next || next === colorRef.current) {
       return;
@@ -459,7 +479,7 @@ function ColorPill({
 
   const scheduleCommit = (next: string) => {
     pendingCommitRef.current = next;
-    clearCommitTimer();
+    clearCommitTimer(commitTimerRef);
     commitTimerRef.current = window.setTimeout(() => {
       commitColor(next);
     }, COLOR_PICKER_COMMIT_DELAY_MS);
@@ -467,17 +487,16 @@ function ColorPill({
 
   useEffect(
     () => () => {
-      clearCommitTimer();
+      clearCommitTimer(commitTimerRef);
     },
-    [clearCommitTimer],
+    [],
   );
 
-  // Dragging updates only this local preview; the real theme store is committed
-  // after a short idle delay so CSS-var projection stays smooth.
   const handleValidDraft = (next: string) => {
     const normalized = next.trim().toLowerCase();
     setDraftHex(normalized);
-    scheduleCommit(normalized);
+    if (immediate) commitColor(normalized);
+    else scheduleCommit(normalized);
   };
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -494,7 +513,7 @@ function ColorPill({
         <button
           type="button"
           onClick={() => {
-            clearCommitTimer();
+            clearCommitTimer(commitTimerRef);
             pendingCommitRef.current = null;
             setDraftHex(null);
             onReset();
@@ -502,9 +521,12 @@ function ColorPill({
           className={cn(
             "rounded-md p-1 text-[var(--color-text-foreground-tertiary)]",
             ELEVATED_HOVER_SURFACE_RAISED_TEXT_CLASS_NAME,
+            FOCUS_RING_CLASS_NAME,
+            COARSE_HIT_AREA_TALL_CLASS_NAME,
+            "pointer-coarse:after:-inset-x-1",
           )}
-          aria-label={`Reset ${ariaLabel}`}
-          title="Reset to default"
+          aria-label={t("common:reset", { value0: ariaLabel })}
+          title={t("common:theme_resetToDefault")}
         >
           <ResetGlyph />
         </button>
@@ -518,8 +540,7 @@ function ColorPill({
                 SETTINGS_CONTROL_RADIUS_CLASS_NAME,
                 "group relative flex h-8 min-w-44 items-center gap-2 overflow-hidden border px-2 pr-3 text-left transition-[transform,box-shadow] hover:scale-[1.005] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
               )}
-              // borderColor rides the readable color so a near-white fill still shows
-              // a crisp edge against the (also near-white) settings card.
+              // borderColor rides the readable color so a near-white fill still shows a crisp edge against the near-white settings card.
               style={{ backgroundColor: previewColor, color: textColor, borderColor: ringColor }}
               aria-label={ariaLabel}
             />
@@ -560,7 +581,7 @@ function ColorPill({
                 SETTINGS_CONTROL_RADIUS_CLASS_NAME,
                 "h-8 border border-[color:var(--color-border-light)] bg-[var(--color-background-elevated-secondary)] px-2 text-center font-chat-code text-ui leading-snug uppercase outline-none focus:border-[color:var(--color-border-focus)]",
               )}
-              aria-label={`${ariaLabel} hex value`}
+              aria-label={t("common:hexValue", { value0: ariaLabel })}
             />
           </div>
         </PopoverPopup>
@@ -570,6 +591,8 @@ function ColorPill({
 }
 
 function CodeThemeBadge({ theme }: { theme: ChromeTheme }) {
+  const { t } = useTranslation();
+
   return (
     <span
       aria-hidden
@@ -580,7 +603,7 @@ function CodeThemeBadge({ theme }: { theme: ChromeTheme }) {
         color: theme.accent,
       }}
     >
-      Aa
+      {t("workspace:aa")}
     </span>
   );
 }
@@ -595,8 +618,6 @@ function CodeThemeSelectOption({ label, theme }: { label: string; theme: ChromeT
     </div>
   );
 }
-
-// ── Font input ────────────────────────────────────────────────────────────
 
 function FontInput({
   value,
@@ -630,8 +651,6 @@ function FontInput({
   );
 }
 
-// ── Slider ────────────────────────────────────────────────────────────────
-
 function ThemeSlider({
   value,
   min = 0,
@@ -645,11 +664,12 @@ function ThemeSlider({
   min?: number;
   max: number;
   suffix?: string;
-  /** Shown instead of the number, e.g. while the value is still the automatic default. */
   valueLabel?: string;
   onChange: (next: number) => void;
   ariaLabel: string;
 }) {
+  const { t } = useTranslation();
+
   const id = useId();
   const fillPct = Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100));
   return (
@@ -669,13 +689,11 @@ function ThemeSlider({
         }}
       />
       <span className="w-10 text-right font-chat-code text-ui leading-snug text-muted-foreground tabular-nums">
-        {valueLabel ?? `${value}${suffix}`}
+        {valueLabel ?? t("common:symbol6", { value0: value, value1: suffix })}
       </span>
     </div>
   );
 }
-
-// ── Import dialog ─────────────────────────────────────────────────────────
 
 function ImportThemeDialog({
   variant,
@@ -684,6 +702,8 @@ function ImportThemeDialog({
   variant: ThemeVariant;
   onImport: (value: string) => void;
 }) {
+  const { t } = useTranslation();
+
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -693,14 +713,14 @@ function ImportThemeDialog({
       onImport(value);
       toastManager.add({
         type: "success",
-        title: "Theme imported",
-        description: `Updated the ${variant} theme pack.`,
+        title: t("common:theme_imported"),
+        description: t("common:updatedTheThemePack", { value0: variant }),
       });
       setValue("");
       setError(null);
       setOpen(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to import that theme string.");
+      setError(err instanceof Error ? err.message : t("common:unableToImportThatThemeString"));
     }
   };
 
@@ -709,18 +729,36 @@ function ImportThemeDialog({
       <DialogTrigger
         render={
           <button type="button" className={EDITOR_TEXT_ACTION_CLASS_NAME}>
-            Import
+            {t("workspace:theme_import")}
           </button>
         }
       />
       <DialogPopup className="max-w-md">
         <DialogHeader>
-          <DialogTitle>Import {variant} theme</DialogTitle>
+          <DialogTitle>
+            {t("common:importTheme", {
+              variant: t(
+                variant === "dark"
+                  ? "computer:searchPalette_darkTheme"
+                  : "computer:searchPalette_lightTheme",
+              ),
+            })}
+          </DialogTitle>
           <p className="text-ui leading-snug text-muted-foreground">
-            Paste a{" "}
-            <code className="rounded bg-muted px-1 py-0.5 font-chat-code">codex-theme-v1:</code>{" "}
-            share string. The embedded variant must match {variant}, and the selected code theme
-            must exist for that variant.
+            <Translation
+              message="common:pasteAThemeShareStringBeginningWith"
+              values={{ prefix: "codex-theme-v1:" }}
+              components={{
+                code: <code className="rounded bg-muted px-1 py-0.5 font-chat-code" />,
+              }}
+            />{" "}
+            {t("common:theEmbeddedVariantMustMatchAndTheSelectedCode", {
+              variant: t(
+                variant === "dark"
+                  ? "computer:searchPalette_darkTheme"
+                  : "computer:searchPalette_lightTheme",
+              ),
+            })}
           </p>
         </DialogHeader>
         <DialogPanel>
@@ -730,11 +768,11 @@ function ImportThemeDialog({
               setValue(event.target.value);
               setError(null);
             }}
-            placeholder='codex-theme-v1:{"codeThemeId":"linear",...}'
+            placeholder={t("common:codexThemeV1CodeThemeIdLinear")}
             spellCheck={false}
             rows={5}
             className="font-chat-code text-chat-code"
-            aria-label="Theme share string"
+            aria-label={t("common:theme_themeShareString")}
           />
           {error ? <p className="mt-2 text-ui leading-snug text-destructive">{error}</p> : null}
         </DialogPanel>
@@ -742,7 +780,7 @@ function ImportThemeDialog({
           <DialogClose
             render={
               <Button variant="outline" type="button" size="sm">
-                Cancel
+                {t("common:form_cancel")}
               </Button>
             }
           />
@@ -752,15 +790,13 @@ function ImportThemeDialog({
             disabled={value.trim().length === 0}
             onClick={handleSubmit}
           >
-            Import
+            {t("workspace:theme_import")}
           </Button>
         </DialogFooter>
       </DialogPopup>
     </Dialog>
   );
 }
-
-// ── Helpers ───────────────────────────────────────────────────────────────
 
 function ResetGlyph() {
   return (

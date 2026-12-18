@@ -1,15 +1,9 @@
-// FILE: editorAppDiscovery.ts
-// Purpose: Shared helpers for resolving installed editor apps/packages without
-//          duplicating platform-specific search rules across launch and icons.
-// Layer: Server runtime utility
-// Exports: app/package search helpers used by open.ts and editorAppIcons.ts
-// Depends on: EDITORS metadata plus filesystem stat checks.
-
 import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 
-import { EDITORS } from "@synara/contracts";
+import type { EDITORS, EditorId } from "@synara/contracts";
+import { createBatchExecutableResolver } from "@synara/shared/executable";
 
 export type EditorDefinition = (typeof EDITORS)[number];
 
@@ -62,7 +56,6 @@ export function normalizeMacApplicationBundleName(appName: string): string {
   return appName.endsWith(".app") ? appName : `${appName}.app`;
 }
 
-// Checks the standard user/system app locations, including JetBrains Toolbox installs.
 export function resolveMacApplicationSearchPaths(
   appName: string,
   env: NodeJS.ProcessEnv,
@@ -97,9 +90,7 @@ export function resolveMacApplicationBundlePath(
     for (const candidate of resolveMacApplicationSearchPaths(appName, env)) {
       try {
         if (statSync(candidate).isDirectory()) return candidate;
-      } catch {
-        // Keep probing the remaining standard locations.
-      }
+      } catch {}
     }
   }
 
@@ -255,4 +246,71 @@ export function resolveWindowsStorePackageInstallLocation(
     execFile,
     options,
   );
+}
+
+export function resolveAvailableCommand(
+  commands: ReadonlyArray<string>,
+  resolve: (command: string) => string | null,
+): string | null {
+  for (const command of commands) {
+    if (resolve(command) !== null) {
+      return command;
+    }
+  }
+
+  return null;
+}
+
+export function fileManagerCommandForPlatform(platform: NodeJS.Platform): string {
+  switch (platform) {
+    case "darwin":
+      return "open";
+    case "win32":
+      return "explorer";
+    default:
+      return "xdg-open";
+  }
+}
+
+export function resolveAvailableEditors(
+  editors: ReadonlyArray<EditorDefinition>,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): ReadonlyArray<EditorId> {
+  const available: EditorId[] = [];
+  const resolve = createBatchExecutableResolver({ platform, env });
+
+  for (const editor of editors) {
+    if (editor.commands !== null) {
+      if (resolveAvailableCommand(editor.commands, resolve) !== null) {
+        available.push(editor.id);
+        continue;
+      }
+    }
+
+    if (resolveAvailableMacApplication(getEditorMacApplications(editor), platform, env) !== null) {
+      available.push(editor.id);
+      continue;
+    }
+
+    if (
+      resolveWindowsStorePackageInstallLocation(
+        getEditorWindowsStorePackages(editor),
+        platform,
+        env,
+      ) !== null
+    ) {
+      available.push(editor.id);
+      continue;
+    }
+
+    if (editor.id === "file-manager") {
+      const command = fileManagerCommandForPlatform(platform);
+      if (resolve(command) !== null) {
+        available.push(editor.id);
+      }
+    }
+  }
+
+  return available;
 }

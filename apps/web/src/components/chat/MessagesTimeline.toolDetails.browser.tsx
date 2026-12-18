@@ -1,13 +1,10 @@
-// FILE: MessagesTimeline.toolDetails.browser.tsx
-// Purpose: Browser regressions for inline tool-call detail expand/collapse motion.
-// Layer: Vitest browser tests
-
 import "../../index.css";
 
 import { MessageId, TurnId } from "@synara/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
+import { deriveWorkLogToolDetails } from "../../lib/toolCallDetails";
 import { WorkspaceFileOpenerContext } from "../../lib/workspaceFileOpener";
 import { formatTimestamp } from "../../timestampFormat";
 import { deriveTimelineEntries, type TimelineEntry } from "../../workLog";
@@ -64,8 +61,7 @@ function ToolDetailsTimeline({ entries }: { entries?: TimelineEntry[] }) {
   );
 }
 
-function LiveActivityTimeline() {
-  const nowMs = Date.now();
+function LiveActivityTimeline({ nowMs }: { nowMs: number }) {
   return (
     <TimelineWorkEntryRow
       workEntry={{
@@ -103,6 +99,9 @@ function createTimelineHost(): HTMLDivElement {
   return host;
 }
 
+const fileChangeRow = () =>
+  document.querySelector<HTMLButtonElement>("[data-file-change-row='true']");
+
 async function settleLayout(): Promise<void> {
   await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
   await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
@@ -111,6 +110,42 @@ async function settleLayout(): Promise<void> {
 describe("MessagesTimeline tool details", () => {
   afterEach(() => {
     document.body.innerHTML = "";
+  });
+
+  it("keeps Monitor notices compact and exposes multiline output only on disclosure", async () => {
+    const screen = await render(
+      <TimelineWorkEntryRow
+        workEntry={{
+          id: "monitor-ci-failure",
+          createdAt: "2026-03-17T19:12:28.000Z",
+          label: "Monitor · CI checks failed",
+          detail: "Lint failed\nSecond diagnostic",
+          tone: "error",
+          monitorNotification: {
+            taskId: "ci",
+            name: "CI checks",
+            outcome: "failed",
+            output: "Lint failed\nSecond diagnostic",
+          },
+        }}
+        chatMetaFontSizePx={18}
+        textFontSizePx={22}
+        markdownCwd={undefined}
+        onImageExpand={() => {}}
+        timestampFormat="locale"
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "Monitor · CI checks failed" });
+    await expect.element(trigger).toHaveAttribute("aria-expanded", "false");
+    await expect.poll(() => document.querySelector("[data-tool-details-inline]")).toBeNull();
+    await trigger.click();
+    await expect.element(trigger).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByText(/Lint failed\s+Second diagnostic/)).toBeVisible();
+    await expect
+      .element(screen.getByText(formatTimestamp("2026-03-17T19:12:28.000Z", "locale")))
+      .toBeVisible();
+    await trigger.click();
+    await expect.element(trigger).toHaveAttribute("aria-expanded", "false");
   });
 
   it("keeps historical tool disclosures above the next request after late updates", async () => {
@@ -164,6 +199,7 @@ describe("MessagesTimeline tool details", () => {
             turnId: newTurn,
             tone: "tool",
             label: "Current tool",
+            toolStatus: "running",
             createdAt: "2026-09-07T00:02:02Z",
           },
         ],
@@ -193,6 +229,32 @@ describe("MessagesTimeline tool details", () => {
       await screen.unmount();
       host.remove();
     }
+  });
+
+  it("lists the MCP tools a Code Mode execute row ran", async () => {
+    const screen = await render(
+      <TimelineWorkEntryRow
+        workEntry={{
+          id: "work-code-mode",
+          createdAt: "2026-12-11T09:00:00.000Z",
+          label: "execute",
+          tone: "tool",
+          itemType: "dynamic_tool_call",
+          toolName: "execute",
+          toolTitle: "Searxng: Web Url Read",
+          nestedToolCalls: [{ tool: "searxng.web_url_read", status: "completed" }],
+        }}
+        chatMetaFontSizePx={18}
+        textFontSizePx={22}
+        markdownCwd={undefined}
+        onImageExpand={() => {}}
+        timestampFormat="locale"
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: /Searxng: Web Url Read/ });
+    await trigger.click();
+    await expect.element(screen.getByText("Tool calls")).toBeVisible();
+    await expect.element(screen.getByText("searxng.web_url_read")).toBeVisible();
   });
 
   it("opens and closes command details with the shared disclosure motion", async () => {
@@ -276,20 +338,13 @@ describe("MessagesTimeline tool details", () => {
 
   it("keeps live activity compact and reveals technical metadata on demand", async () => {
     const host = createTimelineHost();
-    const screen = await render(<LiveActivityTimeline />, { container: host });
+    const screen = await render(<LiveActivityTimeline nowMs={Date.now()} />, { container: host });
 
     try {
-      expect(document.body.textContent ?? "").toContain("Running bun install");
-      expect(document.body.textContent ?? "").toContain("Active");
-      expect(document.body.textContent ?? "").toContain("2m 14s elapsed");
-      expect(document.body.textContent ?? "").toContain("42%");
-      expect(document.body.textContent ?? "").not.toContain("Resolving packages");
       const displayText = document.querySelector("[data-work-entry-display-text='true']");
-      const activityMeta = document.querySelector("[data-live-activity-meta='true']");
-      expect(displayText?.closest("p")).toBe(activityMeta?.closest("p"));
-      expect(displayText?.closest("p")?.textContent ?? "").toContain(
-        "Running bun install · Active",
-      );
+      expect(displayText?.closest("p")?.textContent ?? "").toBe("Running bun install");
+      expect(document.querySelector("[data-live-activity-meta='true']")).toBeNull();
+      expect(document.body.textContent ?? "").not.toContain("Resolving packages");
 
       const trigger = document.querySelector<HTMLButtonElement>(
         '[data-tool-detail-trigger="true"]',
@@ -300,6 +355,7 @@ describe("MessagesTimeline tool details", () => {
       await expect.poll(() => document.body.textContent ?? "").toContain("Resolving packages");
       expect(document.body.textContent ?? "").toContain("Activity");
       expect(document.body.textContent ?? "").toContain("Running tool");
+      expect(document.body.textContent ?? "").toMatch(/Elapsed\s*2m 1\ds/);
       expect(document.body.textContent ?? "").toContain("42%");
       for (const time of document.querySelectorAll<HTMLTimeElement>("time[datetime]")) {
         expect(time.textContent).toBe(formatTimestamp(time.dateTime, "24-hour"));
@@ -393,6 +449,66 @@ describe("MessagesTimeline tool details", () => {
       fileRow?.click();
       expect(onOpenTurnDiff).toHaveBeenCalledWith(turnId, "src/app.ts");
       expect(document.querySelector("[data-tool-details-inline='true']")).toBeNull();
+    } finally {
+      await screen.unmount();
+      host.remove();
+      await settleLayout();
+    }
+  });
+
+  it("shows an Antigravity edit's patch, or says the diff is unavailable", async () => {
+    const path = "/work/app/bench.ts";
+    const agyEditRow = (data: Record<string, unknown>) => {
+      const toolDetails = deriveWorkLogToolDetails({
+        label: "Edited",
+        itemType: "file_change",
+        changedFiles: [path],
+        payload: {
+          data: {
+            toolCallId: "call-edit",
+            kind: "edit",
+            rawInput: { _toolName: "edit_file", Path: path },
+            rawOutput: {},
+            content: [{ type: "diff", path }],
+            locations: [{ path }],
+            ...data,
+          },
+        },
+      });
+      return (
+        <TimelineWorkEntryRow
+          workEntry={{
+            id: "agy-edit",
+            createdAt: "2026-03-17T19:12:28.000Z",
+            label: "Edited",
+            tone: "tool",
+            itemType: "file_change",
+            changedFiles: [path],
+            ...(toolDetails ? { toolDetails } : {}),
+          }}
+          chatMetaFontSizePx={12}
+          textFontSizePx={13}
+          onImageExpand={() => {}}
+          markdownCwd={undefined}
+          timestampFormat="locale"
+        />
+      );
+    };
+    const patch = `--- ${path}\n+++ ${path}\n@@ -29,3 +29,3 @@\n line 29\n-line 30\n+line 30 changed\n line 31\n`;
+    const host = createTimelineHost();
+    const screen = await render(agyEditRow({ unifiedDiff: patch }), { container: host });
+    try {
+      expect(fileChangeRow()?.textContent).toMatch(/\+1.*-1|\+1.*−1/u);
+      fileChangeRow()?.click();
+      await expect.element(screen.getByText("@@ -29,3 +29,3 @@")).toBeVisible();
+      await expect.element(screen.getByText("+line 30 changed")).toBeVisible();
+
+      await screen.rerender(agyEditRow({ diffUnavailable: true }));
+      if (fileChangeRow()?.getAttribute("aria-expanded") !== "true") fileChangeRow()?.click();
+      await expect
+        .element(screen.getByText("Diff unavailable: the edit could not be placed in the file."))
+        .toBeVisible();
+      expect(document.body.textContent).not.toContain("+line 30 changed");
     } finally {
       await screen.unmount();
       host.remove();

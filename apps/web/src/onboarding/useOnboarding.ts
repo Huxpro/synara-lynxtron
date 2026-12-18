@@ -1,20 +1,8 @@
-// FILE: useOnboarding.ts
-// Purpose: Decide when the welcome tour opens (first run with no ordinary projects), keep that
-//          decision revisable until authoritative data lands, and persist completion to the
-//          server with an installation-scoped local fallback reconciled on later launches.
-// Layer: Web hook
-// Depends on: app settings, server settings/config queries, orchestration store, spaces rule.
-
 import { useQuery } from "@tanstack/react-query";
 import { Schema } from "effect";
 import { useEffect, useRef, useState } from "react";
 
 import { useAppSettings } from "../appSettings";
-import {
-  EMPTY_FEATURE_TOUR_SEEN,
-  FEATURE_TOUR_STORAGE_KEY,
-  FeatureTourSeenSchema,
-} from "../featureTour/store";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { serverConfigQueryOptions, serverSettingsQueryOptions } from "../lib/serverReactQuery";
 import { isOrdinarySpaceProject } from "../lib/spaces";
@@ -28,7 +16,6 @@ import {
 } from "./logic";
 import { useOnboardingDialogStore } from "./onboardingDialogStore";
 
-// v2: the marker carries the installation it was recorded against.
 const ONBOARDING_STORAGE_KEY = "synara:onboarding:v2";
 
 const OnboardingStorageSchema = Schema.Struct({
@@ -40,7 +27,6 @@ const INITIAL_STORAGE: LocalOnboardingCompletion = { completedAt: null, installa
 
 export interface UseOnboardingResult {
   readonly isOpen: boolean;
-  /** Marks the tour finished (or skipped) and closes it. */
   readonly complete: () => void;
   readonly onOpenChange: (open: boolean) => void;
 }
@@ -51,33 +37,23 @@ export function useOnboarding(): UseOnboardingResult {
     INITIAL_STORAGE,
     OnboardingStorageSchema,
   );
-  const [, setFeatureTourSeen] = useLocalStorage(
-    FEATURE_TOUR_STORAGE_KEY,
-    EMPTY_FEATURE_TOUR_SEEN,
-    FeatureTourSeenSchema,
-  );
   const [sessionCompletion, setSessionCompletion] =
     useState<LocalOnboardingCompletion>(INITIAL_STORAGE);
   const { updateSettingsAndWait } = useAppSettings();
   const settingsQuery = useQuery(serverSettingsQueryOptions());
-  // The worktrees directory lives under the server's state directory, so it identifies
-  // the installation this browser is currently talking to.
   const installationKeyQuery = useQuery({
     ...serverConfigQueryOptions(),
     select: (config) => config.worktreesDir,
   });
   const installationKey = installationKeyQuery.data ?? null;
-  // A Settings replay can finish before config arrives. Keep that dismissal in memory,
-  // then bind it to the first known identity so another installation can still open its tour.
-  useEffect(() => {
-    if (
-      installationKey !== null &&
-      sessionCompletion.completedAt !== null &&
-      sessionCompletion.installationKey === null
-    ) {
-      setSessionCompletion({ ...sessionCompletion, installationKey });
-    }
-  }, [installationKey, sessionCompletion]);
+  // Bound during render: a Settings replay can finish before config arrives, so keep the dismissal in memory until identity is known.
+  if (
+    installationKey !== null &&
+    sessionCompletion.completedAt !== null &&
+    sessionCompletion.installationKey === null
+  ) {
+    setSessionCompletion((current) => ({ ...current, installationKey }));
+  }
   const sessionCompletedAt =
     sessionCompletion.installationKey === null
       ? sessionCompletion.completedAt
@@ -87,8 +63,6 @@ export function useOnboarding(): UseOnboardingResult {
   const chatWorkspaceRoot = useWorkspacePathsStore((store) => store.chatWorkspaceRoot);
   const studioWorkspaceRoot = useWorkspacePathsStore((store) => store.studioWorkspaceRoot);
   const groupsWorkspaceRoot = useWorkspacePathsStore((store) => store.groupsWorkspaceRoot);
-  // The Home chat and Groups containers are created automatically, so "no projects yet"
-  // must count ordinary projects only or the tour would never show.
   const projectCount = useStore(
     (store) =>
       store.projects.filter((project) =>
@@ -105,9 +79,8 @@ export function useOnboarding(): UseOnboardingResult {
   const engaged = useOnboardingDialogStore((store) => store.engaged);
   const openStore = useOnboardingDialogStore((store) => store.open);
   const closeStore = useOnboardingDialogStore((store) => store.close);
+  const markFirstRunCompleted = useOnboardingDialogStore((store) => store.markFirstRunCompleted);
   const markStartupGateSettled = useOnboardingDialogStore((store) => store.markStartupGateSettled);
-  // The beta welcome sheet owns first-run on beta builds; the tour waits for it.
-  const betaWelcomePending = useOnboardingDialogStore((store) => store.betaWelcomePending);
 
   const settingsSettled = settingsQuery.isSuccess || settingsQuery.isError;
   const settingsAvailable = settingsQuery.isSuccess;
@@ -123,12 +96,9 @@ export function useOnboarding(): UseOnboardingResult {
     localCompletedAt: localCompletedAt ?? sessionCompletedAt,
   });
 
-  // Open on the first "show"; revise a first-run open back to closed if authoritative data
-  // later proves the install is configured (desktop can hydrate from a transient empty
-  // startup snapshot, and an errored settings query can recover with a server marker), but
-  // only while the user is still reading the intro/tour and has made no setup choices.
+  // A transient empty startup snapshot can auto-open first-run; close it when authoritative data shows a configured install, unless engaged.
   useEffect(() => {
-    if (gate === "pending" || betaWelcomePending) return;
+    if (gate === "pending") return;
     markStartupGateSettled();
     if (gate === "show" && !isOpen) {
       openStore("first-run");
@@ -137,20 +107,8 @@ export function useOnboarding(): UseOnboardingResult {
     if (gate === "hidden" && isOpen && openReason === "first-run" && !engaged) {
       closeStore();
     }
-  }, [
-    betaWelcomePending,
-    closeStore,
-    engaged,
-    gate,
-    isOpen,
-    markStartupGateSettled,
-    openReason,
-    openStore,
-  ]);
+  }, [closeStore, engaged, gate, isOpen, markStartupGateSettled, openReason, openStore]);
 
-  // Reconcile the server marker once per session: a completion whose write failed, or an
-  // installation that predates the tour. Failures leave the local marker in place so the
-  // next launch retries.
   const reconcileAttemptedRef = useRef(false);
   const completedAtToReconcile = resolveOnboardingCompletionToReconcile({
     threadsHydrated,
@@ -171,18 +129,10 @@ export function useOnboarding(): UseOnboardingResult {
   const complete = () => {
     const completedAt = new Date().toISOString();
     setSessionCompletion({ completedAt, installationKey });
-    // Keep the fallback scoped even when Settings manually opens the tour before config
-    // arrives. Only a known installation can safely retain a failed server write.
     if (installationKey !== null) {
       setStorage({ completedAt, installationKey });
-      // A new installation has just seen its welcome flow. Record this here, before
-      // delayed startup probes mount announcements, so it is not greeted twice.
-      if (openReason === "first-run") {
-        setFeatureTourSeen((seen) =>
-          seen.includes(installationKey) ? seen : [...seen, installationKey],
-        );
-      }
     }
+    if (openReason === "first-run") markFirstRunCompleted();
     closeStore();
     if (serverCompletedAt === null) {
       void updateSettingsAndWait({ onboardingCompletedAt: completedAt });

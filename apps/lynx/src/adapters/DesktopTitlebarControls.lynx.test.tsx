@@ -77,12 +77,18 @@ describe("desktop titlebar controls", () => {
     expect(railStyles).toMatch(
       /\.AppRailShellTopStrip\s*\{[^}]*position:\s*absolute;[^}]*height:\s*44px;[^}]*overflow:\s*visible;/s,
     );
-    expect(appStyles).toMatch(
-      /\.SliceRoot--viewport-md-up \.AppMain--sidebar-open\s*\{[^}]*border-top-left-radius:\s*14\.4px;[^}]*border-bottom-left-radius:\s*14\.4px;[^}]*box-shadow:\s*inset 1px 0 0 rgba\(0,\s*0,\s*0,\s*0\.08\),\s*-6\.5px 0 12px -10px rgba\(0,\s*0,\s*0,\s*0\.1\);[^}]*overflow:\s*hidden;/s,
+    // Upstream's rail layout: a hairline frame around the content block below the top strip,
+    // and the sidebar panel's own hairline on every side but the right.
+    expect(routerSource).toContain(
+      '<view className="AppMainInsetFrame" user-interaction-enabled={false} />',
     );
     expect(appStyles).toMatch(
-      /\.SliceRoot--theme-dark\.SliceRoot--viewport-md-up \.AppMain--sidebar-open\s*\{[^}]*box-shadow:\s*inset 1px 0 0 rgba\(255,\s*255,\s*255,\s*0\.03\),\s*-6\.5px 0 12px -10px rgba\(0,\s*0,\s*0,\s*0\.36\);/s,
+      /\.AppMainInsetFrame\s*\{[^}]*position:\s*absolute;[^}]*top:\s*44px;[^}]*border:\s*0\.5px solid rgba\(0,\s*0,\s*0,\s*0\.1\);[^}]*border-radius:\s*0 13px 13px 0;/s,
     );
+    expect(appStyles).toMatch(
+      /\.SliceRoot--theme-dark \.AppMainInsetFrame\s*\{[^}]*border-color:\s*rgba\(255,\s*255,\s*255,\s*0\.09\);/s,
+    );
+    expect(appStyles).not.toMatch(/\.AppMain--sidebar-open\s*\{[^}]*box-shadow:/s);
     expect(appStyles).not.toMatch(
       /\.SettingsPage--sidebar-open\s*\{[^}]*(?:border-radius|box-shadow):/s,
     );

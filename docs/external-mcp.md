@@ -140,6 +140,15 @@ The advertised catalog is filtered by the integration's granted scopes. It expos
 - `synara_wait_for_task` — wait for an authorized task without changing it.
 - `synara_read_task` — read tasks created by the integration. Reading other tasks requires the
   separate `tasks:read-project` scope.
+- `synara_send_message` queues a follow-up behind the current turn or starts an idle task.
+  Enable **Send follow-up messages** (`tasks:message`, off by default) when creating the
+  integration. It requires `tasks:read` and respects task ownership, project and runtime
+  permissions. Archived tasks, subagents and auto execution are excluded.
+
+Pass `threadId` and `message` (up to 100,000 characters). Supply an optional `requestId` (up to
+256 characters) to retry safely. The same integration, thread and key return the original
+`threadId` and `messageId` even if the message text changes. Use `synara_read_task` to confirm
+the message. Acceptance does not mean the turn has finished.
 
 Creation requires an explicit `projectId`, `provider`, `model`, `prompt`, and stable `requestId`.
 The default environment is a managed worktree and the default runtime is approval-required. Local
@@ -172,3 +181,10 @@ retries discovery briefly across a server restart or port change, bounds and abo
 and processes several stdio requests concurrently so a long wait does not block ping or read calls.
 It fails clearly when no instance, multiple instances, an unauthenticated endpoint, an unsafe
 credential file, or a revoked/expired credential is found.
+
+### Connected computers
+
+External integrations remain scoped to the installation where they were paired. A
+remote connection shown in Synara's sidebar does not add that computer's projects to
+an integration's grant. The internal provider-session gateway has separate,
+[environment-qualified tools](remote-connections-v2.md#agent-tools-across-computers).

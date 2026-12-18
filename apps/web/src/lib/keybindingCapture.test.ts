@@ -80,21 +80,6 @@ describe("keybindingFromKeyboardEvent", () => {
   });
 });
 
-describe("keybindingValueFromShortcut", () => {
-  it("serializes a resolved shortcut back to config syntax", () => {
-    expect(
-      keybindingValueFromShortcut({
-        key: "escape",
-        modKey: true,
-        metaKey: false,
-        ctrlKey: false,
-        shiftKey: true,
-        altKey: false,
-      }),
-    ).toBe("mod+shift+esc");
-  });
-});
-
 describe("shortcutFromKeyboardEvent", () => {
   const released = { ctrlKey: false, metaKey: false, shiftKey: false, altKey: false };
 
@@ -117,7 +102,6 @@ describe("shortcutFromKeyboardEvent", () => {
   });
 
   it("records the key the user pressed when a modifier changes the character", () => {
-    // Option on macOS turns S into "ß" and Space into a non-breaking space.
     expect(
       shortcutFromKeyboardEvent({ ...released, key: "ß", code: "KeyS", altKey: true }, "MacIntel"),
     ).toMatchObject({ key: "s", altKey: true });
@@ -136,7 +120,6 @@ describe("shortcutFromKeyboardEvent", () => {
   });
 
   it("keeps the letter the layout prints over the physical key", () => {
-    // AZERTY: the key labelled A sits where QWERTY has Q.
     expect(
       shortcutFromKeyboardEvent({ ...released, key: "a", code: "KeyQ", metaKey: true }, "MacIntel"),
     ).toMatchObject({ key: "a" });

@@ -24,6 +24,32 @@ import {
 } from "./lib/terminalContext";
 
 describe("composerDraftStore persisted-state hydration", () => {
+  it("keeps the queue stop and resume markers only while the queue has entries", () => {
+    resetComposerDraftStore();
+    const threadId = ThreadId.makeUnsafe("thread-queue-resume");
+    const store = useComposerDraftStore.getState();
+    store.enqueueQueuedTurn(threadId, makeQueuedChatTurn("resume-queue"));
+    const roundTrip = () => {
+      const persisted = normalizeCurrentPersistedComposerDraftStoreState(
+        JSON.parse(
+          JSON.stringify(partializeComposerDraftStoreState(useComposerDraftStore.getState())),
+        ),
+      );
+      return toHydratedThreadDraft(threadId, persisted.draftsByThreadId[threadId]!);
+    };
+
+    store.pauseQueuedTurnsAfterStop(threadId, "turn-stopped");
+    expect(roundTrip().queueStoppedTurnId).toBe("turn-stopped");
+
+    store.resumeQueuedTurns(threadId, "turn-failed");
+    const resumed = roundTrip();
+    expect(resumed.queueStoppedTurnId).toBeUndefined();
+    expect(resumed.queueResumedTurnId).toBe("turn-failed");
+
+    store.removeQueuedTurn(threadId, "resume-queue");
+    expect(useComposerDraftStore.getState().draftsByThreadId[threadId]).toBeUndefined();
+  });
+
   it.each([true, false])(
     "restores a Computer-only choice of %s after serialization and hydration",
     (enabled) => {
@@ -126,6 +152,7 @@ describe("composerDraftStore persisted-state hydration", () => {
       projectDraftThreadIdByProjectId: {},
       stickyModelSelectionByProvider: {},
       stickyActiveProvider: null,
+      stickyRuntimeMode: null,
     };
 
     expect(normalizeCurrentPersistedComposerDraftStoreState(null)).toEqual(emptyState);
@@ -707,15 +734,6 @@ describe("composerDraftStore queued follow-ups", () => {
     });
   });
 
-  it("drops the draft entry once the last queued turn is removed", () => {
-    const store = useComposerDraftStore.getState();
-
-    store.enqueueQueuedTurn(threadId, makeQueuedTurn("queued-1"));
-    store.removeQueuedTurn(threadId, "queued-1");
-
-    expect(useComposerDraftStore.getState().draftsByThreadId[threadId]).toBeUndefined();
-  });
-
   it("persists queued chat turns for refresh and restart rehydration", () => {
     const queuedImage = makeImage({
       id: "queued-image-persisted",
@@ -827,7 +845,6 @@ describe("createDeferredPersistStorage", () => {
       partialize,
     });
 
-    // Rapid set()s must not serialize: neither partialize nor the base write runs.
     storage.setItem("key", { state: { value: 1 }, version: 2 });
     storage.setItem("key", { state: { value: 2 }, version: 2 });
     storage.setItem("key", { state: { value: 3 }, version: 2 });
@@ -836,7 +853,6 @@ describe("createDeferredPersistStorage", () => {
 
     storage.flush();
 
-    // Serialization happens exactly once, over the latest captured state.
     expect(partialize).toHaveBeenCalledTimes(1);
     expect(partialize).toHaveBeenCalledWith({ value: 3 });
     expect(base.setItem).toHaveBeenCalledTimes(1);
@@ -854,12 +870,10 @@ describe("createDeferredPersistStorage", () => {
       partialize: (state) => ({ a: state.a }),
     });
 
-    // zustand passes the full state as value.state at runtime (no config partialize).
     const fullState: FullState = { a: 7, secret: "drop" };
     storage.setItem("key", { state: fullState, version: 5 });
     storage.flush();
 
-    // Identical to createJSONStorage(setItem)(name, JSON.stringify({ state: partialize(s), version })).
     expect(base.setItem).toHaveBeenCalledWith(
       "key",
       JSON.stringify({ state: { a: 7 }, version: 5 }),
@@ -900,35 +914,35 @@ describe("createDeferredPersistStorage", () => {
   });
 });
 
-describe("flushStorageBeforePageHide", () => {
-  function makeFakeEnv() {
-    const windowListeners = new Map<string, () => void>();
-    const documentListeners = new Map<string, () => void>();
-    const visibility = { value: "visible" };
-    return {
-      env: {
-        window: {
-          addEventListener: (type: string, listener: () => void) => {
-            windowListeners.set(type, listener);
-          },
-        },
-        document: {
-          addEventListener: (type: string, listener: () => void) => {
-            documentListeners.set(type, listener);
-          },
-          get visibilityState() {
-            return visibility.value;
-          },
+function makeFakeEnv() {
+  const windowListeners = new Map<string, () => void>();
+  const documentListeners = new Map<string, () => void>();
+  const visibility = { value: "visible" };
+  return {
+    env: {
+      window: {
+        addEventListener: (type: string, listener: () => void) => {
+          windowListeners.set(type, listener);
         },
       },
-      fireWindow: (type: string) => windowListeners.get(type)?.(),
-      fireDocument: (type: string) => documentListeners.get(type)?.(),
-      setVisibility: (value: string) => {
-        visibility.value = value;
+      document: {
+        addEventListener: (type: string, listener: () => void) => {
+          documentListeners.set(type, listener);
+        },
+        get visibilityState() {
+          return visibility.value;
+        },
       },
-    };
-  }
+    },
+    fireWindow: (type: string) => windowListeners.get(type)?.(),
+    fireDocument: (type: string) => documentListeners.get(type)?.(),
+    setVisibility: (value: string) => {
+      visibility.value = value;
+    },
+  };
+}
 
+describe("flushStorageBeforePageHide", () => {
   it("flushes on pagehide, beforeunload, and visibilitychange->hidden", () => {
     const flush = vi.fn();
     const harness = makeFakeEnv();
@@ -956,9 +970,6 @@ describe("flushStorageBeforePageHide", () => {
   });
 
   it("no-ops on partial DOM stubs without listener APIs", () => {
-    // SSR-style test environments stub `window`/`document` with only the
-    // fields under test (e.g. `{ documentElement }`); wiring must not crash
-    // module evaluation of stores that call this at import time.
     expect(() =>
       flushStorageBeforePageHide(vi.fn(), {
         window: {} as unknown as NonNullable<FlushBeforePageHideEnv["window"]>,

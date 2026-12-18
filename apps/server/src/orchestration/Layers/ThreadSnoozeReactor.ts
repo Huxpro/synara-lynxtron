@@ -29,8 +29,6 @@ export const makeThreadSnoozeReactorLive = () =>
 
       const runPass = Effect.gen(function* () {
         let delayMs = RECHECK_INTERVAL_MS;
-        // Event consumption can change the map while dispatch yields; each pass
-        // processes only the deadlines it observed at its start.
         const currentDeadlines = Array.from(deadlines);
         for (const [threadId, deadline] of currentDeadlines) {
           const dueInMs = Date.parse(deadline) - Date.now();
@@ -49,7 +47,6 @@ export const makeThreadSnoozeReactorLive = () =>
             })
             .pipe(
               Effect.as(true),
-              // A newer schedule, cancellation or archive can win before dispatch.
               Effect.catchTag("OrchestrationCommandInvariantError", () => Effect.succeed(false)),
               Effect.catchCause((cause) => {
                 if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
@@ -78,7 +75,19 @@ export const makeThreadSnoozeReactorLive = () =>
           const wakeups = yield* Queue.sliding<void>(1);
           // Attach before the initial snapshot so scheduling cannot fall into a gap.
           const events = yield* engine.subscribeDomainEvents;
-          const snapshot = yield* query.getShellSnapshot().pipe(
+          const loadInitialSnoozes = query.listActiveSnoozedThreads
+            ? query.listActiveSnoozedThreads()
+            : query.getShellSnapshot().pipe(
+                Effect.map((shell) => ({
+                  snapshotSequence: shell.snapshotSequence,
+                  threads: shell.threads.flatMap((thread) =>
+                    thread.archivedAt == null && thread.snoozedUntil != null
+                      ? [{ id: thread.id, snoozedUntil: thread.snoozedUntil }]
+                      : [],
+                  ),
+                })),
+              );
+          const snapshot = yield* loadInitialSnoozes.pipe(
             Effect.tapError((error) =>
               Effect.logWarning("failed to restore thread snoozes", { error }),
             ),
@@ -86,9 +95,7 @@ export const makeThreadSnoozeReactorLive = () =>
           );
           deadlines.clear();
           for (const thread of snapshot.threads) {
-            if (thread.archivedAt == null && thread.snoozedUntil != null) {
-              deadlines.set(thread.id, thread.snoozedUntil);
-            }
+            deadlines.set(thread.id, thread.snoozedUntil);
           }
           const consumeEvents = events.pipe(
             Stream.filter((event) => event.sequence > snapshot.snapshotSequence),
@@ -112,8 +119,6 @@ export const makeThreadSnoozeReactorLive = () =>
               );
             }
           });
-          // Losing the event consumer would leave the cache stale indefinitely.
-          // Recover the entire subscription/snapshot boundary if either side stops.
           yield* scheduleDeadlines.pipe(Effect.raceFirst(consumeEvents));
         }),
       );

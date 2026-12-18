@@ -11,6 +11,7 @@ import {
   KanbanCardPullRequestElement,
   KanbanCardWorktreeElement,
 } from "./KanbanCardCompositionElements.lynx";
+import { DEFAULT_LIGHT_ICON_SECONDARY } from "./defaultThemePaint.testUtils";
 
 describe("Kanban card metadata icon fidelity", () => {
   it("returns focus to the exact card after its native context menu closes", () => {
@@ -46,10 +47,10 @@ describe("Kanban card metadata icon fidelity", () => {
     expect(elementTree.root?.querySelectorAll(".SharedKanbanCardMetaIcon")).toHaveLength(2);
     expect(
       elementTree.root?.querySelector(".SharedKanbanCardBranchIcon")?.getAttribute("content"),
-    ).toContain("rgba(13, 13, 13, 0.598)");
+    ).toContain(DEFAULT_LIGHT_ICON_SECONDARY);
     expect(
       elementTree.root?.querySelector(".SharedKanbanCardMetaIcon")?.getAttribute("content"),
-    ).toContain("rgba(13, 13, 13, 0.598)");
+    ).toContain(DEFAULT_LIGHT_ICON_SECONDARY);
     expect(
       elementTree.root?.querySelector(".SharedKanbanCardPrIcon")?.getAttribute("content"),
     ).toContain("#5e6ad2");

@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
 import { COMPOSER_MUTED_ACCENT_TEXT_CLASS_NAME } from "~/components/chat/composerPickerStyles";
-import { SynaraLogo } from "~/components/SynaraLogo";
+import { SynaraLogo } from "@synara/profile-ui/logo";
 import { cn } from "~/lib/utils";
 
 interface ChildrenProps {

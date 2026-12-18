@@ -8,7 +8,6 @@
 
 #pragma pack(push, 4)
 
-// Mirrors the mach_msg_header_t prefix Indigo messages carry.
 typedef struct {
   unsigned int msgh_bits;
   unsigned int msgh_size;
@@ -76,10 +75,7 @@ static const int kButtonSourceLock = 0x1;
 static const int kButtonSourceSide = 0xbb8;
 static const int kButtonSourceSiri = 0x400002;
 
-// Volume is not a button. Indigo's button sources are a sparse enum with no
-// volume member; the guest receives volume as a HID Consumer-page event, which
-// is how Simulator.app's own Increase/Decrease Volume menu items send it. Only
-// the button-shaped controls above go through IndigoHIDMessageForButton.
+// Indigo's button sources have no volume member; the guest receives volume as a HID Consumer-page event, as Simulator.app sends it.
 static const uint32_t kHIDPageConsumer = 0x0c;
 static const uint32_t kHIDUsageVolumeIncrement = 0xe9;
 static const uint32_t kHIDUsageVolumeDecrement = 0xea;
@@ -129,8 +125,6 @@ static int SynaraButtonSource(SynaraHardwareButton button) {
   return kButtonSourceHome;
 }
 
-/// Consumer-page usage for the two volume keys, or 0 for the buttons that
-/// travel as Indigo button events instead.
 static uint32_t SynaraConsumerUsage(SynaraHardwareButton button) {
   switch (button) {
     case SynaraHardwareButtonVolumeUp: return kHIDUsageVolumeIncrement;
@@ -139,8 +133,6 @@ static uint32_t SynaraConsumerUsage(SynaraHardwareButton button) {
   }
 }
 
-/// USB HID usage for a printable ASCII character, plus whether shift is needed.
-/// Returns 0 for characters with no mapping.
 static uint32_t SynaraUsageForCharacter(unichar c, BOOL *outShift) {
   BOOL shift = NO;
   uint32_t usage = 0;
@@ -156,9 +148,9 @@ static uint32_t SynaraUsageForCharacter(unichar c, BOOL *outShift) {
     usage = 39;
   } else {
     switch (c) {
-      case '\n': case '\r': usage = 40; break;  // Return
-      case 0x1b: usage = 41; break;             // Escape
-      case 0x08: case 0x7f: usage = 42; break;  // Delete
+      case '\n': case '\r': usage = 40; break;
+      case 0x1b: usage = 41; break;
+      case 0x08: case 0x7f: usage = 42; break;
       case '\t': usage = 43; break;
       case ' ': usage = 44; break;
       case '-': usage = 45; break;
@@ -205,6 +197,22 @@ static uint32_t SynaraUsageForCharacter(unichar c, BOOL *outShift) {
 
 static const uint32_t kUsageLeftShift = 225;
 
+// Wait for dtuhidd before reporting nothing was sent; inside the server's 15 s RPC deadline, and the connection keeps warming.
+static const NSTimeInterval kDTUHIDReadyTimeout = 9.0;
+static const NSTimeInterval kDTUHIDFlushTimeout = 2.0;
+
+static uint16_t SynaraConsumerUsageForButton(SynaraHardwareButton button) {
+  switch (button) {
+    case SynaraHardwareButtonHome: return 0x40;
+    case SynaraHardwareButtonLock: return 0x30;
+    case SynaraHardwareButtonSide: return 0x30;
+    case SynaraHardwareButtonSiri: return 0xcf;
+    case SynaraHardwareButtonVolumeUp: return 0xe9;
+    case SynaraHardwareButtonVolumeDown: return 0xea;
+  }
+  return 0x40;
+}
+
 @implementation SynaraHIDBridge {
   id _client;
   dispatch_queue_t _sendQueue;
@@ -213,6 +221,35 @@ static const uint32_t kUsageLeftShift = 225;
   SynaraIndigoMouseFn _mouseFn;
   SynaraIndigoArbitraryFn _arbitraryFn;
   NSInteger _undelivered;
+  NSString *_undeliveredReason;
+  SynaraDTUHIDTransport *_dtuhid;
+  NSInteger _sentEvents;
+  NSTimeInterval _inputDeadline;
+
+}
+
+// Reserve two seconds inside the server's 15s RPC deadline for the response.
+- (void)beginInput {
+  _sentEvents = 0;
+  _undeliveredReason = nil;
+  _inputDeadline = NSProcessInfo.processInfo.systemUptime + 13.0;
+}
+
+- (NSTimeInterval)remainingInputTime {
+  return MAX(0, _inputDeadline - NSProcessInfo.processInfo.systemUptime);
+}
+
+- (NSString *)transportName {
+  return _dtuhid != nil ? @"dtuhid" : @"indigo";
+}
+
+- (nullable NSString *)undeliveredReason {
+  @synchronized(self) {
+    NSString *detail = _undeliveredReason ?: @"input was not delivered";
+    return _sentEvents == 0
+      ? [NSString stringWithFormat:@"nothing was sent: %@", detail]
+      : [NSString stringWithFormat:@"input may have been partially delivered; do not replay: %@", [detail stringByReplacingOccurrencesOfString:@"nothing was sent" withString:@"delivery unknown"]];
+  }
 }
 
 - (NSInteger)undeliveredEventCount {
@@ -221,22 +258,56 @@ static const uint32_t kUsageLeftShift = 225;
   }
 }
 
-/// Record an event that never reached the guest. Every early return in the
-/// injection paths below funnels through here, so no failure stays invisible.
 - (void)noteUndelivered {
+  [self noteUndeliveredBecause:nil];
+}
+
+- (void)noteUndeliveredBecause:(nullable NSString *)reason {
   @synchronized(self) {
     _undelivered += 1;
+    _undeliveredReason = [reason copy];
+  }
+}
+
+- (BOOL)dtuhidReady {
+  NSTimeInterval remaining = [self remainingInputTime];
+  if (remaining <= 0) {
+    [self noteUndeliveredBecause:@"input deadline reached"];
+    return NO;
+  }
+  NSError *error = nil;
+  if ([_dtuhid waitUntilReadyWithTimeout:MIN(kDTUHIDReadyTimeout, remaining) error:&error]) {
+    return YES;
+  }
+  [self noteUndeliveredBecause:error.localizedDescription];
+  return NO;
+}
+
+- (void)dtuhidSent:(BOOL)sent {
+  if (!sent) {
+    [self noteUndeliveredBecause:@"the dtuhidd connection closed while sending"];
+  } else {
+    _sentEvents += 1;
+  }
+}
+
+- (void)dtuhidFlush {
+  if (![_dtuhid flushWithTimeout:MIN(kDTUHIDFlushTimeout, [self remainingInputTime])]) {
+    [self noteUndeliveredBecause:@"dtuhidd did not take the events in time"];
   }
 }
 
 - (BOOL)attachToDevice:(id)device error:(NSError **)error {
+  // From Xcode 27 the guest ignores Indigo input while acking the send, so a legacy client's taps are acked but never land.
+  if (SynaraCoreSimulatorUsesDTUHID()) {
+    [_dtuhid invalidate];
+    _dtuhid = [[SynaraDTUHIDTransport alloc] initWithDevice:device];
+    return YES;
+  }
   NSString *developerDir = NSProcessInfo.processInfo.environment[@"SYNARA_DEVELOPER_DIR"];
   if (developerDir.length == 0) {
     developerDir = @"/Applications/Xcode.app/Contents/Developer";
   }
-  // Same candidate order as simulatorKitCandidatePaths in CoreSimulatorBridge:
-  // Xcode ≤26 keeps SimulatorKit under the developer dir, Xcode 27 beta 4 moved
-  // it to Contents/SharedFrameworks.
   NSArray<NSString *> *kitPaths = @[
     [developerDir
         stringByAppendingPathComponent:@"Library/PrivateFrameworks/SimulatorKit.framework/SimulatorKit"],
@@ -312,11 +383,18 @@ static const uint32_t kUsageLeftShift = 225;
   void (^completion)(NSError *) = ^(NSError *sendError) {
     // Errors here are per-event and non-fatal; the stream keeps going.
   };
+  _sentEvents += 1;
   ((void (*)(id, SEL, SynaraIndigoMessage *, BOOL, dispatch_queue_t, void (^)(NSError *)))objc_msgSend)(
       _client, selector, message, YES, _sendQueue, completion);
 }
 
 - (void)sendTouchAtX:(double)x y:(double)y down:(BOOL)down {
+  if (_dtuhid != nil) {
+    if (![self dtuhidReady]) return;
+    [self dtuhidSent:[_dtuhid sendTouchAtX:x y:y down:down edge:SynaraTouchEdgeNone]];
+    if (!down) [self dtuhidFlush];
+    return;
+  }
   if (_mouseFn == NULL) {
     [self noteUndelivered];
     return;
@@ -328,8 +406,7 @@ static const uint32_t kUsageLeftShift = 225;
     return;
   }
 
-  // A touch is delivered as two payloads in one message; the seed only supplies
-  // the first, so it is duplicated and the digitizer fields fixed up.
+  // A touch is two payloads in one message; the seed supplies only the first, so it is duplicated and digitizer fields fixed up.
   size_t stride = sizeof(SynaraIndigoPayload);
   SynaraIndigoMessage *message = calloc(1, sizeof(SynaraIndigoMessage) + stride);
   if (message == NULL) {
@@ -358,6 +435,11 @@ static const uint32_t kUsageLeftShift = 225;
 }
 
 - (void)tapAtX:(double)x y:(double)y holdMs:(NSInteger)holdMs {
+  if (_dtuhid != nil && ![self dtuhidReady]) return;
+  if ((double)holdMs / 1000.0 + kDTUHIDFlushTimeout >= [self remainingInputTime]) {
+    [self noteUndeliveredBecause:@"long press cannot finish inside the input deadline"];
+    return;
+  }
   [self sendTouchAtX:x y:y down:YES];
   usleep((useconds_t)(MAX(holdMs, 1) * 1000));
   [self sendTouchAtX:x y:y down:NO];
@@ -367,10 +449,31 @@ static const uint32_t kUsageLeftShift = 225;
                 y:(double)startY
               toX:(double)endX
              endY:(double)endY
-       durationMs:(NSInteger)durationMs {
+       durationMs:(NSInteger)durationMs
+             edge:(SynaraTouchEdge)edge {
   NSInteger duration = MAX(durationMs, 1);
-  // ~120Hz of interpolation, bounded so a long drag stays cheap.
   NSInteger steps = MIN(MAX(duration / 8, 2), 240);
+
+  if (_dtuhid != nil) {
+    if (![self dtuhidReady]) return;
+    if ((double)duration / 1000.0 + kDTUHIDFlushTimeout >= [self remainingInputTime]) {
+      [self noteUndeliveredBecause:@"gesture cannot finish inside the input deadline"];
+      return;
+    }
+    [self dtuhidSent:[_dtuhid sendTouchAtX:startX y:startY down:YES edge:edge]];
+    useconds_t stepDelay = (useconds_t)((duration * 1000) / steps);
+    for (NSInteger step = 1; step <= steps; step++) {
+      double progress = (double)step / (double)steps;
+      usleep(stepDelay);
+      [self dtuhidSent:[_dtuhid sendTouchAtX:startX + (endX - startX) * progress
+                                           y:startY + (endY - startY) * progress
+                                        down:YES
+                                        edge:edge]];
+    }
+    [self dtuhidSent:[_dtuhid sendTouchAtX:endX y:endY down:NO edge:edge]];
+    [self dtuhidFlush];
+    return;
+  }
 
   [self sendTouchAtX:startX y:startY down:YES];
   useconds_t stepDelay = (useconds_t)((duration * 1000) / steps);
@@ -379,13 +482,18 @@ static const uint32_t kUsageLeftShift = 225;
     double x = startX + (endX - startX) * progress;
     double y = startY + (endY - startY) * progress;
     usleep(stepDelay);
-    // A move is a touch-down at the new point: the finger stays on screen.
     [self sendTouchAtX:x y:y down:YES];
   }
   [self sendTouchAtX:endX y:endY down:NO];
 }
 
 - (void)sendKeyUsage:(uint32_t)usage down:(BOOL)down {
+  if (_dtuhid != nil) {
+    if (![self dtuhidReady]) return;
+    [self dtuhidSent:[_dtuhid sendKeyUsage:usage down:down]];
+    if (!down) [self dtuhidFlush];
+    return;
+  }
   if (_keyboardFn == NULL) {
     [self noteUndelivered];
     return;
@@ -401,30 +509,68 @@ static const uint32_t kUsageLeftShift = 225;
 }
 
 - (NSInteger)typeText:(NSString *)text {
+  if (_dtuhid != nil && ![self dtuhidReady]) return 0;
   NSInteger skipped = 0;
-  NSUInteger length = text.length;
-  for (NSUInteger index = 0; index < length; index++) {
-    unichar character = [text characterAtIndex:index];
+  NSInteger droppedBefore = self.undeliveredEventCount;
+  BOOL shiftHeld = NO;
+  uint32_t heldKey = 0;
+  for (NSUInteger index = 0; index < text.length; index++) {
+    if (self.undeliveredEventCount != droppedBefore) break;
+    if ([self remainingInputTime] <= 0) {
+      [self noteUndeliveredBecause:@"text input deadline reached"];
+      break;
+    }
     BOOL needsShift = NO;
-    uint32_t usage = SynaraUsageForCharacter(character, &needsShift);
-    if (usage == 0) {
-      skipped++;
-      continue;
-    }
+    uint32_t usage = SynaraUsageForCharacter([text characterAtIndex:index], &needsShift);
+    if (usage == 0) { skipped++; continue; }
     if (needsShift) {
+      NSInteger sent = _sentEvents;
       [self sendKeyUsage:kUsageLeftShift down:YES];
+      shiftHeld = _sentEvents > sent;
     }
-    [self tapKeyUsage:usage];
+    if (self.undeliveredEventCount != droppedBefore) break;
+    NSInteger sent = _sentEvents;
+    [self sendKeyUsage:usage down:YES];
+    if (_sentEvents > sent) heldKey = usage;
+    if (self.undeliveredEventCount != droppedBefore) break;
+    usleep(12000);
+    sent = _sentEvents;
+    [self sendKeyUsage:usage down:NO];
+    if (_sentEvents > sent) heldKey = 0;
+    if (self.undeliveredEventCount != droppedBefore) break;
     if (needsShift) {
+      sent = _sentEvents;
       [self sendKeyUsage:kUsageLeftShift down:NO];
+      if (_sentEvents > sent) shiftHeld = NO;
     }
-    // Paced so the guest's keyboard stack does not coalesce keystrokes.
     usleep(18000);
+  }
+  // A failed key-up must not leave Shift or the last character held; 13s input + 1s cleanup stays under the 15s RPC deadline.
+  if (heldKey != 0 || shiftHeld) {
+    if (_dtuhid != nil) {
+      NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.0;
+      NSError *error = nil;
+      if ([_dtuhid waitUntilReadyWithTimeout:1.0 error:&error]) {
+        if (heldKey != 0) [self dtuhidSent:[_dtuhid sendKeyUsage:heldKey down:NO]];
+        if (shiftHeld) [self dtuhidSent:[_dtuhid sendKeyUsage:kUsageLeftShift down:NO]];
+        if (![_dtuhid flushWithTimeout:MAX(0, deadline - NSProcessInfo.processInfo.systemUptime)])
+          [self noteUndeliveredBecause:@"could not confirm released keys"];
+      } else [self noteUndeliveredBecause:@"could not release keys on the unavailable input service"];
+    } else {
+      if (heldKey != 0) [self sendKeyUsage:heldKey down:NO];
+      if (shiftHeld) [self sendKeyUsage:kUsageLeftShift down:NO];
+    }
   }
   return skipped;
 }
 
 - (void)sendButton:(SynaraHardwareButton)button down:(BOOL)down {
+  if (_dtuhid != nil) {
+    if (![self dtuhidReady]) return;
+    [self dtuhidSent:[_dtuhid sendConsumerUsage:SynaraConsumerUsageForButton(button) down:down]];
+    if (!down) [self dtuhidFlush];
+    return;
+  }
   int op = down ? kButtonOpDown : kButtonOpUp;
   uint32_t consumerUsage = SynaraConsumerUsage(button);
 
@@ -442,6 +588,11 @@ static const uint32_t kUsageLeftShift = 225;
     return;
   }
   [self sendMessage:_buttonFn(SynaraButtonSource(button), op, kButtonTargetHardware)];
+}
+
+- (void)invalidate {
+  [_dtuhid invalidate];
+  _dtuhid = nil;
 }
 
 - (void)tapButton:(SynaraHardwareButton)button {

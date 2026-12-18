@@ -1,3 +1,5 @@
+import { RemoteHostTrustRepositoryLive } from "./persistence/Layers/RemoteHostTrust";
+import { RemoteDeviceTrustRepositoryLive } from "./persistence/Layers/RemoteDeviceTrust";
 import { ProjectionThreadMessageRepositoryLive } from "./persistence/Layers/ProjectionThreadMessages";
 import { OrchestrationCommandReceiptRepositoryLive } from "./persistence/Layers/OrchestrationCommandReceipts";
 import { QueuedTurnPromotionRepositoryLive } from "./persistence/Layers/QueuedTurnPromotions";
@@ -13,6 +15,7 @@ import { BrowserAutomationHostLive } from "./browserAutomation/Layers/BrowserAut
 import { AutomationRunReactorLive } from "./automation/Layers/AutomationRunReactor";
 import { AutomationSchedulerLive } from "./automation/Layers/AutomationScheduler";
 import { AutomationServiceLive } from "./automation/Layers/AutomationService";
+import { AutomationWatchGatesLive } from "./automation/Layers/AutomationWatchGates";
 import { CheckpointDiffQueryLive } from "./checkpointing/Layers/CheckpointDiffQuery";
 import { CheckpointStoreLive } from "./checkpointing/Layers/CheckpointStore";
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor";
@@ -24,6 +27,7 @@ import { ProviderRuntimeIngestionLive } from "./orchestration/Layers/ProviderRun
 import { RuntimeReceiptBusLive } from "./orchestration/Layers/RuntimeReceiptBus";
 import { SidechatExpiryReactorLive } from "./orchestration/Layers/SidechatExpiryReactor";
 import { ThreadSnoozeReactorLive } from "./orchestration/Layers/ThreadSnoozeReactor";
+import { UsageLimitRecoveryReactorLive } from "./orchestration/Layers/UsageLimitRecoveryReactor";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor";
 import { TurnCheckpointCoordinatorLive } from "./orchestration/Layers/TurnCheckpointCoordinator";
 import { OrchestrationLayerLive } from "./orchestration/runtimeLayer";
@@ -44,6 +48,7 @@ import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore";
 import { SessionCredentialServiceLive } from "./auth/Layers/SessionCredentialService";
 import { ProfileStatsQueryLive } from "./profileStats";
 import { RecapStatsQueryLive } from "./recapStats";
+import { UsageAnalyticsQueryLive } from "./usageAnalyticsStats";
 import { ThreadSearchQueryLive } from "./threadSearch";
 import { ProfileStatsArchiveLive } from "./profileStatsArchive";
 import { ServerEventLoopMonitorLive } from "./eventLoopMonitor";
@@ -56,6 +61,7 @@ import { ProjectFaviconResolverLive } from "./project/Layers/ProjectFaviconResol
 import { ExternalMcpRepositoryLive } from "./externalMcp/Layers/ExternalMcpRepository";
 import { ExternalMcpServiceLive } from "./externalMcp/Layers/ExternalMcpService";
 import { ExternalMcpGatewayLive } from "./externalMcp/Layers/ExternalMcpGateway";
+import { McpConnectorsLive } from "./mcpConnectors/Layers/McpConnectors";
 import { ServerEnvironmentLive } from "./environment/Layers/ServerEnvironment";
 import { AutomationRepositoryLive } from "./persistence/Layers/AutomationRepository";
 import { TodoRepositoryLive } from "./persistence/Layers/TodoRepository";
@@ -63,6 +69,9 @@ import { TodoServiceLive } from "./todo/Layers/TodoService";
 import { ProjectAgentRepositoryLive } from "./persistence/Layers/ProjectAgentRepository";
 import { ProjectAgentReactorLive } from "./projectAgent/Layers/ProjectAgentReactor";
 import { ProjectAgentServiceLive } from "./projectAgent/Layers/ProjectAgentService";
+import { MateReactorLive } from "./mates/Layers/MateReactor";
+import { MateServiceLive } from "./mates/Layers/MateService";
+import { MateRepositoryLive } from "./persistence/Layers/MateRepository";
 import { ProjectPullRequestPinsLive } from "./persistence/Layers/ProjectPullRequestPins";
 import { ProjectionTurnRepositoryLive } from "./persistence/Layers/ProjectionTurns";
 import { OrchestrationEventDeliveryRepositoryLive } from "./persistence/Layers/OrchestrationEventDeliveries";
@@ -72,9 +81,14 @@ import { ManagedAttachmentCleanupLive } from "./managedAttachmentCleanup";
 import { PullRequestServiceLive } from "./pullRequests/Layers/PullRequestService";
 import { PullRequestAutoFixRepositoryLive } from "./persistence/Layers/PullRequestAutoFixRepository";
 import { PullRequestAutoFixServiceLive } from "./pullRequestAutoFix/Layers/PullRequestAutoFixService";
+import { ComposerPredictionServiceLive } from "./composerPrediction/Layers/ComposerPredictionService";
+import { ChatRecapServiceLive } from "./chatRecaps/Layers/ChatRecapService";
 import { GitHubInboxServiceLive } from "./githubInbox/Layers/GitHubInboxService";
+import { GitLabCliLive } from "./git/Layers/GitLabCli";
 import { ProviderHealthLive } from "./provider/Layers/ProviderHealth";
 import { makeServerProviderLayer } from "./provider/runtimeLayer";
+import { RemoteSessionRegistryLive } from "./remoteSessions/sessionRegistry";
+import { HostConnectionRegistryLive } from "./hostConnections/registry";
 
 export { makeServerProviderLayer } from "./provider/runtimeLayer";
 
@@ -98,256 +112,117 @@ export function makeServerRuntimeServicesLayer(
 ) {
   const agentGatewayCredentialsLayer =
     options.agentGatewayCredentialsLayer ?? AgentGatewayCredentialsWithSecretsLive;
-  const serverSettingsLayer = ServerSettingsLive;
-  const providerHealthLayer = ProviderHealthLive.pipe(Layer.provideMerge(serverSettingsLayer));
-  const checkpointStoreLayer = CheckpointStoreLive.pipe(Layer.provide(GitCoreLive));
 
-  const checkpointDiffQueryLayer = CheckpointDiffQueryLive.pipe(
-    Layer.provideMerge(OrchestrationLayerLive),
-    Layer.provideMerge(checkpointStoreLayer),
-  );
-
-  const runtimeServicesLayer = Layer.mergeAll(
-    OrchestrationLayerLive,
-    checkpointStoreLayer,
-    checkpointDiffQueryLayer,
-    RuntimeReceiptBusLive,
-    TurnCheckpointCoordinatorLive,
-  );
-  const managedAttachmentCleanupLayer = ManagedAttachmentCleanupLive.pipe(
-    Layer.provideMerge(runtimeServicesLayer),
-  );
-  const runtimeIngestionLayer = ProviderRuntimeIngestionLive.pipe(
-    Layer.provideMerge(runtimeServicesLayer),
-    Layer.provideMerge(ComputerServiceLive),
-  );
-  const hubOutputReactorLayer = HubOutputReactorLive.pipe(Layer.provideMerge(runtimeServicesLayer));
-  const threadGitMetadataReactorLayer = ThreadGitMetadataReactorLive.pipe(
-    Layer.provideMerge(runtimeServicesLayer),
-    Layer.provideMerge(GitLayerLive),
-  );
-  const automationServiceLayer = AutomationServiceLive.pipe(
-    Layer.provideMerge(AutomationRepositoryLive),
-    Layer.provideMerge(ProjectionTurnRepositoryLive),
-    Layer.provideMerge(GitCoreLive),
-    Layer.provideMerge(TextGenerationLayerLive),
-    Layer.provideMerge(serverSettingsLayer),
-    Layer.provideMerge(runtimeServicesLayer),
-  );
-  const projectAgentServiceLayer = ProjectAgentServiceLive.pipe(
-    Layer.provideMerge(HubWorkRepositoryLive),
-    Layer.provideMerge(ProjectAgentRepositoryLive),
-    Layer.provideMerge(automationServiceLayer),
-    Layer.provideMerge(TextGenerationLayerLive),
-    Layer.provideMerge(GitCoreLive),
-    Layer.provideMerge(runtimeServicesLayer),
-    Layer.provideMerge(serverSettingsLayer),
-    Layer.provideMerge(providerHealthLayer),
-  );
-  const providerCommandReactorLayer = ProviderCommandReactorLive.pipe(
-    Layer.provideMerge(runtimeServicesLayer),
-    Layer.provideMerge(providerHealthLayer),
-    Layer.provideMerge(OrchestrationEventDeliveryRepositoryLive),
-    Layer.provideMerge(hubOutputReactorLayer),
-    Layer.provideMerge(GitCoreLive),
-    Layer.provideMerge(TextGenerationLayerLive),
-    Layer.provideMerge(serverSettingsLayer),
-    Layer.provideMerge(AgentGatewayOperationRepositoryLive),
-    Layer.provideMerge(projectAgentServiceLayer),
-    // Persistence-level only: the reactor must recognize coordinator threads to
-    // pre-approve Synara group tools — the same first lookup the project agent
-    // service's principal resolver performs, without going through the service.
-    Layer.provideMerge(ProjectAgentRepositoryLive),
-  );
-  const checkpointReactorLayer = CheckpointReactorLive.pipe(
-    Layer.provideMerge(runtimeServicesLayer),
-  );
-  const sidechatExpiryReactorLayer = SidechatExpiryReactorLive.pipe(
-    Layer.provideMerge(runtimeServicesLayer),
-  );
-  const threadSnoozeReactorLayer = ThreadSnoozeReactorLive.pipe(
-    Layer.provideMerge(OrchestrationLayerLive),
-  );
-  const profileStatsArchiveLayer = ProfileStatsArchiveLive.pipe(
-    Layer.provideMerge(checkpointStoreLayer),
-  );
-  const orchestrationReactorLayer = OrchestrationReactorLive.pipe(
-    Layer.provideMerge(runtimeIngestionLayer),
-    Layer.provideMerge(providerCommandReactorLayer),
-    Layer.provideMerge(checkpointReactorLayer),
-    Layer.provideMerge(hubOutputReactorLayer),
-    Layer.provideMerge(threadGitMetadataReactorLayer),
-    Layer.provideMerge(sidechatExpiryReactorLayer),
-  );
-  const threadDeletionReactorLayer = provideThreadDeletionReactorDeviceService(
-    ThreadDeletionReactorLive.pipe(
-      Layer.provideMerge(profileStatsArchiveLayer),
-      Layer.provideMerge(OrchestrationLayerLive),
-      Layer.provideMerge(TerminalLayerLive),
-      Layer.provideMerge(GitCoreLive),
-    ),
-    DeviceServiceLive,
-  );
-  // Shares the single memoized TerminalManager with the top-level TerminalLayerLive.
-  const devServerManagerLayer = DevServerManagerLive.pipe(Layer.provide(TerminalLayerLive));
-  const sessionCredentialLayer = SessionCredentialServiceLive.pipe(
-    Layer.provide(ServerSecretStoreLive),
-  );
-  const authControlPlaneLayer = AuthControlPlaneLive.pipe(
-    Layer.provide(BootstrapCredentialServiceLive),
-    Layer.provide(sessionCredentialLayer),
-  );
-  const serverAuthLayer = ServerAuthLive.pipe(
-    Layer.provide(ServerAuthPolicyLive),
-    Layer.provide(BootstrapCredentialServiceLive),
-    Layer.provide(sessionCredentialLayer),
-    Layer.provide(authControlPlaneLayer),
-  );
-  const authServicesLayer = Layer.mergeAll(
-    ServerAuthPolicyLive,
-    ServerSecretStoreLive,
-    BootstrapCredentialServiceLive,
-    sessionCredentialLayer,
-    authControlPlaneLayer,
-    serverAuthLayer,
-  );
-  const todoServiceLayer = TodoServiceLive.pipe(Layer.provideMerge(TodoRepositoryLive));
-  const automationSchedulerLayer = AutomationSchedulerLive.pipe(
-    Layer.provideMerge(automationServiceLayer),
-    Layer.provideMerge(AutomationRepositoryLive),
-  );
-  const automationRunReactorLayer = AutomationRunReactorLive.pipe(
-    Layer.provideMerge(automationServiceLayer),
-  );
-  const projectAgentReactorLayer = ProjectAgentReactorLive.pipe(
-    Layer.provideMerge(projectAgentServiceLayer),
-    Layer.provideMerge(runtimeServicesLayer),
-  );
-  const externalMcpServiceLayer = ExternalMcpServiceLive.pipe(
-    Layer.provideMerge(ExternalMcpRepositoryLive),
-    Layer.provideMerge(runtimeServicesLayer),
-  );
-  const externalMcpGatewayLayer = ExternalMcpGatewayLive.pipe(
-    Layer.provideMerge(externalMcpServiceLayer),
-    Layer.provideMerge(ExternalMcpRepositoryLive),
-    Layer.provideMerge(runtimeServicesLayer),
-    Layer.provideMerge(GitCoreLive),
-    Layer.provideMerge(ProjectionTurnRepositoryLive),
-    Layer.provideMerge(AgentGatewayOperationRepositoryLive),
-    Layer.provideMerge(serverSettingsLayer),
-    Layer.provideMerge(providerHealthLayer),
-  );
-  const agentGatewayLayer = AgentGatewayLive.pipe(
-    Layer.provideMerge(
-      Layer.mergeAll(
-        ProjectionThreadMessageRepositoryLive,
-        OrchestrationCommandReceiptRepositoryLive,
-      ),
-    ),
-    Layer.provideMerge(QueuedTurnPromotionRepositoryLive),
-    Layer.provideMerge(HubWorkRepositoryLive),
-    Layer.provideMerge(ProjectAgentRepositoryLive),
-    Layer.provideMerge(ManagedAttachmentRepositoryLive),
-    Layer.provideMerge(agentGatewayCredentialsLayer),
-    Layer.provideMerge(automationServiceLayer),
-    Layer.provideMerge(projectAgentServiceLayer),
-    Layer.provideMerge(runtimeServicesLayer),
-    Layer.provideMerge(GitLayerLive),
-    Layer.provideMerge(ProjectionTurnRepositoryLive),
-    Layer.provideMerge(AgentGatewayOperationRepositoryLive),
-    Layer.provideMerge(OrchestrationEventDeliveryRepositoryLive),
-    Layer.provideMerge(ProviderRuntimeEventRepositoryLive),
-    Layer.provideMerge(ThreadDiagnosticsQueryLive),
-    Layer.provideMerge(serverSettingsLayer),
-    Layer.provideMerge(providerHealthLayer),
-    Layer.provideMerge(BrowserAutomationHostLive),
-    // The gateway exposes device_* tools only where a backend can exist, but it
-    // resolves the service on every platform to make that decision.
-    Layer.provideMerge(DeviceServiceLive),
-    Layer.provideMerge(ComputerServiceLive),
-  );
-  // The inbox owns the repository inventory, GitHub read queue, and snapshots; the pull request
-  // service shares them so detail reads and mutations stay consistent with the list.
-  const githubInboxServiceLayer = GitHubInboxServiceLive.pipe(
-    Layer.provideMerge(GitLayerLive),
-    Layer.provideMerge(ProjectPullRequestPinsLive),
-    Layer.provideMerge(OrchestrationLayerLive),
-    Layer.provideMerge(ServerSettingsLive),
-  );
-  const pullRequestServiceLayer = PullRequestServiceLive.pipe(
-    Layer.provideMerge(githubInboxServiceLayer),
-  );
-  const pullRequestAutoFixLayer = PullRequestAutoFixServiceLive.pipe(
-    Layer.provideMerge(PullRequestAutoFixRepositoryLive),
-    Layer.provideMerge(GitLayerLive),
-    Layer.provideMerge(runtimeServicesLayer),
-  );
-  const keepAwakeLayer = KeepAwakeLive.pipe(
-    Layer.provideMerge(runtimeServicesLayer),
-    Layer.provideMerge(ServerSettingsLive),
-  );
-
-  return Layer.mergeAll(
+  const tier1 = Layer.mergeAll(
+    ServerSettingsLive,
     agentGatewayCredentialsLayer,
-    agentGatewayLayer,
-    BrowserAutomationHostLive,
-    automationServiceLayer,
-    automationSchedulerLayer,
-    automationRunReactorLayer,
-    todoServiceLayer,
-    ProjectAgentRepositoryLive,
-    projectAgentServiceLayer,
-    projectAgentReactorLayer,
-    managedAttachmentCleanupLayer,
-    AutomationRepositoryLive,
-    AgentGatewayOperationRepositoryLive,
-    ExternalMcpRepositoryLive,
-    externalMcpServiceLayer,
-    externalMcpGatewayLayer,
-    providerHealthLayer,
-    ProjectPullRequestPinsLive,
-    pullRequestServiceLayer,
-    pullRequestAutoFixLayer,
-    orchestrationReactorLayer,
-    providerCommandReactorLayer,
-    sidechatExpiryReactorLayer,
-    threadSnoozeReactorLayer,
-    threadGitMetadataReactorLayer,
-    threadDeletionReactorLayer,
-    devServerManagerLayer,
-    DeviceServiceLive,
-    ComputerServiceLive,
+    GitCoreLive,
     GitLayerLive,
+    GitLabCliLive,
     TextGenerationLayerLive,
     TerminalLayerLive,
-    KeybindingsLive,
-    keepAwakeLayer,
+    WorkspaceLayerLive,
+    ProjectFaviconResolverLive,
+    ServerSecretStoreLive,
+    ServerAuthPolicyLive,
+    BootstrapCredentialServiceLive,
+    RemoteSessionRegistryLive,
+    RemoteDeviceTrustRepositoryLive,
+    RemoteHostTrustRepositoryLive,
+    HostConnectionRegistryLive,
     ServerEnvironmentLive,
-    ProfileStatsQueryLive,
-    RecapStatsQueryLive,
-    ThreadSearchQueryLive,
-    authServicesLayer,
     ServerLifecycleEventsLive,
     ServerEventLoopMonitorLive,
     ServerRuntimeStartupLive,
-    WorkspaceLayerLive,
-    ProjectFaviconResolverLive,
-  ).pipe(Layer.provideMerge(serverSettingsLayer), Layer.provideMerge(NodeServices.layer));
+    KeybindingsLive,
+    BrowserAutomationHostLive,
+    DeviceServiceLive,
+    ComputerServiceLive,
+    ProfileStatsQueryLive,
+    RecapStatsQueryLive,
+    UsageAnalyticsQueryLive,
+    ThreadSearchQueryLive,
+    OrchestrationLayerLive,
+    RuntimeReceiptBusLive,
+    TurnCheckpointCoordinatorLive,
+    AutomationRepositoryLive,
+    ProjectionTurnRepositoryLive,
+    ProjectionThreadMessageRepositoryLive,
+    OrchestrationCommandReceiptRepositoryLive,
+    QueuedTurnPromotionRepositoryLive,
+    HubWorkRepositoryLive,
+    ProjectAgentRepositoryLive,
+    MateRepositoryLive,
+    ManagedAttachmentRepositoryLive,
+    AgentGatewayOperationRepositoryLive,
+    OrchestrationEventDeliveryRepositoryLive,
+    ProviderRuntimeEventRepositoryLive,
+    TodoRepositoryLive,
+    ExternalMcpRepositoryLive,
+    ProjectPullRequestPinsLive,
+    PullRequestAutoFixRepositoryLive,
+    ThreadDiagnosticsQueryLive,
+  ).pipe(Layer.provideMerge(NodeServices.layer));
+
+  const tier2 = Layer.mergeAll(
+    ProviderHealthLive,
+    CheckpointStoreLive,
+    DevServerManagerLive,
+    SessionCredentialServiceLive,
+    TodoServiceLive,
+    McpConnectorsLive,
+    ManagedAttachmentCleanupLive,
+    HubOutputReactorLive,
+    ThreadGitMetadataReactorLive,
+    SidechatExpiryReactorLive,
+    ThreadSnoozeReactorLive,
+    KeepAwakeLive,
+    ExternalMcpServiceLive,
+    GitHubInboxServiceLive,
+    PullRequestAutoFixServiceLive,
+    ComposerPredictionServiceLive,
+    ChatRecapServiceLive,
+    AutomationServiceLive,
+  ).pipe(Layer.provideMerge(tier1));
+
+  const tier3 = Layer.mergeAll(
+    CheckpointDiffQueryLive,
+    CheckpointReactorLive,
+    ProfileStatsArchiveLive,
+    AuthControlPlaneLive,
+    PullRequestServiceLive,
+    ProviderRuntimeIngestionLive,
+    ExternalMcpGatewayLive,
+    ProjectAgentServiceLive,
+    AutomationRunReactorLive,
+  ).pipe(Layer.provideMerge(tier2));
+
+  const tier3WithMates = MateServiceLive.pipe(Layer.provideMerge(tier3));
+
+  const tier4 = Layer.mergeAll(
+    ServerAuthLive,
+    ThreadDeletionReactorLive,
+    ProviderCommandReactorLive,
+    ProjectAgentReactorLive,
+    MateReactorLive,
+    AgentGatewayLive,
+    AutomationWatchGatesLive,
+  ).pipe(Layer.provideMerge(tier3WithMates));
+
+  return Layer.mergeAll(
+    OrchestrationReactorLive,
+    UsageLimitRecoveryReactorLive,
+    AutomationSchedulerLive,
+  ).pipe(Layer.provideMerge(tier4));
 }
 
-/**
- * Compose the two top-level server graphs around one credential layer. Provider
- * adapters issue tokens from this registry and the HTTP gateway verifies those
- * same tokens, so constructing them independently would break scoped MCP.
- */
+/** Provider adapters issue tokens from this registry and the HTTP gateway verifies them, so both graphs share one credential layer. */
 export function makeServerApplicationLayers() {
   const agentGatewayCredentialsLayer = AgentGatewayCredentialsWithSecretsLive;
   const runtimeServicesLayer = makeServerRuntimeServicesLayer({
     agentGatewayCredentialsLayer,
   });
-  // Provider start/discovery gates must observe the same settings instance as
-  // the RPC layer. Reusing this layer in the final graph lets Effect memoize a
-  // single ServerSettings service instead of capturing private defaults.
+  // Provider gates must see the same ServerSettings instance as the RPC layer; reusing this layer lets Effect memoize one service.
   const providerLayer = makeServerProviderLayer({ agentGatewayCredentialsLayer }).pipe(
     Layer.provideMerge(ServerSettingsLive),
   );

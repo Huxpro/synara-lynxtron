@@ -1,7 +1,3 @@
-// FILE: recapStats.test.ts
-// Purpose: Focused coverage for the Inbox recap SQL against the migrated SQLite schema.
-// Layer: Server stats tests
-
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, Layer } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -116,7 +112,6 @@ const seedDay = Effect.gen(function* () {
       ('thread-auto', 'turn-auto', 'm-auto', 'completed', '2026-09-30T14:00:00.000Z',
         '2026-09-30T14:00:00.000Z', '2026-09-30T14:05:00.000Z', '[]')
   `;
-  // thread-a's counter reached 50k yesterday; today's first delta must be 30k.
   yield* sql`
     INSERT INTO projection_thread_activities (
       activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at
@@ -201,6 +196,7 @@ describe("RecapStatsQuery", () => {
       failedTurns: 1,
       agentWorkMs: 75 * 60_000,
       tokens: { user: 40_000, automation: 7_000, agent: 0 },
+      cacheReadTokens: 0,
     });
     expect(
       recap.slots.map(({ prompts, chats, turns, failedTurns, agentWorkMs, tokens }) => ({
@@ -228,7 +224,6 @@ describe("RecapStatsQuery", () => {
         agentWorkMs: 35 * 60_000,
         tokens: { user: 10_000, automation: 7_000, agent: 0 },
       },
-      // The running turn counts up to "now" (19:00).
       {
         prompts: 1,
         chats: 1,
@@ -238,7 +233,6 @@ describe("RecapStatsQuery", () => {
         tokens: { user: 0, automation: 0, agent: 0 },
       },
     ]);
-    // The per-chat container project never ranks.
     expect(recap.projects).toEqual([
       { projectId: "project-app", title: "App", prompts: 3, chats: 1, tokens: 47_000 },
     ]);
@@ -343,8 +337,6 @@ describe("RecapStatsQuery", () => {
       }),
     );
 
-    // turn-long runs from 04:00 to now (19:00); the errored turn adds 5 s and the
-    // Claude turn 10 min. The subagent's turn adds neither time nor a turn.
     expect(recap.totals).toMatchObject({
       turns: 2,
       failedTurns: 1,
@@ -359,8 +351,263 @@ describe("RecapStatsQuery", () => {
       { provider: "claudeAgent", model: "claude-sonnet-5", turns: 1, tokens: 150 },
       { provider: "opencode", model: "kimi-k2", turns: 1, tokens: 0 },
     ]);
-    // A turn that failed before reporting usage does not mark its provider as silent.
     expect(recap.unavailableProviders).toEqual([]);
+  });
+
+  it.each([
+    "new generation",
+    "SessionStart",
+    "repeated startup hooks",
+    "new process without hook",
+    "compact hook",
+    "clear hook",
+    "legacy hook",
+    "missing restart evidence",
+    "new native session",
+    "unversioned result",
+    "withheld result",
+    "synthetic completion",
+  ] as const)("accounts for restored usage with %s", async (evidence) => {
+    const recap = await runRecapTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id, project_id, title, model_selection_json, runtime_mode,
+            interaction_mode, env_mode, created_at, updated_at, deleted_at
+          )
+          VALUES
+            ('thread-claude', 'project-app', 'Claude',
+              '{"provider":"claudeAgent","model":"claude-opus-5"}', 'full-access', 'default',
+              'local', '2026-09-30T05:00:00.000Z', '2026-09-30T09:00:00.000Z', NULL),
+            ('thread-codex', 'project-app', 'Codex', '{"provider":"codex","model":"gpt-5-codex"}',
+              'full-access', 'default', 'local',
+              '2026-09-30T05:00:00.000Z', '2026-09-30T09:00:00.000Z', NULL)
+        `;
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id, project_id, title, model_selection_json, runtime_mode,
+            interaction_mode, env_mode, created_at, updated_at, deleted_at,
+            parent_thread_id, creation_source, source_turn_id
+          )
+          VALUES
+            ('child-withheld', 'project-app', 'Subagent',
+              '{"provider":"claudeAgent","model":"claude-opus-5"}', 'full-access', 'default',
+              'local', '2026-09-30T06:59:00.000Z', '2026-09-30T07:01:30.000Z', NULL,
+              'thread-claude', 'provider_native', 'child-withheld-turn'),
+            ('child-settled', 'project-app', 'Subagent',
+              '{"provider":"claudeAgent","model":"claude-opus-5"}', 'full-access', 'default',
+              'local', '2026-09-30T07:30:00.000Z', '2026-09-30T07:40:00.000Z', NULL,
+              'thread-claude', 'provider_native', 'child-settled-turn')
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at
+          )
+          VALUES
+            ('done-child-withheld', 'child-withheld', 'child-withheld-turn', 'info',
+              'turn.completed', 'done',
+              '{"provider":"claudeAgent","tokenAccountingVersion":1,"mainLoopTokens":50}',
+              1, ${evidence === "new native session" ? "2026-09-30T07:00:30.000Z" : "2026-09-30T07:01:30.000Z"}),
+            ('done-child-settled', 'child-settled', 'child-settled-turn', 'info',
+              'turn.completed', 'done',
+              '{"provider":"claudeAgent","tokenAccountingVersion":1,"mainLoopTokens":20}',
+              1, '2026-09-30T07:40:00.000Z')
+        `;
+        const rows: Array<[string, string | null, string, string, number, string]> = [];
+        const pushRequest = (
+          turnId: string,
+          generation: string,
+          at: string,
+          request: { input: number; cacheRead: number; cacheCreation: number },
+        ) => {
+          const claudeCache = {
+            nativeSessionId:
+              evidence === "new native session" && (turnId === "turn-three" || turnId === "t4")
+                ? "session-2"
+                : "session-1",
+            lifecycleGeneration: generation,
+            ...(["SessionStart", "repeated startup hooks", "new process without hook"].includes(
+              evidence,
+            )
+              ? {
+                  processId:
+                    evidence !== "repeated startup hooks" &&
+                    (turnId === "turn-three" || turnId === "t4")
+                      ? "process-2"
+                      : "process-1",
+                }
+              : {}),
+            lastRequest: {
+              messageId: `msg-${turnId}`,
+              inputTokens: request.input,
+              cacheReadInputTokens: request.cacheRead,
+              cacheCreationInputTokens: request.cacheCreation,
+            },
+          };
+          const payload = JSON.stringify({
+            provider: "claudeAgent",
+            tokenAccountingVersion: 1,
+            claudeCache,
+          });
+          rows.push([`x-${turnId}`, turnId, "context-window.updated", payload, rows.length, at]);
+        };
+        const pushCompleted = (turnId: string, at: string, payload: object) => {
+          rows.push([
+            `done-${turnId}`,
+            turnId,
+            "turn.completed",
+            JSON.stringify({ provider: "claudeAgent", tokenAccountingVersion: 1, ...payload }),
+            rows.length,
+            at,
+          ]);
+        };
+        pushRequest("t1", "gen-1", "2026-09-30T05:01:00.000Z", {
+          input: 10,
+          cacheRead: 60,
+          cacheCreation: 20,
+        });
+        pushCompleted("t1", "2026-09-30T05:02:00.000Z", {
+          mainLoopTokens: 100,
+          modelUsage: { "claude-opus-5": { totalTokens: 100, cacheReadInputTokens: 60 } },
+        });
+        pushRequest("t2", "gen-1", "2026-09-30T06:01:00.000Z", {
+          input: 10,
+          cacheRead: 150,
+          cacheCreation: 30,
+        });
+        pushCompleted("t2", "2026-09-30T06:02:00.000Z", {
+          mainLoopTokens: 200,
+          modelUsage: { "claude-opus-5": { totalTokens: 200, cacheReadInputTokens: 150 } },
+        });
+        const resumedGeneration = evidence === "new generation" ? "gen-2" : "gen-1";
+        if (
+          [
+            "SessionStart",
+            "repeated startup hooks",
+            "compact hook",
+            "clear hook",
+            "legacy hook",
+          ].includes(evidence)
+        ) {
+          const at = "2026-09-30T07:00:00.000Z";
+          const payload = JSON.stringify({
+            claudeCache: {
+              nativeSessionId: "session-1",
+              lifecycleGeneration: resumedGeneration,
+              source: "session-start",
+              ...(["SessionStart", "repeated startup hooks"].includes(evidence)
+                ? { processId: evidence === "SessionStart" ? "process-2" : "process-1" }
+                : {}),
+              observedAt: at,
+            },
+          });
+          rows.push(["restart", null, "context-window.updated", payload, rows.length, at]);
+          const repeatedPayload =
+            evidence === "repeated startup hooks"
+              ? JSON.stringify({
+                  claudeCache: {
+                    ...JSON.parse(payload).claudeCache,
+                    observedAt: "2026-09-30T07:00:30.000Z",
+                  },
+                })
+              : payload;
+          rows.push([
+            "restart-repeat",
+            null,
+            "context-window.updated",
+            repeatedPayload,
+            rows.length,
+            at,
+          ]);
+        }
+        if (evidence !== "synthetic completion") {
+          pushRequest("turn-three", resumedGeneration, "2026-09-30T07:01:00.000Z", {
+            input: 10,
+            cacheRead: 240,
+            cacheCreation: 40,
+          });
+        }
+        pushCompleted("turn-three", "2026-09-30T07:02:00.000Z", {
+          mainLoopTokens: evidence === "synthetic completion" ? 0 : 300,
+          ...(evidence === "unversioned result" ? { tokenAccountingVersion: undefined } : {}),
+          ...(evidence === "synthetic completion" ? { claudeResultObserved: false } : {}),
+          ...(evidence === "withheld result" ? { claudeResultObserved: true } : {}),
+          ...(["withheld result", "synthetic completion"].includes(evidence)
+            ? {
+                mainLoopCacheReadTokens: evidence === "synthetic completion" ? 0 : 240,
+              }
+            : {
+                modelUsage: { "claude-opus-5": { totalTokens: 600, cacheReadInputTokens: 450 } },
+              }),
+        });
+        pushRequest("t4", resumedGeneration, "2026-09-30T08:01:00.000Z", {
+          input: 10,
+          cacheRead: 290,
+          cacheCreation: 60,
+        });
+        pushCompleted("t4", "2026-09-30T08:02:00.000Z", {
+          mainLoopTokens: 380,
+          mainLoopCacheReadTokens: 290,
+          modelUsage: {
+            "claude-opus-5": {
+              totalTokens: evidence === "synthetic completion" ? 450 : 400,
+              cacheReadInputTokens: 300,
+            },
+          },
+        });
+        for (const [activityId, turnId, kind, payload, sequence, at] of rows) {
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence,
+              created_at
+            )
+            VALUES (${activityId}, 'thread-claude', ${turnId}, 'info', ${kind}, 'usage',
+              ${payload}, ${sequence}, ${at})
+          `;
+        }
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at
+          )
+          VALUES
+            ('x-codex-1', 'thread-codex', 'turn-codex', 'info', 'context-window.updated', 'tokens',
+              '{"provider":"codex","totalProcessedTokens":1000,"cumulativeUsage":{"inputTokens":900,"outputTokens":100,"cachedInputTokens":600}}',
+              1, '2026-09-30T06:00:00.000Z'),
+            ('x-codex-2', 'thread-codex', 'turn-codex', 'info', 'context-window.updated', 'tokens',
+              '{"provider":"codex","totalProcessedTokens":1500,"cumulativeUsage":{"inputTokens":1350,"outputTokens":150,"cachedInputTokens":1000}}',
+              2, '2026-09-30T06:05:00.000Z')
+        `;
+        return yield* (yield* RecapStatsQuery).getRecap(RECAP_INPUT);
+      }),
+    );
+
+    const missingEvidence = [
+      "missing restart evidence",
+      "repeated startup hooks",
+      "compact hook",
+      "clear hook",
+      "legacy hook",
+    ].includes(evidence);
+    const newNativeSession = evidence === "new native session";
+    const noParentUsage = evidence === "unversioned result" || evidence === "synthetic completion";
+    expect(recap.totals.tokens).toEqual({
+      user: noParentUsage ? 2_250 : newNativeSession ? 2_850 : missingEvidence ? 2_800 : 2_550,
+      automation: 0,
+      agent: 0,
+    });
+    expect(recap.totals.cacheReadTokens).toBe(
+      noParentUsage ? 1_510 : missingEvidence || newNativeSession ? 1_960 : 1_750,
+    );
+    expect(recap.models).toEqual([
+      { provider: "codex", model: "gpt-5-codex", turns: 0, tokens: 1_500 },
+      {
+        provider: "claudeAgent",
+        model: "claude-opus-5",
+        turns: 0,
+        tokens: noParentUsage ? 750 : newNativeSession ? 1_350 : missingEvidence ? 1_300 : 1_050,
+      },
+    ]);
   });
 
   it("refuses the recap when the Inbox is off for this build", async () => {

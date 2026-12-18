@@ -12,6 +12,7 @@ import {
   createLynxResourceReplacementPlugin,
   lynxBrowserEnvironmentRule,
   lynxAnnotationUrlRule,
+  lynxLoadTimeIntlRule,
   lynxAnnotationPunycodeRule,
   lynxQueryCoreEnvironmentRule,
   lynxWindowMemberDefines,
@@ -57,6 +58,7 @@ export default defineConfig({
       // runtime has jsdom's `window`, which the bundle does not.)
       config.module.rules.push(lynxBrowserEnvironmentRule);
       config.module.rules.push(lynxAnnotationUrlRule);
+      config.module.rules.push(lynxLoadTimeIntlRule);
       config.module.rules.push(lynxAnnotationPunycodeRule);
       config.module.rules.push({
         test: /\.ts$/,

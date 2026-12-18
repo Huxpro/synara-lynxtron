@@ -26,7 +26,7 @@ import {
   buildNativeSearchProjectCreateCommand,
 } from "./sidebarSearchActions.logic";
 import { buildLynxSidebarSearchActions } from "./sidebarSearchSpaceActions.logic";
-import { FeedbackDialogLynx, resolveNativeFeedbackContext } from "./FeedbackDialog.lynx";
+import { FeedbackDialogLynx } from "./FeedbackDialog.lynx";
 import {
   useSidebarSearchThreadsWithLoadedMessages,
   useSidebarThreadSearch,
@@ -150,15 +150,6 @@ export function SidebarSearchPaletteLynx(props: {
     }
   };
 
-  const activeThread = props.snapshot?.threads.find((thread) => thread.id === props.activeThreadId);
-  const activeProject = activeThread
-    ? props.snapshot?.projects.find((project) => project.id === activeThread.projectId)
-    : null;
-  const feedbackContext = useMemo(
-    () => resolveNativeFeedbackContext(activeThread, activeProject?.kind),
-    [activeProject?.kind, activeThread],
-  );
-
   return (
     <>
       <SidebarSearchPalette
@@ -198,12 +189,7 @@ export function SidebarSearchPaletteLynx(props: {
         filesystemBrowseEnabled
         appearanceEnabled
       />
-      <FeedbackDialogLynx
-        activeThreadId={props.activeThreadId}
-        open={feedbackOpen}
-        fallbackContext={feedbackContext}
-        onOpenChange={setFeedbackOpen}
-      />
+      <FeedbackDialogLynx open={feedbackOpen} onOpenChange={setFeedbackOpen} />
     </>
   );
 }

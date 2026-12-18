@@ -36,7 +36,10 @@ export function provideQueryCoreEnvironment(source, resourcePath, environmentMod
   return `import { queryCoreWindow as window } from ${JSON.stringify(environmentModule)};\n${source}`;
 }
 
+// A webpack loader receives its context as `this`.
+/* oxlint-disable no-this-in-exported-function */
 export default function queryCoreEnvironmentLoader(source) {
   const { environmentModule } = this.getOptions();
   return provideQueryCoreEnvironment(source, this.resourcePath, environmentModule);
 }
+/* oxlint-enable no-this-in-exported-function */

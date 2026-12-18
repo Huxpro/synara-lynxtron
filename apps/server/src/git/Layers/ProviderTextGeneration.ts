@@ -43,7 +43,6 @@ const makeProviderTextGeneration = Effect.gen(function* () {
   const gitCore = yield* GitCore;
   const gitHubCli = yield* GitHubCli;
 
-  // Optional style references must not block generation in empty/offline repositories.
   const readRepositoryWritingExamples = (cwd: string) =>
     Effect.all(
       {
@@ -139,9 +138,11 @@ const makeProviderTextGeneration = Effect.gen(function* () {
         ),
       );
 
-      const fallbackModelSelection = Selection.hasDedicatedTextGenerationProvider(requestedProvider)
-        ? undefined
-        : settings.textGenerationModelSelection;
+      const fallbackModelSelection =
+        Selection.hasDedicatedTextGenerationProvider(requestedProvider) ||
+        operation === "generateComposerPrediction"
+          ? undefined
+          : settings.textGenerationModelSelection;
       const selectedProvider = fallbackModelSelection?.provider ?? requestedProvider;
       if (!Selection.hasDedicatedTextGenerationProvider(selectedProvider)) {
         return yield* new TextGenerationError({
@@ -250,6 +251,10 @@ const makeProviderTextGeneration = Effect.gen(function* () {
       dispatch("generateThreadRecap", input, (service, routedInput) =>
         service.generateThreadRecap(routedInput),
       ),
+    generateComposerPrediction: (input) =>
+      dispatch("generateComposerPrediction", input, (service, routedInput) =>
+        service.generateComposerPrediction(routedInput),
+      ),
     generateProjectDigest: (input) =>
       dispatch("generateProjectDigest", input, (service, routedInput) =>
         service.generateProjectDigest(routedInput),
@@ -261,6 +266,10 @@ const makeProviderTextGeneration = Effect.gen(function* () {
     evaluateAutomationCompletion: (input) =>
       dispatch("evaluateAutomationCompletion", input, (service, routedInput) =>
         service.evaluateAutomationCompletion(routedInput),
+      ),
+    extractMemoryNotes: (input) =>
+      dispatch("extractMemoryNotes", input, (service, routedInput) =>
+        service.extractMemoryNotes(routedInput),
       ),
   } satisfies TextGen.TextGenerationShape;
 });

@@ -49,22 +49,28 @@ import {
   writeNativeBuildStamp,
   writeRunManifest,
 } from "./comparison-run.mjs";
+import { loadLynxDevtoolConnector } from "./lynx-devtool-connector.mjs";
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(scriptDirectory, "..");
-const defaultLynxDevtoolConnector =
-  "/Users/dev/.agents/skills/lynx-devtool/scripts/connector.mjs";
 
 export const COMPARISON_RENDERER_STORAGE_KEYS = Object.freeze([
   "synara:theme",
   "synara:app-settings:v1",
-  "synara:appsnap-welcome:v1",
   "synara:terminal-state:v1",
   "synara:right-dock-state:v1",
   "synara:recent-views:v1",
-  "synara:safari-access-onboarding:v1",
-  "synara:project-import-announcement:v1",
-  "synara:feature-tour:since-0.9.2:v1",
+]);
+
+// One-time sheets upstream opens over the app on first launch. Each stores
+// `{ acknowledged: boolean }`; the reset marks them seen so a cell compares the
+// app, not the sheet. Upstream v2.0.0 stopped interrupting first launch: the
+// Safari intro, the import, Remote Connections, iPhone and Beta sheets, the
+// AppSnap welcome and the automatic tour are gone; these are what is left.
+export const COMPARISON_ACKNOWLEDGED_ANNOUNCEMENT_KEYS = Object.freeze([
+  "synara:product-analytics-announcement:v1",
+  // Upstream v2.4.0: the launch dialog that announces the notch island and mini chat.
+  "synara:notch-island-announcement:v1",
 ]);
 
 // A key no app version knows, seeded into app settings so a workflow can prove
@@ -97,7 +103,6 @@ export const DEFAULT_DESKTOP_COMPARISON_OPTIONS = Object.freeze({
   systemAppearanceIntervalMs: null,
   terminal: "closed",
   dock: null,
-  appSnap: "acknowledged",
   chatFontSize: null,
   skipLynxDevtool: false,
   skipBuild: false,
@@ -105,6 +110,11 @@ export const DEFAULT_DESKTOP_COMPARISON_OPTIONS = Object.freeze({
   // that resolve targets from the running-application list (Computer Use) can
   // find them. A regular app gets a Dock icon and may take focus once at launch.
   regularApp: false,
+  // Both windows move past the bottom-right corner of the displays (macOS keeps a
+  // corner sliver visible) and Electron opens no DevTools window, so a launch does
+  // not cover the user's work; cells and workflows read the trees, not the screen.
+  // --onscreen-windows (or --regular-app, for Computer Use) shows them.
+  onscreenWindows: false,
   // Appends the message-formats fixture threads (scripts/message-formats-fixture.mjs)
   // to the cloned seed before the backend starts. The launch still certifies on the
   // canonical thread; the extra threads are reached from the sidebar.
@@ -133,6 +143,10 @@ export function parseDesktopComparisonArgs(argv) {
     }
     if (argument === "--regular-app") {
       options.regularApp = true;
+      continue;
+    }
+    if (argument === "--onscreen-windows") {
+      options.onscreenWindows = true;
       continue;
     }
     if (argument === "--message-formats") {
@@ -194,11 +208,6 @@ export function parseDesktopComparisonArgs(argv) {
         throw new Error("--dock requires git or browser.");
       }
       options.dock = value;
-    } else if (argument === "--appsnap") {
-      if (value !== "acknowledged" && value !== "welcome") {
-        throw new Error("--appsnap requires acknowledged or welcome.");
-      }
-      options.appSnap = value;
     } else if (argument === "--chat-font-size") {
       options.chatFontSize = parsePositiveInteger(value, argument);
       if (options.chatFontSize < 11 || options.chatFontSize > 18) {
@@ -345,6 +354,8 @@ export function prepareOwnedLynxtronRuntime(paths, options = {}) {
     }
   }
 }
+
+export const LYNXTRON_NO_STATE_RESTORE_ARGS = ["-ApplePersistenceIgnoreState", "YES"];
 
 export function ownedLynxtronPidsFromPs(output, executable) {
   return output
@@ -699,19 +710,15 @@ export function electronComparisonUrlMatches(candidateUrl, expectedUrl) {
   }
 }
 
-// First-run surfaces that are not part of any compared screen. The Safari intro
-// is answered "later" and the import announcement is marked seen for this
-// installation (the server's worktrees directory), exactly as a user would.
-export function comparisonRendererResetExpression(
-  theme,
-  appSnap = "acknowledged",
-  chatFontSize = null,
-  threadId = null,
-  installationKey = null,
-) {
+// Renderer state a comparison starts from: the kept keys, the theme, the settings a
+// run pins, the recent views, and every one-time sheet acknowledged.
+// The rail shows every destination: since upstream v2.3.0 both apps hide Tasks, Code
+// review, Automations, Hubs and Spaces by default, and the cells and workflows open
+// those pages from the rail.
+export function comparisonRendererResetExpression(theme, chatFontSize = null, threadId = null) {
   return `(() => { const state = Object.fromEntries(${JSON.stringify(
     COMPARISON_RENDERER_STORAGE_KEYS,
-  )}.flatMap((key) => { const value = localStorage.getItem(key); return value === null ? [] : [[key, value]]; })); const appSettings = JSON.parse(state['synara:app-settings:v1'] ?? '{}'); appSettings.enableProviderUpdateChecks = false; appSettings.enableTaskCompletionToasts = false; appSettings[${JSON.stringify(COMPARISON_UNKNOWN_SETTING.key)}] = ${JSON.stringify(COMPARISON_UNKNOWN_SETTING.value)}; if (${JSON.stringify(chatFontSize)} !== null) appSettings.chatFontSizePx = ${JSON.stringify(chatFontSize)}; state['synara:app-settings:v1'] = JSON.stringify(appSettings); if (${JSON.stringify(threadId)} !== null) state['synara:recent-views:v1'] = JSON.stringify({ state: { recentViews: [{ kind: 'thread', threadId: ${JSON.stringify(threadId)} }, { kind: 'settings', section: 'general' }] }, version: 0 }); localStorage.clear(); for (const [key, value] of Object.entries(state)) localStorage.setItem(key, value); localStorage.setItem('synara:theme', ${JSON.stringify(theme)}); localStorage.setItem('synara:safari-access-onboarding:v1', '"later"'); if (${JSON.stringify(installationKey)} !== null) for (const seenKey of ['synara:project-import-announcement:v1', 'synara:feature-tour:since-0.9.2:v1']) localStorage.setItem(seenKey, JSON.stringify([${JSON.stringify(installationKey)}])); if (${JSON.stringify(appSnap)} === 'welcome') localStorage.removeItem('synara:appsnap-welcome:v1'); else localStorage.setItem('synara:appsnap-welcome:v1', '{"acknowledged":true}'); location.reload(); })(); undefined`;
+  )}.flatMap((key) => { const value = localStorage.getItem(key); return value === null ? [] : [[key, value]]; })); const appSettings = JSON.parse(state['synara:app-settings:v1'] ?? '{}'); appSettings.enableProviderUpdateChecks = false; appSettings.enableTaskCompletionToasts = false; appSettings.hiddenRailItems = []; appSettings[${JSON.stringify(COMPARISON_UNKNOWN_SETTING.key)}] = ${JSON.stringify(COMPARISON_UNKNOWN_SETTING.value)}; if (${JSON.stringify(chatFontSize)} !== null) appSettings.chatFontSizePx = ${JSON.stringify(chatFontSize)}; state['synara:app-settings:v1'] = JSON.stringify(appSettings); if (${JSON.stringify(threadId)} !== null) state['synara:recent-views:v1'] = JSON.stringify({ state: { recentViews: [{ kind: 'thread', threadId: ${JSON.stringify(threadId)} }, { kind: 'settings', section: 'general' }] }, version: 0 }); localStorage.clear(); for (const [key, value] of Object.entries(state)) localStorage.setItem(key, value); localStorage.setItem('synara:theme', ${JSON.stringify(theme)}); for (const announcementKey of ${JSON.stringify(COMPARISON_ACKNOWLEDGED_ANNOUNCEMENT_KEYS)}) localStorage.setItem(announcementKey, '{"acknowledged":true}'); location.reload(); })(); undefined`;
 }
 
 /** Opens one singleton right-dock pane through the canonical Electron store. */
@@ -1002,6 +1009,9 @@ export function desktopComparisonCommands(options, paths, authToken, electronExe
         SYNARA_ALLOW_PARALLEL_INSTANCE: "1",
         // Both renderers open inactive so a comparison never steals focus.
         SYNARA_BACKGROUND_LAUNCH: "1",
+        ...(options.onscreenWindows || options.regularApp
+          ? {}
+          : { SYNARA_BACKGROUND_WINDOW_OFFSCREEN: "1" }),
         SYNARA_DESKTOP_AUTH_TOKEN: authToken,
         // Desktop main only honors a userData override on a marked source build;
         // without both, Electron would open the person's real Synara profile.
@@ -1015,12 +1025,19 @@ export function desktopComparisonCommands(options, paths, authToken, electronExe
     },
     lynx: {
       command: paths.ownedLynxtronExecutable,
-      args: [paths.lynxApp, comparisonLynxDeepLink(options)],
+      // The launcher ends this runtime with a signal, which macOS records as an
+      // unexpected quit and answers on the next launch with a "reopen its windows?"
+      // dialog in front of the person. The app restores its own window state, so
+      // AppKit's saved state is ignored for this process.
+      args: [paths.lynxApp, comparisonLynxDeepLink(options), ...LYNXTRON_NO_STATE_RESTORE_ARGS],
       cwd: paths.root,
       env: {
         NODE_ENV: "production",
         SYNARA_ALLOW_PARALLEL_INSTANCE: "1",
         SYNARA_BACKGROUND_LAUNCH: "1",
+        ...(options.onscreenWindows || options.regularApp
+          ? {}
+          : { SYNARA_BACKGROUND_WINDOW_OFFSCREEN: "1" }),
         SYNARA_ENABLE_DEVTOOL: "1",
         SYNARA_LYNX_USER_DATA_DIR: paths.lynxUserDataDir,
         SYNARA_MANAGED_RELAUNCH: "1",
@@ -1192,13 +1209,9 @@ async function verifyOwnedNativeThreadIdentity(
   requireSidebarIdentity = true,
   timeoutMs = 20_000,
 ) {
-  const connectorPath = process.env.LYNX_DEVTOOL_CONNECTOR?.trim() || defaultLynxDevtoolConnector;
-  if (!existsSync(connectorPath)) {
-    throw new Error(`Lynx DevTool connector is missing at ${connectorPath}.`);
-  }
-  const { createDefaultConnector } = await import(connectorPath);
+  const { createDefaultConnector, clientIdForPort } = await loadLynxDevtoolConnector();
   const connector = createDefaultConnector();
-  const clientId = `localhost:${port}`;
+  const clientId = clientIdForPort(port);
   const deadline = Date.now() + timeoutMs;
   let lastIdentity = null;
   let lastTextPreview = null;
@@ -1670,19 +1683,12 @@ async function configureElectronRenderer(
       "refreshing comparison providers",
       { retryTransient: true, timeoutMs: 30_000 },
     );
-    const installationKey = await cdp.evaluate(
-      "import('/src/nativeApi.ts').then(({ ensureNativeApi }) => ensureNativeApi().server.getConfig()).then((config) => config.worktreesDir ?? null)",
-      "reading the comparison installation key",
-      { retryTransient: true, timeoutMs: 30_000 },
-    );
     // The reset reloads the page synchronously at its end; it must not await.
     await cdp.evaluate(
       comparisonRendererResetExpression(
         comparisonThemeStorageValue(options.theme, options.themePack),
-        options.appSnap,
         options.chatFontSize,
         comparisonElectronAnchorThreadId(options),
-        typeof installationKey === "string" ? installationKey : null,
       ),
       "configuring the Electron comparison state",
       { awaitPromise: false },

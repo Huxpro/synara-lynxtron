@@ -1,12 +1,15 @@
-/**
- * MigrationsLive - Migration runner with inline loader
- *
- * Uses Migrator.make with fromRecord to define migrations inline.
- * All migrations are statically imported - no dynamic file system loading.
- *
- * Migrations run automatically when the MigrationLayer is provided,
- * ensuring the database schema is always up-to-date before the application starts.
- */
+import Migration0142 from "./Migrations/142_AuthAccessOrigin.ts";
+import Migration0140 from "./Migrations/140_RemoteAccessControls.ts";
+import Migration0139 from "./Migrations/139_RemoteConnectionPreferences.ts";
+import Migration0138 from "./Migrations/138_RemoteDeviceTrust.ts";
+import {
+  classifyAccountMigrationLineage,
+  migrationTrackerFingerprint,
+  validateAccountMigrationSchema,
+  type MigrationIdentity,
+} from "./AccountMigrationLineage.ts";
+import Migration0136 from "./Migrations/136_AccountUsageSync.ts";
+import Migration0137 from "./Migrations/137_AccountUsageSyncIdentity.ts";
 
 import * as Migrator from "effect/unstable/sql/Migrator";
 import * as Layer from "effect/Layer";
@@ -15,7 +18,10 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { MigrationLineageError, MigrationSchemaTooNewError } from "./Errors.ts";
 
-// Import all migrations statically
+import {
+  FORK_RETIRED_MIGRATION_IDENTITIES,
+  repairRevertedOptionalMcpConcurrency,
+} from "./forkRevertedMigrations.ts";
 import Migration0001 from "./Migrations/001_OrchestrationEvents.ts";
 import Migration0002 from "./Migrations/002_OrchestrationCommandReceipts.ts";
 import Migration0003 from "./Migrations/003_CheckpointDiffBlobs.ts";
@@ -150,18 +156,25 @@ import Migration0131 from "./Migrations/131_ProjectSourceFolders.ts";
 import Migration0132 from "./Migrations/132_ExternalMcpTurnCapacityRecovery.ts";
 import Migration0133 from "./Migrations/133_ProjectionTurnsWorkspaceInitialization.ts";
 import Migration0134 from "./Migrations/134_ProjectionThreadsForkSourceMessage.ts";
-import Migration0135 from "./Migrations/135_ExternalMcpOptionalConcurrency.ts";
+import Migration0135 from "./Migrations/135_ProjectionMessageTurnActivityIndex.ts";
+// Slots 136–140 are already released in the Remote lineage; new common migrations follow them.
+import Migration0141 from "./Migrations/141_ProjectionThreadsUsageLimitRecovery.ts";
+import Migration0143 from "./Migrations/143_UsageAnalyticsDeletedTokens.ts";
+import Migration0144 from "./Migrations/144_ProjectionThreadsPullRequestLinks.ts";
+import Migration0145 from "./Migrations/145_ProjectionThreadSessionSteering.ts";
+import Migration0146 from "./Migrations/146_AgentGatewayOperationWaves.ts";
+import Migration0147 from "./Migrations/147_ManagedAttachmentThumbnailQuota.ts";
+import Migration0148 from "./Migrations/148_SynMate.ts";
+import Migration0149 from "./Migrations/149_SynMateMessageState.ts";
+import Migration0150 from "./Migrations/150_SynMateApprovalRules.ts";
+import Migration0151 from "./Migrations/151_InboxChatRecaps.ts";
+import Migration0152 from "./Migrations/152_ImportedScopedAuth.ts";
+import Migration0153 from "./Migrations/153_ArchivedAntigravityUsageIdentity.ts";
+import Migration0154 from "./Migrations/154_AutomationWatchGate.ts";
+import Migration0155 from "./Migrations/155_MateMemoryCapture.ts";
+import Migration0156 from "./Migrations/156_ShellSnapshotRevision.ts";
+import Migration0157 from "./Migrations/157_MateParallelTasks.ts";
 
-/**
- * Migration loader with all migrations defined inline.
- *
- * Key format: "{id}_{name}" where:
- * - id: numeric migration ID (determines execution order)
- * - name: descriptive name for the migration
- *
- * Uses Migrator.fromRecord which parses the key format and
- * returns migrations sorted by ID.
- */
 export const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
   [2, "OrchestrationCommandReceipts", Migration0002],
@@ -216,9 +229,6 @@ export const migrationEntries = [
   [51, "ProfileStatsDeletedTokensModel", Migration0051],
   [52, "ProjectionThreadUserMessageSummaryIndex", Migration0052],
   [53, "BackfillThreadActivitySequence", Migration0053],
-  // Private development builds briefly recorded this tracker identity while
-  // exercising provider delivery. Keep the ID/name canonical as a no-op; the
-  // production cutover is registered independently at migration 64.
   [54, "DurableProviderCommandDelivery", Migration0054],
   [55, "ManagedAttachments", Migration0055],
   [56, "CommandReceiptFingerprints", Migration0056],
@@ -301,7 +311,29 @@ export const migrationEntries = [
   [132, "ExternalMcpTurnCapacityRecovery", Migration0132],
   [133, "ProjectionTurnsWorkspaceInitialization", Migration0133],
   [134, "ProjectionThreadsForkSourceMessage", Migration0134],
-  [135, "ExternalMcpOptionalConcurrency", Migration0135],
+  [135, "ProjectionMessageTurnActivityIndex", Migration0135],
+  [136, "AccountUsageSync", Migration0136],
+  [137, "AccountUsageSyncIdentity", Migration0137],
+  [138, "RemoteDeviceTrust", Migration0138],
+  [139, "RemoteConnectionPreferences", Migration0139],
+  [140, "RemoteAccessControls", Migration0140],
+  [141, "ProjectionThreadsUsageLimitRecovery", Migration0141],
+  [142, "AuthAccessOrigin", Migration0142],
+  [143, "UsageAnalyticsDeletedTokens", Migration0143],
+  [144, "ProjectionThreadsPullRequestLinks", Migration0144],
+  [145, "ProjectionThreadSessionSteering", Migration0145],
+  [146, "AgentGatewayOperationWaves", Migration0146],
+  [147, "ManagedAttachmentThumbnailQuota", Migration0147],
+  [148, "SynMate", Migration0148],
+  [149, "SynMateMessageState", Migration0149],
+  [150, "SynMateApprovalRules", Migration0150],
+  [151, "InboxChatRecaps", Migration0151],
+  [152, "ImportedScopedAuth", Migration0152],
+  [153, "ArchivedAntigravityUsageIdentity", Migration0153],
+  [154, "AutomationWatchGate", Migration0154],
+  [155, "MateMemoryCapture", Migration0155],
+  [156, "ShellSnapshotRevision", Migration0156],
+  [157, "MateParallelTasks", Migration0157],
 ] as const;
 
 export const makeMigrationLoader = (throughId?: number) =>
@@ -314,17 +346,8 @@ export const makeMigrationLoader = (throughId?: number) =>
   );
 
 /**
- * Highest migration ID whose content is identical across every supported
- * imported lineage. A name mismatch at or below this ID
- * means the database does not come from any known lineage, so re-running
- * migrations could destroy data — refuse to start instead.
- *
- * This boundary cannot be raised past 16 today: predecessor-lineage imports
- * (see `Migrations/032_ReconcileImportedSchemaLineage.ts`) record foreign names
- * from ID 17 onward and are repaired by the replay path below. Exported because
- * `MigrationBackup.inspectMigrationBackupPlan` gates the same way when it decides
- * whether a pre-migration backup is warranted. Renumbering regressions are
- * prevented at the source instead, by `scripts/check-migration-lineage.ts`.
+ * A name mismatch at or below this ID means an unknown lineage, so refuse to start.
+ * It cannot exceed 16: predecessor imports record foreign names from ID 17, repaired by the replay path.
  */
 export const LAST_SHARED_LINEAGE_MIGRATION_ID = 16;
 export const LATEST_MIGRATION_ID = Math.max(...migrationEntries.map(([id]) => id));
@@ -332,6 +355,41 @@ export const LATEST_MIGRATION_ID = Math.max(...migrationEntries.map(([id]) => id
 const canonicalMigrationNamesById: ReadonlyMap<number, string> = new Map(
   migrationEntries.map(([id, name]) => [id, name] as const),
 );
+
+/** Released main (including v1.1.0) reserved 136–140 and recorded the common migration at 141. */
+export const isReleasedMainMigrationGap = (
+  recordedNamesById: ReadonlyMap<number, string>,
+): boolean => {
+  const releasedEntries = migrationEntries.filter(([id]) => id <= 135 || id === 141);
+  return (
+    recordedNamesById.size === releasedEntries.length &&
+    releasedEntries.every(([id, name]) => recordedNamesById.get(id) === name)
+  );
+};
+
+export const planAccountMigrationRepair = (rows: readonly MigrationIdentity[]) =>
+  classifyAccountMigrationLineage(rows, canonicalMigrationNamesById);
+
+export const inspectAccountMigrationRepair = (rows: readonly MigrationIdentity[]) =>
+  Effect.gen(function* () {
+    const fail = (cause: unknown) =>
+      new MigrationLineageError({
+        firstDivergedId: rows.find((r) => r.name.startsWith("AccountUsageSync"))?.migration_id ?? 0,
+        expectedName: "recognized account lineage and schema",
+        recordedName: cause instanceof Error ? cause.message : String(cause),
+      });
+    const plan = yield* Effect.try({ try: () => planAccountMigrationRepair(rows), catch: fail });
+    if (!plan) return null;
+    const sql = yield* SqlClient.SqlClient;
+    const columns = yield* sql<Record<string, unknown>>`PRAGMA table_info(account_usage_sync)`;
+    if (columns.length === 0) return yield* Effect.fail(fail("Missing account_usage_sync table"));
+    const values = yield* sql<Record<string, unknown>>`SELECT * FROM account_usage_sync`;
+    yield* Effect.try({
+      try: () => validateAccountMigrationSchema(columns, values, plan.requiresIdentity),
+      catch: fail,
+    });
+    return plan;
+  });
 
 const IMPORTED_SCHEMA_RECONCILIATION_MIGRATION_ID = 32;
 
@@ -352,14 +410,6 @@ export function planLegacyMigration32Rename(
     : null;
 }
 
-/**
- * First canonical entry whose name is not recorded at the same ID, considering
- * only IDs the database claims to have applied.
- *
- * Shared by the alias pre-check, the replay path, and
- * `MigrationBackup.inspectMigrationBackupPlan`, so "this database will be
- * replayed" and "this database needs a backup first" can never disagree.
- */
 export const findFirstMigrationLineageDivergence = (
   recordedNamesById: ReadonlyMap<number, string>,
   highWaterMark: number,
@@ -367,27 +417,8 @@ export const findFirstMigrationLineageDivergence = (
   migrationEntries.find(([id, name]) => id <= highWaterMark && recordedNamesById.get(id) !== name);
 
 /**
- * A tracker identity that a *released* Synara build wrote for a migration whose
- * canonical ID later changed.
- *
- * v0.5.5 shipped `[54, "ProjectPullRequestPins"]`; v0.6.0 reserved 54 for the
- * private-build `DurableProviderCommandDelivery` identity and moved the pins
- * migration to 69. Without an entry here every v0.5.5 database is misread as a
- * foreign import, and the replay path wipes and re-runs every tracker row from
- * the divergence onward — destructive, and fatal on any database whose schema
- * is already partway into the newer range (migration 56 is a bare
- * `ALTER TABLE ... ADD COLUMN`, so it dies on `duplicate column name`).
- *
- * `historicalSlotRequiresRerun` is the reviewed answer to a single question:
- * does the migration Synara registers at `historicalId` *today* still need to
- * run on a database that recorded the historical identity? When it is `false`
- * the row is renamed to the canonical identity in place and nothing replays;
- * when it is `true` the row is removed so the migrator re-runs that one ID.
- *
- * The alias intentionally does *not* renumber the row to `currentId`: the
- * migrator gates purely on `max(migration_id)`, so moving the row to 69 would
- * skip migrations 54–68, which a v0.5.5 database has genuinely never applied.
- * The migration at `currentId` therefore re-runs, and must be idempotent.
+ * v0.5.5 recorded ProjectPullRequestPins at 54; unaliased, such DBs read as foreign imports and replay wipes their tracker rows.
+ * The alias does not renumber to currentId: the max(id) gate would skip 54-68, so currentId re-runs and must be idempotent.
  */
 export interface MigrationLineageAlias {
   readonly historicalId: number;
@@ -398,9 +429,6 @@ export interface MigrationLineageAlias {
 
 export const MIGRATION_LINEAGE_ALIASES: readonly MigrationLineageAlias[] = [
   {
-    // Shipped in v0.5.5. Migration 54 is now `Effect.void` (see
-    // `Migrations/054_ReservedDurableProviderCommandDelivery.ts`), so the slot
-    // needs no work on a database that already recorded it.
     historicalId: 54,
     historicalName: "ProjectPullRequestPins",
     currentId: 69,
@@ -412,32 +440,33 @@ export type MigrationLineageAliasRepair =
   | { readonly kind: "rename"; readonly migrationId: number; readonly name: string }
   | { readonly kind: "remove"; readonly migrationId: number };
 
-/**
- * Metadata-only repairs that turn a recorded tracker carrying known historical
- * identities into an exact prefix of the canonical lineage.
- *
- * Returns an empty list unless *every* remaining (id, name) pair lines up
- * afterwards, so a tracker that also diverges for unrelated reasons falls
- * through to the unchanged replay path.
- */
 export const planMigrationLineageAliasRepairs = (
   recordedNamesById: ReadonlyMap<number, string>,
 ): readonly MigrationLineageAliasRepair[] => {
   const applicable = MIGRATION_LINEAGE_ALIASES.filter(
     (alias) =>
       recordedNamesById.get(alias.historicalId) === alias.historicalName &&
-      // The historical identity must actually be a divergence today...
       canonicalMigrationNamesById.get(alias.historicalId) !== alias.historicalName &&
-      // ...and the alias must still point at where that migration now lives, so
-      // a stale table degrades to the old behavior instead of corrupting one.
       canonicalMigrationNamesById.get(alias.currentId) === alias.historicalName,
   );
-  if (applicable.length === 0) {
+  // Fork: identities this fork's earlier builds recorded for a migration that
+  // upstream reverted (forkRevertedMigrations.ts). The row is removed, so the
+  // migration upstream registers at that ID today runs.
+  const retired = FORK_RETIRED_MIGRATION_IDENTITIES.filter(
+    (identity) =>
+      recordedNamesById.get(identity.id) === identity.name &&
+      canonicalMigrationNamesById.get(identity.id) !== identity.name,
+  );
+  if (applicable.length === 0 && retired.length === 0) {
     return [];
   }
 
   const repaired = new Map(recordedNamesById);
   const repairs: MigrationLineageAliasRepair[] = [];
+  for (const identity of retired) {
+    repaired.delete(identity.id);
+    repairs.push({ kind: "remove", migrationId: identity.id });
+  }
   for (const alias of applicable) {
     const canonicalName = canonicalMigrationNamesById.get(alias.historicalId);
     if (alias.historicalSlotRequiresRerun || canonicalName === undefined) {
@@ -456,36 +485,10 @@ export const planMigrationLineageAliasRepairs = (
   return repairs;
 };
 
-/**
- * Repairs the migration tracker of an imported legacy database before the
- * migrator runs.
- *
- * Imported databases can carry their own `effect_sql_migrations` rows,
- * recorded under that lineage's migration names
- * at the same numeric IDs. The migrator gates purely on max(migration_id), so
- * once the imported tracker's high-water mark reaches Synara's latest ID,
- * every Synara migration is skipped silently and startup crashes on missing
- * columns such as `projection_threads.env_mode`. Renumbering self-heal
- * migrations past the legacy IDs (#023, then #032) loses that race whenever
- * the legacy lineage ships more migrations.
- *
- * Instead, compare the recorded (id, name) pairs against Synara's lineage and
- * delete every tracker row from the first divergence onward. The migrator
- * then re-runs those migrations in order; every migration past
- * {@link LAST_SHARED_LINEAGE_MIGRATION_ID} is idempotent, so re-running them
- * over a legacy-evolved schema is safe and loses no data.
- *
- * Divergences caused by Synara renumbering one of its *own* released
- * migrations are handled first and separately, through
- * {@link MIGRATION_LINEAGE_ALIASES}: those trackers are repaired in place
- * rather than truncated, because the rows below the divergence are genuinely
- * ours and the schema they describe is genuinely applied.
- */
+/** The migrator gates on max(migration_id); an imported tracker at the latest ID skips all migrations, so re-run from the divergence. */
 export const reconcileMigrationLineage = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  // The tracker table (Migrator's default name) does not exist before the
-  // first migration run on a fresh database.
   const trackerTables = yield* sql<{ readonly name: string }>`
     SELECT name FROM sqlite_master
     WHERE type = 'table' AND name = 'effect_sql_migrations'
@@ -497,6 +500,29 @@ export const reconcileMigrationLineage = Effect.gen(function* () {
   let recorded = yield* sql<{ readonly migration_id: number; readonly name: string }>`
     SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id ASC
   `;
+  const accountRepair = yield* inspectAccountMigrationRepair(recorded);
+  if (accountRepair) {
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const current =
+          yield* sql<MigrationIdentity>`SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id ASC`;
+        if (migrationTrackerFingerprint(current) !== accountRepair.fingerprint) {
+          return yield* Effect.fail(
+            new MigrationLineageError({
+              firstDivergedId: accountRepair.resumeAfter + 1,
+              expectedName: "unchanged tracker",
+              recordedName: "tracker changed during repair",
+            }),
+          );
+        }
+        for (const row of accountRepair.removeTrackerRows) {
+          yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id = ${row.migration_id} AND name = ${row.name}`;
+        }
+      }),
+    );
+    recorded =
+      yield* sql<MigrationIdentity>`SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id ASC`;
+  }
   const recordedNamesBeforeCanonicalization = new Map(
     recorded.map((row) => [row.migration_id, row.name]),
   );
@@ -511,10 +537,6 @@ export const reconcileMigrationLineage = Effect.gen(function* () {
       SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id ASC
     `;
   }
-  // A released Synara build may have recorded a migration under an ID it no
-  // longer occupies. That is a tracker-metadata problem, not a foreign lineage:
-  // repair the affected rows in place and leave every other row untouched, so
-  // the migrator still runs exactly the migrations this database has not seen.
   const aliasRepairs = planMigrationLineageAliasRepairs(
     new Map(recorded.map((row) => [row.migration_id, row.name])),
   );
@@ -555,10 +577,6 @@ export const reconcileMigrationLineage = Effect.gen(function* () {
   const recordedNamesById = new Map(recorded.map((row) => [row.migration_id, row.name]));
   const diverged = findFirstMigrationLineageDivergence(recordedNamesById, highWaterMark);
   if (diverged === undefined) {
-    // An exact known prefix followed by unknown migrations is a database from
-    // a newer Synara build. Continuing would expose it to stale writable
-    // repositories and background services, so fail before the migrator can
-    // mutate either schema or tracker state.
     if (highWaterMark > LATEST_MIGRATION_ID) {
       return yield* Effect.fail(
         new MigrationSchemaTooNewError({
@@ -585,26 +603,12 @@ export const reconcileMigrationLineage = Effect.gen(function* () {
   yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= ${firstDivergedId}`;
 });
 
-/**
- * Migrator run function - no schema dumping needed
- * Uses the base Migrator.make without platform dependencies
- */
 const run = Migrator.make({});
 
 export interface RunMigrationsOptions {
   readonly toMigrationInclusive?: number | undefined;
 }
 
-/**
- * Run all pending migrations.
- *
- * Creates the migrations tracking table (effect_sql_migrations) if it doesn't exist,
- * then runs any migrations with ID greater than the latest recorded migration.
- *
- * Returns array of [id, name] tuples for migrations that were run.
- *
- * @returns Effect containing array of executed migrations
- */
 export const runMigrations = ({ toMigrationInclusive }: RunMigrationsOptions = {}) =>
   Effect.gen(function* () {
     yield* reconcileMigrationLineage;
@@ -614,27 +618,12 @@ export const runMigrations = ({ toMigrationInclusive }: RunMigrationsOptions = {
         : `Running migrations 1 through ${toMigrationInclusive}...`,
     );
     const executedMigrations = yield* run({ loader: makeMigrationLoader(toMigrationInclusive) });
+    // Fork: see forkRevertedMigrations.ts.
+    yield* repairRevertedOptionalMcpConcurrency;
     yield* Effect.log("Migrations ran successfully").pipe(
       Effect.annotateLogs({ migrations: executedMigrations.map(([id, name]) => `${id}_${name}`) }),
     );
     return executedMigrations;
   });
 
-/**
- * Layer that runs migrations when the layer is built.
- *
- * Use this to ensure migrations run before your application starts.
- * Migrations are run automatically - no separate script is needed.
- *
- * @example
- * ```typescript
- * import { MigrationsLive } from "@acme/db/Migrations"
- * import * as SqliteClient from "@acme/db/SqliteClient"
- *
- * // Migrations run automatically when SqliteClient is provided
- * const AppLayer = MigrationsLive.pipe(
- *   Layer.provideMerge(SqliteClient.layer({ filename: "database.sqlite" }))
- * )
- * ```
- */
 export const MigrationsLive = Layer.effectDiscard(runMigrations());

@@ -49,7 +49,7 @@ describe("Native app toast delivery", () => {
     const actionButton = elementTree.root?.querySelector(".LynxToastActions .LxButton");
     fireEvent.tap(actionButton!);
     expect(action).toHaveBeenCalledTimes(1);
-    fireEvent.tap(elementTree.root?.querySelector(".LynxToastClose")!);
+    fireEvent.tap(elementTree.root!.querySelector(".LynxToastClose")!);
     expect(closed).toHaveBeenCalledTimes(1);
     expect(readLynxToasts()).toEqual([]);
   });

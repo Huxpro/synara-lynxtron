@@ -1,6 +1,9 @@
-// Hub-only UI: reads the worker's existing detail stream and sends human choices
-// through the same command helper as the thread. No agent-facing approval API.
-import type { ProjectId, ThreadId } from "@synara/contracts";
+import type {
+  ApprovalRequestId,
+  ProjectId,
+  ProviderApprovalDecision,
+  ThreadId,
+} from "@synara/contracts";
 import { pendingRequestInstanceKey } from "@synara/shared/threadSummary";
 import { useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -18,21 +21,25 @@ import { Button } from "../../ui/button";
 import { toastManager } from "../../ui/toast";
 import { ComposerPendingApprovalPanel } from "../ComposerPendingApprovalPanel";
 import { respondToThreadApproval } from "../respondToThreadApproval";
+import { useTranslation } from "~/i18n";
 
-export function HubPendingApprovals({
-  threadIds,
-  hubProjectId,
-  coordinatorThreadId,
-  onOpenThread,
-}: {
+export interface HubPendingApprovalsProps {
   threadIds: readonly ThreadId[];
   hubProjectId?: ProjectId;
   coordinatorThreadId?: ThreadId;
+  visibleThreads?: ReadonlySet<ThreadId | null> | undefined;
+  openWorkerThreadId?: ThreadId | null;
   onOpenThread: (threadId: ThreadId) => void;
-}) {
-  // Shell attention arrives even for workers never opened in this client. Only
-  // retain pending workers, keeping idle Hub members out of the stream budget.
-  const pendingThreadIds = useStore(
+}
+
+export function useHubPendingApprovalThreadIds({
+  threadIds,
+  hubProjectId,
+  coordinatorThreadId,
+  visibleThreads,
+  openWorkerThreadId,
+}: Omit<HubPendingApprovalsProps, "onOpenThread">): ThreadId[] {
+  return useStore(
     useShallow((state) =>
       [
         ...new Set([
@@ -47,16 +54,97 @@ export function HubPendingApprovals({
       ].filter(
         (id) =>
           id !== coordinatorThreadId &&
+          id !== openWorkerThreadId &&
+          !visibleThreads?.has(id) &&
           (state.sidebarThreadSummaryById[id]?.hasPendingApprovals ??
             state.threadShellById?.[id]?.hasPendingApprovals),
       ),
     ),
   );
+}
+
+export function useThreadPendingApprovals(threadId: ThreadId | null): {
+  readonly thread: Thread | null;
+  readonly approvals: PendingApproval[] | null;
+} {
+  useEffect(() => (threadId ? retainThreadDetailSubscription(threadId) : undefined), [threadId]);
+  const thread = useStore(useMemo(() => createThreadSelector(threadId), [threadId])) ?? null;
+  const approvals = useMemo(
+    () =>
+      thread && canSessionAnswerPendingRequests(thread.session)
+        ? derivePendingApprovals(thread.activities, thread.pendingInteractions, {
+            authoritativeHasPending: thread.hasPendingApprovals,
+            latestTurnId: thread.latestTurn?.turnId,
+          })
+        : null,
+    [thread],
+  );
+  return { thread, approvals };
+}
+
+/** React Compiler cannot lower try/finally, so this lives outside the component. */
+async function respondReportingFailure(
+  respond: () => Promise<unknown>,
+  report: (error: unknown) => void,
+  settle: () => void,
+): Promise<void> {
+  try {
+    await respond();
+  } catch (error) {
+    report(error);
+    throw error;
+  } finally {
+    settle();
+  }
+}
+
+export function useThreadApprovalResponder(thread: Thread | null) {
+  const { t } = useTranslation();
+  const [responding, setResponding] = useState(false);
+  const respond = async (
+    requestId: ApprovalRequestId,
+    decision: ProviderApprovalDecision,
+    lifecycleGeneration?: string,
+    requestKind?: PendingApproval["requestKind"],
+  ): Promise<void> => {
+    if (!thread) return;
+    setResponding(true);
+    await respondReportingFailure(
+      () =>
+        respondToThreadApproval({
+          threadId: thread.id,
+          requestId,
+          decision,
+          lifecycleGeneration,
+          requestKind,
+          runtimeMode:
+            useComposerDraftStore.getState().draftsByThreadId[thread.id]?.runtimeMode ??
+            thread.runtimeMode,
+        }),
+      (error) =>
+        toastManager.add({
+          type: "error",
+          title: t("workspace:couldnTSendYourAnswer"),
+          description:
+            error instanceof Error ? error.message : t("workspace:tryAgainFromTheThread"),
+        }),
+      () => setResponding(false),
+    );
+  };
+  return { responding, respond };
+}
+
+export function HubPendingApprovals(props: HubPendingApprovalsProps) {
+  const { t } = useTranslation();
+  const pendingThreadIds = useHubPendingApprovalThreadIds(props);
   if (pendingThreadIds.length === 0) return null;
   return (
-    <section aria-label="Thread approvals" className="mb-2 max-h-[45vh] space-y-3 overflow-y-auto">
+    <section
+      aria-label={t("workspace:threadApprovals")}
+      className="mb-2 max-h-[45vh] space-y-3 overflow-y-auto"
+    >
       {pendingThreadIds.map((id) => (
-        <HubThreadApprovals key={id} threadId={id} onOpenThread={onOpenThread} />
+        <HubThreadApprovals key={id} threadId={id} onOpenThread={props.onOpenThread} />
       ))}
     </section>
   );
@@ -69,13 +157,9 @@ function HubThreadApprovals({
   threadId: ThreadId;
   onOpenThread: (id: ThreadId) => void;
 }) {
-  useEffect(() => retainThreadDetailSubscription(threadId), [threadId]);
-  const thread = useStore(useMemo(() => createThreadSelector(threadId), [threadId]));
-  if (!thread || !canSessionAnswerPendingRequests(thread.session)) return null;
-  const approvals = derivePendingApprovals(thread.activities, thread.pendingInteractions, {
-    authoritativeHasPending: thread.hasPendingApprovals,
-    latestTurnId: thread.latestTurn?.turnId,
-  });
+  const { t } = useTranslation();
+  const { thread, approvals } = useThreadPendingApprovals(threadId);
+  if (!thread || !approvals) return null;
   return (
     <div className="space-y-2">
       <Button
@@ -87,7 +171,7 @@ function HubThreadApprovals({
         {thread.title}
       </Button>
       {approvals.length === 0 ? (
-        <p className="text-ui-sm text-muted-foreground">Loading approval…</p>
+        <p className="text-ui-sm text-muted-foreground">{t("workspace:loadingApproval")}</p>
       ) : (
         approvals.map((approval) => (
           <HubApprovalCard
@@ -102,36 +186,13 @@ function HubThreadApprovals({
 }
 
 function HubApprovalCard({ thread, approval }: { thread: Thread; approval: PendingApproval }) {
-  const [responding, setResponding] = useState(false);
+  const { responding, respond } = useThreadApprovalResponder(thread);
   return (
     <ComposerPendingApprovalPanel
       approval={approval}
       pendingCount={1}
       isResponding={responding}
-      onRespond={async (requestId, decision, lifecycleGeneration, requestKind) => {
-        setResponding(true);
-        try {
-          await respondToThreadApproval({
-            threadId: thread.id,
-            requestId,
-            decision,
-            lifecycleGeneration,
-            requestKind,
-            runtimeMode:
-              useComposerDraftStore.getState().draftsByThreadId[thread.id]?.runtimeMode ??
-              thread.runtimeMode,
-          });
-        } catch (error) {
-          toastManager.add({
-            type: "error",
-            title: "Couldn't send your answer",
-            description: error instanceof Error ? error.message : "Try again from the thread.",
-          });
-          throw error;
-        } finally {
-          setResponding(false);
-        }
-      }}
+      onRespond={respond}
     />
   );
 }

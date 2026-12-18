@@ -1,7 +1,93 @@
+import {
+  CanvasStreamEvent,
+  CanvasBindChatInput,
+  CanvasCreateInput,
+  CanvasDuplicateInput,
+  CanvasFolder,
+  CanvasListInput,
+  CanvasListResult,
+  CanvasPageChangeInput,
+  CanvasPageLayoutInput,
+  CanvasResource,
+  CanvasResourceUpdateInput,
+  CanvasWork,
+  CanvasWorkInput,
+  CanvasAddFontInput,
+  CanvasAssetData,
+  CanvasAssetInput,
+  CanvasCopyAssetsInput,
+  CanvasCopyAssetsResult,
+  CanvasCommentChangeInput,
+  CanvasEditLayersInput,
+  CanvasEditResult,
+  CanvasFontCatalog,
+  CanvasImportImageInput,
+  CanvasRestoreFramesInput,
+  CanvasRestoreTurnInput,
+  CanvasSubmitRenderInput,
+  CanvasSubmitRenderResult,
+  CanvasChatSelectionInput,
+  CanvasTurnActivityInput,
+  CanvasTurnActivityResult,
+} from "./canvasLibrary";
+import {
+  ServerDesktopUpdateInput,
+  ServerDesktopUpdateResult,
+  ServerDesktopUpdateStatus,
+} from "./desktopUpdate";
+import {
+  AccountSaveInboxRecapInput,
+  SavedInboxRecap,
+  ListSavedInboxRecapsInput,
+  ListSavedInboxRecapsResponse,
+  SavedInboxRecapIdInput,
+} from "./inboxRecaps";
+import { RemoteAgentCall, RemoteAgentResult } from "./remoteAgentGateway";
+import {
+  RemoteThreadHandoffInput,
+  RemoteThreadHandoffReceiveInput,
+  RemoteThreadHandoffResult,
+  RemoteThreadHandoffSource,
+  RemoteThreadHandoffTranscript,
+  RemoteThreadHandoffWorkspaceInput,
+  RemoteThreadHandoffWorkspaceResult,
+} from "./remoteThreadHandoff";
+import { RemoteAccessInput, RemoteAccessResult } from "./remotePairing";
+import {
+  EditorDebugStartInput,
+  EditorDebugStartResult,
+  EditorDebugActionInput,
+  EditorDebugActionResult,
+  EditorDebugPollInput,
+  EditorDebugSnapshot,
+} from "./editorDebug";
 import { Schema } from "effect";
+import { EditorIntelligenceInput, EditorIntelligenceResult } from "./editorIntelligence";
 import * as Rpc from "effect/unstable/rpc/Rpc";
 import * as RpcGroup from "effect/unstable/rpc/RpcGroup";
 
+import {
+  AccountHost,
+  AccountDeleteInput,
+  AccountAuthenticateOtpInput,
+  AccountBeginSsoInput,
+  AccountBeginSsoResult,
+  AccountCompleteSsoInput,
+  AccountMe,
+  AccountOpenVerificationUrlInput,
+  AccountSendOtpInput,
+  AccountSendOtpResult,
+  AccountStatus,
+  AccountUpdateProfileInput,
+  AccountUploadAvatarInput,
+} from "./account";
+import { GrantResponse, ListDevicesResponse } from "./hostAuth";
+import { AccountUsageSummaryInput, UsageSummary } from "./accountUsage";
+import {
+  AccountBillingCheckoutRequest,
+  AccountBillingRedirect,
+  AccountBillingStatus,
+} from "./accountBilling";
 import {
   AutomationCancelRunInput,
   AutomationCancelRunResult,
@@ -30,6 +116,49 @@ import {
   TodoStreamEvent,
   TodoUpdateInput,
 } from "./todo";
+import { SecretRequestAnswerInput } from "./secretRequest";
+import {
+  Mate,
+  MateMergeProof,
+  MateStreamEvent,
+  MatesCancelDelegationInput,
+  MatesCardActionInput,
+  MatesCardActionResult,
+  MatesCreateInput,
+  MatesEnsureMainInput,
+  MatesListInput,
+  MatesMergeInput,
+  MatesApplyLocalInput,
+  MatesApplyLocalResult,
+  MatesMergeProofInput,
+  MatesMergeResult,
+  MatesRemoveInput,
+  MatesSnapshot,
+  MatesStopAllInput,
+  MatesStopAllResult,
+  MatesReactInput,
+  MatesMarkReadInput,
+  MatesAddRuleInput,
+  MatesRemoveRuleInput,
+  MateMessageReactions,
+  MatesSubscribeInput,
+  MatesSuggestInput,
+  MatesSuggestResult,
+  MatesUpdateBranchInput,
+  MatesUpdateInput,
+  MatesUpdateSettingsInput,
+  MateSettings,
+  MateDelegation,
+} from "./mates";
+import {
+  ChatRecapStreamEvent,
+  ChatRecapsListInput,
+  ChatRecapsListResult,
+  ChatRecapsMarkAllReadInput,
+  ChatRecapsMarkReadInput,
+  ChatRecapsMarkReadResult,
+  ChatRecapsSubscribeInput,
+} from "./chatRecaps";
 import {
   ProjectAgentConfigureInput,
   ProjectAgentLinkProjectInput,
@@ -91,8 +220,22 @@ import {
   ExternalMcpIntegration,
   ExternalMcpRefreshPairingInput,
   ExternalMcpRevokeIntegrationInput,
-  ExternalMcpUpdateIntegrationInput,
 } from "./externalMcp";
+import {
+  McpConnector,
+  McpConnectorConnectRequest,
+  McpConnectorConnectResult,
+  McpConnectorDisconnectInput,
+  McpConnectorDisconnectResult,
+  McpConnectorSetup,
+  McpConnectorProposal,
+  McpConnectorResolveProposalInput,
+  McpConnectorResolveProposalResult,
+  McpConnectorGetProposalInput,
+  McpConnectorPairedProposal,
+  McpConnectorCompleteAuthorizationInput,
+  McpConnectorCompleteAuthorizationResult,
+} from "./mcpConnectors";
 import {
   DEVICE_WS_METHODS,
   DeviceAttachInput,
@@ -163,7 +306,11 @@ import {
   ThreadComputerState,
 } from "./computer";
 import { ComputerGetAuditHistoryInput, ComputerGetAuditHistoryResult } from "./computerAudit";
-import { FilesystemBrowseInput, FilesystemBrowseResult } from "./filesystem";
+import {
+  FilesystemBrowseInput,
+  FilesystemBrowseResult,
+  FilesystemCreateFolderInput,
+} from "./filesystem";
 import {
   GitHubProjectProvisionInput,
   GitHubProjectProvisionProgressEvent,
@@ -201,6 +348,8 @@ import {
   GitWorkingTreeDiffStatsResult,
   GitRemoveIndexLockInput,
   GitRemoveWorktreeInput,
+  GitRunWorktreeSetupInput,
+  GitRunWorktreeSetupResult,
   GitResolvePullRequestResult,
   GitRunStackedActionInput,
   GitStageFilesInput,
@@ -221,6 +370,7 @@ import {
 import {
   PullRequestActionInput,
   PullRequestCommentInput,
+  PullRequestEditTitleInput,
   PullRequestActionResult,
   PullRequestDetail,
   PullRequestDetailInput,
@@ -250,10 +400,16 @@ import {
   OrchestrationImportThreadInput,
   OrchestrationImportThreadResult,
   OrchestrationRpcSchemas,
-  OrchestrationShellStreamItem,
-  OrchestrationThreadStreamItem,
+  OrchestrationShellSnapshot,
+  OrchestrationShellWireStreamItem,
+  OrchestrationThreadWireStreamItem,
 } from "./orchestration";
-import { ProviderCompactThreadInput } from "./provider";
+
+import {
+  ProviderCompactThreadInput,
+  ProviderPrewarmThreadInput,
+  ProviderPrewarmThreadResult,
+} from "./provider";
 import {
   ProviderGetComposerCapabilitiesInput,
   ProviderComposerCapabilities,
@@ -293,6 +449,8 @@ import {
   ProjectResolveWorkspaceFileReferencesResult,
   ProjectResolveOutOfRootFileReferenceInput,
   ProjectResolveOutOfRootFileReferenceResult,
+  ProjectResolveEntryInput,
+  ProjectResolveEntryResult,
   ProjectRunDevServerInput,
   ProjectRunDevServerResult,
   ProjectSearchEntriesInput,
@@ -315,6 +473,8 @@ import {
   ServerReadThreadDiagnosticsResult,
   ServerGenerateAutomationIntentInput,
   ServerGenerateAutomationIntentResult,
+  ServerGenerateComposerPredictionInput,
+  ServerGenerateComposerPredictionResult,
   ServerGenerateThreadRecapInput,
   ServerGenerateThreadRecapResult,
   ServerGetEnvironmentResult,
@@ -327,6 +487,8 @@ import {
   ServerLifecycleStreamEvent,
   ServerGetSettingsResult,
   ServerKeepAwakeUpdatedPayload,
+  ServerPreviewWebsiteInput,
+  ServerPreviewWebsiteResult,
   ServerListLocalServersResult,
   ServerListWorktreesResult,
   ServerProviderUpdateError,
@@ -364,8 +526,30 @@ import {
   StatsGetProfileTokenStatsResult,
   StatsGetRecapInput,
   StatsGetRecapResult,
+  StatsGetUsageAnalyticsInput,
+  StatsGetUsageAnalyticsResult,
 } from "./stats";
-import { WS_METHODS } from "./ws";
+import {
+  HostsEnrollmentResult,
+  HostsHostInput,
+  HostsRevokeDeviceInput,
+  HostsUpdateInput,
+  WS_METHODS,
+} from "./ws";
+import { LinkDeviceApproveRequest } from "./hostAuth";
+import { EndHostSessionInput, ListHostSessionsResponse } from "./hostSessions";
+import {
+  HostConnection,
+  HostsConnectInput,
+  HostsDisconnectInput,
+  ListHostConnectionsResponse,
+} from "./hostConnection";
+import {
+  ConfirmSyncKeyPairingRequest,
+  SyncKeyPairingCode,
+  SyncKeyPairingRequest,
+} from "./hostSecrets";
+import { ListHostsResponse } from "./account";
 import {
   WS_BOOTSTRAP_METHOD,
   WsBootstrapNegotiateInput,
@@ -373,7 +557,6 @@ import {
   WsCompatibilityError,
 } from "./wsCompatibility";
 
-/** Retry only the affected orchestration subscription from its last applied cursor. */
 export const ORCHESTRATION_STREAM_OVERFLOW_CODE = "ORCHESTRATION_STREAM_OVERFLOW";
 
 export class WsRpcError extends Schema.TaggedErrorClass<WsRpcError>()("WsRpcError", {
@@ -382,6 +565,7 @@ export class WsRpcError extends Schema.TaggedErrorClass<WsRpcError>()("WsRpcErro
   code: Schema.optional(Schema.String),
   retryable: Schema.optional(Schema.Boolean),
   retryAfterMs: Schema.optional(Schema.Number),
+  remainingAttempts: Schema.optional(Schema.Number),
 }) {}
 
 export const WsBootstrapNegotiateRpc = Rpc.make(WS_BOOTSTRAP_METHOD, {
@@ -420,6 +604,24 @@ export const WsListProjectImportsRpc = Rpc.make(ORCHESTRATION_WS_METHODS.listPro
   error: WsRpcError,
 });
 
+export const WsListProjectImportThreadsRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.listProjectImportThreads,
+  {
+    payload: OrchestrationRpcSchemas.listProjectImportThreads.input,
+    success: OrchestrationRpcSchemas.listProjectImportThreads.output,
+    error: WsRpcError,
+  },
+);
+
+export const WsFindProjectImportSessionsRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.findProjectImportSessions,
+  {
+    payload: OrchestrationRpcSchemas.findProjectImportSessions.input,
+    success: OrchestrationRpcSchemas.findProjectImportSessions.output,
+    error: WsRpcError,
+  },
+);
+
 export const WsLoadProjectImportHistoryRpc = Rpc.make(
   ORCHESTRATION_WS_METHODS.loadProjectImportHistory,
   {
@@ -454,7 +656,7 @@ export const WsOrchestrationGetShellSnapshotRpc = Rpc.make(
   ORCHESTRATION_WS_METHODS.getShellSnapshot,
   {
     payload: OrchestrationRpcSchemas.getShellSnapshot.input,
-    success: OrchestrationRpcSchemas.getShellSnapshot.output,
+    success: OrchestrationShellSnapshot,
     error: WsRpcError,
   },
 );
@@ -470,6 +672,21 @@ export const WsOrchestrationGetTurnDiffRpc = Rpc.make(ORCHESTRATION_WS_METHODS.g
   success: OrchestrationRpcSchemas.getTurnDiff.output,
   error: WsRpcError,
 });
+
+export const WsOrchestrationArtifactRpc = Rpc.make(ORCHESTRATION_WS_METHODS.artifact, {
+  payload: OrchestrationRpcSchemas.artifact.input,
+  success: OrchestrationRpcSchemas.artifact.output,
+  error: WsRpcError,
+});
+
+export const WsOrchestrationGetInlineVisualRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.getInlineVisual,
+  {
+    payload: OrchestrationRpcSchemas.getInlineVisual.input,
+    success: OrchestrationRpcSchemas.getInlineVisual.output,
+    error: WsRpcError,
+  },
+);
 
 export const WsOrchestrationGetFullThreadDiffRpc = Rpc.make(
   ORCHESTRATION_WS_METHODS.getFullThreadDiff,
@@ -530,7 +747,7 @@ export const WsOrchestrationPrepareQuitResumeRpc = Rpc.make(
 
 export const WsOrchestrationSubscribeShellRpc = Rpc.make(ORCHESTRATION_WS_METHODS.subscribeShell, {
   payload: OrchestrationRpcSchemas.subscribeShell.input,
-  success: OrchestrationShellStreamItem,
+  success: OrchestrationShellWireStreamItem,
   error: WsRpcError,
   stream: true,
 });
@@ -548,7 +765,7 @@ export const WsOrchestrationSubscribeThreadRpc = Rpc.make(
   ORCHESTRATION_WS_METHODS.subscribeThread,
   {
     payload: OrchestrationRpcSchemas.subscribeThread.input,
-    success: OrchestrationThreadStreamItem,
+    success: OrchestrationThreadWireStreamItem,
     error: WsRpcError,
     stream: true,
   },
@@ -609,6 +826,28 @@ export const WsProjectsPrewarmSearchIndexRpc = Rpc.make(WS_METHODS.projectsPrewa
   error: WsRpcError,
 });
 
+export const WsEditorDebugStartRpc = Rpc.make(WS_METHODS.editorDebugStart, {
+  payload: EditorDebugStartInput,
+  success: EditorDebugStartResult,
+  error: WsRpcError,
+});
+export const WsEditorDebugActionRpc = Rpc.make(WS_METHODS.editorDebugAction, {
+  payload: EditorDebugActionInput,
+  success: EditorDebugActionResult,
+  error: WsRpcError,
+});
+export const WsEditorDebugPollRpc = Rpc.make(WS_METHODS.editorDebugPoll, {
+  payload: EditorDebugPollInput,
+  success: EditorDebugSnapshot,
+  error: WsRpcError,
+});
+
+export const WsEditorIntelligenceRpc = Rpc.make(WS_METHODS.editorIntelligence, {
+  payload: EditorIntelligenceInput,
+  success: EditorIntelligenceResult,
+  error: WsRpcError,
+});
+
 export const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
   payload: ProjectReadFileInput,
   success: ProjectReadFileResult,
@@ -639,6 +878,12 @@ export const WsProjectsResolveOutOfRootFileReferenceRpc = Rpc.make(
     error: WsRpcError,
   },
 );
+
+export const WsProjectsResolveEntryRpc = Rpc.make(WS_METHODS.projectsResolveEntry, {
+  payload: ProjectResolveEntryInput,
+  success: ProjectResolveEntryResult,
+  error: WsRpcError,
+});
 
 export const WsProjectsCreateLocalFilePreviewGrantRpc = Rpc.make(
   WS_METHODS.projectsCreateLocalFilePreviewGrant,
@@ -708,9 +953,13 @@ export const WsFilesystemBrowseRpc = Rpc.make(WS_METHODS.filesystemBrowse, {
   error: WsRpcError,
 });
 
-// ── Device pane ──────────────────────────────────────────────────────
-// Grouped separately from WsFeatureRpcGroup: the device engine is macOS-only,
-// so the server merges this group in only where a backend can exist.
+export const WsFilesystemCreateFolderRpc = Rpc.make(WS_METHODS.filesystemCreateFolder, {
+  payload: FilesystemCreateFolderInput,
+  success: Schema.String,
+  error: WsRpcError,
+});
+
+// The device engine is macOS-only, so the server merges this group in only where a backend can exist.
 
 export const WsDeviceListRpc = Rpc.make(DEVICE_WS_METHODS.list, {
   payload: DeviceListInput,
@@ -855,13 +1104,6 @@ export const WsDeviceRpcGroup = RpcGroup.make(
   WsDeviceScrollToElementRpc,
   WsSubscribeDeviceEventsRpc,
 );
-
-// ── Computer control ────────────────────────────────────────────────
-// Two callers, two gates. The agent reaches these methods through the MCP
-// gateway only, gated on the session's `computer:control` capability lease;
-// the human pane reaches them through its own authenticated WebSocket with no
-// turn attached and no gateway in between. The group is kept separate so both
-// admission rules stay visible next to the contract they guard.
 
 export const WsComputerGetStatusRpc = Rpc.make(COMPUTER_WS_METHODS.getStatus, {
   payload: ComputerGetStatusInput,
@@ -1014,7 +1256,6 @@ export const WsSubscribeComputerEventsRpc = Rpc.make(COMPUTER_WS_METHODS.subscri
   stream: true,
 });
 
-/** Platform-neutral computer control and perception surface. */
 export const WsComputerRpcGroup = RpcGroup.make(
   WsComputerGetStatusRpc,
   WsComputerGetAuditHistoryRpc,
@@ -1166,10 +1407,14 @@ export const WsPullRequestsActionRpc = Rpc.make(WS_METHODS.pullRequestsAction, {
   error: PullRequestsRpcError,
 });
 
-// Comments reuse the action acknowledgment shape: the mutation is confirmed independently of
-// the follow-up detail refetch that surfaces the new comment.
 export const WsPullRequestsCommentRpc = Rpc.make(WS_METHODS.pullRequestsComment, {
   payload: PullRequestCommentInput,
+  success: PullRequestActionResult,
+  error: PullRequestsRpcError,
+});
+
+export const WsPullRequestsEditTitleRpc = Rpc.make(WS_METHODS.pullRequestsEditTitle, {
+  payload: PullRequestEditTitleInput,
   success: PullRequestActionResult,
   error: PullRequestsRpcError,
 });
@@ -1210,8 +1455,6 @@ export const WsGitCreateWorktreeRpc = Rpc.make(WS_METHODS.gitCreateWorktree, {
   error: WsRpcError,
 });
 
-// Streams setup phases (branch → worktree → copy-changes) so the UI can show
-// real progress; the terminal `completed` event carries the created worktree.
 export const WsGitCreateDetachedWorktreeRpc = Rpc.make(WS_METHODS.gitCreateDetachedWorktree, {
   payload: GitCreateDetachedWorktreeInput,
   success: GitWorktreeSetupProgressEvent,
@@ -1222,6 +1465,12 @@ export const WsGitCreateDetachedWorktreeRpc = Rpc.make(WS_METHODS.gitCreateDetac
 export const WsGitRemoveWorktreeRpc = Rpc.make(WS_METHODS.gitRemoveWorktree, {
   payload: GitRemoveWorktreeInput,
   success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsGitRunWorktreeSetupRpc = Rpc.make(WS_METHODS.gitRunWorktreeSetup, {
+  payload: GitRunWorktreeSetupInput,
+  success: GitRunWorktreeSetupResult,
   error: WsRpcError,
 });
 
@@ -1352,6 +1601,18 @@ export const WsServerGetEnvironmentRpc = Rpc.make(WS_METHODS.serverGetEnvironmen
   error: WsRpcError,
 });
 
+export const WsServerDesktopUpdateStatusRpc = Rpc.make(WS_METHODS.serverDesktopUpdateStatus, {
+  payload: Schema.Struct({}),
+  success: ServerDesktopUpdateStatus,
+  error: WsRpcError,
+});
+
+export const WsServerDesktopUpdateRpc = Rpc.make(WS_METHODS.serverDesktopUpdate, {
+  payload: ServerDesktopUpdateInput,
+  success: ServerDesktopUpdateResult,
+  error: WsRpcError,
+});
+
 export const WsServerGetSettingsRpc = Rpc.make(WS_METHODS.serverGetSettings, {
   payload: Schema.Struct({}),
   success: ServerGetSettingsResult,
@@ -1394,15 +1655,6 @@ export const WsServerCreateExternalMcpIntegrationRpc = Rpc.make(
   },
 );
 
-export const WsServerUpdateExternalMcpIntegrationRpc = Rpc.make(
-  WS_METHODS.serverUpdateExternalMcpIntegration,
-  {
-    payload: ExternalMcpUpdateIntegrationInput,
-    success: ExternalMcpIntegration,
-    error: WsRpcError,
-  },
-);
-
 export const WsServerRevokeExternalMcpIntegrationRpc = Rpc.make(
   WS_METHODS.serverRevokeExternalMcpIntegration,
   {
@@ -1421,9 +1673,72 @@ export const WsServerRefreshExternalMcpPairingRpc = Rpc.make(
   },
 );
 
+export const WsServerListMcpConnectorsRpc = Rpc.make(WS_METHODS.serverListMcpConnectors, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(McpConnector),
+  error: WsRpcError,
+});
+
+export const WsServerListMcpConnectorProposalsRpc = Rpc.make(
+  WS_METHODS.serverListMcpConnectorProposals,
+  {
+    payload: Schema.Struct({}),
+    success: Schema.Array(McpConnectorProposal),
+    error: WsRpcError,
+  },
+);
+export const WsServerResolveMcpConnectorProposalRpc = Rpc.make(
+  WS_METHODS.serverResolveMcpConnectorProposal,
+  {
+    payload: McpConnectorResolveProposalInput,
+    success: McpConnectorResolveProposalResult,
+    error: WsRpcError,
+  },
+);
+export const WsServerGetMcpConnectorProposalRpc = Rpc.make(
+  WS_METHODS.serverGetMcpConnectorProposal,
+  {
+    payload: McpConnectorGetProposalInput,
+    success: Schema.NullOr(McpConnectorPairedProposal),
+    error: WsRpcError,
+  },
+);
+export const WsServerCompleteMcpConnectorAuthorizationRpc = Rpc.make(
+  WS_METHODS.serverCompleteMcpConnectorAuthorization,
+  {
+    payload: McpConnectorCompleteAuthorizationInput,
+    success: McpConnectorCompleteAuthorizationResult,
+    error: WsRpcError,
+  },
+);
+
+export const WsServerConnectMcpConnectorRpc = Rpc.make(WS_METHODS.serverConnectMcpConnector, {
+  payload: McpConnectorConnectRequest,
+  success: McpConnectorConnectResult,
+  error: WsRpcError,
+});
+
+export const WsServerDisconnectMcpConnectorRpc = Rpc.make(WS_METHODS.serverDisconnectMcpConnector, {
+  payload: McpConnectorDisconnectInput,
+  success: McpConnectorDisconnectResult,
+  error: WsRpcError,
+});
+
+export const WsServerGetMcpConnectorSetupRpc = Rpc.make(WS_METHODS.serverGetMcpConnectorSetup, {
+  payload: Schema.Struct({}),
+  success: McpConnectorSetup,
+  error: WsRpcError,
+});
+
 export const WsServerListWorktreesRpc = Rpc.make(WS_METHODS.serverListWorktrees, {
   payload: Schema.Struct({}),
   success: ServerListWorktreesResult,
+  error: WsRpcError,
+});
+
+export const WsServerPreviewWebsiteRpc = Rpc.make(WS_METHODS.serverPreviewWebsite, {
+  payload: ServerPreviewWebsiteInput,
+  success: ServerPreviewWebsiteResult,
   error: WsRpcError,
 });
 
@@ -1481,6 +1796,12 @@ export const WsStatsGetRecapRpc = Rpc.make(WS_METHODS.statsGetRecap, {
   error: WsRpcError,
 });
 
+export const WsStatsGetUsageAnalyticsRpc = Rpc.make(WS_METHODS.statsGetUsageAnalytics, {
+  payload: StatsGetUsageAnalyticsInput,
+  success: StatsGetUsageAnalyticsResult,
+  error: WsRpcError,
+});
+
 export const WsServerGetDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetDiagnostics, {
   payload: Schema.Struct({}),
   success: ServerDiagnosticsResult,
@@ -1511,6 +1832,15 @@ export const WsServerGenerateThreadRecapRpc = Rpc.make(WS_METHODS.serverGenerate
   error: WsRpcError,
 });
 
+export const WsServerGenerateComposerPredictionRpc = Rpc.make(
+  WS_METHODS.serverGenerateComposerPrediction,
+  {
+    payload: ServerGenerateComposerPredictionInput,
+    success: ServerGenerateComposerPredictionResult,
+    error: WsRpcError,
+  },
+);
+
 export const WsServerGenerateAutomationIntentRpc = Rpc.make(
   WS_METHODS.serverGenerateAutomationIntent,
   {
@@ -1540,7 +1870,9 @@ export const WsSubscribeServerLifecycleRpc = Rpc.make(WS_METHODS.subscribeServer
 });
 
 export const WsSubscribeServerConfigRpc = Rpc.make(WS_METHODS.subscribeServerConfig, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({
+    includeInitialSettings: Schema.optional(Schema.Boolean),
+  }),
   success: ServerConfigStreamEvent,
   error: WsRpcError,
   stream: true,
@@ -1585,6 +1917,12 @@ export const WsProviderCompactThreadRpc = Rpc.make(WS_METHODS.providerCompactThr
   error: WsRpcError,
 });
 
+export const WsProviderPrewarmThreadRpc = Rpc.make(WS_METHODS.providerPrewarmThread, {
+  payload: ProviderPrewarmThreadInput,
+  success: ProviderPrewarmThreadResult,
+  error: WsRpcError,
+});
+
 export const WsProviderListCommandsRpc = Rpc.make(WS_METHODS.providerListCommands, {
   payload: ProviderListCommandsInput,
   success: ProviderListCommandsResult,
@@ -1624,6 +1962,239 @@ export const WsProviderListModelsRpc = Rpc.make(WS_METHODS.providerListModels, {
 export const WsProviderListAgentsRpc = Rpc.make(WS_METHODS.providerListAgents, {
   payload: ProviderListAgentsInput,
   success: ProviderListAgentsResult,
+  error: WsRpcError,
+});
+
+export const WsAccountStatusRpc = Rpc.make(WS_METHODS.accountStatus, {
+  payload: Schema.Struct({}),
+  success: AccountStatus,
+  error: WsRpcError,
+});
+
+export const WsAccountRecordOpeningRpc = Rpc.make(WS_METHODS.accountRecordOpening, {
+  payload: Schema.Struct({}),
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsAccountBillingStatusRpc = Rpc.make(WS_METHODS.accountBillingStatus, {
+  payload: Schema.Struct({}),
+  success: AccountBillingStatus,
+  error: WsRpcError,
+});
+export const WsAccountBillingCheckoutRpc = Rpc.make(WS_METHODS.accountBillingCheckout, {
+  payload: AccountBillingCheckoutRequest,
+  success: AccountBillingRedirect,
+  error: WsRpcError,
+});
+export const WsAccountBillingPortalRpc = Rpc.make(WS_METHODS.accountBillingPortal, {
+  payload: Schema.Struct({}),
+  success: AccountBillingRedirect,
+  error: WsRpcError,
+});
+
+export const WsAccountSendOtpRpc = Rpc.make(WS_METHODS.accountSendOtp, {
+  payload: AccountSendOtpInput,
+  success: AccountSendOtpResult,
+  error: WsRpcError,
+});
+
+/** The payload is a credential: transport-level request tracing must never log it. */
+export const WsAccountAuthenticateOtpRpc = Rpc.make(WS_METHODS.accountAuthenticateOtp, {
+  payload: AccountAuthenticateOtpInput,
+  success: AccountStatus,
+  error: WsRpcError,
+});
+
+/** The payload is a secret pair: same no-logging rule as the OTP RPC. */
+export const WsAccountBeginSsoRpc = Rpc.make(WS_METHODS.accountBeginSso, {
+  payload: AccountBeginSsoInput,
+  success: AccountBeginSsoResult,
+  error: WsRpcError,
+});
+
+/** Waits on the loopback browser callback for the attempt's lifetime, so clients must not apply their usual RPC timeout. */
+export const WsAccountCompleteSsoRpc = Rpc.make(WS_METHODS.accountCompleteSso, {
+  payload: AccountCompleteSsoInput,
+  success: AccountStatus,
+  error: WsRpcError,
+});
+
+export const WsAccountCancelSsoRpc = Rpc.make(WS_METHODS.accountCancelSso, {
+  payload: AccountCompleteSsoInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsAccountUsageSummaryRpc = Rpc.make(WS_METHODS.accountUsageSummary, {
+  payload: AccountUsageSummaryInput,
+  success: UsageSummary,
+  error: WsRpcError,
+});
+
+export const WsAccountSaveInboxRecapRpc = Rpc.make(WS_METHODS.accountSaveInboxRecap, {
+  payload: AccountSaveInboxRecapInput,
+  success: SavedInboxRecap,
+  error: WsRpcError,
+});
+export const WsAccountListInboxRecapsRpc = Rpc.make(WS_METHODS.accountListInboxRecaps, {
+  payload: ListSavedInboxRecapsInput,
+  success: ListSavedInboxRecapsResponse,
+  error: WsRpcError,
+});
+export const WsAccountDeleteInboxRecapRpc = Rpc.make(WS_METHODS.accountDeleteInboxRecap, {
+  payload: SavedInboxRecapIdInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsAccountUpdateProfileRpc = Rpc.make(WS_METHODS.accountUpdateProfile, {
+  payload: AccountUpdateProfileInput,
+  success: AccountMe,
+  error: WsRpcError,
+});
+
+export const WsAccountUploadAvatarRpc = Rpc.make(WS_METHODS.accountUploadAvatar, {
+  payload: AccountUploadAvatarInput,
+  success: AccountMe,
+  error: WsRpcError,
+});
+
+export const WsAccountDeleteAvatarRpc = Rpc.make(WS_METHODS.accountDeleteAvatar, {
+  payload: Schema.Struct({}),
+  success: AccountMe,
+  error: WsRpcError,
+});
+
+export const WsAccountDeleteRpc = Rpc.make(WS_METHODS.accountDelete, {
+  payload: AccountDeleteInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsAccountSignOutRpc = Rpc.make(WS_METHODS.accountSignOut, {
+  payload: Schema.Struct({}),
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsAccountOpenVerificationUrlRpc = Rpc.make(WS_METHODS.accountOpenVerificationUrl, {
+  payload: AccountOpenVerificationUrlInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsHostsListRpc = Rpc.make(WS_METHODS.hostsList, {
+  payload: Schema.Struct({}),
+  success: ListHostsResponse,
+  error: WsRpcError,
+});
+
+export const WsHostsUpdateRpc = Rpc.make(WS_METHODS.hostsUpdate, {
+  payload: HostsUpdateInput,
+  success: AccountHost,
+  error: WsRpcError,
+});
+
+export const WsHostsDeleteRpc = Rpc.make(WS_METHODS.hostsDelete, {
+  payload: HostsHostInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsHostsListDevicesRpc = Rpc.make(WS_METHODS.hostsListDevices, {
+  payload: Schema.Struct({}),
+  success: ListDevicesResponse,
+  error: WsRpcError,
+});
+
+export const WsHostsRevokeDeviceRpc = Rpc.make(WS_METHODS.hostsRevokeDevice, {
+  payload: HostsRevokeDeviceInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsHostsApproveDeviceLinkRpc = Rpc.make(WS_METHODS.hostsApproveDeviceLink, {
+  payload: LinkDeviceApproveRequest,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsHostsRequestGrantRpc = Rpc.make(WS_METHODS.hostsRequestGrant, {
+  payload: HostsHostInput,
+  success: GrantResponse,
+  error: WsRpcError,
+});
+
+export const WsHostsEnrollmentRpc = Rpc.make(WS_METHODS.hostsEnrollment, {
+  payload: Schema.Struct({}),
+  success: HostsEnrollmentResult,
+  error: WsRpcError,
+});
+
+export const WsHostsUnlinkLocalHostRpc = Rpc.make(WS_METHODS.hostsUnlinkLocalHost, {
+  payload: Schema.Struct({}),
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsHostsListSessionsRpc = Rpc.make(WS_METHODS.hostsListSessions, {
+  payload: Schema.Struct({}),
+  success: ListHostSessionsResponse,
+  error: WsRpcError,
+});
+
+export const WsHostsEndSessionRpc = Rpc.make(WS_METHODS.hostsEndSession, {
+  payload: EndHostSessionInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsHostsBeginSyncKeyPairingRpc = Rpc.make(WS_METHODS.hostsBeginSyncKeyPairing, {
+  payload: Schema.Struct({}),
+  success: SyncKeyPairingRequest,
+  error: WsRpcError,
+});
+
+export const WsHostsOfferSyncKeyRpc = Rpc.make(WS_METHODS.hostsOfferSyncKey, {
+  payload: SyncKeyPairingRequest,
+  success: SyncKeyPairingCode,
+  error: WsRpcError,
+});
+
+export const WsHostsReceiveSyncKeyRpc = Rpc.make(WS_METHODS.hostsReceiveSyncKey, {
+  payload: Schema.Struct({}),
+  success: SyncKeyPairingCode,
+  error: WsRpcError,
+});
+
+export const WsHostsConfirmSyncKeyRpc = Rpc.make(WS_METHODS.hostsConfirmSyncKey, {
+  payload: ConfirmSyncKeyPairingRequest,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsHostsRemoteAccessRpc = Rpc.make(WS_METHODS.hostsRemoteAccess, {
+  payload: RemoteAccessInput,
+  success: RemoteAccessResult,
+  error: WsRpcError,
+});
+
+export const WsHostsConnectRpc = Rpc.make(WS_METHODS.hostsConnect, {
+  payload: HostsConnectInput,
+  success: HostConnection,
+  error: WsRpcError,
+});
+
+export const WsHostsDisconnectRpc = Rpc.make(WS_METHODS.hostsDisconnect, {
+  payload: HostsDisconnectInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsHostsListConnectionsRpc = Rpc.make(WS_METHODS.hostsListConnections, {
+  payload: Schema.Struct({}),
+  success: ListHostConnectionsResponse,
   error: WsRpcError,
 });
 
@@ -1694,6 +2265,119 @@ export const WsSubscribeAutomationEventsRpc = Rpc.make(WS_METHODS.subscribeAutom
   stream: true,
 });
 
+export const WsSubscribeCanvasEventsRpc = Rpc.make(WS_METHODS.subscribeCanvasEvents, {
+  payload: Schema.Struct({}),
+  success: CanvasStreamEvent,
+  error: WsRpcError,
+  stream: true,
+});
+export const WsCanvasListRpc = Rpc.make(WS_METHODS.canvasList, {
+  payload: CanvasListInput,
+  success: CanvasListResult,
+  error: WsRpcError,
+});
+export const WsCanvasGetRpc = Rpc.make(WS_METHODS.canvasGet, {
+  payload: CanvasWorkInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+export const WsCanvasGetAssetRpc = Rpc.make(WS_METHODS.canvasGetAsset, {
+  payload: CanvasAssetInput,
+  success: CanvasAssetData,
+  error: WsRpcError,
+});
+export const WsCanvasCopyAssetsRpc = Rpc.make(WS_METHODS.canvasCopyAssets, {
+  payload: CanvasCopyAssetsInput,
+  success: CanvasCopyAssetsResult,
+  error: WsRpcError,
+});
+export const WsCanvasCreateRpc = Rpc.make(WS_METHODS.canvasCreate, {
+  payload: CanvasCreateInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+export const WsCanvasCreateFolderRpc = Rpc.make(WS_METHODS.canvasCreateFolder, {
+  payload: CanvasCreateInput,
+  success: CanvasFolder,
+  error: WsRpcError,
+});
+export const WsCanvasUpdateRpc = Rpc.make(WS_METHODS.canvasUpdate, {
+  payload: CanvasResourceUpdateInput,
+  success: CanvasResource,
+  error: WsRpcError,
+});
+export const WsCanvasDuplicateRpc = Rpc.make(WS_METHODS.canvasDuplicate, {
+  payload: CanvasDuplicateInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+export const WsCanvasChangePagesRpc = Rpc.make(WS_METHODS.canvasChangePages, {
+  payload: CanvasPageChangeInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+export const WsCanvasBindChatRpc = Rpc.make(WS_METHODS.canvasBindChat, {
+  payload: CanvasBindChatInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+export const WsCanvasLayoutRpc = Rpc.make(WS_METHODS.canvasLayout, {
+  payload: CanvasPageLayoutInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+
+export const WsCanvasEditLayersRpc = Rpc.make(WS_METHODS.canvasEditLayers, {
+  payload: CanvasEditLayersInput,
+  success: CanvasEditResult,
+  error: WsRpcError,
+});
+export const WsCanvasRestoreFramesRpc = Rpc.make(WS_METHODS.canvasRestoreFrames, {
+  payload: CanvasRestoreFramesInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+export const WsCanvasChangeCommentsRpc = Rpc.make(WS_METHODS.canvasChangeComments, {
+  payload: CanvasCommentChangeInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+export const WsCanvasImportImageRpc = Rpc.make(WS_METHODS.canvasImportImage, {
+  payload: CanvasImportImageInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+export const WsCanvasFontCatalogRpc = Rpc.make(WS_METHODS.canvasFontCatalog, {
+  payload: Schema.Struct({}),
+  success: CanvasFontCatalog,
+  error: WsRpcError,
+});
+export const WsCanvasAddFontRpc = Rpc.make(WS_METHODS.canvasAddFont, {
+  payload: CanvasAddFontInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+export const WsCanvasTurnActivityRpc = Rpc.make(WS_METHODS.canvasTurnActivity, {
+  payload: CanvasTurnActivityInput,
+  success: CanvasTurnActivityResult,
+  error: WsRpcError,
+});
+export const WsCanvasRestoreTurnRpc = Rpc.make(WS_METHODS.canvasRestoreTurn, {
+  payload: CanvasRestoreTurnInput,
+  success: CanvasWork,
+  error: WsRpcError,
+});
+export const WsCanvasSubmitRenderRpc = Rpc.make(WS_METHODS.canvasSubmitRender, {
+  payload: CanvasSubmitRenderInput,
+  success: CanvasSubmitRenderResult,
+  error: WsRpcError,
+});
+export const WsCanvasSetChatSelectionRpc = Rpc.make(WS_METHODS.canvasSetChatSelection, {
+  payload: CanvasChatSelectionInput,
+  success: Schema.Struct({}),
+  error: WsRpcError,
+});
+
 export const WsTodoListRpc = Rpc.make(WS_METHODS.todoList, {
   payload: Schema.Struct({}),
   success: TodoListResult,
@@ -1714,6 +2398,12 @@ export const WsTodoUpdateRpc = Rpc.make(WS_METHODS.todoUpdate, {
 
 export const WsTodoDeleteRpc = Rpc.make(WS_METHODS.todoDelete, {
   payload: TodoDeleteInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsSecretRequestAnswerRpc = Rpc.make(WS_METHODS.secretRequestAnswer, {
+  payload: SecretRequestAnswerInput,
   success: Schema.Void,
   error: WsRpcError,
 });
@@ -1925,11 +2615,290 @@ export const WsSubscribeProjectAgentEventsRpc = Rpc.make(WS_METHODS.subscribePro
 
 export const WsBootstrapRpcGroup = RpcGroup.make(WsBootstrapNegotiateRpc);
 
-export const WsFeatureRpcGroup = RpcGroup.make(
+export const WsAgentGatewayCallRpc = Rpc.make(WS_METHODS.agentGatewayCall, {
+  payload: RemoteAgentCall,
+  success: RemoteAgentResult,
+  error: WsRpcError,
+});
+
+const WsRemoteThreadHandoffRpc = Rpc.make(WS_METHODS.remoteThreadHandoff, {
+  payload: RemoteThreadHandoffInput,
+  success: RemoteThreadHandoffResult,
+  error: WsRpcError,
+});
+const WsRemoteThreadHandoffExportRpc = Rpc.make(WS_METHODS.remoteThreadHandoffExport, {
+  payload: RemoteThreadHandoffSource,
+  success: RemoteThreadHandoffTranscript,
+  error: WsRpcError,
+});
+const WsRemoteThreadHandoffReceiveRpc = Rpc.make(WS_METHODS.remoteThreadHandoffReceive, {
+  payload: RemoteThreadHandoffReceiveInput,
+  success: Schema.NullOr(RemoteThreadHandoffResult),
+  error: WsRpcError,
+});
+const WsRemoteThreadHandoffWorkspaceRpc = Rpc.make(WS_METHODS.remoteThreadHandoffWorkspace, {
+  payload: RemoteThreadHandoffWorkspaceInput,
+  success: RemoteThreadHandoffWorkspaceResult,
+  error: WsRpcError,
+});
+
+// Reference each RPC instead of expanding every schema to keep declaration emit bounded.
+export type WsFeatureRpc =
+  | typeof WsAgentGatewayCallRpc
+  | typeof WsRemoteThreadHandoffRpc
+  | typeof WsRemoteThreadHandoffExportRpc
+  | typeof WsRemoteThreadHandoffReceiveRpc
+  | typeof WsRemoteThreadHandoffWorkspaceRpc
+  | typeof WsOrchestrationDispatchCommandRpc
+  | typeof WsOrchestrationSettleTurnDispatchRpc
+  | typeof WsOrchestrationImportThreadRpc
+  | typeof WsListProjectImportsRpc
+  | typeof WsListProjectImportThreadsRpc
+  | typeof WsFindProjectImportSessionsRpc
+  | typeof WsImportProjectRpc
+  | typeof WsLoadProjectImportHistoryRpc
+  | typeof WsOrchestrationRegenerateThreadTitleRpc
+  | typeof WsOrchestrationGetSnapshotRpc
+  | typeof WsOrchestrationGetShellSnapshotRpc
+  | typeof WsOrchestrationGetThreadDetailSnapshotRpc
+  | typeof WsOrchestrationSearchThreadsRpc
+  | typeof WsOrchestrationRepairStateRpc
+  | typeof WsOrchestrationGetTurnDiffRpc
+  | typeof WsOrchestrationArtifactRpc
+  | typeof WsOrchestrationGetInlineVisualRpc
+  | typeof WsOrchestrationGetFullThreadDiffRpc
+  | typeof WsOrchestrationReplayEventsRpc
+  | typeof WsOrchestrationListProviderDeliveryBlockersRpc
+  | typeof WsOrchestrationReconcileProviderDeliveryRpc
+  | typeof WsOrchestrationPrepareQuitResumeRpc
+  | typeof WsOrchestrationSubscribeShellRpc
+  | typeof WsOrchestrationUnsubscribeShellRpc
+  | typeof WsOrchestrationSubscribeThreadRpc
+  | typeof WsOrchestrationUnsubscribeThreadRpc
+  | typeof WsOrchestrationSubscribeDomainEventsRpc
+  | typeof WsProjectsDiscoverScriptsRpc
+  | typeof WsProjectsListDirectoriesRpc
+  | typeof WsProjectsSearchEntriesRpc
+  | typeof WsProjectsSearchLocalEntriesRpc
+  | typeof WsProjectsSearchContentRpc
+  | typeof WsProjectsPrewarmSearchIndexRpc
+  | typeof WsEditorIntelligenceRpc
+  | typeof WsEditorDebugStartRpc
+  | typeof WsEditorDebugActionRpc
+  | typeof WsEditorDebugPollRpc
+  | typeof WsProjectsReadFileRpc
+  | typeof WsProjectsSubscribeFileChangeRpc
+  | typeof WsProjectsResolveWorkspaceFileReferencesRpc
+  | typeof WsProjectsResolveOutOfRootFileReferenceRpc
+  | typeof WsProjectsResolveEntryRpc
+  | typeof WsProjectsCreateLocalFilePreviewGrantRpc
+  | typeof WsProjectsWriteFileRpc
+  | typeof WsProjectsRunDevServerRpc
+  | typeof WsProjectsStopDevServerRpc
+  | typeof WsProjectsListDevServersRpc
+  | typeof WsSubscribeProjectDevServerEventsRpc
+  | typeof WsProjectsProvisionFromGitHubRpc
+  | typeof WsStudioListThreadOutputsRpc
+  | typeof WsFilesystemBrowseRpc
+  | typeof WsFilesystemCreateFolderRpc
+  | typeof WsShellOpenInEditorRpc
+  | typeof WsGitGithubRepositoryRpc
+  | typeof WsGitStatusRpc
+  // Fork: the Lynx environment panel and the PDF preview.
+  | typeof WsGitStatusLocalRpc
+  | typeof WsProjectsInspectPdfRpc
+  | typeof WsGitReadWorkingTreeDiffRpc
+  | typeof WsGitBlameLineRpc
+  | typeof WsGitReadFileAtRevRpc
+  | typeof WsGitWorkingTreeDiffStatsRpc
+  | typeof WsGitSummarizeDiffRpc
+  | typeof WsGitPullRpc
+  | typeof WsGitRunStackedActionRpc
+  | typeof WsGitResolvePullRequestRpc
+  | typeof WsGitPullRequestSnapshotRpc
+  | typeof WsGitPreparePullRequestThreadRpc
+  | typeof WsGitHubInboxListRpc
+  | typeof WsGitHubInboxIssueDetailRpc
+  | typeof WsGitHubInboxIssueCommentRpc
+  | typeof WsPullRequestsDetailRpc
+  | typeof WsPullRequestsDiffRpc
+  | typeof WsPullRequestsActionRpc
+  | typeof WsPullRequestsCommentRpc
+  | typeof WsPullRequestsEditTitleRpc
+  | typeof WsPullRequestsSetPinnedRpc
+  | typeof WsPullRequestsGetAutoFixRpc
+  | typeof WsPullRequestsSetAutoFixRpc
+  | typeof WsGitListBranchesRpc
+  | typeof WsGitListRecentCommitsRpc
+  | typeof WsGitCreateWorktreeRpc
+  | typeof WsGitCreateDetachedWorktreeRpc
+  | typeof WsGitRemoveWorktreeRpc
+  | typeof WsGitRunWorktreeSetupRpc
+  | typeof WsGitCreateBranchRpc
+  | typeof WsGitCheckoutRpc
+  | typeof WsGitStashAndCheckoutRpc
+  | typeof WsGitStashDropRpc
+  | typeof WsGitStashInfoRpc
+  | typeof WsGitRemoveIndexLockRpc
+  | typeof WsGitInitRpc
+  | typeof WsGitStageFilesRpc
+  | typeof WsGitUnstageFilesRpc
+  | typeof WsGitHandoffThreadRpc
+  | typeof WsTerminalOpenRpc
+  | typeof WsTerminalWriteRpc
+  | typeof WsTerminalAckOutputRpc
+  | typeof WsTerminalResizeRpc
+  | typeof WsTerminalClearRpc
+  | typeof WsTerminalRestartRpc
+  | typeof WsTerminalCloseRpc
+  | typeof WsSubscribeTerminalEventsRpc
+  | typeof WsServerGetRuntimeStatusRpc
+  | typeof WsServerGetConfigRpc
+  | typeof WsServerGetEnvironmentRpc
+  | typeof WsServerDesktopUpdateStatusRpc
+  | typeof WsServerDesktopUpdateRpc
+  | typeof WsServerGetSettingsRpc
+  | typeof WsServerUpdateSettingsRpc
+  | typeof WsServerRefreshProvidersRpc
+  | typeof WsServerUpdateProviderRpc
+  | typeof WsServerListExternalMcpIntegrationsRpc
+  | typeof WsServerCreateExternalMcpIntegrationRpc
+  | typeof WsServerRevokeExternalMcpIntegrationRpc
+  | typeof WsServerRefreshExternalMcpPairingRpc
+  | typeof WsServerListMcpConnectorsRpc
+  | typeof WsServerListMcpConnectorProposalsRpc
+  | typeof WsServerResolveMcpConnectorProposalRpc
+  | typeof WsServerGetMcpConnectorProposalRpc
+  | typeof WsServerCompleteMcpConnectorAuthorizationRpc
+  | typeof WsServerConnectMcpConnectorRpc
+  | typeof WsServerDisconnectMcpConnectorRpc
+  | typeof WsServerGetMcpConnectorSetupRpc
+  | typeof WsServerListWorktreesRpc
+  | typeof WsServerPreviewWebsiteRpc
+  | typeof WsServerListLocalServersRpc
+  | typeof WsServerStopLocalServerRpc
+  | typeof WsServerGetProviderUsageSnapshotRpc
+  | typeof WsServerListProviderUsageRpc
+  | typeof WsServerConsumeCodexResetCreditRpc
+  | typeof WsStatsGetProfileStatsRpc
+  | typeof WsStatsGetProfileTokenStatsRpc
+  | typeof WsStatsGetRecapRpc
+  | typeof WsStatsGetUsageAnalyticsRpc
+  | typeof WsServerGetDiagnosticsRpc
+  | typeof WsServerReadThreadDiagnosticsRpc
+  | typeof WsServerPrewarmVoiceRpc
+  | typeof WsServerTranscribeVoiceRpc
+  | typeof WsServerGenerateThreadRecapRpc
+  | typeof WsServerGenerateComposerPredictionRpc
+  | typeof WsServerGenerateAutomationIntentRpc
+  | typeof WsServerUpsertKeybindingRpc
+  | typeof WsServerEditKeybindingsRpc
+  | typeof WsSubscribeServerLifecycleRpc
+  | typeof WsSubscribeServerConfigRpc
+  | typeof WsSubscribeServerProviderStatusesRpc
+  | typeof WsSubscribeServerKeepAwakeRpc
+  | typeof WsSubscribeServerSettingsRpc
+  | typeof WsProviderGetComposerCapabilitiesRpc
+  | typeof WsProviderCompactThreadRpc
+  | typeof WsProviderPrewarmThreadRpc
+  | typeof WsProviderListCommandsRpc
+  | typeof WsProviderListSkillsRpc
+  | typeof WsProviderListSkillsCatalogRpc
+  | typeof WsProviderListPluginsRpc
+  | typeof WsProviderReadPluginRpc
+  | typeof WsProviderListModelsRpc
+  | typeof WsProviderListAgentsRpc
+  | typeof WsAccountStatusRpc
+  | typeof WsAccountRecordOpeningRpc
+  | typeof WsAccountBillingStatusRpc
+  | typeof WsAccountBillingCheckoutRpc
+  | typeof WsAccountBillingPortalRpc
+  | typeof WsAccountSendOtpRpc
+  | typeof WsAccountAuthenticateOtpRpc
+  | typeof WsAccountBeginSsoRpc
+  | typeof WsAccountCompleteSsoRpc
+  | typeof WsAccountCancelSsoRpc
+  | typeof WsAccountUsageSummaryRpc
+  | typeof WsAccountSaveInboxRecapRpc
+  | typeof WsAccountListInboxRecapsRpc
+  | typeof WsAccountDeleteInboxRecapRpc
+  | typeof WsAccountUpdateProfileRpc
+  | typeof WsAccountUploadAvatarRpc
+  | typeof WsAccountDeleteAvatarRpc
+  | typeof WsAccountDeleteRpc
+  | typeof WsAccountSignOutRpc
+  | typeof WsAccountOpenVerificationUrlRpc
+  | typeof WsHostsListRpc
+  | typeof WsHostsUpdateRpc
+  | typeof WsHostsDeleteRpc
+  | typeof WsHostsListDevicesRpc
+  | typeof WsHostsRevokeDeviceRpc
+  | typeof WsHostsApproveDeviceLinkRpc
+  | typeof WsHostsRequestGrantRpc
+  | typeof WsHostsEnrollmentRpc
+  | typeof WsHostsUnlinkLocalHostRpc
+  | typeof WsHostsListSessionsRpc
+  | typeof WsHostsEndSessionRpc
+  | typeof WsHostsBeginSyncKeyPairingRpc
+  | typeof WsHostsOfferSyncKeyRpc
+  | typeof WsHostsReceiveSyncKeyRpc
+  | typeof WsHostsConfirmSyncKeyRpc
+  | typeof WsHostsRemoteAccessRpc
+  | typeof WsHostsConnectRpc
+  | typeof WsHostsDisconnectRpc
+  | typeof WsHostsListConnectionsRpc
+  | typeof WsAutomationListRpc
+  | typeof WsAutomationGetMemoryRpc
+  | typeof WsAutomationCreateRpc
+  | typeof WsAutomationUpdateRpc
+  | typeof WsAutomationDeleteRpc
+  | typeof WsAutomationRunNowRpc
+  | typeof WsAutomationCancelRunRpc
+  | typeof WsAutomationMarkRunReadRpc
+  | typeof WsAutomationArchiveRunRpc
+  | typeof WsAutomationResolveProposalRpc
+  | typeof WsSubscribeAutomationEventsRpc
+  | typeof WsSubscribeCanvasEventsRpc
+  | typeof WsCanvasListRpc
+  | typeof WsCanvasGetRpc
+  | typeof WsCanvasGetAssetRpc
+  | typeof WsCanvasCopyAssetsRpc
+  | typeof WsCanvasCreateRpc
+  | typeof WsCanvasCreateFolderRpc
+  | typeof WsCanvasUpdateRpc
+  | typeof WsCanvasDuplicateRpc
+  | typeof WsCanvasChangePagesRpc
+  | typeof WsCanvasBindChatRpc
+  | typeof WsCanvasLayoutRpc
+  | typeof WsCanvasEditLayersRpc
+  | typeof WsCanvasRestoreFramesRpc
+  | typeof WsCanvasChangeCommentsRpc
+  | typeof WsCanvasImportImageRpc
+  | typeof WsCanvasFontCatalogRpc
+  | typeof WsCanvasAddFontRpc
+  | typeof WsCanvasTurnActivityRpc
+  | typeof WsCanvasRestoreTurnRpc
+  | typeof WsCanvasSubmitRenderRpc
+  | typeof WsCanvasSetChatSelectionRpc
+  | typeof WsTodoListRpc
+  | typeof WsTodoCreateRpc
+  | typeof WsTodoUpdateRpc
+  | typeof WsTodoDeleteRpc
+  | typeof WsSecretRequestAnswerRpc
+  | typeof WsSubscribeTodoEventsRpc;
+
+const wsOrchestrationRpcGroup = RpcGroup.make(
+  WsAgentGatewayCallRpc,
+  WsRemoteThreadHandoffRpc,
+  WsRemoteThreadHandoffExportRpc,
+  WsRemoteThreadHandoffReceiveRpc,
+  WsRemoteThreadHandoffWorkspaceRpc,
   WsOrchestrationDispatchCommandRpc,
   WsOrchestrationSettleTurnDispatchRpc,
   WsOrchestrationImportThreadRpc,
   WsListProjectImportsRpc,
+  WsListProjectImportThreadsRpc,
+  WsFindProjectImportSessionsRpc,
   WsImportProjectRpc,
   WsLoadProjectImportHistoryRpc,
   WsOrchestrationRegenerateThreadTitleRpc,
@@ -1940,6 +2909,8 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsOrchestrationRepairStateRpc,
   WsOrchestrationGetTurnDiffRpc,
   WsOrchestrationGetFullThreadDiffRpc,
+  WsOrchestrationArtifactRpc,
+  WsOrchestrationGetInlineVisualRpc,
   WsOrchestrationReplayEventsRpc,
   WsOrchestrationListProviderDeliveryBlockersRpc,
   WsOrchestrationReconcileProviderDeliveryRpc,
@@ -1949,16 +2920,24 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsOrchestrationSubscribeThreadRpc,
   WsOrchestrationUnsubscribeThreadRpc,
   WsOrchestrationSubscribeDomainEventsRpc,
+);
+
+const wsApplicationRpcGroup = RpcGroup.make(
   WsProjectsDiscoverScriptsRpc,
   WsProjectsListDirectoriesRpc,
   WsProjectsSearchEntriesRpc,
   WsProjectsSearchLocalEntriesRpc,
   WsProjectsSearchContentRpc,
   WsProjectsPrewarmSearchIndexRpc,
+  WsEditorIntelligenceRpc,
+  WsEditorDebugStartRpc,
+  WsEditorDebugActionRpc,
+  WsEditorDebugPollRpc,
   WsProjectsReadFileRpc,
   WsProjectsSubscribeFileChangeRpc,
   WsProjectsResolveWorkspaceFileReferencesRpc,
   WsProjectsResolveOutOfRootFileReferenceRpc,
+  WsProjectsResolveEntryRpc,
   WsProjectsCreateLocalFilePreviewGrantRpc,
   WsProjectsInspectPdfRpc,
   WsProjectsWriteFileRpc,
@@ -1969,6 +2948,7 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsProjectsProvisionFromGitHubRpc,
   WsStudioListThreadOutputsRpc,
   WsFilesystemBrowseRpc,
+  WsFilesystemCreateFolderRpc,
   WsShellOpenInEditorRpc,
   WsGitGithubRepositoryRpc,
   WsGitStatusRpc,
@@ -1990,6 +2970,7 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsPullRequestsDiffRpc,
   WsPullRequestsActionRpc,
   WsPullRequestsCommentRpc,
+  WsPullRequestsEditTitleRpc,
   WsPullRequestsSetPinnedRpc,
   WsPullRequestsGetAutoFixRpc,
   WsPullRequestsSetAutoFixRpc,
@@ -1998,6 +2979,7 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsGitCreateWorktreeRpc,
   WsGitCreateDetachedWorktreeRpc,
   WsGitRemoveWorktreeRpc,
+  WsGitRunWorktreeSetupRpc,
   WsGitCreateBranchRpc,
   WsGitCheckoutRpc,
   WsGitStashAndCheckoutRpc,
@@ -2019,16 +3001,26 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsServerGetRuntimeStatusRpc,
   WsServerGetConfigRpc,
   WsServerGetEnvironmentRpc,
+  WsServerDesktopUpdateStatusRpc,
+  WsServerDesktopUpdateRpc,
   WsServerGetSettingsRpc,
   WsServerUpdateSettingsRpc,
   WsServerRefreshProvidersRpc,
   WsServerUpdateProviderRpc,
   WsServerListExternalMcpIntegrationsRpc,
   WsServerCreateExternalMcpIntegrationRpc,
-  WsServerUpdateExternalMcpIntegrationRpc,
   WsServerRevokeExternalMcpIntegrationRpc,
   WsServerRefreshExternalMcpPairingRpc,
+  WsServerListMcpConnectorsRpc,
+  WsServerListMcpConnectorProposalsRpc,
+  WsServerResolveMcpConnectorProposalRpc,
+  WsServerGetMcpConnectorProposalRpc,
+  WsServerCompleteMcpConnectorAuthorizationRpc,
+  WsServerConnectMcpConnectorRpc,
+  WsServerDisconnectMcpConnectorRpc,
+  WsServerGetMcpConnectorSetupRpc,
   WsServerListWorktreesRpc,
+  WsServerPreviewWebsiteRpc,
   WsServerListLocalServersRpc,
   WsServerStopLocalServerRpc,
   WsServerGetProviderUsageSnapshotRpc,
@@ -2037,11 +3029,13 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsStatsGetProfileStatsRpc,
   WsStatsGetProfileTokenStatsRpc,
   WsStatsGetRecapRpc,
+  WsStatsGetUsageAnalyticsRpc,
   WsServerGetDiagnosticsRpc,
   WsServerReadThreadDiagnosticsRpc,
   WsServerPrewarmVoiceRpc,
   WsServerTranscribeVoiceRpc,
   WsServerGenerateThreadRecapRpc,
+  WsServerGenerateComposerPredictionRpc,
   WsServerGenerateAutomationIntentRpc,
   WsServerUpsertKeybindingRpc,
   WsServerEditKeybindingsRpc,
@@ -2052,6 +3046,7 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsSubscribeServerSettingsRpc,
   WsProviderGetComposerCapabilitiesRpc,
   WsProviderCompactThreadRpc,
+  WsProviderPrewarmThreadRpc,
   WsProviderListCommandsRpc,
   WsProviderListSkillsRpc,
   WsProviderListSkillsCatalogRpc,
@@ -2059,6 +3054,45 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsProviderReadPluginRpc,
   WsProviderListModelsRpc,
   WsProviderListAgentsRpc,
+  WsAccountStatusRpc,
+  WsAccountRecordOpeningRpc,
+  WsAccountBillingStatusRpc,
+  WsAccountBillingCheckoutRpc,
+  WsAccountBillingPortalRpc,
+  WsAccountSendOtpRpc,
+  WsAccountAuthenticateOtpRpc,
+  WsAccountBeginSsoRpc,
+  WsAccountCompleteSsoRpc,
+  WsAccountCancelSsoRpc,
+  WsAccountUsageSummaryRpc,
+  WsAccountSaveInboxRecapRpc,
+  WsAccountListInboxRecapsRpc,
+  WsAccountDeleteInboxRecapRpc,
+  WsAccountUpdateProfileRpc,
+  WsAccountUploadAvatarRpc,
+  WsAccountDeleteAvatarRpc,
+  WsAccountDeleteRpc,
+  WsAccountSignOutRpc,
+  WsAccountOpenVerificationUrlRpc,
+  WsHostsListRpc,
+  WsHostsUpdateRpc,
+  WsHostsDeleteRpc,
+  WsHostsListDevicesRpc,
+  WsHostsRevokeDeviceRpc,
+  WsHostsApproveDeviceLinkRpc,
+  WsHostsRequestGrantRpc,
+  WsHostsEnrollmentRpc,
+  WsHostsUnlinkLocalHostRpc,
+  WsHostsListSessionsRpc,
+  WsHostsEndSessionRpc,
+  WsHostsBeginSyncKeyPairingRpc,
+  WsHostsOfferSyncKeyRpc,
+  WsHostsReceiveSyncKeyRpc,
+  WsHostsConfirmSyncKeyRpc,
+  WsHostsRemoteAccessRpc,
+  WsHostsConnectRpc,
+  WsHostsDisconnectRpc,
+  WsHostsListConnectionsRpc,
   WsAutomationListRpc,
   WsAutomationGetMemoryRpc,
   WsAutomationCreateRpc,
@@ -2070,15 +3104,40 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsAutomationArchiveRunRpc,
   WsAutomationResolveProposalRpc,
   WsSubscribeAutomationEventsRpc,
+  WsSubscribeCanvasEventsRpc,
+  WsCanvasListRpc,
+  WsCanvasGetRpc,
+  WsCanvasGetAssetRpc,
+  WsCanvasCopyAssetsRpc,
+  WsCanvasCreateRpc,
+  WsCanvasCreateFolderRpc,
+  WsCanvasUpdateRpc,
+  WsCanvasDuplicateRpc,
+  WsCanvasChangePagesRpc,
+  WsCanvasBindChatRpc,
+  WsCanvasLayoutRpc,
+  WsCanvasEditLayersRpc,
+  WsCanvasRestoreFramesRpc,
+  WsCanvasChangeCommentsRpc,
+  WsCanvasImportImageRpc,
+  WsCanvasFontCatalogRpc,
+  WsCanvasAddFontRpc,
+  WsCanvasTurnActivityRpc,
+  WsCanvasRestoreTurnRpc,
+  WsCanvasSubmitRenderRpc,
+  WsCanvasSetChatSelectionRpc,
   WsTodoListRpc,
   WsTodoCreateRpc,
   WsTodoUpdateRpc,
   WsTodoDeleteRpc,
+  WsSecretRequestAnswerRpc,
   WsSubscribeTodoEventsRpc,
 );
 
-// Project-agent RPCs live in a satellite group: folding them into
-// WsFeatureRpcGroup pushes its inferred type past the declaration emit limit.
+export const WsFeatureRpcGroup: RpcGroup.RpcGroup<WsFeatureRpc> =
+  wsOrchestrationRpcGroup.merge(wsApplicationRpcGroup);
+
+// Folding these into WsFeatureRpcGroup pushes its inferred type past the declaration emit limit.
 export const WsProjectAgentRpcGroup = RpcGroup.make(
   WsProjectAgentGetOverviewRpc,
   WsProjectAgentListSummariesRpc,
@@ -2118,4 +3177,152 @@ export const WsProjectAgentRpcGroup = RpcGroup.make(
   WsProjectAgentLibraryStatusRpc,
   WsProjectAgentResolveWorkerRpc,
   WsSubscribeProjectAgentEventsRpc,
+);
+
+export const WsMatesListRpc = Rpc.make(WS_METHODS.matesList, {
+  payload: MatesListInput,
+  success: MatesSnapshot,
+  error: WsRpcError,
+});
+export const WsMatesEnsureMainRpc = Rpc.make(WS_METHODS.matesEnsureMain, {
+  payload: MatesEnsureMainInput,
+  success: Mate,
+  error: WsRpcError,
+});
+export const WsMatesCreateRpc = Rpc.make(WS_METHODS.matesCreate, {
+  payload: MatesCreateInput,
+  success: Mate,
+  error: WsRpcError,
+});
+export const WsMatesUpdateRpc = Rpc.make(WS_METHODS.matesUpdate, {
+  payload: MatesUpdateInput,
+  success: Mate,
+  error: WsRpcError,
+});
+export const WsMatesRemoveRpc = Rpc.make(WS_METHODS.matesRemove, {
+  payload: MatesRemoveInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+export const WsMatesUpdateSettingsRpc = Rpc.make(WS_METHODS.matesUpdateSettings, {
+  payload: MatesUpdateSettingsInput,
+  success: MateSettings,
+  error: WsRpcError,
+});
+export const WsMatesCardActionRpc = Rpc.make(WS_METHODS.matesCardAction, {
+  payload: MatesCardActionInput,
+  success: MatesCardActionResult,
+  error: WsRpcError,
+});
+export const WsMatesSuggestRpc = Rpc.make(WS_METHODS.matesSuggest, {
+  payload: MatesSuggestInput,
+  success: MatesSuggestResult,
+  error: WsRpcError,
+});
+export const WsMatesCancelDelegationRpc = Rpc.make(WS_METHODS.matesCancelDelegation, {
+  payload: MatesCancelDelegationInput,
+  success: MateDelegation,
+  error: WsRpcError,
+});
+export const WsMatesMergeProofRpc = Rpc.make(WS_METHODS.matesMergeProof, {
+  payload: MatesMergeProofInput,
+  success: MateMergeProof,
+  error: WsRpcError,
+});
+export const WsMatesMergeRpc = Rpc.make(WS_METHODS.matesMerge, {
+  payload: MatesMergeInput,
+  success: MatesMergeResult,
+  error: WsRpcError,
+});
+export const WsMatesUpdateBranchRpc = Rpc.make(WS_METHODS.matesUpdateBranch, {
+  payload: MatesUpdateBranchInput,
+  success: MateMergeProof,
+  error: WsRpcError,
+});
+export const WsMatesApplyLocalRpc = Rpc.make(WS_METHODS.matesApplyLocal, {
+  payload: MatesApplyLocalInput,
+  success: MatesApplyLocalResult,
+  error: WsRpcError,
+});
+export const WsMatesStopAllRpc = Rpc.make(WS_METHODS.matesStopAll, {
+  payload: MatesStopAllInput,
+  success: MatesStopAllResult,
+  error: WsRpcError,
+});
+export const WsMatesReactRpc = Rpc.make(WS_METHODS.matesReact, {
+  payload: MatesReactInput,
+  success: MateMessageReactions,
+  error: WsRpcError,
+});
+export const WsMatesMarkReadRpc = Rpc.make(WS_METHODS.matesMarkRead, {
+  payload: MatesMarkReadInput,
+  success: Mate,
+  error: WsRpcError,
+});
+export const WsMatesAddRuleRpc = Rpc.make(WS_METHODS.matesAddRule, {
+  payload: MatesAddRuleInput,
+  success: Mate,
+  error: WsRpcError,
+});
+export const WsMatesRemoveRuleRpc = Rpc.make(WS_METHODS.matesRemoveRule, {
+  payload: MatesRemoveRuleInput,
+  success: Mate,
+  error: WsRpcError,
+});
+export const WsSubscribeMatesEventsRpc = Rpc.make(WS_METHODS.subscribeMatesEvents, {
+  payload: MatesSubscribeInput,
+  success: MateStreamEvent,
+  error: WsRpcError,
+  stream: true,
+});
+
+export const WsMatesRpcGroup = RpcGroup.make(
+  WsMatesListRpc,
+  WsMatesEnsureMainRpc,
+  WsMatesCreateRpc,
+  WsMatesUpdateRpc,
+  WsMatesRemoveRpc,
+  WsMatesUpdateSettingsRpc,
+  WsMatesCardActionRpc,
+  WsMatesSuggestRpc,
+  WsMatesCancelDelegationRpc,
+  WsMatesMergeProofRpc,
+  WsMatesMergeRpc,
+  WsMatesUpdateBranchRpc,
+  WsMatesApplyLocalRpc,
+  WsMatesStopAllRpc,
+  WsMatesReactRpc,
+  WsMatesMarkReadRpc,
+  WsMatesAddRuleRpc,
+  WsMatesRemoveRuleRpc,
+  WsSubscribeMatesEventsRpc,
+);
+
+export const WsInboxRecapsListRpc = Rpc.make(WS_METHODS.inboxRecapsList, {
+  payload: ChatRecapsListInput,
+  success: ChatRecapsListResult,
+  error: WsRpcError,
+});
+export const WsInboxRecapsMarkReadRpc = Rpc.make(WS_METHODS.inboxRecapsMarkRead, {
+  payload: ChatRecapsMarkReadInput,
+  success: ChatRecapsMarkReadResult,
+  error: WsRpcError,
+});
+export const WsInboxRecapsMarkAllReadRpc = Rpc.make(WS_METHODS.inboxRecapsMarkAllRead, {
+  payload: ChatRecapsMarkAllReadInput,
+  success: ChatRecapsMarkReadResult,
+  error: WsRpcError,
+});
+export const WsSubscribeInboxRecapsEventsRpc = Rpc.make(WS_METHODS.subscribeInboxRecapsEvents, {
+  payload: ChatRecapsSubscribeInput,
+  success: ChatRecapStreamEvent,
+  error: WsRpcError,
+  stream: true,
+});
+
+export const WsInboxRecapsRpcGroup = RpcGroup.make(
+  WsInboxRecapsListRpc,
+  WsInboxRecapsMarkReadRpc,
+  WsInboxRecapsMarkAllReadRpc,
+  WsSubscribeInboxRecapsEventsRpc,
 );

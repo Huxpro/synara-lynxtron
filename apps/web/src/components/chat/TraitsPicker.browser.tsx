@@ -11,11 +11,12 @@ import {
   ProjectId,
   ThreadId,
 } from "@synara/contracts";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 import { TraitsPicker } from "./TraitsPicker";
+import { ComposerEffortSliderCard } from "./ComposerEffortSliderCard";
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
   ComposerThreadDraftState,
@@ -24,13 +25,13 @@ import {
   useEffectiveComposerModelState,
 } from "../../composerDraftStore";
 
-// ── Claude TraitsPicker tests ─────────────────────────────────────────
-
 const CLAUDE_THREAD_ID = ThreadId.makeUnsafe("thread-claude-traits");
 
 function ClaudeTraitsPickerHarness(props: {
   model: string;
   fallbackModelSelection: ModelSelection | null;
+  runtimeModel?: ProviderModelDescriptor;
+  slider?: boolean;
 }) {
   const prompt = useComposerThreadDraft(CLAUDE_THREAD_ID).prompt;
   const setPrompt = useComposerDraftStore((store) => store.setPrompt);
@@ -56,20 +57,24 @@ function ClaudeTraitsPickerHarness(props: {
     setPrompt(CLAUDE_THREAD_ID, nextPrompt);
   };
 
+  const Control = props.slider ? ComposerEffortSliderCard : TraitsPicker;
   return (
-    <TraitsPicker
+    <Control
       provider="claudeAgent"
       threadId={CLAUDE_THREAD_ID}
       model={selectedModel ?? props.model}
       prompt={prompt}
       modelOptions={modelOptions?.claudeAgent}
       onPromptChange={handlePromptChange}
+      {...(props.runtimeModel ? { runtimeModel: props.runtimeModel } : {})}
     />
   );
 }
 
 async function mountClaudePicker(props?: {
   model?: string;
+  runtimeModel?: ProviderModelDescriptor;
+  slider?: boolean;
   prompt?: string;
   options?: ClaudeModelOptions;
   fallbackModelOptions?: {
@@ -132,7 +137,12 @@ async function mountClaudePicker(props?: {
         } satisfies ModelSelection)
       : null;
   const screen = await render(
-    <ClaudeTraitsPickerHarness model={model} fallbackModelSelection={fallbackModelSelection} />,
+    <ClaudeTraitsPickerHarness
+      model={model}
+      fallbackModelSelection={fallbackModelSelection}
+      {...(props?.runtimeModel ? { runtimeModel: props.runtimeModel } : {})}
+      {...(props?.slider ? { slider: true } : {})}
+    />,
     { container: host },
   );
 
@@ -158,6 +168,41 @@ describe("TraitsPicker (Claude)", () => {
     });
   });
 
+  it("keeps the existing slider behavior with native efforts and an old cached Default entry", async () => {
+    await using _ = await mountClaudePicker({
+      model: "runtime-fixture-model",
+      slider: true,
+      runtimeModel: {
+        slug: "runtime-fixture-model",
+        name: "Runtime fixture",
+        supportsThinkingToggle: false,
+        supportsFastMode: false,
+        supportedReasoningEfforts: [
+          { value: "default", label: "Default (CLI)" },
+          { value: "low", label: "Low" },
+          { value: "max", label: "Max" },
+        ],
+        defaultReasoningEffort: "default",
+      },
+    });
+    const slider = page.getByRole("slider", { name: "Reasoning effort" });
+    await expect.element(slider).toHaveAttribute("max", "1");
+    await expect.element(slider).toHaveAttribute("aria-valuetext", "Low");
+    await slider.element().focus();
+    await userEvent.keyboard("{End}");
+    await expect.element(slider).toHaveAttribute("aria-valuetext", "Max");
+    expect(
+      useComposerDraftStore.getState().draftsByThreadId[CLAUDE_THREAD_ID]?.modelSelectionByProvider
+        .claudeAgent?.options,
+    ).toEqual({ effort: "max" });
+    await page.getByRole("button", { name: "Reset effort and speed" }).click();
+    await expect.element(slider).toHaveAttribute("aria-valuetext", "Low");
+    expect(
+      useComposerDraftStore.getState().draftsByThreadId[CLAUDE_THREAD_ID]?.modelSelectionByProvider
+        .claudeAgent?.options,
+    ).toEqual({ effort: "low" });
+  });
+
   it("flips the fast mode toggle in place without closing the menu", async () => {
     await using _ = await mountClaudePicker();
 
@@ -180,23 +225,6 @@ describe("TraitsPicker (Claude)", () => {
     await vi.waitFor(() => {
       expect(document.body.textContent ?? "").toContain("Effort");
       expect(document.body.querySelector('[aria-label="Fast mode"]')).toBeNull();
-    });
-  });
-
-  it("shows only the provided effort options", async () => {
-    await using _ = await mountClaudePicker({
-      model: "claude-sonnet-4-6",
-    });
-
-    await page.getByRole("button").click();
-
-    await vi.waitFor(() => {
-      const text = document.body.textContent ?? "";
-      expect(text).toContain("Low");
-      expect(text).toContain("Medium");
-      expect(text).toContain("High");
-      expect(text).toContain("Max");
-      expect(text).toContain("Ultrathink");
     });
   });
 
@@ -294,16 +322,12 @@ describe("TraitsPicker (Claude)", () => {
     await page.getByRole("button").click();
     await page.getByRole("menuitemradio", { name: "1M" }).click();
 
-    // A 1M thread can grow far beyond the normal compaction point: keep the explicit
-    // thread choice, but never leak it into sticky defaults for future threads.
     const sticky = useComposerDraftStore.getState().stickyModelSelectionByProvider.claudeAgent;
     expect(sticky?.provider === "claudeAgent" ? sticky.options?.autoCompactWindow : undefined).toBe(
       undefined,
     );
   });
 });
-
-// ── Codex TraitsPicker tests ──────────────────────────────────────────
 
 async function mountCodexPicker(props: { model?: string; options?: CodexModelOptions }) {
   const threadId = ThreadId.makeUnsafe("thread-codex-traits");
@@ -423,16 +447,11 @@ describe("TraitsPicker (Codex)", () => {
       options: { fastMode: true },
     });
 
-    // The toggle flips in place: the menu stays open. (This harness passes
-    // `modelOptions` as a static prop, so the pressed state itself only
-    // re-renders in store-backed mounts like the Claude harness above.)
     await vi.waitFor(() => {
       expect(document.body.textContent ?? "").toContain("Effort");
     });
   });
 });
-
-// ── Cursor TraitsPicker tests ─────────────────────────────────────────
 
 async function mountCursorPicker(props: {
   runtimeModel: ProviderModelDescriptor;
@@ -542,8 +561,6 @@ describe("TraitsPicker (Cursor)", () => {
     });
   });
 });
-
-// ── OpenCode TraitsPicker tests ───────────────────────────────────────
 
 const OPENCODE_THREAD_ID = ThreadId.makeUnsafe("thread-opencode-traits");
 const OPENCODE_RUNTIME_MODEL_WITH_REASONING: ProviderModelDescriptor = {

@@ -1,8 +1,3 @@
-// FILE: providerDiscoveryReactQuery.test.ts
-// Purpose: Locks provider model discovery query semantics — admission, retry policy,
-//          stale-catalog preservation, and initial-vs-background pending (#103).
-// Layer: Web data fetching tests
-
 import type {
   NativeApi,
   ProviderListAgentsResult,
@@ -48,7 +43,6 @@ describe("isInitialModelDiscoveryPending", () => {
         isPlaceholderData: true,
       }),
     ).toBe(true);
-    // Settled catalog + background refetch must not blank the picker (#103).
     expect(
       isInitialModelDiscoveryPending({
         isLoading: false,
@@ -65,6 +59,9 @@ describe("isInitialModelDiscoveryPending", () => {
     ).toBe(false);
   });
 });
+
+const key = (instanceId: string, agentDir: string) =>
+  providerModelsQueryOptions({ provider: "omp", instanceId, agentDir }).queryKey;
 
 describe("providerModelsQueryOptions", () => {
   it("fails fast for Cursor so a missing CLI settles instead of spinning (#103)", async () => {
@@ -232,8 +229,6 @@ describe("providerModelsQueryOptions", () => {
       const releaseAbandoned = prioritizeProviderModelDiscovery(abandoned.queryKey);
       const releaseSharedA = prioritizeProviderModelDiscovery(shared.queryKey);
       const releaseSharedB = prioritizeProviderModelDiscovery(shared.queryKey);
-      // Ownership predates enqueue: a prefetch for the shared key still belongs
-      // to the active pane even if its fetch options say background.
       const requests = [
         active,
         client.fetchQuery(abandoned),
@@ -356,10 +351,24 @@ describe("providerModelsQueryOptions", () => {
     expect(queryClient.getQueryData(options.queryKey)).toBeUndefined();
   });
 
+  it("shares one Antigravity catalog across projects", async () => {
+    const listModels = mockListModels(
+      vi.fn().mockResolvedValue({
+        models: [{ slug: "gemini-3-pro", name: "Gemini 3 Pro" }],
+        source: "antigravity.acp",
+        cached: false,
+      }),
+    );
+    const first = providerModelsQueryOptions({ provider: "antigravity", cwd: "/work/app" });
+    const other = providerModelsQueryOptions({ provider: "antigravity", cwd: "/work/site" });
+    const queryClient = new QueryClient();
+
+    expect(other.queryKey).toEqual(first.queryKey);
+    await queryClient.fetchQuery({ ...first, retry: 0 });
+    expect(listModels).toHaveBeenCalledWith({ provider: "antigravity" });
+  });
+
   it("caches runtime catalogs long enough to skip respawning provider CLIs", () => {
-    // Server-side catalogs persist across restarts (30min fresh / 24h SWR), so
-    // the client keeps a matching window; OMP stays short because its
-    // file-backed modelRoles are re-resolved per request.
     expect(providerModelsQueryOptions({ provider: "cursor" }).staleTime).toBe(15 * 60_000);
     expect(providerModelsQueryOptions({ provider: "codex" }).staleTime).toBe(15 * 60_000);
     expect(providerModelsQueryOptions({ provider: "droid" }).staleTime).toBe(30 * 60_000);
@@ -370,10 +379,6 @@ describe("providerModelsQueryOptions", () => {
   });
 
   it("does not mask OMP's initial fetch with a placeholder", () => {
-    // OMP has no static model fallback, so an empty placeholder would surface a
-    // false "No matches" during its ~3s `omp models` discovery. OMP opts out of
-    // placeholderData to report a genuine `isLoading` pending state; other
-    // providers keep the placeholder to suppress refetch flicker.
     expect(providerModelsQueryOptions({ provider: "omp" }).placeholderData).toBeUndefined();
     expect(providerModelsQueryOptions({ provider: "cursor" }).placeholderData).toBeDefined();
     expect(providerModelsQueryOptions({ provider: "pi" }).placeholderData).toBeDefined();
@@ -449,18 +454,48 @@ describe("providerModelsQueryOptions", () => {
     },
   );
 
-  it("scopes OMP's model query by cwd so project modelRoles participate", () => {
+  it("shares OMP's account-global model query across projects", async () => {
+    const catalog = {
+      models: [{ slug: "upstream/model", name: "Model" }],
+      source: "omp-cli",
+      cached: false,
+    };
+    const listModels = mockListModels(vi.fn().mockResolvedValue(catalog));
     const options = providerModelsQueryOptions({
       provider: "omp",
       binaryPath: "/bin/omp",
       agentDir: "/agent",
       cwd: "/some/project",
     });
-    // The catalog is global, but OMP merges `<cwd>/.omp/config.yml` roles into
-    // the picker — the query key carries cwd so a project's own roles show.
     expect(options.queryKey).toEqual(
-      providerDiscoveryQueryKeys.models("omp", "/bin/omp", null, "/agent", "/some/project"),
+      providerDiscoveryQueryKeys.models("omp", "/bin/omp", null, "/agent", null),
     );
+    const client = new QueryClient();
+    try {
+      await expect(client.fetchQuery(options)).resolves.toEqual(catalog);
+      await expect(
+        client.fetchQuery(
+          providerModelsQueryOptions({
+            provider: "omp",
+            binaryPath: "/bin/omp",
+            agentDir: "/agent",
+            cwd: "/another/project",
+          }),
+        ),
+      ).resolves.toEqual(catalog);
+      expect(listModels).toHaveBeenCalledExactlyOnceWith({
+        provider: "omp",
+        binaryPath: "/bin/omp",
+        agentDir: "/agent",
+      });
+    } finally {
+      client.clear();
+    }
+  });
+
+  it("keeps OMP catalogs isolated by provider instance and agent directory", () => {
+    expect(key("omp_work", "/work")).not.toEqual(key("omp_personal", "/work"));
+    expect(key("omp_work", "/work")).not.toEqual(key("omp_work", "/other"));
   });
 
   it("scopes non-OMP providers by cwd in their query key", () => {
@@ -475,10 +510,10 @@ describe("providerModelsQueryOptions", () => {
   });
 });
 
-describe("providerCommandsQueryOptions", () => {
-  const keyFor = (provider: "claudeAgent" | "codex", threadId: string) =>
-    hashKey(providerCommandsQueryOptions({ provider, cwd: "/repo", threadId }).queryKey);
+const keyFor = (provider: "claudeAgent" | "codex", threadId: string) =>
+  hashKey(providerCommandsQueryOptions({ provider, cwd: "/repo", threadId }).queryKey);
 
+describe("providerCommandsQueryOptions", () => {
   it("keys Claude commands per thread because a session fixes its Artifact opt-in", () => {
     expect(keyFor("claudeAgent", "thread-a")).not.toBe(keyFor("claudeAgent", "thread-b"));
   });
@@ -512,8 +547,6 @@ describe("providerAgentsQueryOptions", () => {
     expect(refetchInterval({ state: { data: { ...ready, agents: [] } } })).toBe(false);
     try {
       expect(await client.fetchQuery(options)).toEqual(pending);
-      // The adapter completes supportedAgents() asynchronously. Reopening the
-      // picker must be able to read that result instead of caching "pending".
       now.mockReturnValue(baseTime + 61_000);
       expect(await client.fetchQuery(options)).toEqual(ready);
       now.mockReturnValue(baseTime + 120_000);

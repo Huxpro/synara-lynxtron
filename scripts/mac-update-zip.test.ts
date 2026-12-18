@@ -1,13 +1,7 @@
-// FILE: mac-update-zip.test.ts
-// Purpose: Locks down macOS update zip validation and latest-mac.yml patching.
-// Layer: Release/build tests
-// Depends on: scripts/lib/mac-update-zip.ts.
-
 import { assert, describe, it } from "@effect/vitest";
 
 import {
   assertMacUpdateManifestZipMetadata,
-  buildMacUpdateZipSymlinkEntries,
   isZipInfoSymlink,
   resolveMacUpdateManifestFileNames,
   resolveSingleMacUpdateZipFileName,
@@ -33,16 +27,6 @@ describe("mac-update-zip", () => {
       ),
       false,
     );
-  });
-
-  it("builds Electron framework symlink paths for the top-level app bundle", () => {
-    assert.deepStrictEqual(buildMacUpdateZipSymlinkEntries("Synara.app"), [
-      "Synara.app/Contents/Frameworks/Electron Framework.framework/Electron Framework",
-      "Synara.app/Contents/Frameworks/Electron Framework.framework/Helpers",
-      "Synara.app/Contents/Frameworks/Electron Framework.framework/Libraries",
-      "Synara.app/Contents/Frameworks/Electron Framework.framework/Resources",
-      "Synara.app/Contents/Frameworks/Electron Framework.framework/Versions/Current",
-    ]);
   });
 
   it("resolves exactly one top-level .app from update zip entries", () => {

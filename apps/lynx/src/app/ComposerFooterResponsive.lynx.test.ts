@@ -50,8 +50,9 @@ describe("Native composer footer responsiveness", () => {
     expect(composerSource).toContain(
       "const footerPlan = composerFooterPlanForTier(footerTier.tier, true);",
     );
-    expect(composerSource).toContain("hideModelLabel={!footerPlan.showModelLabel}");
-    expect(composerSource).toContain("hideStatusLabel={!footerPlan.showTraitsLabel}");
+    // Upstream never hides the model or the effort name; the tiers hide other labels.
+    expect(composerSource).not.toContain("hideModelLabel=");
+    expect(composerSource).not.toContain("hideStatusLabel=");
     expect(composerSource).toContain(
       "footerRowWidth <= COMPOSER_RUNTIME_LABEL_MIN_FOOTER_WIDTH_PX",
     );
@@ -75,7 +76,7 @@ describe("Native composer footer responsiveness", () => {
   it("uses the shared Electron composer placeholder copy", () => {
     expect(composerSource).toContain('from "../../logic/composerPlaceholder"');
     expect(composerSource).toContain("resolveChatComposerPlaceholder({");
-    expect(composerSource).toContain("phase: resolveSessionPhase(sessionStatus)");
+    expect(composerSource).toContain("resolveSessionPhase(sessionStatus)");
     expect(composerSource).not.toContain("Ask anything, @mention a path, or use $skill");
   });
 
@@ -87,13 +88,11 @@ describe("Native composer footer responsiveness", () => {
     expect(composerSource).toContain(
       '"--type-composer-editor-size": `${normalizedChatFontSizePx}px`',
     );
-    expect(composerSource).toContain("style={{ fontSize: `${normalizedChatFontSizePx}px` }}");
+    expect(composerSource).toContain("fontSize: `${normalizedChatFontSizePx}px`,");
     expect(composerSource).toContain("fontSizePx={normalizedChatFontSizePx}");
-    expect(composerSource).toContain(
-      '"--composer-empty-editor-height": `${emptyEditorMinHeightPx}px`',
-    );
+    expect(composerSource).toContain('"--composer-empty-editor-height": `${editorMinHeightPx}px`');
     expect(composerSource).toContain("resolveNativeComposerMaxLines({");
-    expect(composerSource).toContain("maxlines={nativeEditorMaxLines}");
+    expect(composerSource).toContain("maxlines={singleRow ? 1 : nativeEditorMaxLines}");
     expect(composerSource).not.toContain("maxlines={6}");
     expect(css).toMatch(
       /\.ComposerTextarea--empty\s*\{[^}]*height:\s*var\(--composer-empty-editor-height\);/s,

@@ -84,6 +84,200 @@ class FakeWebContents extends EventEmitter {
   getZoomFactor = () => 1;
 }
 
+describe("DesktopBrowserManager tab switching", () => {
+  afterEach(() => webContentsViewConstructor.mockReset());
+
+  function makeView(id: number, url = "") {
+    let currentUrl = url;
+    const contents = Object.assign(new FakeWebContents(id), {
+      getURL: () => currentUrl,
+      loadURL: vi.fn((next: string) => {
+        currentUrl = next;
+        return Promise.resolve();
+      }),
+    });
+    const view = {
+      webContents: contents,
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      setBorderRadius: vi.fn(),
+      setBackgroundColor: vi.fn(),
+    };
+    return { contents, view };
+  }
+
+  function makeManager() {
+    const manager = new DesktopBrowserManager();
+    const parent = { addChildView: vi.fn(), removeChildView: vi.fn() };
+    manager.setWindow({ isDestroyed: () => false, contentView: parent } as never);
+    return { manager, parent };
+  }
+
+  const bounds = { x: 0, y: 50, width: 800, height: 600 };
+
+  it("keeps three tabs live through quick and slow switches without reloading", async () => {
+    vi.useFakeTimers();
+    const pages = [1, 2, 3].map((index) => makeView(400 + index));
+    for (const page of pages) webContentsViewConstructor.mockReturnValueOnce(page.view);
+    const { manager } = makeManager();
+    try {
+      const first = manager.open({ threadId: THREAD_ID, initialUrl: "http://127.0.0.1:8801/" });
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+      const second = manager.newTab({ threadId: THREAD_ID, url: "http://127.0.0.1:8802/" });
+      const third = manager.newTab({ threadId: THREAD_ID, url: "http://127.0.0.1:8803/" });
+      await vi.advanceTimersByTimeAsync(0);
+      const tabIds = [first.activeTabId!, second.activeTabId!, third.activeTabId!];
+      const loadsAfterOpen = pages.map((page) => page.contents.loadURL.mock.calls.length);
+
+      for (const pauseMs of [50, 2_000, 30_000]) {
+        for (const tabId of [...tabIds, ...tabIds]) {
+          manager.selectTab({ threadId: THREAD_ID, tabId });
+          await vi.advanceTimersByTimeAsync(pauseMs);
+        }
+      }
+
+      for (const page of pages) expect(page.contents.close).not.toHaveBeenCalled();
+      expect(pages.map((page) => page.contents.loadURL.mock.calls.length)).toEqual(loadsAfterOpen);
+      expect(manager.getState({ threadId: THREAD_ID }).tabs.map((tab) => tab.status)).toEqual([
+        "live",
+        "live",
+        "live",
+      ]);
+    } finally {
+      manager.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])(
+    "restores tab URLs after replacing the window (closed first: %s)",
+    async (closedFirst) => {
+      const pages = [1, 2, 3, 4].map((index) => makeView(420 + index));
+      for (const page of pages) webContentsViewConstructor.mockReturnValueOnce(page.view);
+      const { manager } = makeManager();
+      try {
+        const first = manager.open({ threadId: THREAD_ID, initialUrl: "http://127.0.0.1:8801/" });
+        manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+        const second = manager.newTab({ threadId: THREAD_ID, url: "http://127.0.0.1:8802/" });
+        await Promise.resolve();
+
+        if (closedFirst) manager.setWindow(null);
+        manager.setWindow({
+          isDestroyed: () => false,
+          contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+        } as never);
+        await Promise.resolve();
+        expect(pages[2]!.contents.getURL()).toBe("http://127.0.0.1:8802/");
+        manager.selectTab({ threadId: THREAD_ID, tabId: first.activeTabId! });
+        await Promise.resolve();
+        expect(pages[3]!.contents.getURL()).toBe("http://127.0.0.1:8801/");
+        expect(manager.getState({ threadId: THREAD_ID }).tabs.map((tab) => tab.id)).toEqual([
+          first.activeTabId,
+          second.activeTabId,
+        ]);
+      } finally {
+        manager.dispose();
+      }
+    },
+  );
+
+  it("reveals the incoming page before hiding the outgoing one", () => {
+    const pages = [1, 2].map((index) => makeView(410 + index));
+    for (const page of pages) webContentsViewConstructor.mockReturnValueOnce(page.view);
+    const { manager } = makeManager();
+    try {
+      const first = manager.open({ threadId: THREAD_ID, initialUrl: "http://127.0.0.1:8801/" });
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+      manager.newTab({ threadId: THREAD_ID, url: "http://127.0.0.1:8802/" });
+      const [outgoing, incoming] = pages.map((page) => page.view);
+
+      manager.selectTab({ threadId: THREAD_ID, tabId: first.activeTabId! });
+
+      const shown = outgoing!.setVisible.mock.invocationCallOrder.at(-1)!;
+      const hidden = incoming!.setVisible.mock.invocationCallOrder.at(-1)!;
+      expect(outgoing!.setVisible).toHaveBeenLastCalledWith(true);
+      expect(incoming!.setVisible).toHaveBeenLastCalledWith(false);
+      expect(shown).toBeLessThan(hidden);
+      expect(outgoing!.setBounds.mock.invocationCallOrder.at(-1)!).toBeLessThan(shown);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("bounds live pages across threads without evicting the shown page or an active tool", async () => {
+    vi.useFakeTimers();
+    const pages = Array.from({ length: 14 }, (_, index) => makeView(450 + index));
+    for (const page of pages) webContentsViewConstructor.mockReturnValueOnce(page.view);
+    const { manager } = makeManager();
+    const inputs: Array<{ threadId: ThreadId; tabId: string }> = [];
+    try {
+      for (let index = 0; index < 13; index++) {
+        const threadId = ThreadId.makeUnsafe(`thread-live-budget-${index}`);
+        const state = manager.open({ threadId, initialUrl: `https://example.test/${index}` });
+        manager.setPanelBounds({ threadId, surface: "native", bounds });
+        const input = { threadId, tabId: state.activeTabId! };
+        inputs.push(input);
+        if (index === 0) await manager.getAutomationRuntime(input);
+        await vi.advanceTimersByTimeAsync(10);
+      }
+
+      expect(pages[0]!.contents.close).not.toHaveBeenCalled();
+      expect(pages[1]!.contents.close).toHaveBeenCalledOnce();
+      expect(pages.slice(2, 13).every((page) => page.contents.close.mock.calls.length === 0)).toBe(
+        true,
+      );
+      expect(manager.getState(inputs[1]!).tabs[0]!.status).toBe("suspended");
+      expect(pages[12]!.view.setVisible).toHaveBeenLastCalledWith(true);
+
+      await vi.advanceTimersByTimeAsync(31_001);
+      manager.setPanelBounds({ threadId: inputs[1]!.threadId, surface: "native", bounds });
+      expect(pages[13]!.contents.loadURL).toHaveBeenCalledWith("https://example.test/1");
+      expect(pages[0]!.contents.close).toHaveBeenCalledOnce();
+      expect(manager.getState(inputs[1]!).tabs[0]!.status).toBe("live");
+      expect(pages[13]!.view.setVisible).toHaveBeenLastCalledWith(true);
+    } finally {
+      manager.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("loads an evicted agent tab when the user reopens it without a browser tool", async () => {
+    vi.useFakeTimers();
+    const agentPage = makeView(421);
+    const restoredAgentPage = makeView(422);
+    const userPages = Array.from({ length: 6 }, (_, index) => makeView(430 + index));
+    webContentsViewConstructor.mockReturnValueOnce(agentPage.view);
+    for (const page of userPages) webContentsViewConstructor.mockReturnValueOnce(page.view);
+    webContentsViewConstructor.mockReturnValueOnce(restoredAgentPage.view);
+    const { manager } = makeManager();
+    try {
+      const prepared = manager.prepareAutomationTab({
+        threadId: THREAD_ID,
+        reuse: true,
+        url: "http://127.0.0.1:8801/agent",
+      });
+      const agentTabId = prepared.activeTabId!;
+      manager.setPanelBounds({ threadId: THREAD_ID, surface: "native", bounds });
+      await manager.getAutomationRuntime({ threadId: THREAD_ID, tabId: agentTabId });
+      await vi.advanceTimersByTimeAsync(32_000);
+      for (const [index] of userPages.entries()) {
+        manager.newTab({ threadId: THREAD_ID, url: `http://127.0.0.1:8802/${index}` });
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      expect(agentPage.contents.close).toHaveBeenCalledOnce();
+
+      manager.selectTab({ threadId: THREAD_ID, tabId: agentTabId });
+
+      expect(restoredAgentPage.contents.loadURL).toHaveBeenCalledWith(
+        "http://127.0.0.1:8801/agent",
+      );
+    } finally {
+      manager.dispose();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("DesktopBrowserManager automation runtime boundary", () => {
   it.each([false, true])(
     "keeps opaque native-view backdrops current through theme changes and reuse (initial dark: %s)",
@@ -293,7 +487,7 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
         occluded: true,
       });
       manager.hide({ threadId: THREAD_ID });
-      await vi.advanceTimersByTimeAsync(30_001);
+      await vi.advanceTimersByTimeAsync(5 * 60_000 + 1);
       expect(contents.close).toHaveBeenCalledOnce();
     } finally {
       manager.dispose();
@@ -348,8 +542,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
       openPopup(source, child);
       if (delayed) release();
       if (nested) openPopup(child, grandchild);
-      // Downloads can begin before the deferred tab publication, or long
-      // after the original host observer has finished.
       if (delayed) await new Promise<void>((resolve) => setImmediate(resolve));
       const target = nested ? grandchild : child;
       const download = { preventDefault: vi.fn() };
@@ -370,8 +562,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
       const manualDownload = { preventDefault: vi.fn() };
       willDownloadListener.current!(manualDownload, {}, target);
       expect(manualDownload.preventDefault).not.toHaveBeenCalled();
-      // A popup opened after genuine human input must not inherit a spent
-      // automation epoch either.
       if (!nested) {
         webContentsViewConstructor.mockReturnValueOnce({
           webContents: grandchild,
@@ -549,8 +739,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
       view.setBounds.mockClear();
       view.setVisible.mockClear();
 
-      // With the panel unmounted, a prompt screenshot, a reopen and a link open
-      // all reach the hidden thread. None of them may show its page again.
       await manager.captureScreenshot(input);
       manager.open({ threadId: THREAD_ID });
       manager.navigate({ ...input, url: "https://example.test/next" });
@@ -1042,8 +1230,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
       guest,
     );
 
-    // Overlay occlusion used to send bounds:null; the adopted <webview> must
-    // stay the visible automation surface so resize/drag does not drop CDP.
     manager.setPanelBounds({ threadId: THREAD_ID, surface: "renderer", bounds: null });
     expect(manager.getVisibleAutomationRuntime({ threadId: THREAD_ID, tabId }).webContents).toBe(
       guest,
@@ -1198,8 +1384,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     });
     expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(0);
 
-    // Mounting BrowserPanel hydrates the state already projected by the agent;
-    // it is not a physical/manual browser action.
     manager.open({ threadId: THREAD_ID });
     expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(0);
 
@@ -1351,8 +1535,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(0);
     releasePointer();
 
-    // A different key and a click outside the coordinate tolerance remain
-    // unambiguously human, even while another expected input is pending.
     const releaseUnmatched = visible.expectAgentInput!({
       kind: "key",
       key: "x",
@@ -1456,7 +1638,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     const delayedAgentEvent = { preventDefault: vi.fn() };
     willDownloadListener.current?.(delayedAgentEvent, {}, webContents);
     expect(delayedAgentEvent.preventDefault).toHaveBeenCalledOnce();
-    // The live host listener has ended, but containment provenance remains.
     expect(observed).toHaveBeenCalledOnce();
 
     webContents.emit(
@@ -1557,8 +1738,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
 
       expect(manager.getAutomationHumanControlEpoch(THREAD_ID)).toBe(0);
 
-      // The expected native signal is one-shot. A second otherwise identical
-      // click is genuine human input and must still interrupt automation.
       webContents.emit(
         "before-mouse-event",
         {},
@@ -1663,8 +1842,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
         windowOpenEvents.push(event);
       },
     );
-    // CDP can acknowledge mouseReleased before Electron delivers its
-    // setWindowOpenHandler callback. The correlation lease must bridge that gap.
     releaseGesture();
 
     let windowOpenHandlerReturned = false;
@@ -1686,7 +1863,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
     windowOpenHandlerReturned = true;
     expect(manager.getState({ threadId: THREAD_ID }).tabs).toHaveLength(1);
 
-    // Duplicate native callbacks from the same activation are coalesced.
     webContents.windowOpenHandler?.({
       url: "https://opened.example/path",
       frameName: "",
@@ -2062,8 +2238,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
         await manager.getAutomationRuntime({ threadId, tabId }, { restore: false });
       }
 
-      // Active browser calls receive a full tool-deadline grace period. Once it
-      // expires, the least-recently-used hidden page is evicted to enforce the cap.
       expect(nativeWebContents.every((webContents) => !webContents.close.mock.calls.length)).toBe(
         true,
       );
@@ -2078,7 +2252,6 @@ describe("DesktopBrowserManager automation runtime boundary", () => {
       const restored = await manager.getAutomationRuntime(tabs[0]!, { restore: false });
       expect(restored.webContents).toBe(nativeWebContents[5]);
       expect(manager.getState({ threadId: tabs[0]!.threadId }).tabs[0]?.status).toBe("live");
-      // Restoring the evicted tab keeps the total at four by evicting the next LRU page.
       expect(nativeWebContents[1]!.close).toHaveBeenCalledOnce();
       manager.dispose();
     } finally {

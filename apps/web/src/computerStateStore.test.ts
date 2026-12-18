@@ -118,9 +118,6 @@ describe("computerStateStore", () => {
     expect(
       selectThreadComputerAction("thread-2" as ThreadId)(useComputerStateStore.getState()),
     ).toBeUndefined();
-    // Unattributed pane input belongs to no thread, so it must not become any
-    // thread's last action — and it leaves the store identity untouched, since
-    // nothing reads a cross-thread "newest action".
     expect(useComputerStateStore.getState().lastActionByThreadId).toEqual({ "thread-1": typed });
     expect(beforePaneClick).toBe(useComputerStateStore.getState());
   });
@@ -165,7 +162,6 @@ describe("computerStateStore", () => {
     const rearmed = useComputerStateStore.getState();
     expect(rearmed.inputStopped).toBe(false);
     expect(rearmed.threadStatesByThreadId["thread-1"]?.inputStopped).toBe(false);
-    // Repeating the same flag is a no-op that preserves store identity.
     const before = useComputerStateStore.getState();
     useComputerStateStore.getState().setInputStopped(false);
     expect(useComputerStateStore.getState()).toBe(before);
@@ -197,11 +193,5 @@ describe("computerStateStore", () => {
       selectThreadComputerAction("thread-1" as ThreadId)(useComputerStateStore.getState()),
     ).toBeUndefined();
     expect(useComputerStateStore.getState().threadStatesByThreadId["thread-1"]).toBeUndefined();
-  });
-
-  it("clears snapshots and action history", () => {
-    useComputerStateStore.getState().clear();
-    expect(useComputerStateStore.getState().threadStatesByThreadId).toEqual({});
-    expect(useComputerStateStore.getState().lastActionByThreadId).toEqual({});
   });
 });

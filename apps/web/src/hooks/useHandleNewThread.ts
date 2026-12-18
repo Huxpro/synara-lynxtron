@@ -2,15 +2,18 @@ import { type ProjectId, type ProviderInstanceId, ThreadId } from "@synara/contr
 import { getDefaultModel } from "@synara/shared/model";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { startTransition, useMemo } from "react";
+import { useMemo } from "react";
 import {
   getProviderInstanceOptions,
+  newChatDefaultForProvider,
+  newChatDefaultInstanceIdFor,
   resolveSelectableProviderInstanceId,
   useAppSettings,
 } from "../appSettings";
 import { prefetchModelsForNewThread } from "../lib/providerModelPrefetch";
 import { hasActiveComposerSend } from "../lib/composerSendOwnership";
 import { useProviderStatusesForLocalConfig } from "../hooks/useProviderStatusesForLocalConfig";
+import { useNewChatDefault } from "./useNewChatDefault";
 import {
   hasReconciledServerProviderStatuses,
   serverConfigQueryOptions,
@@ -18,16 +21,20 @@ import {
 import {
   type ComposerThreadDraftState,
   type DraftThreadState,
+  resolveNewThreadRuntimeMode,
   resolvePreferredComposerModelSelection,
   useComposerDraftStore,
 } from "../composerDraftStore";
 import {
   applyGroupWorkerRoutingDefaults,
+  isGroupContainerThreadCandidate,
   resolveGroupContainerThreadDefaults,
 } from "../lib/groupWorkerRouting";
 import {
   findProviderStatus,
+  findUsableProviderStatus,
   isProviderUsable,
+  providerStatusInstanceKey,
   resolveAvailableProviderPreference,
 } from "../lib/providerAvailability";
 import {
@@ -52,25 +59,39 @@ import { useStore } from "../store";
 import { useProjectEnvironmentStore } from "../projectEnvironmentStore";
 import { useTemporaryThreadStore } from "../temporaryThreadStore";
 import { useTerminalStateStore } from "../terminalStateStore";
+import { useTranslation } from "~/i18n";
 
 export interface NewThreadNavigationOptions {
-  /**
-   * Search params applied when the hook navigates to the created thread.
-   * Lets callers keep view-level state (e.g. the editor workspace view)
-   * across the route change; default navigation clears all search params.
-   */
+  signal?: AbortSignal;
+  deferNavigation?: boolean;
   search?: (previous: Record<string, unknown>) => Record<string, unknown>;
 }
 
-// Coordinator hand-off threads never mint through this hook, so every caller
-// here is a user-initiated surface: a fresh chat draft minted inside a group
-// container seeds from the group's workerRouting via the same helper the
-// Groups new-chat path uses. Stored/route reuse paths keep the user's
-// existing selections.
+// A draft still present is newer than the snapshot (typed, sent or re-selected during navigation) and must win.
+const restoreComposerDraft = (threadId: ThreadId, draftState: ComposerThreadDraftState | null) => {
+  if (!draftState) {
+    return;
+  }
+  useComposerDraftStore.setState((state) => {
+    if (state.draftsByThreadId[threadId] !== undefined) {
+      return state;
+    }
+    return {
+      draftsByThreadId: {
+        ...state.draftsByThreadId,
+        [threadId]: draftState,
+      },
+    };
+  });
+};
+
 export function useHandleNewThread() {
+  const { t } = useTranslation();
+
   const projects = useStore((store) => store.projects);
   const { settings, serverSettings } = useAppSettings();
   const providerInstances = useMemo(() => getProviderInstanceOptions(settings), [settings]);
+  const newChatDefault = useNewChatDefault(settings);
   const resolveProviderForInstanceId = (instanceId: ProviderInstanceId) =>
     providerInstances.find((instance) => instance.instanceId === instanceId)?.provider ?? null;
   const queryClient = useQueryClient();
@@ -93,9 +114,8 @@ export function useHandleNewThread() {
     options?: NewThreadOptions,
     navigation?: NewThreadNavigationOptions,
   ): Promise<ThreadId | null> => {
-    // Project/thread targets are not authoritative until hydration completes. Read the
-    // store at call time so a stale UI callback cannot mint a draft during hydration.
-    if (!useStore.getState().threadsHydrated) {
+    // Targets are not authoritative until hydration completes; read the store at call time so a stale UI callback cannot mint a draft.
+    if (navigation?.signal?.aborted || !useStore.getState().threadsHydrated) {
       return Promise.resolve(null);
     }
 
@@ -114,6 +134,7 @@ export function useHandleNewThread() {
 
       prefetchModelsForNewThread(queryClient, {
         settings,
+        newChatDefault,
         serverSettings: serverSettings ?? null,
         hiddenProviders: settings.hiddenProviders,
         providerOverride: options?.provider ?? null,
@@ -146,28 +167,6 @@ export function useHandleNewThread() {
         provider: options.provider,
         instanceId: resolveSelectableProviderInstanceId(settings, options.provider),
         model: defaultModel,
-      });
-    };
-    // Puts back a composer draft that a draft-mapping change or the route swap removed. A
-    // draft still present is newer than the snapshot (typed, sent, or re-selected while the
-    // navigation settled) and must win, or the composer is rewritten mid-typing.
-    const restoreComposerDraft = (
-      threadId: ThreadId,
-      draftState: ComposerThreadDraftState | null,
-    ) => {
-      if (!draftState) {
-        return;
-      }
-      useComposerDraftStore.setState((state) => {
-        if (state.draftsByThreadId[threadId] !== undefined) {
-          return state;
-        }
-        return {
-          draftsByThreadId: {
-            ...state.draftsByThreadId,
-            [threadId]: draftState,
-          },
-        };
       });
     };
     const activateThreadEntryPoint = (threadId: ThreadId) => {
@@ -214,7 +213,6 @@ export function useHandleNewThread() {
       projectId,
       routeThreadId: focusedThreadId,
     });
-    // Read from the store at call time so post-sync sidebar flows can use the latest project defaults.
     const projectDefaultModelSelection =
       useStore.getState().projects.find((project) => project.id === projectId)
         ?.defaultModelSelection ?? null;
@@ -239,14 +237,29 @@ export function useHandleNewThread() {
       }
 
       const fallbackProvider = resolveAvailableProviderPreference({
-        preferredProvider: projectDefaultModelSelection?.provider ?? settings.defaultProvider,
+        preferredProvider: projectDefaultModelSelection?.provider ?? newChatDefault.defaultProvider,
         statuses: providerStatuses,
         providerOrder: settings.providerOrder,
         hiddenProviders: settings.hiddenProviders,
       });
-      if (!isProviderUsable(findProviderStatus(providerStatuses, fallbackProvider))) {
-        return;
-      }
+      const fallbackInstanceId = resolveSelectableProviderInstanceId(
+        settings,
+        fallbackProvider,
+        projectDefaultModelSelection?.provider === fallbackProvider
+          ? projectDefaultModelSelection.instanceId
+          : newChatDefaultInstanceIdFor(
+              newChatDefault,
+              fallbackProvider,
+              projectDefaultModelSelection?.provider,
+            ),
+      );
+      const fallbackStatus = findUsableProviderStatus(
+        providerStatuses,
+        fallbackProvider,
+        fallbackInstanceId,
+        providerInstances,
+      );
+      if (!fallbackStatus) return;
 
       setModelSelection(
         threadId,
@@ -254,12 +267,12 @@ export function useHandleNewThread() {
           draft: draft
             ? {
                 modelSelectionByProvider: draft.modelSelectionByProvider,
-                activeProvider: fallbackProvider,
+                activeProvider: providerStatusInstanceKey(fallbackStatus),
               }
             : null,
           threadModelSelection: null,
           projectModelSelection: projectDefaultModelSelection,
-          defaultProvider: fallbackProvider,
+          newChatDefault: newChatDefaultForProvider(fallbackProvider),
           resolveProviderForInstanceId,
         }),
       );
@@ -274,7 +287,9 @@ export function useHandleNewThread() {
       resolveTerminalThreadCreationState({
         activeDraftThread: activeDraftThreadSnapshot,
         activeThread: activeThreadSnapshot,
-        defaultProvider: options?.provider ?? settings.defaultProvider,
+        newChatDefault: options?.provider
+          ? newChatDefaultForProvider(options.provider)
+          : newChatDefault,
         draftComposerState:
           useComposerDraftStore.getState().draftsByThreadId[targetThreadId] ?? null,
         draftThread,
@@ -283,8 +298,6 @@ export function useHandleNewThread() {
         projectId,
         resolveProviderForInstanceId,
       });
-    // Terminal-first threads need a real orchestration thread immediately so
-    // the sidebar can render them as durable rows instead of draft-only routes.
     const createTerminalThread = async (
       threadId: ThreadId,
       creationState: ReturnType<typeof resolveCreationState>,
@@ -299,7 +312,7 @@ export function useHandleNewThread() {
           commandId: newCommandId(),
           threadId,
           projectId,
-          title: "New terminal",
+          title: t("chat:workspace_newTerminalButton"),
           modelSelection: creationState.modelSelection,
           runtimeMode: creationState.runtimeMode,
           interactionMode: creationState.interactionMode,
@@ -348,11 +361,13 @@ export function useHandleNewThread() {
           }
           return bootstrapPlan.threadId;
         }
-        await navigate({
-          to: "/$threadId",
-          params: { threadId: bootstrapPlan.threadId },
-          ...(navigation?.search ? { search: navigation.search } : {}),
-        });
+        if (!navigation?.deferNavigation) {
+          await navigate({
+            to: "/$threadId",
+            params: { threadId: bootstrapPlan.threadId },
+            ...(navigation?.search ? { search: navigation.search } : {}),
+          });
+        }
         restoreComposerDraft(bootstrapPlan.threadId, preservedComposerDraft);
         if (entryPoint === "terminal") {
           await createTerminalThread(
@@ -396,6 +411,9 @@ export function useHandleNewThread() {
     }
 
     return runDraftNavigationOnce(draftNavigationSlotKey(projectId, entryPoint), async (signal) => {
+      const navigationSignal = navigation?.signal
+        ? AbortSignal.any([signal, navigation.signal])
+        : signal;
       const threadId = newThreadId();
       if (wantsTemporaryThread) {
         markTemporaryThread(threadId);
@@ -406,20 +424,23 @@ export function useHandleNewThread() {
         entryPoint,
         options,
         defaultEnvMode,
+        defaultRuntimeMode: resolveNewThreadRuntimeMode(),
       });
-      const containerDefaults = await resolveGroupContainerThreadDefaults({
+      const containerDefaults = isGroupContainerThreadCandidate({
         projectId,
         entryPoint,
-      });
+      })
+        ? await resolveGroupContainerThreadDefaults({
+            projectId,
+            entryPoint,
+          })
+        : null;
       const committed = await stageDraftNavigation({
-        signal,
-        // Keep the previous routed draft alive while the destination loads. Replacing the
-        // project's primary slot earlier makes the route guard redirect the old URL to Home.
+        signal: navigationSignal,
+        // Keep the previous routed draft alive while the destination loads; replacing the primary slot earlier makes the route guard redirect to Home.
         stage: () => {
           registerDraftThread(threadId, { projectId, ...draftSeed });
           activateThreadEntryPoint(threadId);
-          // Seed the draft from the sticky (last-used) selection so a new chat
-          // reopens with the model and options used most recently.
           applyUsableStickyState(threadId);
           if (containerDefaults) {
             applyGroupWorkerRoutingDefaults({
@@ -430,22 +451,17 @@ export function useHandleNewThread() {
           }
           applyProviderOverride(threadId);
         },
-        // Mark the draft-landing navigation as a transition so the new route
-        // subtree renders interruptibly and the browser can paint the chat
-        // mount loader immediately instead of freezing on the synchronous commit.
         navigate: () =>
-          new Promise<void>((resolve, reject) => {
-            startTransition(() => {
-              navigate({
+          navigation?.deferNavigation
+            ? Promise.resolve()
+            : navigate({
                 to: "/$threadId",
                 params: { threadId },
                 ...(navigation?.search ? { search: navigation.search } : {}),
-              }).then(resolve, reject);
-            });
-          }),
-        // TanStack resolves an older navigate() promise when a newer navigation supersedes it.
-        // Verify the committed route before deleting the previous project draft.
-        isDestinationActive: () => router.state.location.pathname === `/${threadId}`,
+              }),
+        // TanStack resolves an older navigate() promise when a newer navigation supersedes it, so verify the committed route first.
+        isDestinationActive: () =>
+          navigation?.deferNavigation === true || router.state.location.pathname === `/${threadId}`,
         finalize: () => setProjectDraftThreadId(projectId, threadId, draftSeed),
         rollback: () => {
           clearDraftThread(threadId);

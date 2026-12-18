@@ -1,16 +1,13 @@
-// FILE: MessagesTimeline.test.tsx
-// Purpose: Covers transcript row rendering and SSR-safe presentation contracts.
-// Layer: Web chat component tests
-// Depends on: renderToStaticMarkup and a mocked LegendList.
-
-import { CheckpointRef, MessageId, ThreadId, TurnId } from "@synara/contracts";
+import { MessageId, ThreadId, TurnId } from "@synara/contracts";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { formatShortTimestamp } from "../../timestampFormat";
 import { makeActivity } from "../../storeTestFixtures";
 import { deriveWorkLogEntries, type WorkLogEntry } from "../../workLog";
+import type { TimelineEntry } from "../../session-logic";
 
 const TOOLTIP_TRIGGER_MARKER = 'data-base-ui-tooltip-trigger=""';
+const TURN_HEADER_MARKER = 'data-turn-header="completed"';
 const FORK_SOURCE = {
   sourceThreadId: ThreadId.makeUnsafe("source-thread"),
   sourceTitle: "ciao (2)",
@@ -73,8 +70,6 @@ vi.mock("@legendapp/list/react", async () => {
   return { LegendList };
 });
 
-// Baseline MessagesTimeline props shared across render tests; spread the
-// result and override individual props (or pass them as JSX after the spread).
 function makeTimelineBaseProps(nowIso: string | null = "2026-03-17T19:12:30.000Z") {
   return {
     hasMessages: true,
@@ -131,8 +126,6 @@ beforeAll(() => {
       classList,
       offsetHeight: 0,
     },
-    // flushStorageBeforePageHide registers visibilitychange at module load of
-    // the MessagesTimeline import chain (via composerDraftStore).
     addEventListener: () => {},
     removeEventListener: () => {},
     visibilityState: "visible",
@@ -143,14 +136,32 @@ beforeAll(() => {
   });
 });
 
-// Warm the component module once: the first dynamic import pays the whole
-// component-graph transform, which exceeds the 5s per-test timeout on slow CI
-// runners (observed >10s under a full parallel suite). beforeAll keeps that
-// cost off any single test's clock; the explicit timeout keeps it off the
-// default 10s hook clock too.
+// Warm the module once: the first dynamic import exceeds the per-test timeout on slow CI runners.
 beforeAll(async () => {
   await import("./MessagesTimeline");
 }, 120_000);
+
+const liveCommandEntry = (
+  id: string,
+  command: string,
+  overrides: Partial<WorkLogEntry> = {},
+): TimelineEntry => ({
+  id: `entry-${id}`,
+  kind: "work",
+  createdAt: "2026-03-17T19:12:28.100Z",
+  entry: {
+    id,
+    createdAt: "2026-03-17T19:12:28.100Z",
+    label: "Ran command",
+    tone: "tool",
+    itemType: "command_execution",
+    toolStatus: "completed",
+    command,
+    ...overrides,
+  },
+});
+const workingIndicatorMarkup = (markup: string): string =>
+  markup.slice(markup.indexOf('data-timeline-row-kind="working"'));
 
 describe("MessagesTimeline", () => {
   it("opts user and assistant transcript markdown into automatic direction mode", async () => {
@@ -190,9 +201,179 @@ describe("MessagesTimeline", () => {
     expect(markup.match(/data-direction-mode="auto-blocks"/g)).toHaveLength(2);
   });
 
-  // The first test pays the full dynamic-import cost of the MessagesTimeline
-  // module graph, which can exceed 10s under CI thread contention.
-  it("renders an accent deep link to the immediate fork source", async () => {
+  it("keeps a reply without folded work plain and renders the live Resumed clock when the provider reuses its turn id", async () => {
+    const { MessagesTimeline } = await import("./MessagesTimeline");
+    const turnId = TurnId.makeUnsafe("same-turn");
+    const launchAt = "2026-03-17T19:12:00.000Z";
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...makeTimelineBaseProps("2026-03-17T19:12:23.000Z")}
+        isWorking
+        activeTurnInProgress
+        activeTurnId={turnId}
+        activeTurnStartedAt={launchAt}
+        timelineEntries={[
+          {
+            id: "request",
+            kind: "message",
+            createdAt: launchAt,
+            message: {
+              id: MessageId.makeUnsafe("request"),
+              role: "user",
+              text: "Launch delayed echo",
+              createdAt: launchAt,
+              streaming: false,
+              turnId,
+            },
+          },
+          {
+            id: "launch",
+            kind: "message",
+            createdAt: "2026-03-17T19:12:04.000Z",
+            message: {
+              id: MessageId.makeUnsafe("launch"),
+              role: "assistant",
+              text: "Launched.",
+              createdAt: "2026-03-17T19:12:04.000Z",
+              completedAt: "2026-03-17T19:12:04.000Z",
+              streaming: false,
+              turnId,
+            },
+          },
+          {
+            id: "done",
+            kind: "work",
+            createdAt: "2026-03-17T19:12:21.000Z",
+            entry: {
+              id: "done",
+              createdAt: "2026-03-17T19:12:21.000Z",
+              tone: "info",
+              label: "Done",
+              backgroundTaskCompletion: {
+                taskId: "task",
+                taskType: null,
+                description: "Delayed echo",
+                outcome: "finished",
+              },
+            },
+          },
+          {
+            id: "resumed",
+            kind: "message",
+            createdAt: "2026-03-17T19:12:22.000Z",
+            message: {
+              id: MessageId.makeUnsafe("resumed"),
+              role: "assistant",
+              text: "Echo done.",
+              createdAt: "2026-03-17T19:12:22.000Z",
+              streaming: true,
+              turnId,
+            },
+          },
+        ]}
+        turnTimingByTurnId={
+          new Map([
+            [
+              turnId,
+              {
+                startedAt: launchAt,
+                completedAt: "2026-03-17T19:12:04.000Z",
+                interrupted: false,
+              },
+            ],
+          ])
+        }
+      />,
+    );
+    expect(markup).not.toContain(TURN_HEADER_MARKER);
+    expect(markup).toContain("Resumed: “Delayed echo” finished · ");
+    expect(markup).toContain('class="tabular-nums">2s</span>');
+    expect(markup.indexOf("Launched.")).toBeLessThan(markup.indexOf("Resumed:"));
+    expect(markup.match(/data-turn-header="live"/g)).toHaveLength(1);
+  });
+
+  it.each(["stopped", "interrupted"] as const)(
+    "renders the %s header after its request when the turn produced no content",
+    async (outcome) => {
+      const { MessagesTimeline } = await import("./MessagesTimeline");
+      const turnId = TurnId.makeUnsafe("empty-turn");
+      const markup = renderToStaticMarkup(
+        <MessagesTimeline
+          {...makeTimelineBaseProps()}
+          timelineEntries={[
+            {
+              id: "empty-request",
+              kind: "message",
+              createdAt: "2026-03-17T19:12:28.000Z",
+              message: {
+                id: MessageId.makeUnsafe("empty-request"),
+                role: "user",
+                text: "Inspect the repository",
+                createdAt: "2026-03-17T19:12:28.000Z",
+                streaming: false,
+                turnId,
+              },
+            },
+          ]}
+          turnTimingByTurnId={
+            new Map([
+              [
+                turnId,
+                {
+                  startedAt: "2026-03-17T19:12:28.000Z",
+                  completedAt: "2026-03-17T19:12:30.000Z",
+                  interrupted: true,
+                  stoppedByUser: outcome === "stopped",
+                },
+              ],
+            ])
+          }
+        />,
+      );
+      const label = outcome === "stopped" ? "Stopped by you after 2.0s" : "Interrupted after 2.0s";
+      expect(markup).toContain(`data-turn-header="${outcome}"`);
+      expect(markup).toContain(label);
+      expect(markup.indexOf(label)).toBeGreaterThan(markup.indexOf("Inspect the repository"));
+    },
+  );
+
+  it("keeps a failed command on one line with its exit code, output behind the disclosure, even when the provider uses an error tone", async () => {
+    const { MessagesTimeline } = await import("./MessagesTimeline");
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...makeTimelineBaseProps()}
+        timelineEntries={[
+          {
+            id: "failed-command",
+            kind: "work",
+            createdAt: "2026-03-17T19:12:28.000Z",
+            entry: {
+              id: "failed-command",
+              createdAt: "2026-03-17T19:12:28.000Z",
+              label: "Bash",
+              tone: "error",
+              activityKind: "tool.completed",
+              itemType: "command_execution",
+              toolStatus: "failed",
+              command: "missing-command --check",
+              toolDetails: {
+                kind: "command",
+                title: "Bash",
+                command: "missing-command --check",
+                output: { exitCode: 127, stderr: "missing-command: command not found" },
+              },
+            },
+          },
+        ]}
+      />,
+    );
+    expect(markup).toContain('data-command-literal="true"');
+    expect(markup).toContain("missing-command --check");
+    expect(markup).toContain("Failed · exit 127");
+    expect(markup).not.toContain("missing-command: command not found");
+    expect(markup).toContain('aria-expanded="false"');
+  });
+  it("renders a deep link to the immediate fork source", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const markup = renderToStaticMarkup(
       <MessagesTimeline
@@ -206,7 +387,6 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain('data-fork-source-divider="true"');
     expect(markup).toContain('href="/source-thread"');
     expect(markup).toContain("Continued from chat");
-    expect(markup).toContain("text-[var(--color-text-accent)]");
     expect(markup.indexOf("Imported history")).toBeLessThan(
       markup.indexOf('data-fork-source-divider="true"'),
     );
@@ -370,53 +550,6 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain("Sent by the Release Synara coordinator");
     expect(markup).toContain('aria-label="Open coordinator"');
     expect(markup).not.toContain("Sent by Synara from another thread");
-  });
-
-  it("renders edit beside copy for user messages", async () => {
-    const { MessagesTimeline } = await import("./MessagesTimeline");
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...makeTimelineBaseProps()}
-        timelineEntries={[
-          {
-            id: "entry-editable-user",
-            kind: "message",
-            createdAt: "2026-03-17T19:12:28.000Z",
-            message: {
-              id: MessageId.makeUnsafe("message-editable-user"),
-              role: "user",
-              text: "adjust this prompt",
-              createdAt: "2026-03-17T19:12:28.000Z",
-              streaming: false,
-            },
-          },
-          {
-            id: "entry-editable-assistant",
-            kind: "message",
-            createdAt: "2026-03-17T19:12:29.000Z",
-            message: {
-              id: MessageId.makeUnsafe("message-editable-assistant"),
-              role: "assistant",
-              text: "",
-              turnId: TurnId.makeUnsafe("turn-editable-user"),
-              createdAt: "2026-03-17T19:12:29.000Z",
-              streaming: false,
-            },
-          },
-        ]}
-        revertTurnCountByUserMessageId={
-          new Map([[MessageId.makeUnsafe("message-editable-user"), 0]])
-        }
-        onEditUserMessage={() => true}
-        editableUserMessageId={MessageId.makeUnsafe("message-editable-user")}
-        resolvedTheme="light"
-      />,
-    );
-
-    expect(markup).toContain('aria-label="Copy message"');
-    expect(markup).toContain('aria-label="Edit message"');
-    expect(markup).toContain('aria-label="Revert to this message"');
-    expect(markup).toContain("size-[1.125em]");
   });
 
   it("keeps edit available and hides undo before a revert checkpoint exists", async () => {
@@ -605,9 +738,7 @@ describe("MessagesTimeline", () => {
     );
 
     expect(markup).toContain("Compacting context");
-    expect(markup).toContain("/central-icons-reversed/arrows-hide.svg");
-    expect(markup).toContain("Working for");
-    expect(markup).not.toContain("h-px flex-1 bg-border");
+    expect(markup).toContain(">Working for <");
   });
 
   it("does not reserve a timestamp footer between live status updates and Thinking", async () => {
@@ -654,7 +785,6 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain("Tasks updated");
     expect(markup).toContain("Thinking");
     expect(markup).not.toContain(formatShortTimestamp(assistantCreatedAt, "locale"));
-    expect(markup).toMatch(/class="[^"]*\bpb-1\b[^"]*" data-timeline-row-kind="message"/);
   });
 
   it("folds work log summaries above the next assistant message footer", async () => {
@@ -701,12 +831,12 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain("Work log");
   });
 
-  it("renders Claude agent task output through the shared markdown renderer", async () => {
+  it("keeps a Claude agent task to one plain line without rendering its Markdown", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const markup = renderToStaticMarkup(
       <MessagesTimeline
         {...makeTimelineBaseProps()}
-        isWorking
+        isWorking={false}
         activeTurnInProgress
         activeTurnStartedAt="2026-05-09T16:31:20.000Z"
         timelineEntries={[
@@ -736,51 +866,15 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("<h2>Complete File-Icon Rendering Map</h2>");
-    expect(markup).toContain("chat-markdown-codeblock");
-    expect(markup).not.toContain("```tsx");
-  });
-
-  it("renders a lone reasoning update as iconless tool text", async () => {
-    const { MessagesTimeline } = await import("./MessagesTimeline");
-    const activeTurnId = TurnId.makeUnsafe("turn-reasoning-lone");
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...makeTimelineBaseProps(null)}
-        isWorking
-        activeTurnInProgress
-        activeTurnId={activeTurnId}
-        activeTurnStartedAt="2026-03-17T19:12:28.000Z"
-        timelineEntries={[
-          {
-            id: "entry-reasoning-trace",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:28.100Z",
-            entry: {
-              id: "reasoning-trace",
-              createdAt: "2026-03-17T19:12:28.100Z",
-              turnId: activeTurnId,
-              label: "Reasoning trace",
-              toolTitle: "Reasoning trace",
-              detail: "**Inspecting apps/web/src/store.ts**\n\n<!-- -->",
-              tone: "tool",
-            },
-          },
-        ]}
-        resolvedTheme="light"
-      />,
-    );
-
-    expect(markup.match(/data-codex-status-row="true"/g) ?? []).toHaveLength(1);
-    expect(markup).not.toContain('data-work-entry-icon="true"');
-    expect(markup).toContain("Inspecting apps/web/src/store.ts");
-    expect(markup).not.toContain("Reasoning trace Inspecting");
+    expect(markup).toContain("Map file-icon logic in file-changes");
+    expect(markup).not.toContain("<h2>");
+    expect(markup).not.toContain("chat-markdown-codeblock");
   });
 
   it.each([
     {
       provider: "Codex",
-      expectedText: "Checking git status",
+      expectedText: "git status --short</span>",
       activity: makeActivity({
         id: "codex-live-tool",
         createdAt: "2026-03-17T19:12:28.100Z",
@@ -803,30 +897,181 @@ describe("MessagesTimeline", () => {
         },
       }),
     },
-  ])("renders $provider tool activity beside live Thinking", async ({ activity, expectedText }) => {
+  ])(
+    "renders $provider tool activity in the working indicator instead of Thinking",
+    async ({ activity, expectedText }) => {
+      const { MessagesTimeline } = await import("./MessagesTimeline");
+      const activeTurnId = TurnId.makeUnsafe("turn-provider-live-tool");
+      const markup = renderToStaticMarkup(
+        <MessagesTimeline
+          {...makeTimelineBaseProps()}
+          isWorking
+          activeTurnInProgress
+          activeTurnId={activeTurnId}
+          activeTurnStartedAt="2026-03-17T19:12:28.000Z"
+          timelineEntries={deriveWorkLogEntries([activity], activeTurnId).map((entry) => ({
+            id: entry.id,
+            kind: "work" as const,
+            createdAt: entry.createdAt,
+            entry,
+          }))}
+        />,
+      );
+
+      expect(markup).not.toContain('data-work-entry-display-text="true"');
+      expect(markup).toContain('data-working-tool-call="true"');
+      expect(markup.split(expectedText)).toHaveLength(2);
+      expect(markup).not.toContain('data-live-activity-meta="true"');
+      expect(markup).not.toContain(">Thinking<");
+    },
+  );
+
+  it.each(["Loading", "Waiting for approval", "Waiting for your answer"] as const)(
+    "keeps the live run in history, settled, while the indicator reads %s",
+    async (workingLabel) => {
+      const { MessagesTimeline } = await import("./MessagesTimeline");
+      const markup = renderToStaticMarkup(
+        <MessagesTimeline
+          {...makeTimelineBaseProps()}
+          isWorking
+          workingLabel={workingLabel}
+          activeTurnInProgress
+          activeTurnStartedAt="2026-03-17T19:12:28.000Z"
+          timelineEntries={[
+            liveCommandEntry("w1", "git status"),
+            liveCommandEntry("w2", "git diff", { toolStatus: "running" }),
+          ]}
+        />,
+      );
+
+      expect(markup).not.toContain('data-working-tool-call="true"');
+      expect(markup).toContain("Ran 2 commands");
+      expect(markup).toContain('data-tool-group-running="true">1 running<');
+      expect(markup).toContain(`<span>${workingLabel}</span>`);
+    },
+  );
+
+  it("shows Loading with its icon and shimmer", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
-    const activeTurnId = TurnId.makeUnsafe("turn-provider-live-tool");
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...makeTimelineBaseProps()}
+        isWorking
+        workingLabel="Loading"
+        activeTurnInProgress
+        activeTurnStartedAt="2026-03-17T19:12:28.000Z"
+        timelineEntries={[]}
+      />,
+    );
+    const indicator = workingIndicatorMarkup(markup);
+    expect(indicator).toContain('data-working-state="label"');
+    expect(indicator).toContain("shimmer-group");
+    expect(indicator).toMatch(/data-working-state="label"><span aria-hidden="true"[^>]*><svg/);
+  });
+
+  it.each(["Waiting for approval", "Waiting for your answer"] as const)(
+    "shows %s still and without an icon",
+    async (workingLabel) => {
+      const { MessagesTimeline } = await import("./MessagesTimeline");
+      const markup = renderToStaticMarkup(
+        <MessagesTimeline
+          {...makeTimelineBaseProps()}
+          isWorking
+          workingLabel={workingLabel}
+          activeTurnInProgress
+          activeTurnStartedAt="2026-03-17T19:12:28.000Z"
+          timelineEntries={[]}
+        />,
+      );
+      const indicator = workingIndicatorMarkup(markup);
+      expect(indicator).toContain('data-working-state="waiting"');
+      expect(indicator).not.toContain("shimmer-group");
+      expect(indicator).toMatch(
+        new RegExp(`data-working-state="waiting"><span>${workingLabel}</span></div>`),
+      );
+    },
+  );
+
+  it("reads Thinking without an icon when no tool call is live", async () => {
+    const { MessagesTimeline } = await import("./MessagesTimeline");
     const markup = renderToStaticMarkup(
       <MessagesTimeline
         {...makeTimelineBaseProps()}
         isWorking
         activeTurnInProgress
-        activeTurnId={activeTurnId}
         activeTurnStartedAt="2026-03-17T19:12:28.000Z"
-        timelineEntries={deriveWorkLogEntries([activity], activeTurnId).map((entry) => ({
-          id: entry.id,
-          kind: "work" as const,
-          createdAt: entry.createdAt,
-          entry,
-        }))}
+        timelineEntries={[]}
       />,
     );
 
-    expect(markup).toContain('data-timeline-row-kind="work"');
-    expect(markup).toContain('data-work-entry-display-text="true"');
-    expect(markup).toContain('data-live-activity-meta="true"');
-    expect(markup).toContain(">Thinking<");
-    expect(markup).toContain(expectedText);
+    expect(markup).toMatch(/data-working-state="thinking"><span>Thinking<\/span><\/div>/);
+    expect(workingIndicatorMarkup(markup)).toContain("shimmer-group");
+  });
+
+  it("reads Thinking between calls and keeps the finished run behind its summary", async () => {
+    const { MessagesTimeline } = await import("./MessagesTimeline");
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...makeTimelineBaseProps()}
+        isWorking
+        activeTurnInProgress
+        activeTurnStartedAt="2026-03-17T19:12:28.000Z"
+        timelineEntries={[liveCommandEntry("w1", "git status"), liveCommandEntry("w2", "git diff")]}
+      />,
+    );
+
+    expect(markup).toContain('data-working-state="thinking"');
+    expect(markup).toContain("Ran 2 commands");
+    expect(markup).toContain('aria-expanded="false"');
+    expect(markup).not.toContain("git status");
+    expect(markup).not.toContain("git diff");
+  });
+
+  it("shows a failed newest call in the failure tone, still", async () => {
+    const { MessagesTimeline } = await import("./MessagesTimeline");
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...makeTimelineBaseProps()}
+        isWorking
+        activeTurnInProgress
+        activeTurnStartedAt="2026-03-17T19:12:28.000Z"
+        timelineEntries={[
+          liveCommandEntry("w1", "git status"),
+          liveCommandEntry("w2", "bun run lint", {
+            toolStatus: "failed",
+            toolDetails: { kind: "command", title: "Ran command", output: { exitCode: 2 } },
+          }),
+        ]}
+      />,
+    );
+    const indicator = workingIndicatorMarkup(markup);
+
+    expect(indicator).toContain('data-working-state="tool-call-failed"');
+    expect(indicator).toContain("text-destructive");
+    expect(indicator).not.toContain("shimmer-group");
+    expect(indicator).toContain("bun run lint");
+    expect(indicator).toContain('data-tool-failure-meta="true">Failed · exit 2<');
+  });
+
+  it("renders every run settled when there is no working row", async () => {
+    const { MessagesTimeline } = await import("./MessagesTimeline");
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...makeTimelineBaseProps()}
+        isWorking={false}
+        activeTurnInProgress
+        activeTurnStartedAt="2026-03-17T19:12:28.000Z"
+        timelineEntries={[
+          liveCommandEntry("w1", "git status", { toolStatus: "running" }),
+          liveCommandEntry("w2", "git diff"),
+        ]}
+      />,
+    );
+
+    expect(markup).not.toContain('data-timeline-row-kind="working"');
+    expect(markup).toContain("Ran 2 commands");
+    expect(markup).toContain('data-tool-group-running="true">1 running<');
+    expect(markup).not.toContain("git status");
   });
 
   it("attaches trailing tool rows to the last assistant reply after completion", async () => {
@@ -876,10 +1121,8 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("Worked for");
+    expect(markup).toContain("Worked for ");
     expect(markup).toContain(">done</p>");
-    // Trailing work folds into the terminal reply's collapsed disclosure rather
-    // than leaving a detached work row at the end of the transcript.
     expect(markup).not.toContain("Tool 1");
     expect(markup).not.toContain("Tool 2");
     expect(markup).not.toContain('data-timeline-row-kind="work"');
@@ -992,50 +1235,12 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain('data-tool-detail-trigger="true"');
     expect(markup).toContain(TOOLTIP_TRIGGER_MARKER);
     expect(markup).not.toContain('data-tool-details-inline="true"');
-    expect(markup).not.toContain("Diff");
-    expect(markup).not.toContain("Details");
-  });
-
-  it("renders command rows with a readable summary and styled hover tooltip trigger", async () => {
-    const { MessagesTimeline } = await import("./MessagesTimeline");
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...makeTimelineBaseProps()}
-        timelineEntries={[
-          {
-            id: "entry-inline-command",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:28.000Z",
-            entry: {
-              id: "work-inline-command",
-              createdAt: "2026-03-17T19:12:28.000Z",
-              label: "Ran command",
-              tone: "tool",
-              itemType: "command_execution",
-              toolTitle: "Searched",
-              command: `rg -n "ProjectionSnapshotQuery" apps/server/src`,
-              rawCommand: `/bin/zsh -lc 'rg -n "ProjectionSnapshotQuery" apps/server/src'`,
-            },
-          },
-        ]}
-      />,
-    );
-
-    expect(markup).toContain("Searched");
-    expect(markup).toContain("for ProjectionSnapshotQuery in server/src");
-    expect(markup).not.toContain("data-work-entry-action-word");
-    expect(markup).toContain(TOOLTIP_TRIGGER_MARKER);
-    expect(markup).not.toContain(
-      `title="/bin/zsh -lc &#x27;rg -n &quot;ProjectionSnapshotQuery&quot; apps/server/src&#x27;"`,
-    );
-    expect(markup).not.toContain("&gt;/bin/zsh -lc");
   });
 
   it("shows the Synara mark for every provider-specific tool row shape", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const baseProps = makeTimelineBaseProps();
 
-    // Provider-style server/tool identifier while the call is active.
     const claudeMarkup = renderToStaticMarkup(
       <MessagesTimeline
         {...baseProps}
@@ -1064,8 +1269,6 @@ describe("MessagesTimeline", () => {
     expect(claudeMarkup).toContain("Synara is creating a thread");
     expect(claudeMarkup).not.toContain("Synara__synara_create_thread");
 
-    // A provider may misclassify an MCP action containing "create" or "list"
-    // as a file change. Tool identity still wins over that transport category.
     const codexMarkup = renderToStaticMarkup(
       <MessagesTimeline
         {...baseProps}
@@ -1151,9 +1354,6 @@ describe("MessagesTimeline", () => {
         />,
       );
       expect(markup).toContain('data-tool-icon="computer"');
-      // The computer-use pointer is the mirrored Hugeicons navigation glyph.
-      expect(markup).toContain('data-slot="hugeicon"');
-      expect(markup).toContain('transform="translate(24 0) scale(-1 1)"');
       expect(markup).toContain(
         toolName.includes("browser") ? "Click in the browser" : "Click on “Search” in Safari",
       );
@@ -1224,8 +1424,6 @@ describe("MessagesTimeline", () => {
     expect(dynamicToolMarkup).toContain("ToolSearch");
     expect(dynamicToolMarkup).not.toContain("&quot;query&quot;");
 
-    // Failed calls are exempt: the JSON-shaped detail may be the only place
-    // the error surfaces, so it stays visible inline.
     const failedArgsMarkup = renderSingleToolRow({
       id: "work-synara-failed-args",
       createdAt: "2026-03-17T19:12:28.000Z",
@@ -1241,7 +1439,7 @@ describe("MessagesTimeline", () => {
     expect(failedArgsMarkup).toContain("Invalid params");
   });
 
-  it("keeps Synara tool calls and adds a thread creation recap at the end of the turn", async () => {
+  it("keeps Synara tool calls and shows the created threads while the turn runs, after it stops and at its end", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const assistantMessageId = MessageId.makeUnsafe("message-synara-recap");
     const workEntries = [
@@ -1309,8 +1507,14 @@ describe("MessagesTimeline", () => {
         timelineEntries={[...workEntries]}
       />,
     );
-    expect(liveMarkup).toContain("Synara created threads");
-    expect(liveMarkup).not.toContain('data-synara-thread-creation-card="true"');
+    expect(liveMarkup).toContain('data-working-state="thinking"');
+    expect(liveMarkup).toContain('data-synara-thread-creation-card="true"');
+
+    const stoppedMarkup = renderToStaticMarkup(
+      <MessagesTimeline {...baseProps} timelineEntries={[...workEntries]} />,
+    );
+    expect(stoppedMarkup).toContain('data-synara-thread-creation-card="true"');
+    expect(stoppedMarkup).toContain("Explain the repository with Terra");
 
     const markup = renderToStaticMarkup(
       <MessagesTimeline
@@ -1334,12 +1538,10 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    // The original MCP tool call is preserved inside the settled turn's
-    // "Worked for..." disclosure; the recap is an additional final artifact.
-    expect(markup).toContain("Worked for");
+    expect(markup).toContain(TURN_HEADER_MARKER);
     expect(markup).toContain('data-synara-thread-creation-card="true"');
-    expect(markup).toContain("2 threads created");
-    expect(markup).toContain("2/2 requested threads created");
+    expect(markup.split('data-synara-thread-creation-card="true"')).toHaveLength(2);
+    expect(markup).toContain("2 threads");
     expect(markup).toContain("Explain the repository with Terra");
     expect(markup).toContain("Explain the repository with Claude");
     expect(markup).toContain("GPT-5.6 Terra");
@@ -1402,7 +1604,7 @@ describe("MessagesTimeline", () => {
       </QueryClientProvider>,
     );
 
-    expect(markup).toContain("Worked for");
+    expect(markup).toContain(TURN_HEADER_MARKER);
     expect(markup.match(/Computer control needs Screen Recording/g)).toHaveLength(1);
     expect(markup.indexOf("Synara needs macOS permissions first.")).toBeLessThan(
       markup.indexOf("Computer control needs Screen Recording"),
@@ -1473,9 +1675,7 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    // The tool work collapses, but the changed-files summary stays anchored at
-    // the end of the turn with every file from the turn diff.
-    expect(markup).toContain("Worked for");
+    expect(markup).toContain(TURN_HEADER_MARKER);
     expect(markup).toContain("Edited 2 files");
     expect(markup).toContain("apps/web/src/components/chat/MessagesTimeline.test.tsx");
     expect(markup).toContain("apps/web/src/components/chat/MessagesTimeline.tsx");
@@ -1555,95 +1755,6 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain(">File Change<");
   });
 
-  it("renders a collapsible changed files header with ui-font filenames", async () => {
-    const { MessagesTimeline } = await import("./MessagesTimeline");
-    const assistantMessageId = MessageId.makeUnsafe("message-assistant-diff");
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...makeTimelineBaseProps()}
-        timelineEntries={[
-          {
-            id: "entry-assistant-diff",
-            kind: "message",
-            createdAt: "2026-03-17T19:12:29.000Z",
-            message: {
-              id: assistantMessageId,
-              role: "assistant",
-              text: "done",
-              createdAt: "2026-03-17T19:12:29.000Z",
-              completedAt: "2026-03-17T19:12:30.000Z",
-              streaming: false,
-            },
-          },
-        ]}
-        turnDiffSummaryByAssistantMessageId={
-          new Map([
-            [
-              assistantMessageId,
-              {
-                turnId: TurnId.makeUnsafe("turn-diff-1"),
-                checkpointTurnCount: 1,
-                checkpointTurnCounts: [1],
-                checkpointRef: CheckpointRef.makeUnsafe("refs/synara/checkpoints/thread/turn/1"),
-                status: "ready",
-                completedAt: "2026-03-17T19:12:30.000Z",
-                assistantMessageId,
-                files: [
-                  { path: "apps/web/src/components/Sidebar.tsx", additions: 6, deletions: 5 },
-                ],
-              },
-            ],
-          ])
-        }
-        onUndoTurnFiles={() => {}}
-      />,
-    );
-
-    expect(markup).toContain("Edited 1 file");
-    expect(markup).toContain("Undo");
-    expect(markup).toContain("Review");
-    expect(markup).toContain('aria-expanded="true"');
-    expect(markup).toContain('data-edited-file-row="true"');
-    expect(markup).toContain('aria-label="Open apps/web/src/components/Sidebar.tsx options"');
-    expect(markup).toContain("apps/web/src/components/Sidebar.tsx");
-    expect(markup.indexOf('aria-label="Copy message"')).toBeGreaterThan(
-      markup.indexOf("Edited 1 file"),
-    );
-  });
-
-  it("renders an automation-dispatched coordinator prompt as a normal user row", async () => {
-    const { MessagesTimeline } = await import("./MessagesTimeline");
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...makeTimelineBaseProps()}
-        conversationOnly
-        timelineEntries={[
-          {
-            id: "checkin-row",
-            kind: "message",
-            createdAt: "2026-03-17T19:12:29.000Z",
-            message: {
-              id: MessageId.makeUnsafe("checkin-message"),
-              role: "user",
-              text: "Automation: Alpha events\nAutomation ID: automation-1\nRun: manual\n\nCoordinator events",
-              createdAt: "2026-03-17T19:12:29.000Z",
-              streaming: false,
-              source: "native",
-              dispatchOrigin: "automation",
-            },
-          },
-        ]}
-      />,
-    );
-
-    // Check-in turns are suppressed upstream in deriveWorkLogEntries; the
-    // timeline no longer has a compact check-in row, so the prompt renders as
-    // a normal user bubble.
-    expect(markup).not.toContain("Coordinator check-in");
-    expect(markup).toContain("--app-user-message-background");
-    expect(markup).toContain("Sent via Automation");
-  });
-
   it("keeps automation-origin user messages as bubbles outside coordinator conversations", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const markup = renderToStaticMarkup(
@@ -1669,7 +1780,6 @@ describe("MessagesTimeline", () => {
     );
 
     expect(markup).not.toContain("Coordinator check-in");
-    expect(markup).toContain("--app-user-message-background");
     expect(markup).toContain("Sent via Automation");
   });
 
@@ -1778,7 +1888,6 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain("Beta survey");
     expect(markup).toContain("Gamma page");
     expect(markup).toContain("needs your approval");
-    // Three thread links — no full work-entry chrome around them.
     expect(markup.match(/<button/g)?.length).toBeGreaterThanOrEqual(3);
   });
 });

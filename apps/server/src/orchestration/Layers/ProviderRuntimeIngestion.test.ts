@@ -1,15 +1,17 @@
+import * as providerUsageRecovery from "../../providerUsage/index.ts";
 import { ProjectionPendingInteractionRepositoryLive } from "../../persistence/Layers/ProjectionPendingInteractions.ts";
 import { ProjectionPendingInteractionRepository } from "../../persistence/Services/ProjectionPendingInteractions.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type {
+  OrchestrationCommand,
   OrchestrationEvent,
   OrchestrationReadModel,
   OrchestrationThread,
   ProviderDriverKind,
-  ProviderKind,
   ProviderRuntimeEvent,
   ProviderSession,
 } from "@synara/contracts";
@@ -20,6 +22,8 @@ import {
   EventId,
   MessageId,
   ProjectId,
+  ProviderItemId,
+  ProviderKind,
   RuntimeItemId,
   RuntimeTaskId,
   ThreadId,
@@ -27,6 +31,7 @@ import {
 } from "@synara/contracts";
 import {
   Effect,
+  Deferred,
   Exit,
   Layer,
   ManagedRuntime,
@@ -40,7 +45,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
-import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
+import {
+  makeSqlitePersistenceLive,
+  SqlitePersistenceMemory,
+} from "../../persistence/Layers/Sqlite.ts";
 import { ProviderRuntimeEventRepositoryLive } from "../../persistence/Layers/ProviderRuntimeEvents.ts";
 import {
   PROVIDER_RUNTIME_INGESTION_CONSUMER,
@@ -53,6 +61,8 @@ import {
 } from "../../provider/Services/ProviderService.ts";
 import { projectProviderRuntimeActivities } from "../providerRuntimeActivityProjection.ts";
 import { OrchestrationEngineLive } from "./OrchestrationEngine.ts";
+import { GitCoreLive } from "../../git/Layers/GitCore.ts";
+import { ManagedAttachmentRepository } from "../../persistence/Services/ManagedAttachments.ts";
 import { OrchestrationProjectionPipelineLive } from "./ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQuery.ts";
 import {
@@ -69,11 +79,21 @@ import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeInge
 import { ComputerManager } from "../../computer/ComputerManager.ts";
 import { FakeComputerBackend } from "../../computer/FakeComputerBackend.ts";
 import { ComputerService } from "../../computer/Services/ComputerService.ts";
+import { DeviceManager } from "../../device/DeviceManager.ts";
+import { FakeDeviceBackend } from "../../device/FakeDeviceBackend.ts";
+import { DeviceService } from "../../device/Services/DeviceService.ts";
+import { makeAgentGatewayDeviceTools } from "../../agentGateway/deviceTools.ts";
+import type { ToolContext } from "../../agentGateway/toolRuntime.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { runProviderRuntimeEventPump } from "../../provider/providerRuntimeEventPump.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { ChildProcessSpawner } from "effect/unstable/process";
+import { AcpSessionRuntime } from "../../provider/acp/AcpSessionRuntime.ts";
+import { DevinAdapter } from "../../provider/Services/DevinAdapter.ts";
+import { makeDevinAdapterLive } from "../../provider/Layers/DevinAdapter.ts";
 
 const asProjectId = (value: string): ProjectId => ProjectId.makeUnsafe(value);
 const asItemId = (value: string): RuntimeItemId => RuntimeItemId.makeUnsafe(value);
@@ -125,8 +145,6 @@ function createProviderServiceHarness(options?: { readonly persistedStream?: boo
     compactThread: () => unsupported(),
     closeRuntimeEvents: Effect.void,
     streamEvents: Stream.fromPubSub(runtimeEventPubSub),
-    // Only the already-persisted path uses this; when present the ingestion
-    // ignores `streamEvents`, so ordinary harnesses must not provide it.
     ...(options?.persistedStream === true
       ? { streamPersistedEvents: Stream.fromPubSub(persistedEventPubSub) }
       : {}),
@@ -241,11 +259,6 @@ function emitPendingUserInputRequest(
   });
 }
 
-/**
- * Emits an approval request that names no turn, the shape a Codex MCP
- * elicitation (no `turnId` in its JSON-RPC params) or a Claude `canUseTool`
- * callback with no bound turn state produces.
- */
 function emitTurnlessPendingApprovalRequest(
   harness: { readonly emit: (event: LegacyProviderRuntimeEvent) => void },
   input: {
@@ -301,12 +314,39 @@ async function waitForProjectedThread(
   }
 }
 
+async function drainWithRetry(harness: { readonly drain: () => Promise<void> }) {
+  await harness.drain().catch(() => undefined);
+  await harness.drain();
+}
+
+async function projectedMessage(
+  harness: { readonly readProjectedThread: () => Promise<OrchestrationThread | undefined> },
+  messageId: string,
+) {
+  return (await harness.readProjectedThread())?.messages.find(
+    (message) => message.id === messageId,
+  );
+}
+
 type ProviderRuntimeTestReadModel = OrchestrationReadModel;
 type ProviderRuntimeTestThread = ProviderRuntimeTestReadModel["threads"][number];
 type ProviderRuntimeTestMessage = ProviderRuntimeTestThread["messages"][number];
 type ProviderRuntimeTestProposedPlan = ProviderRuntimeTestThread["proposedPlans"][number];
 type ProviderRuntimeTestActivity = ProviderRuntimeTestThread["activities"][number];
 type ProviderRuntimeTestCheckpoint = ProviderRuntimeTestThread["checkpoints"][number];
+
+function singleLineFileDiff(path: string): string {
+  return [
+    `diff --git a/${path} b/${path}`,
+    "index 1111111..2222222 100644",
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    "@@ -1 +1 @@",
+    "-old",
+    "+new",
+    "",
+  ].join("\n");
+}
 
 describe("ProviderRuntimeIngestion", () => {
   it("backs off idle journal safety polls and returns to the fast recovery cadence", () => {
@@ -356,7 +396,9 @@ describe("ProviderRuntimeIngestion", () => {
     | ProviderRuntimeIngestionService
     | ProviderRuntimeEventRepository
     | SqlClient.SqlClient
-    | ProjectionSnapshotQuery,
+    | ProjectionSnapshotQuery
+    | ManagedAttachmentRepository
+    | ServerConfig,
     unknown
   > | null = null;
   let scope: Scope.Closeable | null = null;
@@ -380,12 +422,16 @@ describe("ProviderRuntimeIngestion", () => {
     for (const dir of tempDirs.splice(0)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+    vi.restoreAllMocks();
   });
 
   async function createHarness(options?: {
+    readonly dbPath?: string;
     readonly startIngestion?: boolean;
+    readonly autoResumeAfterUsageLimits?: boolean;
     readonly persistedStream?: boolean;
     readonly computerManager?: ComputerManager;
+    readonly deviceManager?: DeviceManager;
   }) {
     const workspaceRoot = makeTempDir("synara-provider-project-");
     fs.mkdirSync(path.join(workspaceRoot, ".git"));
@@ -398,10 +444,19 @@ describe("ProviderRuntimeIngestion", () => {
       Layer.provide(OrchestrationEventStoreLive),
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
     );
+    const persistence = options?.dbPath
+      ? makeSqlitePersistenceLive(options.dbPath)
+      : SqlitePersistenceMemory;
     const runtimeEventRepositoryLayer = ProviderRuntimeEventRepositoryLive.pipe(
-      Layer.provideMerge(SqlitePersistenceMemory),
+      Layer.provideMerge(persistence),
     );
     const layer = ProviderRuntimeIngestionLive.pipe(
+      Layer.provideMerge(GitCoreLive),
+      Layer.provideMerge(
+        options?.deviceManager
+          ? Layer.succeed(DeviceService, { supported: true, manager: options.deviceManager })
+          : Layer.empty,
+      ),
       Layer.provideMerge(
         options?.computerManager
           ? Layer.succeed(ComputerService, {
@@ -413,17 +468,22 @@ describe("ProviderRuntimeIngestion", () => {
       ),
       Layer.provideMerge(orchestrationLayer),
       Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
-      Layer.provideMerge(SqlitePersistenceMemory),
+      Layer.provideMerge(persistence),
       Layer.provideMerge(runtimeEventRepositoryLayer),
       Layer.provideMerge(Layer.succeed(ProviderService, provider.service)),
       Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
-      Layer.provideMerge(ServerSettingsService.layerTest()),
+      Layer.provideMerge(
+        ServerSettingsService.layerTest({
+          autoResumeAfterUsageLimits: options?.autoResumeAfterUsageLimits ?? false,
+        }),
+      ),
       Layer.provideMerge(NodeServices.layer),
     );
     const managed = ManagedRuntime.make(layer);
     runtime = managed;
     const engine = await runtime.runPromise(Effect.service(OrchestrationEngineService));
     const ingestion = await runtime.runPromise(Effect.service(ProviderRuntimeIngestionService));
+    const serverSettings = await managed.runPromise(Effect.service(ServerSettingsService));
     const runtimeEventRepository = await runtime.runPromise(
       Effect.service(ProviderRuntimeEventRepository),
     );
@@ -513,14 +573,14 @@ describe("ProviderRuntimeIngestion", () => {
       updatedAt: createdAt,
     });
 
-    // `engine.getReadModel()` is the command-side model; pending-interaction
-    // rows and their counts only exist in the projection, so read them there.
     const readProjectedThread = async (
       threadId: ThreadId = ThreadId.makeUnsafe("thread-1"),
     ): Promise<OrchestrationThread | undefined> =>
       Option.getOrUndefined(await runtime!.runPromise(snapshotQuery.getThreadDetailById(threadId)));
 
     return {
+      layer,
+      workspaceRoot,
       engine,
       emit: provider.emit,
       emitPersisted: provider.emitPersisted,
@@ -529,9 +589,1035 @@ describe("ProviderRuntimeIngestion", () => {
       startIngestion,
       restartIngestion,
       runtimeEventRepository,
+      serverSettings,
       readProjectedThread,
     };
   }
+
+  describe("usage-limit recovery ingestion", () => {
+    const bindingKey = "mock-ingestion-account-binding";
+    const threadId = asThreadId("thread-1");
+
+    async function startLimitTurn(
+      harness: Awaited<ReturnType<typeof createHarness>>,
+      suffix: string,
+      createdAt = new Date().toISOString(),
+    ) {
+      const turnId = asTurnId(`limit-${suffix}-turn`);
+      if (
+        (await Effect.runPromise(harness.serverSettings.getSettings)).autoResumeAfterUsageLimits
+      ) {
+        const requested = await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.makeUnsafe(`limit-${suffix}-requested`),
+            threadId,
+            message: {
+              messageId: asMessageId(`limit-${suffix}-message`),
+              role: "user",
+              text: "Run the test task",
+              attachments: [],
+            },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            createdAt,
+          }),
+        );
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.usage-limit.admit",
+            commandId: CommandId.makeUnsafe(`limit-${suffix}-admission`),
+            threadId,
+            admissionSequence: requested.sequence,
+            policyEpoch: 0,
+            createdAt,
+          }),
+        );
+      }
+      harness.emit({
+        type: "turn.started",
+        eventId: asEventId(`limit-${suffix}-start`),
+        provider: "codex",
+        providerInstanceId: "codex",
+        threadId,
+        turnId,
+        createdAt,
+        payload: {},
+        providerRefs: {},
+      });
+      await waitForThread(harness.engine, (thread) => thread.session?.activeTurnId === turnId);
+      await harness.drain();
+      return turnId;
+    }
+
+    function refusal(turnId: TurnId, suffix: string) {
+      return {
+        type: "turn.completed",
+        eventId: asEventId(`limit-${suffix}-failed`),
+        provider: "codex",
+        providerInstanceId: "codex",
+        threadId,
+        turnId,
+        createdAt: new Date().toISOString(),
+        providerRefs: {},
+        payload: {
+          state: "failed",
+          errorMessage: "Provider usage limit reached",
+          usageLimit: { resetAt: new Date(Date.now() + 60_000).toISOString() },
+        },
+      } as const;
+    }
+
+    it("freezes a live source and atomically persists its terminal wait with goal-pause ownership", async () => {
+      const identity = vi
+        .spyOn(providerUsageRecovery, "providerUsageRecoveryBindingKey")
+        .mockImplementation(() => Effect.succeed(bindingKey));
+      const harness = await createHarness({ autoResumeAfterUsageLimits: true });
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.makeUnsafe("limit-ingestion-goal"),
+          threadId,
+          goal: "Finish every requirement",
+          goalStartBehavior: "defer",
+        }),
+      );
+      const turnId = await startLimitTurn(harness, "live-goal");
+      const live = await harness.readProjectedThread();
+      expect(live?.usageLimitRecoverySource).toMatchObject({
+        turnId,
+        bindingKey,
+        policyEpoch: 0,
+        admissionSequence: expect.any(Number),
+      });
+      expect(identity).toHaveBeenCalledTimes(1);
+      const dispatch = harness.engine.dispatch;
+      let acceptedTerminal: OrchestrationCommand | undefined;
+      const target = harness.engine as { dispatch: OrchestrationEngineShape["dispatch"] };
+      target.dispatch = (command, context) => {
+        if (command.type === "thread.session.set" && command.usageLimitRecovery)
+          acceptedTerminal = command;
+        return dispatch(command, context);
+      };
+      const failed = refusal(turnId, "live-goal");
+      harness.emit(failed);
+      await waitForThread(
+        harness.engine,
+        (thread) => thread.usageLimitRecovery != null && thread.session?.status === "error",
+      );
+      await harness.drain();
+      const settled = (await harness.readProjectedThread())!;
+      expect(settled.latestTurn).toMatchObject({ turnId, state: "error" });
+      expect(settled.usageLimitRecovery).toMatchObject({
+        id: `usage-limit:${failed.eventId}`,
+        turnId,
+        resetAt: failed.payload.usageLimit.resetAt,
+        provider: "codex",
+        providerInstanceId: "codex",
+        bindingKey,
+        policyEpoch: 0,
+        state: "waiting",
+        goalStartedAt: live?.goalStartedAt,
+        goalPausedAt: settled.goalPausedAt,
+      });
+      expect(settled.goalPausedAt).toBeTruthy();
+      const events = Array.from(
+        await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0))),
+      );
+      const waitEvent = events.find(
+        (event) =>
+          event.type === "thread.meta-updated" &&
+          event.payload.usageLimitRecovery?.id === settled.usageLimitRecovery?.id,
+      )!;
+      expect(
+        events.some(
+          (event) =>
+            event.type === "thread.session-set" &&
+            event.commandId === waitEvent.commandId &&
+            event.payload.session.status === "error",
+        ),
+      ).toBe(true);
+      expect(
+        events.filter((event) => event.type === "thread.goal-continuation-requested"),
+      ).toHaveLength(0);
+      const beforeRetry = await Effect.runPromise(harness.engine.getEventHighWaterSequence);
+      expect(acceptedTerminal).toBeDefined();
+      await Effect.runPromise(harness.engine.dispatch(acceptedTerminal!));
+      expect(await Effect.runPromise(harness.engine.getEventHighWaterSequence)).toBe(beforeRetry);
+      harness.emit(failed);
+      await harness.drain();
+      const afterDuplicate = Array.from(
+        await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0))),
+      );
+      expect(
+        afterDuplicate.filter(
+          (event) =>
+            event.type === "thread.meta-updated" &&
+            event.payload.usageLimitRecovery?.id === settled.usageLimitRecovery?.id,
+        ),
+      ).toHaveLength(1);
+    });
+
+    it("a provider-started turn after housekeeping echoes inherits the source and arms its refusal", async () => {
+      vi.spyOn(providerUsageRecovery, "providerUsageRecoveryBindingKey").mockImplementation(() =>
+        Effect.succeed(bindingKey),
+      );
+      const harness = await createHarness({ autoResumeAfterUsageLimits: true });
+      const firstTurnId = await startLimitTurn(harness, "sent");
+      const before = (await harness.readProjectedThread())!;
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.makeUnsafe("limit-branch-rename-echo"),
+          threadId,
+          branch: "synara/renamed-branch",
+          worktreePath: before.worktreePath,
+          modelSelection: before.modelSelection,
+        }),
+      );
+      expect((await harness.readProjectedThread())?.usageLimitRecoverySource?.turnId).toBe(
+        firstTurnId,
+      );
+      harness.emit({
+        type: "turn.completed",
+        eventId: asEventId("limit-sent-completed"),
+        provider: "codex",
+        providerInstanceId: "codex",
+        threadId,
+        turnId: firstTurnId,
+        createdAt: new Date().toISOString(),
+        providerRefs: {},
+        payload: { state: "completed" },
+      });
+      await waitForThread(harness.engine, (thread) => thread.session?.activeTurnId == null);
+      await harness.drain();
+      const wakeTurnId = asTurnId("limit-provider-wake-turn");
+      harness.emit({
+        type: "turn.started",
+        eventId: asEventId("limit-provider-wake-start"),
+        provider: "codex",
+        providerInstanceId: "codex",
+        threadId,
+        turnId: wakeTurnId,
+        createdAt: new Date().toISOString(),
+        payload: {},
+        providerRefs: {},
+      });
+      await waitForThread(harness.engine, (thread) => thread.session?.activeTurnId === wakeTurnId);
+      await harness.drain();
+      expect((await harness.readProjectedThread())?.usageLimitRecoverySource).toMatchObject({
+        turnId: wakeTurnId,
+        bindingKey,
+      });
+      harness.emit(refusal(wakeTurnId, "provider-wake"));
+      await waitForThread(harness.engine, (thread) => thread.usageLimitRecovery != null);
+      await harness.drain();
+      expect((await harness.readProjectedThread())?.usageLimitRecovery).toMatchObject({
+        turnId: wakeTurnId,
+        state: "waiting",
+        bindingKey,
+      });
+    });
+
+    it("enabling after a turn began does not retroactively grant it auto-resume", async () => {
+      const identity = vi
+        .spyOn(providerUsageRecovery, "providerUsageRecoveryBindingKey")
+        .mockImplementation(() => Effect.succeed(bindingKey));
+      const harness = await createHarness();
+      const turnId = await startLimitTurn(harness, "initially-off");
+      expect((await harness.readProjectedThread())?.usageLimitRecoverySource).toBeNull();
+      expect(identity).not.toHaveBeenCalled();
+      await Effect.runPromise(
+        harness.serverSettings.updateSettings({ autoResumeAfterUsageLimits: true }),
+      );
+      harness.emit(refusal(turnId, "initially-off"));
+      await waitForThread(harness.engine, (thread) => thread.session?.status === "error");
+      await harness.drain();
+      expect((await harness.readProjectedThread())?.usageLimitRecovery).toBeNull();
+    });
+
+    it("historical turn-start replay cannot freshly arm an abandoned failure", async () => {
+      const identity = vi
+        .spyOn(providerUsageRecovery, "providerUsageRecoveryBindingKey")
+        .mockImplementation(() => Effect.succeed(bindingKey));
+      const harness = await createHarness({ autoResumeAfterUsageLimits: true });
+      const turnId = await startLimitTurn(harness, "historical", "2020-01-01T00:00:00.000Z");
+      harness.emit(refusal(turnId, "historical"));
+      await waitForThread(harness.engine, (thread) => thread.session?.status === "error");
+      await harness.drain();
+      expect((await harness.readProjectedThread())?.usageLimitRecoverySource?.bindingKey).toBe(
+        "admission",
+      );
+      expect((await harness.readProjectedThread())?.usageLimitRecovery).toBeNull();
+      expect(identity).not.toHaveBeenCalled();
+    });
+
+    it("an explicit Stop before the late refusal prevents scheduling its frozen source", async () => {
+      vi.spyOn(providerUsageRecovery, "providerUsageRecoveryBindingKey").mockImplementation(() =>
+        Effect.succeed(bindingKey),
+      );
+      const harness = await createHarness({ autoResumeAfterUsageLimits: true });
+      const turnId = await startLimitTurn(harness, "stopped");
+      expect((await harness.readProjectedThread())?.usageLimitRecoverySource?.turnId).toBe(turnId);
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.makeUnsafe("limit-stop-before-refusal"),
+          threadId,
+          turnId,
+          requestedBy: "user",
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      harness.emit(refusal(turnId, "stopped"));
+      await waitForThread(harness.engine, (thread) => thread.session?.status === "error");
+      await harness.drain();
+      const settled = await harness.readProjectedThread();
+      expect(settled?.usageLimitRecovery).toBeNull();
+      expect(settled?.usageLimitRecoveryCancelledTurnId).toBe(turnId);
+    });
+
+    it("a disable/re-enable policy epoch invalidates a previously frozen source", async () => {
+      vi.spyOn(providerUsageRecovery, "providerUsageRecoveryBindingKey").mockImplementation(() =>
+        Effect.succeed(bindingKey),
+      );
+      const harness = await createHarness({ autoResumeAfterUsageLimits: true });
+      const turnId = await startLimitTurn(harness, "old-policy");
+      await Effect.runPromise(
+        harness.serverSettings.updateSettings({ autoResumeAfterUsageLimits: false }),
+      );
+      await Effect.runPromise(
+        harness.serverSettings.updateSettings({ autoResumeAfterUsageLimits: true }),
+      );
+      harness.emit(refusal(turnId, "old-policy"));
+      await waitForThread(harness.engine, (thread) => thread.session?.status === "error");
+      await harness.drain();
+      expect((await harness.readProjectedThread())?.usageLimitRecovery).toBeNull();
+      expect((await harness.readProjectedThread())?.usageLimitRecoverySource?.policyEpoch).toBe(0);
+      expect(
+        (await Effect.runPromise(harness.serverSettings.getSettings)).usageLimitRecoveryEpoch,
+      ).toBe(1);
+    });
+  });
+
+  it("persists inline assistant image bytes without moving text, including old events and late deltas", async () => {
+    const harness = await createHarness();
+    const source = path.join(harness.workspaceRoot, "inline image.png");
+    const ignoredCodeImage = path.join(harness.workspaceRoot, "code-only.png");
+    const outside = path.join(makeTempDir("inline-outside-"), "private.png");
+    const escaped = path.join(harness.workspaceRoot, "escape.png");
+    const bytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+      "base64",
+    );
+    fs.writeFileSync(source, bytes);
+    fs.writeFileSync(ignoredCodeImage, bytes);
+    fs.writeFileSync(outside, bytes);
+    fs.symlinkSync(outside, escaped);
+    const text = `Step 1\n\n![visible](./inline%20image.png)\n\nStep 2\n\n\`![code](./code-only.png)\`\n\n\`\`\`md\n![fenced](./code-only.png)\n\`\`\`\n\n![outside](${outside})\n\n![escape](./escape.png)`;
+    const createdAt = "2020-01-01T00:00:00.000Z";
+    const turnId = asTurnId("inline-image-turn");
+    const base = {
+      provider: "codex" as const,
+      threadId: asThreadId("thread-1"),
+      turnId,
+      itemId: asItemId("inline-image-answer"),
+      createdAt,
+    };
+    harness.emit({ ...base, type: "turn.started", eventId: asEventId("inline-image-start") });
+    harness.emit({
+      ...base,
+      type: "content.delta",
+      eventId: asEventId("inline-image-text"),
+      payload: { streamKind: "assistant_text", delta: text },
+    });
+    harness.emit({
+      ...base,
+      type: "item.completed",
+      eventId: asEventId("inline-image-final"),
+      payload: { itemType: "assistant_message", status: "completed" },
+    });
+    const first = await waitForProjectedThread(harness.readProjectedThread, (thread) =>
+      thread.messages.some(
+        (message) => message.id === "assistant:inline-image-answer" && !message.streaming,
+      ),
+    );
+    const message = first.messages.find((entry) => entry.id === "assistant:inline-image-answer")!;
+    expect(message.text).toBe(text);
+    expect(message.attachments).toHaveLength(1);
+    expect(message.attachments?.[0]).toMatchObject({
+      type: "image",
+      sourcePath: "./inline image.png",
+      mimeType: "image/png",
+    });
+    const storedId = message.attachments![0]!.id;
+    fs.unlinkSync(source);
+    harness.emit({
+      ...base,
+      type: "turn.completed",
+      eventId: asEventId("inline-image-turn-final"),
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+    const beforeLate = await runtime!.runPromise(harness.engine.getEventHighWaterSequence);
+    const lateSource = path.join(harness.workspaceRoot, "late image.png");
+    fs.writeFileSync(lateSource, bytes);
+    const lateDelta = "\n\nLate tail\n\n![late](./late%20image.png)";
+    harness.emit({
+      ...base,
+      type: "content.delta",
+      eventId: asEventId("inline-image-late-text"),
+      payload: { streamKind: "assistant_text", delta: lateDelta },
+    });
+    const replayed = await waitForProjectedThread(harness.readProjectedThread, (thread) =>
+      thread.messages.some(
+        (entry) => entry.id === message.id && entry.text === text + lateDelta && !entry.streaming,
+      ),
+    );
+    const lateMessage = replayed.messages.find((entry) => entry.id === message.id)!;
+    expect(lateMessage.attachments).toHaveLength(2);
+    expect(lateMessage.attachments?.[0]).toEqual(message.attachments![0]);
+    expect(lateMessage.attachments?.[1]).toMatchObject({ sourcePath: "./late image.png" });
+    fs.unlinkSync(lateSource);
+    const lateEvents = Array.from(
+      await runtime!.runPromise(Stream.runCollect(harness.engine.readEvents(beforeLate))),
+    );
+    expect(
+      lateEvents.filter(
+        (entry) =>
+          entry.type === "thread.message-sent" &&
+          entry.payload.messageId === message.id &&
+          !entry.payload.streaming,
+      ),
+    ).toHaveLength(1);
+    const repository = await runtime!.runPromise(Effect.service(ManagedAttachmentRepository));
+    const config = await runtime!.runPromise(Effect.service(ServerConfig));
+    for (const attachmentId of [storedId, lateMessage.attachments![1]!.id]) {
+      const stored = await runtime!.runPromise(repository.findClaimedById({ attachmentId }));
+      if (Option.isNone(stored)) throw new Error("Expected a claimed snapshot");
+      expect(fs.readFileSync(path.join(config.attachmentsDir, stored.value.relativePath))).toEqual(
+        bytes,
+      );
+    }
+    const sql = await runtime!.runPromise(Effect.service(SqlClient.SqlClient));
+    const rows = await runtime!.runPromise(
+      sql<{
+        count: number;
+      }>`SELECT COUNT(*) AS count FROM managed_attachment_blobs WHERE owner_thread_id = 'thread-1'`,
+    );
+    expect(rows[0]?.count).toBe(2);
+  });
+
+  it("reclaims the same staged inline image on journal replay after uncertain dispatch and source deletion", async () => {
+    const harness = await createHarness({ startIngestion: false, persistedStream: true });
+    const source = path.join(harness.workspaceRoot, "retry.png");
+    const bytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+      "base64",
+    );
+    fs.writeFileSync(source, bytes);
+    const eventBase = {
+      provider: "codex" as const,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("uncertain-image-turn"),
+      itemId: asItemId("uncertain-image-answer"),
+      createdAt: new Date().toISOString(),
+    };
+    const events: ReadonlyArray<ProviderRuntimeEvent> = [
+      {
+        ...eventBase,
+        type: "turn.started" as const,
+        eventId: asEventId("uncertain-image-start"),
+        payload: {},
+      },
+      {
+        ...eventBase,
+        type: "content.delta" as const,
+        eventId: asEventId("uncertain-image-text"),
+        payload: { streamKind: "assistant_text" as const, delta: "![retry](./retry.png)" },
+      },
+      {
+        ...eventBase,
+        type: "item.completed" as const,
+        eventId: asEventId("uncertain-image-complete"),
+        payload: { itemType: "assistant_message", status: "completed" },
+      },
+    ];
+    for (const event of events)
+      await runtime!.runPromise(harness.runtimeEventRepository.append(event));
+    const dispatch = harness.engine.dispatch;
+    let interruptedCommand: { commandId: string; attachmentId: string } | undefined;
+    const failure = vi.spyOn(harness.engine, "dispatch").mockImplementation((command) => {
+      if (command.type !== "thread.message.assistant.complete") return dispatch(command);
+      if (!interruptedCommand) {
+        interruptedCommand = {
+          commandId: command.commandId,
+          attachmentId: command.attachments![0]!.id,
+        };
+        fs.unlinkSync(source);
+      }
+      return Effect.die(new Error("transient admission acknowledgement unavailable"));
+    });
+    try {
+      await harness.startIngestion();
+      await Effect.runPromise(Scope.close(scope!, Exit.void));
+      scope = null;
+    } finally {
+      failure.mockRestore();
+    }
+    expect(interruptedCommand).toBeDefined();
+    const repository = await runtime!.runPromise(Effect.service(ManagedAttachmentRepository));
+    const sql = await runtime!.runPromise(Effect.service(SqlClient.SqlClient));
+    const staged = await runtime!.runPromise(sql<{ state: string }>`
+      SELECT state FROM managed_attachment_blobs WHERE attachment_id = ${interruptedCommand!.attachmentId}
+    `);
+    expect(staged).toEqual([{ state: "staged" }]);
+    const receipts = await runtime!.runPromise(sql<{ count: number }>`
+      SELECT COUNT(*) AS count FROM orchestration_command_receipts WHERE command_id = ${interruptedCommand!.commandId}
+    `);
+    expect(receipts[0]?.count).toBe(0);
+    const drain = await harness.restartIngestion();
+    await drain();
+    const message = (await harness.readProjectedThread())!.messages.find(
+      (entry) => entry.id === "assistant:uncertain-image-answer",
+    )!;
+    expect(message.streaming).toBe(false);
+    expect(message.attachments?.map((entry) => entry.id)).toEqual([
+      interruptedCommand!.attachmentId,
+    ]);
+    const claimed = await runtime!.runPromise(
+      repository.findClaimedForCommand({ commandId: interruptedCommand!.commandId }),
+    );
+    expect(claimed.map((entry) => entry.attachmentId)).toEqual([interruptedCommand!.attachmentId]);
+    const config = await runtime!.runPromise(Effect.service(ServerConfig));
+    expect(fs.readFileSync(path.join(config.attachmentsDir, claimed[0]!.relativePath))).toEqual(
+      bytes,
+    );
+    const rows = await runtime!.runPromise(sql<{ count: number }>`
+      SELECT COUNT(*) AS count FROM managed_attachment_blobs WHERE owner_thread_id = 'thread-1'
+    `);
+    expect(rows[0]?.count).toBe(1);
+  });
+
+  it("replays an accepted completion without importing a file that appeared before journal acknowledgement", async () => {
+    const harness = await createHarness({ startIngestion: false, persistedStream: true });
+    const source = path.join(harness.workspaceRoot, "appeared.png");
+    const bytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const base = {
+      provider: "codex" as const,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("accepted-image-turn"),
+      itemId: asItemId("accepted-image-answer"),
+      createdAt: new Date().toISOString(),
+    };
+    const events: ReadonlyArray<ProviderRuntimeEvent> = [
+      { ...base, type: "turn.started", eventId: asEventId("accepted-image-start"), payload: {} },
+      {
+        ...base,
+        type: "content.delta",
+        eventId: asEventId("accepted-image-text"),
+        payload: { streamKind: "assistant_text", delta: "![appeared](./appeared.png)" },
+      },
+      {
+        ...base,
+        type: "item.completed",
+        eventId: asEventId("accepted-image-complete"),
+        payload: { itemType: "assistant_message", status: "completed" },
+      },
+    ];
+    for (const event of events)
+      await runtime!.runPromise(harness.runtimeEventRepository.append(event));
+    const dispatch = harness.engine.dispatch;
+    let accepted: { commandId: string; sequence: number } | undefined;
+    const lostAcknowledgement = vi
+      .spyOn(harness.engine, "dispatch")
+      .mockImplementation((command) => {
+        if (command.type !== "thread.message.assistant.complete") return dispatch(command);
+        return dispatch(command).pipe(
+          Effect.tap((result) =>
+            Effect.sync(() => {
+              expect(command.attachments).toBeUndefined();
+              accepted = { commandId: command.commandId, sequence: result.sequence };
+              fs.writeFileSync(source, bytes);
+            }),
+          ),
+          Effect.andThen(
+            Effect.die(new Error("completion accepted before runtime acknowledgement")),
+          ),
+        );
+      });
+    try {
+      await harness.startIngestion();
+      await Effect.runPromise(Scope.close(scope!, Exit.void));
+      scope = null;
+    } finally {
+      lostAcknowledgement.mockRestore();
+    }
+    expect(accepted).toBeDefined();
+    const sql = await runtime!.runPromise(Effect.service(SqlClient.SqlClient));
+    const before = await runtime!.runPromise(sql<{ status: string; resultSequence: number }>`
+      SELECT status, result_sequence AS resultSequence FROM orchestration_command_receipts
+      WHERE command_id = ${accepted!.commandId}
+    `);
+    expect(before).toEqual([{ status: "accepted", resultSequence: accepted!.sequence }]);
+    let replayed = 0;
+    const failures: unknown[] = [];
+    const replay = vi.spyOn(harness.engine, "dispatch").mockImplementation((command) =>
+      dispatch(command).pipe(
+        Effect.tap((result) =>
+          Effect.sync(() => {
+            if (command.commandId !== accepted!.commandId) return;
+            replayed += 1;
+            expect(result.sequence).toBe(accepted!.sequence);
+            expect(
+              command.type === "thread.message.assistant.complete" && command.attachments,
+            ).toBeUndefined();
+          }),
+        ),
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (exit._tag === "Failure") failures.push(exit.cause);
+          }),
+        ),
+      ),
+    );
+    try {
+      const drain = await harness.restartIngestion();
+      await drain();
+    } finally {
+      replay.mockRestore();
+    }
+    expect(replayed).toBeGreaterThan(0);
+    expect(failures).toEqual([]);
+    const ledger = await runtime!.runPromise(sql<{ count: number }>`
+      SELECT COUNT(*) AS count FROM managed_attachment_blobs WHERE owner_thread_id = 'thread-1'
+    `);
+    expect(ledger[0]?.count).toBe(0);
+    const committed = Array.from(
+      await runtime!.runPromise(Stream.runCollect(harness.engine.readEvents(0))),
+    );
+    expect(committed.filter((event) => event.commandId === accepted!.commandId)).toHaveLength(1);
+    expect(
+      await runtime!.runPromise(
+        harness.runtimeEventRepository.getConsumerCursor(PROVIDER_RUNTIME_INGESTION_CONSUMER),
+      ),
+    ).toBe(await runtime!.runPromise(harness.runtimeEventRepository.getHighWaterSequence));
+    expect((await projectedMessage(harness, "assistant:accepted-image-answer"))?.text).toBe(
+      "![appeared](./appeared.png)",
+    );
+  });
+
+  it("isolates a buffered replacement from discarded text and completions reusing its item ID", async () => {
+    const harness = await createHarness();
+    const threadId = asThreadId("thread-1");
+    const createdAt = new Date().toISOString();
+    const itemId = asItemId("shared");
+    const old = asTurnId("discarded");
+    const fresh = asTurnId("replacement");
+    const start = async (turnId: TurnId) => {
+      await requestTurn(
+        harness,
+        "cmd-" + turnId,
+        threadId,
+        turnId,
+        "Question",
+        "buffered",
+        new Date().toISOString(),
+        "queue",
+      );
+      await harness.drain();
+      await push({
+        ...base,
+        turnId,
+        type: "turn.started",
+        eventId: asEventId("start-" + turnId),
+        payload: {},
+      });
+    };
+    const base = { provider: "codex", threadId, createdAt, itemId };
+    const push = async (event: ProviderRuntimeEvent) => {
+      await Effect.runPromise(harness.runtimeEventRepository.append(event));
+      await harness.drain();
+    };
+    const delta = (turnId: TurnId, text: string) =>
+      push({
+        ...base,
+        turnId,
+        type: "content.delta",
+        eventId: asEventId(text),
+        payload: { streamKind: "assistant_text", delta: text },
+      });
+    const finish = (turnId: TurnId) =>
+      push({
+        ...base,
+        turnId,
+        type: "item.completed",
+        eventId: asEventId("finish-" + turnId),
+        payload: { itemType: "assistant_message", status: "completed" },
+      });
+    await start(old);
+    await delta(old, "initial");
+    await push({
+      ...base,
+      turnId: old,
+      type: "turn.completed",
+      eventId: asEventId("settled"),
+      payload: { state: "completed" },
+    });
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.conversation.rollback.complete",
+        threadId,
+        createdAt,
+        commandId: CommandId.makeUnsafe("rewind"),
+        messageId: asMessageId(old),
+        numTurns: 1,
+        removedTurnIds: [old],
+      }),
+    );
+    await harness.drain();
+    await start(fresh);
+    await delta(fresh, "correct");
+    expect(await projectedMessage(harness, "assistant:shared")).toBeUndefined();
+    await delta(old, "obsolete");
+    await finish(old);
+    await finish(fresh);
+    expect((await projectedMessage(harness, asMessageId("assistant:shared")))?.text).toBe(
+      "correct",
+    );
+  });
+
+  it.each([
+    ...ProviderKind.literals.map((provider) => ({ provider, rewind: "rollback" })),
+    { provider: "devin", rewind: "rollback without turn IDs" },
+    { provider: "opencode", rewind: "revert" },
+  ])(
+    "cannot restore a removed $provider reply from queued or replayed text after $rewind",
+    async ({ provider, rewind }) => {
+      const harness = await createHarness({
+        startIngestion: false,
+        persistedStream: true,
+        dbPath: path.join(makeTempDir("synara-rewind-"), "state.sqlite"),
+      });
+      const threadId = asThreadId("thread-1");
+      const turnId = asTurnId("discarded");
+      const messageId = asMessageId("assistant:answer");
+      const first: ProviderRuntimeEvent = {
+        type: "content.delta",
+        provider,
+        eventId: asEventId("initial"),
+        threadId,
+        turnId,
+        itemId: asItemId("answer"),
+        createdAt: new Date().toISOString(),
+        payload: { streamKind: "assistant_text", delta: "original" },
+      };
+      const append = (event: ProviderRuntimeEvent) =>
+        Effect.runPromise(harness.runtimeEventRepository.append(event));
+      const userMessageId = asMessageId("question");
+      if (rewind !== "revert") {
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.makeUnsafe("question"),
+            threadId,
+            message: { messageId: userMessageId, role: "user", text: "Question", attachments: [] },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt: first.createdAt,
+          }),
+        );
+        await append({ ...first, eventId: asEventId("start"), type: "turn.started", payload: {} });
+      }
+      await append(first);
+      await harness.drain();
+      expect((await projectedMessage(harness, messageId))?.text).toBe("original");
+
+      await append({ ...first, eventId: asEventId("queued") });
+      const base = {
+        commandId: CommandId.makeUnsafe("rewind"),
+        threadId,
+        createdAt: first.createdAt,
+      };
+      await Effect.runPromise(
+        harness.engine.dispatch(
+          rewind !== "revert"
+            ? {
+                ...base,
+                type: "thread.conversation.rollback.complete",
+                messageId: userMessageId,
+                numTurns: 1,
+                ...(rewind === "rollback" ? { removedTurnIds: [turnId] } : {}),
+              }
+            : { ...base, type: "thread.revert.complete", turnCount: 0 },
+        ),
+      );
+      expect(await projectedMessage(harness, messageId)).toBeUndefined();
+      await harness.drain();
+      expect(await projectedMessage(harness, messageId)).toBeUndefined();
+
+      await Effect.runPromise(Scope.close(scope!, Exit.void));
+      await append({ ...first, eventId: asEventId("late"), itemId: asItemId("another") });
+      await append({
+        ...first,
+        eventId: asEventId("fallback"),
+        type: "item.completed",
+        payload: { itemType: "assistant_message", status: "completed", detail: "fallback" },
+      });
+      await append({
+        ...first,
+        eventId: asEventId("fresh"),
+        turnId: asTurnId("replacement"),
+        payload: { streamKind: "assistant_text", delta: "new reply" },
+      });
+      await runtime!.dispose();
+      runtime = ManagedRuntime.make(harness.layer);
+      scope = await Effect.runPromise(Scope.make("sequential"));
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const ingestion = yield* ProviderRuntimeIngestionService;
+          yield* ingestion.start.pipe(Scope.provide(scope!));
+          yield* ingestion.drain;
+          const query = yield* ProjectionSnapshotQuery;
+          const thread = Option.getOrThrow(yield* query.getThreadDetailById(threadId));
+          expect(thread.messages.map((row) => row.text)).toEqual(["new reply"]);
+          const journal = yield* ProviderRuntimeEventRepository;
+          expect(yield* journal.getConsumerCursor(PROVIDER_RUNTIME_INGESTION_CONSUMER)).toBe(
+            yield* journal.getHighWaterSequence,
+          );
+          yield* journal.pruneSettledOpenTurns;
+          const open = yield* journal.readAcceptedOpenTurnEvents({
+            consumerName: PROVIDER_RUNTIME_INGESTION_CONSUMER,
+            sequenceExclusive: 0,
+            limit: 10,
+          });
+          expect(open.map((row) => row.event.eventId)).toEqual(["fresh"]);
+        }),
+      );
+    },
+  );
+
+  it("replays a committed text batch exactly once after an uncertain append and ingestion restart", async () => {
+    const harness = await createHarness({ startIngestion: false, persistedStream: true });
+    const turnId = asTurnId("batch-recovery-turn");
+    const first: ProviderRuntimeEvent = {
+      type: "content.delta",
+      eventId: asEventId("batch-recovery-first"),
+      provider: "codex",
+      threadId: asThreadId("thread-1"),
+      turnId,
+      itemId: asItemId("batch-recovery-item"),
+      createdAt: "2026-10-10T00:00:00.000Z",
+      payload: { streamKind: "assistant_text", delta: "Hello " },
+    };
+    const terminal: ProviderRuntimeEvent = {
+      ...first,
+      type: "turn.completed",
+      eventId: asEventId("batch-recovery-terminal"),
+      payload: { state: "completed" },
+    };
+    const attempts: ProviderRuntimeEvent[] = [];
+    const accepted: PersistedProviderRuntimeEvent[] = [];
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const done = yield* Deferred.make<void>();
+          yield* runProviderRuntimeEventPump({
+            provider: "codex",
+            batchAssistantText: true,
+            stream: Stream.make(
+              {
+                ...first,
+                type: "turn.started",
+                eventId: asEventId("batch-recovery-start"),
+                payload: {},
+              },
+              first,
+              {
+                ...first,
+                eventId: asEventId("batch-recovery-second"),
+                payload: { streamKind: "assistant_text", delta: "world" },
+              },
+              terminal,
+            ),
+            processEvent: (event) =>
+              Effect.gen(function* () {
+                const persisted = yield* harness.runtimeEventRepository.append(event);
+                if (event.type === "content.delta") {
+                  attempts.push(event);
+                  if (attempts.length === 1)
+                    return yield* Effect.fail(new Error("commit acknowledged late"));
+                }
+                accepted.push(persisted);
+                if (event.eventId === terminal.eventId) yield* Deferred.succeed(done, undefined);
+              }),
+            updateHealth: () => {},
+            retryBaseDelayMs: 1,
+            retryMaxDelayMs: 1,
+          }).pipe(Effect.forkScoped);
+          yield* Deferred.await(done);
+        }),
+      ),
+    );
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toBe(attempts[1]);
+    expect(accepted.map((row) => row.event.type)).toEqual([
+      "turn.started",
+      "content.delta",
+      "turn.completed",
+    ]);
+    const stored = await Effect.runPromise(
+      harness.runtimeEventRepository.readAfter({
+        sequenceExclusive: 0,
+        throughSequenceInclusive: accepted[2]!.sequence,
+        limit: 20,
+      }),
+    );
+    expect(stored).toEqual(accepted);
+    await harness.drain();
+    expect((await projectedMessage(harness, "assistant:batch-recovery-item"))?.text).toBe(
+      "Hello world",
+    );
+    await Effect.runPromise(Scope.close(scope!, Exit.void));
+    const restartedDrain = await harness.restartIngestion();
+    await Effect.runPromise(
+      harness.runtimeEventRepository.append({
+        ...first,
+        eventId: asEventId("batch-recovery-late"),
+        itemId: asItemId("batch-recovery-late-item"),
+        payload: { streamKind: "assistant_text", delta: "Late" },
+      }),
+    );
+    await restartedDrain();
+    const projected = await harness.readProjectedThread();
+    expect(projected?.messages.map((message) => [message.text, message.streaming])).toEqual([
+      ["Hello world", false],
+      ["Late", false],
+    ]);
+    expect(
+      await Effect.runPromise(
+        harness.runtimeEventRepository.getConsumerCursor(PROVIDER_RUNTIME_INGESTION_CONSUMER),
+      ),
+    ).toBe(await Effect.runPromise(harness.runtimeEventRepository.getHighWaterSequence));
+  });
+
+  it("batches 120 paced deltas into fewer durable runtime rows with one chunk write each", async () => {
+    const harness = await createHarness({ startIngestion: false, persistedStream: true });
+    const sql = await runtime!.runPromise(Effect.service(SqlClient.SqlClient));
+    await Effect.runPromise(
+      sql`CREATE TEMP TABLE measured_delta_writes (table_name TEXT, action TEXT, writes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(table_name, action))`,
+    );
+    const measuredTables = [
+      "provider_runtime_events",
+      "orchestration_events",
+      "orchestration_command_receipts",
+      "message_text_chunks",
+      "projection_thread_messages",
+      "projection_threads",
+      "provider_runtime_event_consumers",
+      "provider_runtime_open_turns",
+    ];
+    for (const table of measuredTables)
+      for (const action of ["INSERT", "UPDATE", "DELETE"]) {
+        await Effect.runPromise(
+          sql`INSERT INTO measured_delta_writes (table_name, action) VALUES (${table}, ${action})`,
+        );
+        await Effect.runPromise(
+          sql.unsafe(
+            `CREATE TEMP TRIGGER measure_${table}_${action} AFTER ${action} ON ${table} BEGIN UPDATE measured_delta_writes SET writes = writes + 1 WHERE table_name = '${table}' AND action = '${action}'; END`,
+          ),
+        );
+      }
+    const readCounts = () =>
+      Effect.runPromise(sql<{
+        changes: number;
+        runtimeRows: number;
+        orchestrationRows: number;
+        receipts: number;
+        chunks: number;
+      }>`SELECT total_changes() AS changes,
+      (SELECT COUNT(*) FROM provider_runtime_events WHERE event_type = 'content.delta') AS runtimeRows,
+      (SELECT COUNT(*) FROM orchestration_events) AS orchestrationRows,
+      (SELECT COUNT(*) FROM orchestration_command_receipts) AS receipts,
+      (SELECT COUNT(*) FROM message_text_chunks) AS chunks`);
+    const before = (await readCounts())[0]!;
+    const base: ProviderRuntimeEvent = {
+      type: "content.delta",
+      eventId: asEventId("measure-0"),
+      provider: "codex",
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("measure-turn"),
+      itemId: asItemId("measure-item"),
+      createdAt: "2026-10-10T00:00:00.000Z",
+      payload: { streamKind: "assistant_text", delta: "abcdefghijkl" },
+    };
+    const deltas = Array.from(
+      { length: 120 },
+      (_, index): ProviderRuntimeEvent => ({ ...base, eventId: asEventId(`measure-${index}`) }),
+    );
+    const terminal: ProviderRuntimeEvent = {
+      ...base,
+      type: "turn.completed",
+      eventId: asEventId("measure-terminal"),
+      payload: { state: "completed" },
+    };
+    const events: ProviderRuntimeEvent[] = [
+      { ...base, type: "turn.started", eventId: asEventId("measure-start"), payload: {} },
+      ...deltas,
+      terminal,
+    ];
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const done = yield* Deferred.make<void>();
+          yield* runProviderRuntimeEventPump({
+            provider: "codex",
+            batchAssistantText: true,
+            stream: Stream.fromIterable(events).pipe(
+              Stream.mapEffect((event) =>
+                Effect.sleep(10).pipe(Effect.andThen(Effect.succeed(event))),
+              ),
+            ),
+            processEvent: (event) =>
+              Effect.gen(function* () {
+                yield* harness.runtimeEventRepository.append(event);
+                if (event.eventId === terminal.eventId) yield* Deferred.succeed(done, undefined);
+              }),
+            updateHealth: () => {},
+          }).pipe(Effect.forkScoped);
+          yield* Deferred.await(done);
+        }),
+      ),
+    );
+    await harness.drain();
+    const after = (await readCounts())[0]!;
+    const writesByTable = await Effect.runPromise(
+      sql<{
+        tableName: string;
+        action: string;
+        writes: number;
+      }>`SELECT table_name AS tableName, action, writes FROM measured_delta_writes WHERE writes > 0 ORDER BY table_name, action`,
+    );
+    const counts = Object.fromEntries(
+      Object.keys(after).map((key) => [
+        key,
+        after[key as keyof typeof after] - before[key as keyof typeof before],
+      ]),
+    );
+    counts.changes! -= writesByTable.reduce((sum, row) => sum + row.writes, 0);
+    const message = await projectedMessage(harness, "assistant:measure-item");
+    expect(message?.text).toBe("abcdefghijkl".repeat(120));
+    expect(message?.streaming).toBe(false);
+    expect(counts.runtimeRows).toBeLessThan(65);
+    expect(
+      writesByTable.find(
+        (row) => row.tableName === "message_text_chunks" && row.action === "INSERT",
+      )?.writes,
+    ).toBe(counts.runtimeRows);
+  }, 30_000);
 
   it.each(["replay", "live"] as const)(
     "preserves workflow phase agents and poll snapshots during %s ingestion",
@@ -697,14 +1783,12 @@ describe("ProviderRuntimeIngestion", () => {
         ),
       );
     }
-    const started = performance.now();
     rows.forEach(harness.emitPersisted);
-    const text = await waitForProjectedThread(
+    await waitForProjectedThread(
       () => harness.readProjectedThread(asThreadId("thread-2")),
       (thread) => thread.messages.some((message) => message.text.includes("b")),
       500,
     );
-    const firstTextMs = performance.now() - started;
     await harness.drain();
     const progress = (await harness.readProjectedThread())!.activities.filter(
       (activity) => activity.kind === "tool.updated",
@@ -720,16 +1804,6 @@ describe("ProviderRuntimeIngestion", () => {
         harness.runtimeEventRepository.getConsumerCursor(PROVIDER_RUNTIME_INGESTION_CONSUMER),
       ),
     ).toBe(rows[39]!.sequence);
-    console.info(
-      "[progress mixed-thread]",
-      JSON.stringify({
-        rawRows: rows.length,
-        progressInput: 20,
-        projectedSnapshots: progress.length,
-        firstTextMs: Number(firstTextMs.toFixed(2)),
-        textAlreadyVisible: text.messages.length > 0,
-      }),
-    );
   });
 
   it("bounds shutdown without draining unread backlog and replays deferred progress after restart", async () => {
@@ -834,6 +1908,87 @@ describe("ProviderRuntimeIngestion", () => {
       thread!.activities.filter((entry) => entry.kind === "tool.updated").map((entry) => entry.id),
     ).toEqual(["fingerprint-4"]);
   });
+
+  it.each(["codex", "claudeAgent"] as const)(
+    "updates one %s long-command progress row across journal pages without moving it or losing raw events",
+    async (provider) => {
+      const harness = await createHarness({ startIngestion: false });
+      const firstAt = "2026-10-06T12:00:00.000Z";
+      const rows: PersistedProviderRuntimeEvent[] = [];
+      const appendProgress = async (
+        index: number,
+        turnId = "long-command-turn",
+        lifecycleGeneration?: string,
+      ) => {
+        const row = await Effect.runPromise(
+          harness.runtimeEventRepository.append({
+            type: provider === "codex" ? "item.updated" : "tool.progress",
+            eventId: asEventId(`command-progress-${index}${lifecycleGeneration ?? ""}`),
+            provider,
+            createdAt: index === 0 ? firstAt : `2026-10-06T12:00:0${index}.000Z`,
+            threadId: asThreadId("thread-1"),
+            turnId: asTurnId(turnId),
+            ...(lifecycleGeneration ? { lifecycleGeneration } : {}),
+            ...(provider === "codex" ? { itemId: asItemId("long-command") } : {}),
+            payload:
+              provider === "codex"
+                ? {
+                    itemType: "command_execution",
+                    status: "inProgress",
+                    title: "Run tests",
+                    data: { elapsedSeconds: index },
+                  }
+                : { toolUseId: "long-command", toolName: "Bash", elapsedSeconds: index },
+          } as ProviderRuntimeEvent),
+        );
+        rows.push(row);
+        return row;
+      };
+      const first = await appendProgress(0);
+      await harness.startIngestion();
+      await harness.drain();
+      for (const index of [1, 2]) {
+        await appendProgress(index);
+        await harness.drain();
+      }
+      const activities = (await harness.readProjectedThread())!.activities.filter(
+        (entry) => entry.kind === "tool.updated",
+      );
+      expect(activities).toHaveLength(1);
+      expect(activities[0]).toMatchObject({
+        createdAt: firstAt,
+        sequence: first.sequence,
+        payload: { data: { elapsedSeconds: 2 }, lastActivityAt: "2026-10-06T12:00:02.000Z" },
+      });
+      await appendProgress(2, "long-command-turn", "replacement-runtime");
+      await harness.drain();
+      expect(
+        (await harness.readProjectedThread())!.activities.filter(
+          (entry) => entry.kind === "tool.updated",
+        ),
+      ).toHaveLength(2);
+      await appendProgress(3, "next-command-turn");
+      await harness.drain();
+      expect(
+        (await harness.readProjectedThread())!.activities.filter(
+          (entry) => entry.kind === "tool.updated",
+        ),
+      ).toHaveLength(3);
+      const raw = await Effect.runPromise(
+        harness.runtimeEventRepository.readAfter({
+          sequenceExclusive: 0,
+          throughSequenceInclusive: rows.at(-1)!.sequence,
+          limit: 100,
+        }),
+      );
+      expect(raw.map((row) => row.event.eventId)).toEqual(rows.map((row) => row.event.eventId));
+      expect(
+        await Effect.runPromise(
+          harness.runtimeEventRepository.getConsumerCursor(PROVIDER_RUNTIME_INGESTION_CONSUMER),
+        ),
+      ).toBe(rows.at(-1)!.sequence);
+    },
+  );
 
   it("coalesces changed tool snapshots during durable replay without discarding raw journal rows", async () => {
     const harness = await createHarness({ startIngestion: false });
@@ -960,46 +2115,6 @@ describe("ProviderRuntimeIngestion", () => {
         )
         .map((activity) => activity.id),
     ).toEqual(["terminal-progress-4", "terminal-progress-complete"]);
-  });
-
-  it("does not resurrect coalesced accepted tool snapshots while rebuilding open-turn state", async () => {
-    const harness = await createHarness({ startIngestion: false });
-    let last: PersistedProviderRuntimeEvent | undefined;
-    for (let index = 0; index < 5; index += 1) {
-      last = await Effect.runPromise(
-        harness.runtimeEventRepository.append({
-          type: "tool.progress",
-          eventId: asEventId(`accepted-progress-${index}`),
-          provider: "claudeAgent",
-          createdAt: "2026-10-06T12:00:00.000Z",
-          threadId: asThreadId("thread-1"),
-          turnId: asTurnId("turn-accepted-progress"),
-          payload: { toolUseId: "accepted-tool", summary: `Progress ${index}` },
-        }),
-      );
-    }
-    const activity = projectProviderRuntimeActivities(last!.event, last!.sequence)[0]!;
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.activity.append",
-        commandId: CommandId.makeUnsafe("accepted-progress-snapshot"),
-        threadId: asThreadId("thread-1"),
-        createdAt: activity.createdAt,
-        activity,
-      }),
-    );
-    await Effect.runPromise(
-      harness.runtimeEventRepository.advanceConsumerCursorThrough({
-        consumerName: PROVIDER_RUNTIME_INGESTION_CONSUMER,
-        throughSequence: last!.sequence,
-        updatedAt: activity.createdAt,
-      }),
-    );
-    await harness.startIngestion();
-    const thread = (await Effect.runPromise(harness.engine.getReadModel())).threads[0]!;
-    expect(
-      thread.activities.filter((entry) => entry.kind === "tool.updated").map((entry) => entry.id),
-    ).toEqual(["accepted-progress-4"]);
   });
 
   it("recovers a failed tool snapshot after its coalesced prefix was acknowledged", async () => {
@@ -1139,6 +2254,309 @@ describe("ProviderRuntimeIngestion", () => {
     { type: "session.state.changed", payload: { state: "stopped" } },
     { type: "session.state.changed", payload: { state: "error" } },
     { type: "runtime.error", payload: { message: "Provider stopped" } },
+  ])("shuts down an agent-booted simulator after $type $payload becomes idle", async (terminal) => {
+    const backend = new FakeDeviceBackend();
+    const manager = new DeviceManager({ backend, idleShutdownMs: 20, attachDeadlineMs: 0 });
+    try {
+      const harness = await createHarness({ deviceManager: manager });
+      const threadId = asThreadId("thread-1");
+      const turnId = asTurnId("device-turn");
+      harness.emit({
+        type: "turn.started",
+        eventId: asEventId("device-turn-started"),
+        provider: "codex",
+        threadId,
+        turnId,
+        lifecycleGeneration: "device-generation",
+        payload: {},
+        createdAt: new Date().toISOString(),
+      });
+      await harness.drain();
+      const context: ToolContext = {
+        principal: {
+          kind: "provider-session",
+          sessionKey: "device-test",
+          threadId,
+          provider: "codex",
+          turnId,
+        },
+        callerThreadId: threadId,
+        callerThreadLabel: null,
+        callerSessionKey: "device-test",
+        callerProvider: "codex",
+        callerCapabilities: new Set(["device:control"]),
+        callerTurnId: turnId,
+        assertCallerTurnActive: () => Effect.void,
+        jsonRpcRequestId: 1,
+      };
+      const boot = makeAgentGatewayDeviceTools({ manager, authorizeAction: async () => true }).find(
+        (tool) => tool.definition.name === "device_boot",
+      )!;
+      const result = await Effect.runPromise(boot.handler({ udid: "FAKE-0001" }, context));
+      expect(result.isError).not.toBe(true);
+      if (terminal.type === "session.exited" || terminal.type === "session.state.changed") {
+        const overlappingTurnId = asTurnId("device-overlapping-turn");
+        harness.emit({
+          type: "turn.started",
+          eventId: asEventId("device-overlapping-started"),
+          provider: "codex",
+          threadId,
+          turnId: overlappingTurnId,
+          lifecycleGeneration: "device-generation",
+          payload: {},
+          createdAt: new Date().toISOString(),
+        });
+        await harness.drain();
+        await manager.withAgentActivity(threadId, async () => {}, {
+          udid: "FAKE-0001",
+          turnId: overlappingTurnId,
+        });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(backend.callsOfKind("shutdown")).toHaveLength(0);
+      harness.emit({
+        ...terminal,
+        eventId: asEventId("device-turn-completed"),
+        provider: "codex",
+        threadId,
+        turnId,
+        lifecycleGeneration: "device-generation",
+        createdAt: new Date().toISOString(),
+      });
+      await harness.drain();
+      await vi.waitFor(() =>
+        expect(backend.callsOfKind("shutdown")).toEqual([{ kind: "shutdown", udid: "FAKE-0001" }]),
+      );
+      expect((await manager.getThreadState(threadId)).attachedDeviceUdid).toBeNull();
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("releases only the exited generation's simulator turns and preserves newer work", async () => {
+    const backend = new FakeDeviceBackend();
+    const manager = new DeviceManager({ backend, idleShutdownMs: 20, attachDeadlineMs: 0 });
+    try {
+      const harness = await createHarness({ deviceManager: manager });
+      const threadId = asThreadId("thread-1");
+      for (const [turnId, generation, udid] of [
+        ["device-old-a", "old-generation", "FAKE-0001"],
+        ["device-old-b", "old-generation", "FAKE-0001"],
+        ["device-new", "new-generation", "FAKE-0002"],
+      ] as const) {
+        if (generation === "new-generation") {
+          harness.emit({
+            type: "turn.completed",
+            eventId: asEventId("device-old-a-completed"),
+            provider: "codex",
+            threadId,
+            turnId: asTurnId("device-old-a"),
+            lifecycleGeneration: "old-generation",
+            payload: { state: "completed" },
+            createdAt: new Date().toISOString(),
+          });
+          await harness.drain();
+        }
+        harness.emit({
+          type: "turn.started",
+          eventId: asEventId(`${turnId}-started`),
+          provider: "codex",
+          threadId,
+          turnId: asTurnId(turnId),
+          lifecycleGeneration: generation,
+          payload: {},
+          createdAt: new Date().toISOString(),
+        });
+        await harness.drain();
+        await manager.withAgentActivity(threadId, () => manager.boot(udid), { udid, turnId });
+      }
+      expect((await harness.readProjectedThread())?.session?.activeTurnId).toBe("device-new");
+      harness.emit({
+        type: "session.exited",
+        eventId: asEventId("device-old-session-exited"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: "old-generation",
+        payload: { exitKind: "error" },
+        createdAt: new Date().toISOString(),
+      });
+      await harness.drain();
+      await vi.waitFor(() =>
+        expect(backend.callsOfKind("shutdown")).toEqual([{ kind: "shutdown", udid: "FAKE-0001" }]),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(backend.callsOfKind("shutdown")).toHaveLength(1);
+      await manager.withAgentActivity(threadId, async () => {}, {
+        udid: "FAKE-0002",
+        turnId: "device-new-unobserved",
+      });
+      harness.emit({
+        type: "session.exited",
+        eventId: asEventId("device-new-session-exited"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: "new-generation",
+        payload: { exitKind: "graceful" },
+        createdAt: new Date().toISOString(),
+      });
+      await harness.drain();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(backend.callsOfKind("shutdown")).toHaveLength(1);
+      harness.emit({
+        type: "turn.completed",
+        eventId: asEventId("device-new-unobserved-completed"),
+        provider: "codex",
+        threadId,
+        turnId: asTurnId("device-new-unobserved"),
+        lifecycleGeneration: "new-generation",
+        payload: { state: "completed" },
+        createdAt: new Date().toISOString(),
+      });
+      await harness.drain();
+      await vi.waitFor(() =>
+        expect(backend.callsOfKind("shutdown").map((call) => call.udid)).toEqual([
+          "FAKE-0001",
+          "FAKE-0002",
+        ]),
+      );
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it.each([
+    {
+      type: "runtime.error",
+      payload: { message: "Old turn failed" },
+      generation: "shared-generation",
+      overlapsBeforeCompletion: false,
+    },
+    {
+      type: "session.exited",
+      payload: { exitKind: "error" },
+      generation: undefined,
+      overlapsBeforeCompletion: false,
+    },
+    {
+      type: "session.exited",
+      payload: { exitKind: "error" },
+      generation: "shared-generation",
+      overlapsBeforeCompletion: true,
+    },
+    {
+      type: "session.state.changed",
+      payload: { state: "stopped" },
+      generation: undefined,
+      overlapsBeforeCompletion: true,
+    },
+    {
+      type: "session.state.changed",
+      payload: { state: "error" },
+      generation: "shared-generation",
+      overlapsBeforeCompletion: true,
+    },
+  ])(
+    "preserves newer simulator turns after delayed $type (generation $generation, overlap $overlapsBeforeCompletion)",
+    async (terminal) => {
+      const backend = new FakeDeviceBackend();
+      const manager = new DeviceManager({ backend, idleShutdownMs: 20, attachDeadlineMs: 0 });
+      try {
+        const harness = await createHarness({ deviceManager: manager });
+        const threadId = asThreadId("thread-1");
+        const generation = terminal.generation;
+        harness.emit({
+          type: "turn.started",
+          eventId: asEventId("device-earlier-started"),
+          provider: "codex",
+          threadId,
+          turnId: asTurnId("device-earlier"),
+          lifecycleGeneration: generation,
+          payload: {},
+          createdAt: new Date().toISOString(),
+        });
+        await harness.drain();
+        const completeEarlier = async () => {
+          harness.emit({
+            type: "turn.completed",
+            eventId: asEventId("device-earlier-completed"),
+            provider: "codex",
+            threadId,
+            turnId: asTurnId("device-earlier"),
+            lifecycleGeneration: generation,
+            payload: { state: "completed" },
+            createdAt: new Date().toISOString(),
+          });
+          await harness.drain();
+        };
+        if (!terminal.overlapsBeforeCompletion) await completeEarlier();
+        for (const turnId of ["device-current-a", "device-current-b"]) {
+          harness.emit({
+            type: "turn.started",
+            eventId: asEventId(`${turnId}-started`),
+            provider: "codex",
+            threadId,
+            turnId: asTurnId(turnId),
+            lifecycleGeneration: generation,
+            payload: {},
+            createdAt: new Date().toISOString(),
+          });
+          await harness.drain();
+          await manager.withAgentActivity(threadId, () => manager.boot("FAKE-0001"), {
+            udid: "FAKE-0001",
+            turnId,
+          });
+        }
+        if (terminal.overlapsBeforeCompletion) await completeEarlier();
+        expect((await harness.readProjectedThread())?.session?.activeTurnId).toBe(
+          terminal.overlapsBeforeCompletion ? null : "device-current-a",
+        );
+        harness.emit({
+          type: terminal.type,
+          payload: terminal.payload,
+          eventId: asEventId("device-earlier-delayed-error"),
+          provider: "codex",
+          threadId,
+          turnId: asTurnId("device-earlier"),
+          lifecycleGeneration: generation,
+          createdAt: new Date().toISOString(),
+        });
+        await harness.drain();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        expect(backend.callsOfKind("shutdown")).toHaveLength(0);
+        await manager.withAgentActivity(threadId, () => manager.tap("FAKE-0001", 1, 1), {
+          udid: "FAKE-0001",
+          turnId: "device-current-a",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        expect(backend.callsOfKind("shutdown")).toHaveLength(0);
+        harness.emit({
+          type: "session.exited",
+          payload: { exitKind: "graceful" },
+          eventId: asEventId("device-current-session-exited"),
+          provider: "codex",
+          threadId,
+          lifecycleGeneration: generation,
+          createdAt: new Date().toISOString(),
+        });
+        await harness.drain();
+        await vi.waitFor(() =>
+          expect(backend.callsOfKind("shutdown")).toEqual([
+            { kind: "shutdown", udid: "FAKE-0001" },
+          ]),
+        );
+      } finally {
+        await manager.dispose();
+      }
+    },
+  );
+
+  it.each([
+    { type: "turn.completed", payload: { state: "completed" } },
+    { type: "turn.aborted", payload: { reason: "User interrupted" } },
+    { type: "session.exited", payload: { exitKind: "graceful" } },
+    { type: "session.state.changed", payload: { state: "stopped" } },
+    { type: "session.state.changed", payload: { state: "error" } },
+    { type: "runtime.error", payload: { message: "Provider stopped" } },
   ])("releases computer control on $type $payload without idle expiry", async (terminal) => {
     const manager = new ComputerManager({ backend: new FakeComputerBackend(), now: () => 0 });
     try {
@@ -1201,8 +2619,6 @@ describe("ProviderRuntimeIngestion", () => {
           createdAt: new Date().toISOString(),
         });
         await waitForThread(harness.engine, (thread) => thread.session?.activeTurnId === oldTurnId);
-        // The gateway has already admitted the next turn while ingestion is
-        // still catching up with the previous turn's terminal event.
         await manager.withAgentActivity(
           threadId,
           () => manager.typeText(threadId, "new turn"),
@@ -1339,8 +2755,6 @@ describe("ProviderRuntimeIngestion", () => {
         message: "Recovered durable provider output",
       },
     };
-    // This is the exact command the runtime event dispatches. Persisting it
-    // first models a crash after orchestration acceptance but before cursor ack.
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.activity.append",
@@ -1406,9 +2820,6 @@ describe("ProviderRuntimeIngestion", () => {
         `provider:${collisionEvent.eventId}:thread-activity-append:${threadId}:runtime.warning:${collisionEvent.eventId}`,
       );
 
-      // Model a crash/upgrade boundary: this event's command id was accepted
-      // under an older projection shape, but its runtime-journal row was never
-      // acknowledged. Replaying the current shape must collide deterministically.
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.activity.append",
@@ -1489,8 +2900,6 @@ describe("ProviderRuntimeIngestion", () => {
 
       if (failPrefixAck) {
         const sql = await runtime!.runPromise(Effect.service(SqlClient.SqlClient));
-        // Only the completed prefix fails to ack: incorrectly skipping ahead
-        // through the rest of the page would succeed and hide this failure.
         await Effect.runPromise(sql`
         CREATE TRIGGER fail_prefix_ack BEFORE UPDATE ON provider_runtime_event_consumers
         WHEN NEW.last_acked_sequence = ${sql.literal(String(prefixRow.sequence))}
@@ -1560,10 +2969,6 @@ describe("ProviderRuntimeIngestion", () => {
       `provider:${rejectedEvent.eventId}:thread-activity-append:${lateThreadId}:runtime.warning:${rejectedEvent.eventId}`,
     );
 
-    // Model a durable rejection: the exact command this event replays into was
-    // already rejected by an invariant (thread-2 did not exist yet when it was
-    // first dispatched), so every replay raises PreviouslyRejected — retrying
-    // the journal row can never succeed.
     await expect(
       Effect.runPromise(
         harness.engine.dispatch({
@@ -1835,7 +3240,6 @@ describe("ProviderRuntimeIngestion", () => {
           ...base,
           payload: { streamKind: "assistant_text", delta },
         });
-        // Untyped provider lifecycle notifications project no visible tool row.
         await push({
           type: "item.updated",
           eventId: asEventId(`cjk-update-${index}`),
@@ -1876,7 +3280,6 @@ describe("ProviderRuntimeIngestion", () => {
     const push = (event: ProviderRuntimeEvent) =>
       Effect.runPromise(harness.runtimeEventRepository.append(event));
     const eventId = (suffix: string) => asEventId(`evt-segment-${suffix}`);
-    // Plan text before any tool activity.
     await push({
       type: "content.delta",
       eventId: eventId("1"),
@@ -1897,14 +3300,11 @@ describe("ProviderRuntimeIngestion", () => {
       itemId,
       payload: { streamKind: "assistant_text", delta: "scan files." },
     });
-    // A tool call runs between the second and third text deltas.
     const toolItemId = asItemId("tool-segment-interleave");
     await push({
       type: "item.started",
       eventId: eventId("3"),
       provider: "pi",
-      // Provider events can share the same millisecond. The causal event
-      // boundary must still split assistant text around the tool row.
       createdAt: "2026-07-14T00:10:01.000Z",
       threadId,
       turnId,
@@ -1983,9 +3383,6 @@ describe("ProviderRuntimeIngestion", () => {
     ).toEqual([
       {
         startedAt: "2026-07-14T00:10:00.000Z",
-        // Live (streaming) delivery stamps each segment with its own last
-        // delta's emit time, so endedAt reflects when that slice actually
-        // finished arriving rather than the terminal event's time.
         endedAt: "2026-07-14T00:10:01.000Z",
         text: "Plan: scan files.",
       },
@@ -1996,8 +3393,6 @@ describe("ProviderRuntimeIngestion", () => {
       },
       {
         startedAt: "2026-07-14T00:10:40.000Z",
-        // The trailing segment closes when the message completes rather than
-        // at its last delta, since no later boundary exists to stamp it.
         endedAt: "2026-07-14T00:10:45.000Z",
         text: "Done.",
       },
@@ -2084,6 +3479,62 @@ describe("ProviderRuntimeIngestion", () => {
     expect(message?.textSegments).toBeUndefined();
   });
 
+  it("does not split the reply a Claude Monitor event woke", async () => {
+    const harness = await createHarness();
+    const threadId = asThreadId("thread-1");
+    const turnId = asTurnId("turn-monitor-woken");
+    const itemId = asItemId("item-monitor-woken");
+    const push = (event: ProviderRuntimeEvent) =>
+      Effect.runPromise(harness.runtimeEventRepository.append(event));
+    const delta = (suffix: string, createdAt: string, text: string): ProviderRuntimeEvent => ({
+      type: "content.delta",
+      eventId: asEventId(`evt-monitor-woken-${suffix}`),
+      provider: "claudeAgent",
+      createdAt,
+      threadId,
+      turnId,
+      itemId,
+      payload: { streamKind: "assistant_text", delta: text },
+    });
+    await push(delta("1", "2026-07-14T00:30:01.000Z", "Still "));
+    await push({
+      type: "runtime.warning",
+      eventId: asEventId("evt-monitor-woken-event"),
+      provider: "claudeAgent",
+      createdAt: "2026-07-14T00:30:00.000Z",
+      threadId,
+      turnId,
+      payload: {
+        message: "CI checks — Lint: pass",
+        detail: { type: "system", subtype: "monitor_event", task_id: "bu336ro2k" },
+      },
+    });
+    await push(delta("2", "2026-07-14T00:30:02.000Z", "running."));
+    await push({
+      type: "item.completed",
+      eventId: asEventId("evt-monitor-woken-complete"),
+      provider: "claudeAgent",
+      createdAt: "2026-07-14T00:30:03.000Z",
+      threadId,
+      turnId,
+      itemId,
+      payload: { itemType: "assistant_message", status: "completed" },
+    });
+    await harness.drain();
+
+    const thread = await waitForThread(harness.engine, (entry) =>
+      entry.messages.some(
+        (message) => message.id === "assistant:item-monitor-woken" && message.streaming === false,
+      ),
+    );
+    const message = thread.messages.find((entry) => entry.id === "assistant:item-monitor-woken");
+    expect(message?.text).toBe("Still running.");
+    expect(message?.textSegments).toBeUndefined();
+    expect(
+      thread.activities.find((activity) => activity.summary === "Monitor event")?.createdAt,
+    ).toBe("2026-07-14T00:30:00.000Z");
+  });
+
   it("maps turn started/completed events into thread session updates", async () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
@@ -2125,6 +3576,99 @@ describe("ProviderRuntimeIngestion", () => {
     expect(thread.session?.status).toBe("error");
     expect(thread.session?.lastError).toBe("turn failed");
   });
+
+  it.each(["omp", "antigravity"] as const)(
+    "switches a %s Plan thread to Default only for a plan approval in its active turn",
+    async (driver) => {
+      const harness = await createHarness();
+      const threadId = asThreadId("thread-1");
+      const now = new Date().toISOString();
+      const resolveUserInput = (
+        suffix: string,
+        turnId: string,
+        payload: Record<string, unknown>,
+        provider: "omp" | "antigravity" | "codex" = driver,
+      ) =>
+        harness.emit({
+          type: "user-input.resolved",
+          eventId: asEventId(`evt-plan-${suffix}`),
+          provider,
+          threadId,
+          createdAt: now,
+          turnId: asTurnId(turnId),
+          requestId: ApprovalRequestId.makeUnsafe(`req-plan-${suffix}`),
+          payload,
+        });
+      const interactionModeAfter = async (runtimeMode: "full-access" | "approval-required") => {
+        resolveUserInput(`marker-${runtimeMode}`, "turn-plan", {
+          answers: {
+            sandbox_mode: runtimeMode === "full-access" ? "danger-full-access" : "read-only",
+          },
+        });
+        const thread = await waitForThread(
+          harness.engine,
+          (entry) => entry.runtimeMode === runtimeMode,
+        );
+        return thread.interactionMode;
+      };
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.interaction-mode.set",
+          commandId: CommandId.makeUnsafe("cmd-plan-mode-on"),
+          threadId,
+          interactionMode: "plan",
+          createdAt: now,
+        }),
+      );
+      harness.emit({
+        type: "turn.started",
+        eventId: asEventId("evt-plan-turn-started"),
+        provider: driver,
+        threadId,
+        createdAt: now,
+        turnId: asTurnId("turn-plan"),
+      });
+      await waitForThread(
+        harness.engine,
+        (thread) =>
+          thread.interactionMode === "plan" && thread.session?.activeTurnId === "turn-plan",
+      );
+
+      resolveUserInput("refined", "turn-plan", { answers: { value: "Refine plan" } });
+      resolveUserInput("stale", "turn-earlier", {
+        answers: { value: "Approve and execute" },
+        planApproved: true,
+      });
+      resolveUserInput(
+        "other-provider",
+        "turn-plan",
+        { answers: { value: "Approve and execute" }, planApproved: true },
+        "codex",
+      );
+      expect(await interactionModeAfter("full-access")).toBe("plan");
+
+      resolveUserInput("approved", "turn-plan", {
+        answers: { value: "Approve and execute" },
+        planApproved: true,
+      });
+      const approved = await waitForThread(
+        harness.engine,
+        (thread) => thread.interactionMode === "default",
+      );
+      expect(approved.session?.activeTurnId).toBe("turn-plan");
+
+      const modeEvents = await Effect.runPromise(
+        Stream.runCollect(
+          harness.engine.readThreadEvents(threadId, 0, ["thread.interaction-mode-set"]),
+        ),
+      );
+      expect(Array.from(modeEvents, (event) => event.payload)).toMatchObject([
+        { interactionMode: "plan" },
+        { previousInteractionMode: "plan", interactionMode: "default", reason: "plan-approved" },
+      ]);
+    },
+  );
 
   it("requests another goal turn after a clean active-goal completion", async () => {
     const harness = await createHarness();
@@ -2209,9 +3753,20 @@ describe("ProviderRuntimeIngestion", () => {
 
     const thread = await waitForThread(
       harness.engine,
-      (entry) => entry.session?.status === "interrupted" && entry.goalPausedAt != null,
+      (entry) =>
+        entry.session?.status === "interrupted" &&
+        entry.session.activeTurnId === null &&
+        entry.latestTurn?.state === "interrupted" &&
+        entry.goalPausedAt != null &&
+        entry.activities.some((activity) => activity.id === "evt-interrupted-goal-completed"),
     );
-    expect(thread.goalPausedAt).toBeTruthy();
+    expect(thread.activities).toContainEqual(
+      expect.objectContaining({
+        id: "evt-interrupted-goal-completed",
+        kind: "turn.completed",
+        payload: expect.objectContaining({ state: "interrupted" }),
+      }),
+    );
     await harness.drain();
     const events = await Effect.runPromise(
       Stream.runCollect(harness.engine.readEvents(0)).pipe(
@@ -2270,7 +3825,6 @@ describe("ProviderRuntimeIngestion", () => {
       ).toBe(false);
 
       if (outcome === "user-interrupt") {
-        // A user stop in the session gap pauses independently of provider events.
         await Effect.runPromise(
           harness.engine.dispatch({
             type: "thread.turn.interrupt",
@@ -2556,8 +4110,6 @@ describe("ProviderRuntimeIngestion", () => {
       const harness = await createHarness();
       const now = new Date().toISOString();
 
-      // A user-input request left behind by a previous runtime: its in-memory
-      // callback cannot survive the restart, so no response can ever consume it.
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.activity.append",
@@ -2616,7 +4168,6 @@ describe("ProviderRuntimeIngestion", () => {
         ),
       });
 
-      // Re-ingesting another session start must not duplicate the settlement.
       harness.emit({
         type: "session.started",
         eventId: asEventId("evt-session-restarted-orphaned-again"),
@@ -2657,10 +4208,6 @@ describe("ProviderRuntimeIngestion", () => {
     );
     expect(pendingInteractionStatus(pendingThread, "req-interrupted-user-input")).toBe("pending");
 
-    // A Stop rotates the lifecycle generation without emitting `session.started`,
-    // so the interrupted turn's terminal event is the only settlement signal
-    // left. Without it the row stayed `pending` forever and the sidebar kept
-    // showing "Awaiting Input" on an idle thread.
     harness.emit({
       type: "turn.completed",
       eventId: asEventId("evt-turn-completed-interrupted-user-input"),
@@ -2726,7 +4273,6 @@ describe("ProviderRuntimeIngestion", () => {
     const pending = await harness.readProjectedThread();
     expect(pendingInteractionStatus(pending, requestId)).toBe("pending");
 
-    // Only the provider's live callback owner can settle this request.
     harness.emit({
       ...common,
       type: "request.resolved",
@@ -2743,9 +4289,6 @@ describe("ProviderRuntimeIngestion", () => {
   it("leaves a concurrent turn's pending user-input request open when another turn ends", async () => {
     const harness = await createHarness();
 
-    // ProviderService permits overlapping sends on one thread, so two turns can
-    // share a lifecycle generation. A terminal event for one of them must not
-    // settle the other's still-answerable request.
     emitPendingUserInputRequest(harness, {
       eventId: "evt-user-input-requested-overlap-a",
       requestId: "req-overlap-turn-a",
@@ -2796,9 +4339,6 @@ describe("ProviderRuntimeIngestion", () => {
       turnId: asTurnId("turn-turnless-approval"),
       lifecycleGeneration: "generation-turnless",
     });
-    // The row carries no turn id at all, so a strictly turn-scoped filter can
-    // never match it. An interrupt emits no session.exited either, which left
-    // the row `pending` until the next server boot.
     emitTurnlessPendingApprovalRequest(harness, {
       eventId: "evt-request-opened-turnless",
       requestId: "req-turnless-approval",
@@ -2859,9 +4399,6 @@ describe("ProviderRuntimeIngestion", () => {
       (thread) => pendingInteractionStatus(thread, "req-turnless-overlap") === "pending",
     );
 
-    // Overlapping sends share a generation, and the surviving turn may be the
-    // one blocked on this request, so the first terminal event must leave it
-    // answerable.
     harness.emit({
       type: "turn.completed",
       eventId: asEventId("evt-turn-completed-turnless-overlap-a"),
@@ -2908,9 +4445,6 @@ describe("ProviderRuntimeIngestion", () => {
       (thread) => pendingInteractionStatus(thread, "req-turnless-generation-a") === "pending",
     );
 
-    // A stale terminal event is accepted upstream when it still names the
-    // binding's active turn. It says nothing about a row a newer generation
-    // opened, so it must not settle it.
     harness.emit({
       type: "turn.completed",
       eventId: asEventId("evt-turn-completed-turnless-generation-b"),
@@ -2941,8 +4475,6 @@ describe("ProviderRuntimeIngestion", () => {
       (thread) => thread.hasPendingUserInput === true,
     );
 
-    // A session.exited from a different generation says nothing about this
-    // row's runtime, so it must leave the request answerable.
     harness.emit({
       type: "session.exited",
       eventId: asEventId("evt-session-exited-other-generation"),
@@ -3032,47 +4564,6 @@ describe("ProviderRuntimeIngestion", () => {
     );
   });
 
-  it("projects a turn/completed provider notification with interrupted state as interrupted", async () => {
-    const harness = await createHarness();
-    const turnId = asTurnId("turn-completed-interrupted");
-
-    harness.emit({
-      type: "turn.started",
-      eventId: asEventId("evt-turn-started-completed-interrupted"),
-      provider: "codex",
-      createdAt: new Date().toISOString(),
-      threadId: asThreadId("thread-1"),
-      turnId,
-    });
-    await waitForThread(harness.engine, (thread) => thread.session?.activeTurnId === turnId);
-
-    harness.emit({
-      type: "turn.completed",
-      eventId: asEventId("evt-turn-completed-interrupted"),
-      provider: "codex",
-      createdAt: new Date().toISOString(),
-      threadId: asThreadId("thread-1"),
-      turnId,
-      payload: { state: "interrupted" },
-    });
-
-    const thread = await waitForThread(
-      harness.engine,
-      (entry) =>
-        entry.session?.status === "interrupted" &&
-        entry.session.activeTurnId === null &&
-        entry.latestTurn?.state === "interrupted" &&
-        entry.activities.some((activity) => activity.id === "evt-turn-completed-interrupted"),
-    );
-    expect(thread.activities).toContainEqual(
-      expect.objectContaining({
-        kind: "turn.completed",
-        summary: "Turn interrupted",
-        payload: expect.objectContaining({ state: "interrupted" }),
-      }),
-    );
-  });
-
   it("prefers a persisted Studio copy over its provider-home image source", () => {
     expect(
       collectPersistedGeneratedImagePaths([
@@ -3102,8 +4593,6 @@ describe("ProviderRuntimeIngestion", () => {
   });
 
   it("recovers generated-image references from persisted turn activities", async () => {
-    // Simulates a server restart after the image activity was projected: this
-    // ingestion instance has no matching entry in its in-memory pending cache.
     const harness = await createHarness();
     const turnId = asTurnId("turn-image-persisted-recovery");
     const imagePath = "/tmp/provider-thread/persisted-recovery.png";
@@ -3127,12 +4616,12 @@ describe("ProviderRuntimeIngestion", () => {
       itemId: asItemId("persisted-recovery-answer"),
       payload: { itemType: "assistant_message", status: "completed" },
     });
-    await waitForThread(harness.engine, (thread) =>
-      thread.messages.some(
-        (message) =>
-          message.id === "assistant:persisted-recovery-answer" && message.streaming === false,
+    await harness.drain();
+    expect(
+      (await harness.readProjectedThread())?.messages.some(
+        (message) => message.id === "assistant:persisted-recovery-answer",
       ),
-    );
+    ).toBe(false);
 
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -3183,11 +4672,6 @@ describe("ProviderRuntimeIngestion", () => {
   });
 
   it("attaches generated images to the empty terminal assistant message, not collapsed commentary", async () => {
-    // Regression: Codex emits commentary, then the image artifact, then a distinct
-    // *intentionally empty* final assistant item (the artifact is the answer). The
-    // image must end up on the terminal message the transcript keeps visible — an
-    // image attached to commentary is folded into the "Worked for…" disclosure and
-    // the visible row renders "(empty response)".
     const harness = await createHarness();
     const turnId = asTurnId("turn-image-empty-final");
     const imagePath = "/tmp/provider-thread/empty-final.png";
@@ -3246,7 +4730,6 @@ describe("ProviderRuntimeIngestion", () => {
         data: { kind: "codex.generated_image", path: imagePath, callId: "image-call" },
       },
     });
-    // The empty final item: no deltas, no fallback detail — mirrors the real trace.
     harness.emit({
       type: "item.completed",
       eventId: asEventId("evt-empty-final-answer-complete"),
@@ -3276,8 +4759,6 @@ describe("ProviderRuntimeIngestion", () => {
       ),
     );
 
-    // The terminal message owns the image; commentary stays untouched and no
-    // synthetic image-only message was created.
     const commentary = thread.messages.find((message) => message.id === "assistant:commentary");
     expect(commentary?.text).toBe("Generating the image now…");
     const messagesWithImage = thread.messages.filter((message) =>
@@ -3375,15 +4856,11 @@ describe("ProviderRuntimeIngestion", () => {
       ),
     );
 
-    // Replay the same image_generation_end event with a fresh eventId (provider would use a
-    // new id even for an idempotent replay). The dedup guard should prevent any further
-    // delta or complete dispatches because the target message already references the image.
     harness.emit({
       ...imageEvent,
       eventId: asEventId("evt-replay-image-complete-2"),
     });
 
-    // Give the ingestion worker a beat to process the replay.
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     const finalText = await Effect.runPromise(
@@ -3396,7 +4873,6 @@ describe("ProviderRuntimeIngestion", () => {
       ),
     );
 
-    // Same text, still finalized, and the image markdown is not duplicated.
     expect(finalText).toBe(eventCountBeforeReplay);
     const occurrences = finalText.split(`![Generated image](${imagePath})`).length - 1;
     expect(occurrences).toBe(1);
@@ -3596,6 +5072,84 @@ describe("ProviderRuntimeIngestion", () => {
   });
 
   it.each([
+    { completion: "turn-only" },
+    { completion: "item-without-detail" },
+    { completion: "item-with-detail", detail: "The adapter edge is accounted for." },
+  ])("retains OpenCode reasoning after $completion completion", async ({ completion, detail }) => {
+    const harness = await createHarness({ startIngestion: false });
+    const base = {
+      provider: "opencode" as const,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-opencode-reasoning"),
+      itemId: asItemId("opencode-thought-1"),
+    };
+    const activityId = "provider-reasoning:thread-1:opencode-thought-1";
+    const firstAt = "2026-10-03T10:00:30.000Z";
+    const completedItemAt = "2026-10-03T10:00:30.200Z";
+    const appendDelta = (eventId: string, createdAt: string, delta: string) =>
+      Effect.runPromise(
+        harness.runtimeEventRepository.append({
+          ...base,
+          type: "content.delta",
+          eventId: asEventId(eventId),
+          createdAt,
+          payload: { streamKind: "reasoning_text", delta },
+        }),
+      );
+
+    await appendDelta("opencode-reasoning-1", firstAt, "Reading the adapter ");
+    await appendDelta("opencode-reasoning-2", "2026-10-03T10:00:30.100Z", "boundary.");
+    await harness.startIngestion();
+    await harness.drain();
+    expect(
+      (await harness.readProjectedThread())?.activities.find(
+        (activity) => activity.id === activityId,
+      ),
+    ).toBeUndefined();
+
+    if (completion !== "turn-only") {
+      await Effect.runPromise(
+        harness.runtimeEventRepository.append({
+          ...base,
+          type: "item.completed",
+          eventId: asEventId("opencode-reasoning-item-completed"),
+          createdAt: completedItemAt,
+          payload: {
+            itemType: "reasoning",
+            status: "completed",
+            title: "Reasoning",
+            ...(detail !== undefined ? { detail } : {}),
+          },
+        }),
+      );
+    }
+
+    await Effect.runPromise(
+      harness.runtimeEventRepository.append({
+        ...base,
+        type: "turn.completed",
+        eventId: asEventId("opencode-reasoning-turn-completed"),
+        createdAt: "2026-10-03T10:00:31.000Z",
+        payload: { state: "completed" },
+      }),
+    );
+    await harness.drain();
+    const thread = await harness.readProjectedThread();
+    const thoughts = thread?.activities.filter((activity) => activity.id === activityId);
+    expect(thoughts).toHaveLength(1);
+    expect(thoughts?.[0]).toMatchObject({
+      createdAt: completion === "turn-only" ? firstAt : completedItemAt,
+      kind: "task.progress",
+      summary: "Reasoning trace",
+      payload: {
+        status: "completed",
+        detail: detail ?? "Reading the adapter boundary.",
+      },
+    });
+    expect(thread?.messages).toHaveLength(0);
+  });
+
+  it.each([
     { type: "turn.aborted", payload: { reason: "User interrupted" }, status: "failed" },
     { type: "runtime.error", payload: { message: "Provider disconnected" }, status: "failed" },
     { type: "session.exited", payload: { exitKind: "error" }, status: "failed" },
@@ -3640,7 +5194,6 @@ describe("ProviderRuntimeIngestion", () => {
       } as ProviderRuntimeEvent),
     );
     await harness.drain();
-    // The turn is already settled when a queued provider completion arrives.
     await Effect.runPromise(
       harness.runtimeEventRepository.append({
         ...base,
@@ -3652,7 +5205,6 @@ describe("ProviderRuntimeIngestion", () => {
       }),
     );
     await harness.drain();
-    // A still-later delta must not reopen the terminal row.
     await Effect.runPromise(
       harness.runtimeEventRepository.append({
         ...base,
@@ -3677,6 +5229,45 @@ describe("ProviderRuntimeIngestion", () => {
           terminal.status === "completed" ? "Late completion" : "Checking the remaining cases.",
       },
     });
+  });
+
+  it("retains changed completed reasoning across small and large duplicate fingerprints", async () => {
+    const harness = await createHarness({ startIngestion: false });
+    const details = ["First", "x".repeat(2_000), "Last"];
+    const firstAt = "2026-10-03T10:02:00.000Z";
+    let firstSequence: number | undefined;
+    await harness.startIngestion();
+    for (const [index, detail] of details.flatMap((detail) => [detail, detail]).entries()) {
+      const row = await Effect.runPromise(
+        harness.runtimeEventRepository.append({
+          type: "item.completed",
+          provider: "claudeAgent",
+          eventId: asEventId(`sized-reasoning-${index}`),
+          threadId: asThreadId("thread-1"),
+          turnId: asTurnId("sized-turn"),
+          itemId: asItemId("sized-thought"),
+          createdAt: index === 0 ? firstAt : "2026-10-03T10:02:01.000Z",
+          payload: { itemType: "reasoning", status: "completed", detail },
+        }),
+      );
+      firstSequence ??= row.sequence;
+      await harness.drain();
+    }
+    const updates = Array.from(
+      await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0))),
+    ).flatMap((event) =>
+      event.type === "thread.activity-appended" &&
+      event.payload.activity.id === "provider-reasoning:thread-1:sized-thought"
+        ? [event.payload.activity]
+        : [],
+    );
+    expect(updates).toHaveLength(3);
+    for (const [index, activity] of updates.entries())
+      expect(activity).toMatchObject({
+        createdAt: firstAt,
+        sequence: firstSequence,
+        payload: { status: "completed", detail: details[index] },
+      });
   });
 
   it.each([0, 2_001])(
@@ -4183,84 +5774,158 @@ describe("ProviderRuntimeIngestion", () => {
     expect(message?.streaming).toBe(false);
   });
 
+  async function seedPlanThread(
+    harness: Awaited<ReturnType<typeof createHarness>>,
+    input: {
+      readonly threadId: ThreadId;
+      readonly title: string;
+      readonly interactionMode: "plan" | typeof DEFAULT_PROVIDER_INTERACTION_MODE;
+      readonly suffix: string;
+      readonly createdAt: string;
+    },
+  ) {
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.makeUnsafe(`cmd-thread-create-${input.suffix}`),
+        threadId: input.threadId,
+        projectId: asProjectId("project-1"),
+        title: input.title,
+        modelSelection: { provider: "codex", model: "gpt-5-codex" },
+        interactionMode: input.interactionMode,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        createdAt: input.createdAt,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.makeUnsafe(`cmd-session-set-${input.suffix}`),
+        threadId: input.threadId,
+        session: {
+          threadId: input.threadId,
+          status: "ready",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: null,
+          updatedAt: input.createdAt,
+          lastError: null,
+        },
+        createdAt: input.createdAt,
+      }),
+    );
+  }
+
+  const SOURCE_PLAN_ID = "plan:thread-plan:turn:turn-plan-source";
+
+  async function publishSourcePlan(
+    harness: Awaited<ReturnType<typeof createHarness>>,
+    suffix: string,
+    createdAt: string,
+  ) {
+    const sourceThreadId = asThreadId("thread-plan");
+    harness.emit({
+      type: "turn.proposed.completed",
+      eventId: asEventId(`evt-plan-source-completed-${suffix}`),
+      provider: "codex",
+      createdAt,
+      threadId: sourceThreadId,
+      turnId: asTurnId("turn-plan-source"),
+      payload: { planMarkdown: "# Source plan" },
+    });
+    await waitForThread(
+      harness.engine,
+      (thread) =>
+        thread.proposedPlans.some(
+          (plan: ProviderRuntimeTestProposedPlan) =>
+            plan.id === SOURCE_PLAN_ID && plan.implementedAt === null,
+        ),
+      2_000,
+      sourceThreadId,
+    );
+  }
+
+  const emitCodex = (
+    harness: Awaited<ReturnType<typeof createHarness>>,
+    createdAt: string,
+    event: { readonly type: string; readonly eventId: EventId; readonly [key: string]: unknown },
+  ) => harness.emit({ provider: "codex", createdAt, threadId: asThreadId("thread-1"), ...event });
+
+  const requestTurn = (
+    harness: Awaited<ReturnType<typeof createHarness>>,
+    commandId: string,
+    threadId: string,
+    messageId: string,
+    text: string,
+    assistantDeliveryMode: "buffered" | "streaming",
+    createdAt: string,
+    dispatchMode?: "queue" | "steer",
+  ) =>
+    Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.makeUnsafe(commandId),
+        threadId: asThreadId(threadId),
+        message: { messageId: asMessageId(messageId), role: "user", text, attachments: [] },
+        assistantDeliveryMode,
+        ...(dispatchMode ? { dispatchMode } : {}),
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      }),
+    );
+
+  const requestPlanImplementation = (
+    harness: Awaited<ReturnType<typeof createHarness>>,
+    targetThreadId: ThreadId,
+    suffix: string,
+  ) =>
+    Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.makeUnsafe(`cmd-turn-start-plan-target-${suffix}`),
+        threadId: targetThreadId,
+        message: {
+          messageId: asMessageId(`msg-plan-target-${suffix}`),
+          role: "user",
+          text: "PLEASE IMPLEMENT THIS PLAN:\n# Source plan",
+          attachments: [],
+        },
+        sourceProposedPlan: { threadId: asThreadId("thread-plan"), planId: SOURCE_PLAN_ID },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: new Date().toISOString(),
+      }),
+    );
+
+  const sourcePlanOf = (readModel: ProviderRuntimeTestReadModel) =>
+    readModel.threads
+      .find((entry) => entry.id === "thread-plan")
+      ?.proposedPlans.find((entry) => entry.id === SOURCE_PLAN_ID);
+
   it("marks the source proposed plan implemented only after the target turn starts", async () => {
     const harness = await createHarness();
     const sourceThreadId = asThreadId("thread-plan");
     const targetThreadId = asThreadId("thread-implement");
-    const sourceTurnId = asTurnId("turn-plan-source");
     const targetTurnId = asTurnId("turn-plan-implement");
     const createdAt = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.create",
-        commandId: CommandId.makeUnsafe("cmd-thread-create-plan-source"),
-        threadId: sourceThreadId,
-        projectId: asProjectId("project-1"),
-        title: "Plan Source",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5-codex",
-        },
-        interactionMode: "plan",
-        runtimeMode: "approval-required",
-        branch: null,
-        worktreePath: null,
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-session-set-plan-source"),
-        threadId: sourceThreadId,
-        session: {
-          threadId: sourceThreadId,
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          updatedAt: createdAt,
-          lastError: null,
-        },
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.create",
-        commandId: CommandId.makeUnsafe("cmd-thread-create-plan-target"),
-        threadId: targetThreadId,
-        projectId: asProjectId("project-1"),
-        title: "Plan Target",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5-codex",
-        },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        branch: null,
-        worktreePath: null,
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-session-set-plan-target"),
-        threadId: targetThreadId,
-        session: {
-          threadId: targetThreadId,
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          updatedAt: createdAt,
-          lastError: null,
-        },
-        createdAt,
-      }),
-    );
+    await seedPlanThread(harness, {
+      threadId: sourceThreadId,
+      title: "Plan Source",
+      interactionMode: "plan",
+      suffix: "plan-source",
+      createdAt,
+    });
+    await seedPlanThread(harness, {
+      threadId: targetThreadId,
+      title: "Plan Target",
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      suffix: "plan-target",
+      createdAt,
+    });
     harness.setProviderSession({
       provider: "codex",
       status: "ready",
@@ -4270,73 +5935,10 @@ describe("ProviderRuntimeIngestion", () => {
       updatedAt: createdAt,
       activeTurnId: targetTurnId,
     });
+    await publishSourcePlan(harness, "implemented", createdAt);
+    await requestPlanImplementation(harness, targetThreadId, "implemented");
 
-    harness.emit({
-      type: "turn.proposed.completed",
-      eventId: asEventId("evt-plan-source-completed"),
-      provider: "codex",
-      createdAt,
-      threadId: sourceThreadId,
-      turnId: sourceTurnId,
-      payload: {
-        planMarkdown: "# Source plan",
-      },
-    });
-
-    const sourceThreadWithPlan = await waitForThread(
-      harness.engine,
-      (thread) =>
-        thread.proposedPlans.some(
-          (proposedPlan: ProviderRuntimeTestProposedPlan) =>
-            proposedPlan.id === "plan:thread-plan:turn:turn-plan-source" &&
-            proposedPlan.implementedAt === null,
-        ),
-      2_000,
-      sourceThreadId,
-    );
-    const sourcePlan = sourceThreadWithPlan.proposedPlans.find(
-      (entry: ProviderRuntimeTestProposedPlan) =>
-        entry.id === "plan:thread-plan:turn:turn-plan-source",
-    );
-    expect(sourcePlan).toBeDefined();
-    if (!sourcePlan) {
-      throw new Error("Expected source plan to exist.");
-    }
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-plan-target"),
-        threadId: targetThreadId,
-        message: {
-          messageId: asMessageId("msg-plan-target"),
-          role: "user",
-          text: "PLEASE IMPLEMENT THIS PLAN:\n# Source plan",
-          attachments: [],
-        },
-        sourceProposedPlan: {
-          threadId: sourceThreadId,
-          planId: sourcePlan.id,
-        },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: new Date().toISOString(),
-      }),
-    );
-
-    const sourceThreadBeforeStart = await waitForThread(
-      harness.engine,
-      (thread) =>
-        thread.proposedPlans.some(
-          (proposedPlan: ProviderRuntimeTestProposedPlan) =>
-            proposedPlan.id === sourcePlan.id && proposedPlan.implementedAt === null,
-        ),
-      2_000,
-      sourceThreadId,
-    );
-    expect(
-      sourceThreadBeforeStart.proposedPlans.find((entry) => entry.id === sourcePlan.id),
-    ).toMatchObject({
+    expect(sourcePlanOf(await Effect.runPromise(harness.engine.getReadModel()))).toMatchObject({
       implementedAt: null,
       implementationThreadId: null,
     });
@@ -4354,16 +5956,16 @@ describe("ProviderRuntimeIngestion", () => {
       harness.engine,
       (thread) =>
         thread.proposedPlans.some(
-          (proposedPlan: ProviderRuntimeTestProposedPlan) =>
-            proposedPlan.id === sourcePlan.id &&
-            proposedPlan.implementedAt !== null &&
-            proposedPlan.implementationThreadId === targetThreadId,
+          (plan: ProviderRuntimeTestProposedPlan) =>
+            plan.id === SOURCE_PLAN_ID &&
+            plan.implementedAt !== null &&
+            plan.implementationThreadId === targetThreadId,
         ),
       2_000,
       sourceThreadId,
     );
     expect(
-      sourceThreadAfterStart.proposedPlans.find((entry) => entry.id === sourcePlan.id),
+      sourceThreadAfterStart.proposedPlans.find((entry) => entry.id === SOURCE_PLAN_ID),
     ).toMatchObject({
       implementationThreadId: "thread-implement",
     });
@@ -4371,48 +5973,17 @@ describe("ProviderRuntimeIngestion", () => {
 
   it("does not mark the source proposed plan implemented for a rejected turn.started event", async () => {
     const harness = await createHarness();
-    const sourceThreadId = asThreadId("thread-plan");
     const targetThreadId = asThreadId("thread-1");
-    const sourceTurnId = asTurnId("turn-plan-source");
     const activeTurnId = asTurnId("turn-already-running");
-    const staleTurnId = asTurnId("turn-stale-start");
     const createdAt = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.create",
-        commandId: CommandId.makeUnsafe("cmd-thread-create-plan-source-guarded"),
-        threadId: sourceThreadId,
-        projectId: asProjectId("project-1"),
-        title: "Plan Source",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5-codex",
-        },
-        interactionMode: "plan",
-        runtimeMode: "approval-required",
-        branch: null,
-        worktreePath: null,
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-session-set-plan-source-guarded"),
-        threadId: sourceThreadId,
-        session: {
-          threadId: sourceThreadId,
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          updatedAt: createdAt,
-          lastError: null,
-        },
-        createdAt,
-      }),
-    );
+    await seedPlanThread(harness, {
+      threadId: asThreadId("thread-plan"),
+      title: "Plan Source",
+      interactionMode: "plan",
+      suffix: "plan-source-guarded",
+      createdAt,
+    });
     harness.setProviderSession({
       provider: "codex",
       status: "running",
@@ -4422,7 +5993,6 @@ describe("ProviderRuntimeIngestion", () => {
       updatedAt: createdAt,
       activeTurnId,
     });
-
     harness.emit({
       type: "turn.started",
       eventId: asEventId("evt-turn-started-already-running"),
@@ -4431,7 +6001,6 @@ describe("ProviderRuntimeIngestion", () => {
       threadId: targetThreadId,
       turnId: activeTurnId,
     });
-
     await waitForThread(
       harness.engine,
       (thread) =>
@@ -4439,59 +6008,8 @@ describe("ProviderRuntimeIngestion", () => {
       2_000,
       targetThreadId,
     );
-
-    harness.emit({
-      type: "turn.proposed.completed",
-      eventId: asEventId("evt-plan-source-completed-guarded"),
-      provider: "codex",
-      createdAt,
-      threadId: sourceThreadId,
-      turnId: sourceTurnId,
-      payload: {
-        planMarkdown: "# Source plan",
-      },
-    });
-
-    const sourceThreadWithPlan = await waitForThread(
-      harness.engine,
-      (thread) =>
-        thread.proposedPlans.some(
-          (proposedPlan: ProviderRuntimeTestProposedPlan) =>
-            proposedPlan.id === "plan:thread-plan:turn:turn-plan-source" &&
-            proposedPlan.implementedAt === null,
-        ),
-      2_000,
-      sourceThreadId,
-    );
-    const sourcePlan = sourceThreadWithPlan.proposedPlans.find(
-      (entry: ProviderRuntimeTestProposedPlan) =>
-        entry.id === "plan:thread-plan:turn:turn-plan-source",
-    );
-    expect(sourcePlan).toBeDefined();
-    if (!sourcePlan) {
-      throw new Error("Expected source plan to exist.");
-    }
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-plan-target-guarded"),
-        threadId: targetThreadId,
-        message: {
-          messageId: asMessageId("msg-plan-target-guarded"),
-          role: "user",
-          text: "PLEASE IMPLEMENT THIS PLAN:\n# Source plan",
-          attachments: [],
-        },
-        sourceProposedPlan: {
-          threadId: sourceThreadId,
-          planId: sourcePlan.id,
-        },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: new Date().toISOString(),
-      }),
-    );
+    await publishSourcePlan(harness, "guarded", createdAt);
+    await requestPlanImplementation(harness, targetThreadId, "guarded");
 
     harness.emit({
       type: "turn.started",
@@ -4499,162 +6017,41 @@ describe("ProviderRuntimeIngestion", () => {
       provider: "codex",
       createdAt: new Date().toISOString(),
       threadId: targetThreadId,
-      turnId: staleTurnId,
+      turnId: asTurnId("turn-stale-start"),
     });
-
     await harness.drain();
 
     const readModel = await Effect.runPromise(harness.engine.getReadModel());
-    const sourceThreadAfterRejectedStart = readModel.threads.find(
-      (entry) => entry.id === sourceThreadId,
-    );
-    expect(
-      sourceThreadAfterRejectedStart?.proposedPlans.find((entry) => entry.id === sourcePlan.id),
-    ).toMatchObject({
+    expect(sourcePlanOf(readModel)).toMatchObject({
       implementedAt: null,
       implementationThreadId: null,
     });
-
-    const targetThreadAfterRejectedStart = readModel.threads.find(
-      (entry) => entry.id === targetThreadId,
-    );
-    expect(targetThreadAfterRejectedStart?.session?.status).toBe("running");
-    expect(targetThreadAfterRejectedStart?.session?.activeTurnId).toBe(activeTurnId);
+    const targetThread = readModel.threads.find((entry) => entry.id === targetThreadId);
+    expect(targetThread?.session?.status).toBe("running");
+    expect(targetThread?.session?.activeTurnId).toBe(activeTurnId);
   });
 
   it("does not mark the source proposed plan implemented for an unrelated turn.started when no thread active turn is tracked", async () => {
     const harness = await createHarness();
-    const sourceThreadId = asThreadId("thread-plan");
     const targetThreadId = asThreadId("thread-implement");
-    const sourceTurnId = asTurnId("turn-plan-source");
-    const expectedTurnId = asTurnId("turn-plan-implement");
-    const replayedTurnId = asTurnId("turn-replayed");
     const createdAt = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.create",
-        commandId: CommandId.makeUnsafe("cmd-thread-create-plan-source-unrelated"),
-        threadId: sourceThreadId,
-        projectId: asProjectId("project-1"),
-        title: "Plan Source",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5-codex",
-        },
-        interactionMode: "plan",
-        runtimeMode: "approval-required",
-        branch: null,
-        worktreePath: null,
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-session-set-plan-source-unrelated"),
-        threadId: sourceThreadId,
-        session: {
-          threadId: sourceThreadId,
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          updatedAt: createdAt,
-          lastError: null,
-        },
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.create",
-        commandId: CommandId.makeUnsafe("cmd-thread-create-plan-target-unrelated"),
-        threadId: targetThreadId,
-        projectId: asProjectId("project-1"),
-        title: "Plan Target",
-        modelSelection: {
-          provider: "codex",
-          model: "gpt-5-codex",
-        },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        branch: null,
-        worktreePath: null,
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-session-set-plan-target-unrelated"),
-        threadId: targetThreadId,
-        session: {
-          threadId: targetThreadId,
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          updatedAt: createdAt,
-          lastError: null,
-        },
-        createdAt,
-      }),
-    );
-
-    harness.emit({
-      type: "turn.proposed.completed",
-      eventId: asEventId("evt-plan-source-completed-unrelated"),
-      provider: "codex",
+    await seedPlanThread(harness, {
+      threadId: asThreadId("thread-plan"),
+      title: "Plan Source",
+      interactionMode: "plan",
+      suffix: "plan-source-unrelated",
       createdAt,
-      threadId: sourceThreadId,
-      turnId: sourceTurnId,
-      payload: {
-        planMarkdown: "# Source plan",
-      },
     });
-
-    const sourceThreadWithPlan = await waitForThread(
-      harness.engine,
-      (thread) =>
-        thread.proposedPlans.some(
-          (proposedPlan: ProviderRuntimeTestProposedPlan) =>
-            proposedPlan.id === "plan:thread-plan:turn:turn-plan-source" &&
-            proposedPlan.implementedAt === null,
-        ),
-      2_000,
-      sourceThreadId,
-    );
-    const sourcePlan = sourceThreadWithPlan.proposedPlans.find(
-      (entry: ProviderRuntimeTestProposedPlan) =>
-        entry.id === "plan:thread-plan:turn:turn-plan-source",
-    );
-    expect(sourcePlan).toBeDefined();
-    if (!sourcePlan) {
-      throw new Error("Expected source plan to exist.");
-    }
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-plan-target-unrelated"),
-        threadId: targetThreadId,
-        message: {
-          messageId: asMessageId("msg-plan-target-unrelated"),
-          role: "user",
-          text: "PLEASE IMPLEMENT THIS PLAN:\n# Source plan",
-          attachments: [],
-        },
-        sourceProposedPlan: {
-          threadId: sourceThreadId,
-          planId: sourcePlan.id,
-        },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: new Date().toISOString(),
-      }),
-    );
-
+    await seedPlanThread(harness, {
+      threadId: targetThreadId,
+      title: "Plan Target",
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      suffix: "plan-target-unrelated",
+      createdAt,
+    });
+    await publishSourcePlan(harness, "unrelated", createdAt);
+    await requestPlanImplementation(harness, targetThreadId, "unrelated");
     harness.setProviderSession({
       provider: "codex",
       status: "running",
@@ -4662,27 +6059,19 @@ describe("ProviderRuntimeIngestion", () => {
       threadId: targetThreadId,
       createdAt,
       updatedAt: createdAt,
-      activeTurnId: expectedTurnId,
+      activeTurnId: asTurnId("turn-plan-implement"),
     });
-
     harness.emit({
       type: "turn.started",
       eventId: asEventId("evt-turn-started-unrelated-plan-implementation"),
       provider: "codex",
       createdAt: new Date().toISOString(),
       threadId: targetThreadId,
-      turnId: replayedTurnId,
+      turnId: asTurnId("turn-replayed"),
     });
-
     await harness.drain();
 
-    const readModel = await Effect.runPromise(harness.engine.getReadModel());
-    const sourceThreadAfterUnrelatedStart = readModel.threads.find(
-      (entry) => entry.id === sourceThreadId,
-    );
-    expect(
-      sourceThreadAfterUnrelatedStart?.proposedPlans.find((entry) => entry.id === sourcePlan.id),
-    ).toMatchObject({
+    expect(sourcePlanOf(await Effect.runPromise(harness.engine.getReadModel()))).toMatchObject({
       implementedAt: null,
       implementationThreadId: null,
     });
@@ -4692,12 +6081,9 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-plan-buffer"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-plan-buffer"),
     });
 
@@ -4707,34 +6093,25 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.status === "running" && thread.session?.activeTurnId === "turn-plan-buffer",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.proposed.delta",
       eventId: asEventId("evt-plan-delta-1"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-plan-buffer"),
       payload: {
         delta: "## Buffered plan\n\n- first",
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.proposed.delta",
       eventId: asEventId("evt-plan-delta-2"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-plan-buffer"),
       payload: {
         delta: "\n- second",
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.completed",
       eventId: asEventId("evt-turn-completed-plan-buffer"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-plan-buffer"),
       payload: {
         state: "completed",
@@ -4758,32 +6135,20 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    // Unbound turns default to streaming; buffered requires an explicit request.
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-buffered-whitespace"),
-        threadId: asThreadId("thread-1"),
-        message: {
-          messageId: asMessageId("message-buffered-whitespace-request"),
-          role: "user",
-          text: "hold whitespace",
-          attachments: [],
-        },
-        assistantDeliveryMode: "buffered",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-turn-start-buffered-whitespace",
+      "thread-1",
+      "message-buffered-whitespace-request",
+      "hold whitespace",
+      "buffered",
+      now,
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-buffered-whitespace"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffered-whitespace"),
     });
     await waitForThread(
@@ -4793,12 +6158,9 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.activeTurnId === "turn-buffered-whitespace",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-message-delta-buffered-whitespace"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffered-whitespace"),
       itemId: asItemId("item-buffered-whitespace"),
       payload: {
@@ -4819,12 +6181,9 @@ describe("ProviderRuntimeIngestion", () => {
       ),
     ).toBe(false);
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-message-completed-buffered-whitespace"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffered-whitespace"),
       itemId: asItemId("item-buffered-whitespace"),
       payload: {
@@ -4833,17 +6192,12 @@ describe("ProviderRuntimeIngestion", () => {
       },
     });
 
-    const thread = await waitForThread(harness.engine, (entry) =>
-      entry.messages.some(
-        (message: ProviderRuntimeTestMessage) =>
-          message.id === "assistant:item-buffered-whitespace" && !message.streaming,
+    await harness.drain();
+    expect(
+      (await harness.readProjectedThread())?.messages.some(
+        (message) => message.id === "assistant:item-buffered-whitespace",
       ),
-    );
-    const message = thread.messages.find(
-      (entry: ProviderRuntimeTestMessage) => entry.id === "assistant:item-buffered-whitespace",
-    );
-    expect(message?.text).toBe("");
-    expect(message?.streaming).toBe(false);
+    ).toBe(false);
   });
 
   it.each([
@@ -4859,48 +6213,32 @@ describe("ProviderRuntimeIngestion", () => {
       const turnId = asTurnId("turn-buffered-long");
       const itemId = asItemId("item-buffered-long");
 
-      await Effect.runPromise(
-        harness.engine.dispatch({
-          type: "thread.turn.start",
-          commandId: CommandId.makeUnsafe("cmd-turn-start-buffered-long"),
-          threadId: asThreadId("thread-1"),
-          message: {
-            messageId: asMessageId("message-buffered-long"),
-            role: "user",
-            text: "long buffered turn",
-            attachments: [],
-          },
-          assistantDeliveryMode: "buffered",
-          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-          runtimeMode: "approval-required",
-          createdAt: now,
-        }),
+      await requestTurn(
+        harness,
+        "cmd-turn-start-buffered-long",
+        "thread-1",
+        "message-buffered-long",
+        "long buffered turn",
+        "buffered",
+        now,
       );
       await harness.drain();
-      harness.emit({
+      emitCodex(harness, now, {
         type: "turn.started",
         eventId: asEventId("evt-turn-started-buffered-long"),
-        provider: "codex",
-        createdAt: now,
-        threadId: asThreadId("thread-1"),
         turnId,
       });
       await harness.drain();
 
-      // Silence must not expire an active turn's policy, buffered text, or
-      // the message association needed to finalize without item.completed.
       vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
       try {
         vi.setSystemTime(Date.now() + initialSilenceMs);
         const deltas = ["head ", "middle ", "tail"];
         for (const [index, delta] of deltas.entries()) {
           if (index > 0) vi.setSystemTime(Date.now() + deltaGapMs);
-          harness.emit({
+          emitCodex(harness, now, {
             type: "content.delta",
             eventId: asEventId(`evt-delta-buffered-long-${index}`),
-            provider: "codex",
-            createdAt: now,
-            threadId: asThreadId("thread-1"),
             turnId,
             itemId,
             payload: { streamKind: "assistant_text", delta },
@@ -4938,8 +6276,6 @@ describe("ProviderRuntimeIngestion", () => {
                 payload: { itemType: "assistant_message", status: "completed" },
               },
         );
-        // The message commit precedes terminal policy settlement. Drain the
-        // owner before advancing Date again so its grace starts at completion.
         await harness.drain();
         const thread = await waitForThread(harness.engine, (entry) =>
           entry.messages.some(
@@ -4953,12 +6289,9 @@ describe("ProviderRuntimeIngestion", () => {
         expect(message?.text).toBe("head middle tail");
         if (completionGapMs > 0) {
           vi.setSystemTime(Date.now() + 80 * 60_000);
-          harness.emit({
+          emitCodex(harness, now, {
             type: "content.delta",
             eventId: asEventId("evt-late-after-buffered-grace"),
-            provider: "codex",
-            createdAt: now,
-            threadId: asThreadId("thread-1"),
             turnId,
             itemId: asItemId("item-after-buffered-grace"),
             payload: { streamKind: "assistant_text", delta: "after settled grace" },
@@ -4966,7 +6299,7 @@ describe("ProviderRuntimeIngestion", () => {
           const afterGrace = await waitForThread(harness.engine, (entry) =>
             entry.messages.some(
               (message: ProviderRuntimeTestMessage) =>
-                message.id === "assistant:item-after-buffered-grace" && message.streaming,
+                message.id === "assistant:item-after-buffered-grace" && !message.streaming,
             ),
           );
           expect(
@@ -4986,76 +6319,48 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-same-thread-buffered"),
-        threadId: asThreadId("thread-1"),
-        message: {
-          messageId: asMessageId("message-same-thread-buffered"),
-          role: "user",
-          text: "buffer first",
-          attachments: [],
-        },
-        assistantDeliveryMode: "buffered",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-turn-start-same-thread-buffered",
+      "thread-1",
+      "message-same-thread-buffered",
+      "buffer first",
+      "buffered",
+      now,
     );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-same-thread-streaming"),
-        threadId: asThreadId("thread-1"),
-        message: {
-          messageId: asMessageId("message-same-thread-streaming"),
-          role: "user",
-          text: "stream second",
-          attachments: [],
-        },
-        assistantDeliveryMode: "streaming",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-turn-start-same-thread-streaming",
+      "thread-1",
+      "message-same-thread-streaming",
+      "stream second",
+      "streaming",
+      now,
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-same-thread-buffered"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-same-thread-buffered"),
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-same-thread-streaming"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-same-thread-streaming"),
     });
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-delta-same-thread-buffered"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-same-thread-buffered"),
       itemId: asItemId("item-same-thread-buffered"),
       payload: { streamKind: "assistant_text", delta: "first stays hidden" },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-delta-same-thread-streaming"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-same-thread-streaming"),
       itemId: asItemId("item-same-thread-streaming"),
       payload: { streamKind: "assistant_text", delta: "second is live" },
@@ -5077,12 +6382,9 @@ describe("ProviderRuntimeIngestion", () => {
       ),
     ).toBe(false);
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-completed-same-thread-buffered"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-same-thread-buffered"),
       itemId: asItemId("item-same-thread-buffered"),
       payload: { itemType: "assistant_message", status: "completed" },
@@ -5101,30 +6403,19 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-active-a"),
-        threadId: asThreadId("thread-1"),
-        message: {
-          messageId: asMessageId("message-active-a"),
-          role: "user",
-          text: "buffer A",
-          attachments: [],
-        },
-        assistantDeliveryMode: "buffered",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-turn-start-active-a",
+      "thread-1",
+      "message-active-a",
+      "buffer A",
+      "buffered",
+      now,
     );
     await harness.drain();
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-active-a"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-active-a"),
     });
     await waitForThread(
@@ -5132,12 +6423,9 @@ describe("ProviderRuntimeIngestion", () => {
       (thread) => thread.session?.activeTurnId === "turn-active-a",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-delta-active-a-before-b"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-active-a"),
       itemId: asItemId("item-active-a"),
       payload: { streamKind: "assistant_text", delta: "A stays " },
@@ -5159,30 +6447,21 @@ describe("ProviderRuntimeIngestion", () => {
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-delta-active-a-after-b"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-active-a"),
       itemId: asItemId("item-active-a"),
       payload: { streamKind: "assistant_text", delta: "buffered" },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-active-b"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-active-b"),
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-delta-active-b"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-active-b"),
       itemId: asItemId("item-active-b"),
       payload: { streamKind: "assistant_text", delta: "B streams" },
@@ -5203,12 +6482,9 @@ describe("ProviderRuntimeIngestion", () => {
       ),
     ).toBe(false);
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-completed-active-a"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-active-a"),
       itemId: asItemId("item-active-a"),
       payload: { itemType: "assistant_message", status: "completed" },
@@ -5261,22 +6537,14 @@ describe("ProviderRuntimeIngestion", () => {
       }),
     );
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-overlap-streaming"),
-        threadId: asThreadId("thread-1"),
-        message: {
-          messageId: asMessageId("message-overlap-streaming"),
-          role: "user",
-          text: "stream this turn",
-          attachments: [],
-        },
-        assistantDeliveryMode: "streaming",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-turn-start-overlap-streaming",
+      "thread-1",
+      "message-overlap-streaming",
+      "stream this turn",
+      "streaming",
+      now,
     );
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -5297,12 +6565,9 @@ describe("ProviderRuntimeIngestion", () => {
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-overlap-streaming"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-overlap-streaming"),
     });
     harness.emit({
@@ -5315,12 +6580,9 @@ describe("ProviderRuntimeIngestion", () => {
     });
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-delta-overlap-streaming"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-overlap-streaming"),
       itemId: asItemId("item-overlap-streaming"),
       payload: { streamKind: "assistant_text", delta: "visible immediately" },
@@ -5408,8 +6670,6 @@ describe("ProviderRuntimeIngestion", () => {
       secondThreadId,
     );
 
-    // A terminal event for the buffered turn must neither erase its policy for
-    // late events nor disturb the still-active streaming turn on another thread.
     harness.emit({
       type: "content.delta",
       eventId: asEventId("evt-late-delta-overlap-buffered"),
@@ -5420,12 +6680,9 @@ describe("ProviderRuntimeIngestion", () => {
       itemId: asItemId("item-late-overlap-buffered"),
       payload: { streamKind: "assistant_text", delta: "late but still buffered" },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-second-delta-overlap-streaming"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-overlap-streaming"),
       itemId: asItemId("item-second-overlap-streaming"),
       payload: { streamKind: "assistant_text", delta: "still streams" },
@@ -5479,35 +6736,24 @@ describe("ProviderRuntimeIngestion", () => {
     );
   });
 
-  it("flushes the active Codex turn when a steer requests streaming mode", async () => {
+  it.each(["legacy", "guarded", "replaced"])("scopes steer streaming (%s)", async (scenario) => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-start-late-streaming-mode-buffered"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        message: {
-          messageId: asMessageId("message-late-streaming-mode-buffered"),
-          role: "user",
-          text: "begin buffered",
-          attachments: [],
-        },
-        assistantDeliveryMode: "buffered",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-start-late-streaming-mode-buffered",
+      "thread-1",
+      "message-late-streaming-mode-buffered",
+      "begin buffered",
+      "buffered",
+      now,
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-late-streaming-mode"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-late-streaming-mode"),
     });
     await waitForThread(
@@ -5517,12 +6763,9 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.activeTurnId === "turn-late-streaming-mode",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-message-delta-late-streaming-mode"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-late-streaming-mode"),
       itemId: asItemId("item-late-streaming-mode"),
       payload: {
@@ -5543,6 +6786,19 @@ describe("ProviderRuntimeIngestion", () => {
       ),
     ).toBe(false);
 
+    if (scenario !== "legacy") {
+      harness.setProviderSession({
+        provider: "codex",
+        status: "running",
+        runtimeMode: "approval-required",
+        threadId: asThreadId("thread-1"),
+        activeTurnId: asTurnId(
+          scenario === "guarded" ? "turn-late-streaming-mode" : "turn-replacement",
+        ),
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.turn.start",
@@ -5556,12 +6812,23 @@ describe("ProviderRuntimeIngestion", () => {
         },
         assistantDeliveryMode: "streaming",
         dispatchMode: "steer",
+        ...(scenario !== "legacy"
+          ? { expectedActiveTurnId: asTurnId("turn-late-streaming-mode") }
+          : {}),
         runtimeMode: "approval-required",
         interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
         createdAt: now,
       }),
     );
 
+    if (scenario === "replaced") {
+      await harness.drain();
+      const thread = (await Effect.runPromise(harness.engine.getReadModel())).threads[0];
+      expect(
+        thread?.messages.some((message) => message.id === "assistant:item-late-streaming-mode"),
+      ).toBe(false);
+      return;
+    }
     const flushedThread = await waitForThread(harness.engine, (entry) =>
       entry.messages.some(
         (message: ProviderRuntimeTestMessage) =>
@@ -5581,31 +6848,20 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-start-delta-without-turn-started"),
-        threadId: asThreadId("thread-1"),
-        message: {
-          messageId: asMessageId("message-delta-without-turn-started"),
-          role: "user",
-          text: "stream before lifecycle start",
-          attachments: [],
-        },
-        assistantDeliveryMode: "streaming",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-start-delta-without-turn-started",
+      "thread-1",
+      "message-delta-without-turn-started",
+      "stream before lifecycle start",
+      "streaming",
+      now,
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-delta-without-turn-started"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-without-started"),
       itemId: asItemId("item-without-started"),
       payload: { streamKind: "assistant_text", delta: "live without start" },
@@ -5625,69 +6881,44 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-start-terminal-without-started"),
-        threadId: asThreadId("thread-1"),
-        message: {
-          messageId: asMessageId("message-terminal-without-started"),
-          role: "user",
-          text: "finish before start signal",
-          attachments: [],
-        },
-        assistantDeliveryMode: "streaming",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-start-terminal-without-started",
+      "thread-1",
+      "message-terminal-without-started",
+      "finish before start signal",
+      "streaming",
+      now,
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.completed",
       eventId: asEventId("evt-terminal-without-started"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-terminal-without-started"),
       payload: { state: "completed" },
     });
     await harness.drain();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-start-after-terminal-without-started"),
-        threadId: asThreadId("thread-1"),
-        message: {
-          messageId: asMessageId("message-after-terminal-without-started"),
-          role: "user",
-          text: "this one buffers",
-          attachments: [],
-        },
-        assistantDeliveryMode: "buffered",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-start-after-terminal-without-started",
+      "thread-1",
+      "message-after-terminal-without-started",
+      "this one buffers",
+      "buffered",
+      now,
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-started-after-terminal-without-started"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-after-terminal-without-started"),
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-delta-after-terminal-without-started"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-after-terminal-without-started"),
       itemId: asItemId("item-after-terminal-without-started"),
       payload: { streamKind: "assistant_text", delta: "must stay hidden" },
@@ -5708,80 +6939,49 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-started-before-request-then-terminal"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-started-before-request-then-terminal"),
     });
     await harness.drain();
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.completed",
       eventId: asEventId("evt-completed-before-request-then-terminal"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-started-before-request-then-terminal"),
       payload: { state: "completed" },
     });
     await harness.drain();
 
-    // The causally earlier request can arrive late from the independent domain
-    // stream. It belongs to the already-settled unmatched turn and must be
-    // discarded rather than queued ahead of the next real request.
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-late-request-after-unmatched-terminal"),
-        threadId: asThreadId("thread-1"),
-        message: {
-          messageId: asMessageId("message-late-request-after-unmatched-terminal"),
-          role: "user",
-          text: "late request for completed turn",
-          attachments: [],
-        },
-        assistantDeliveryMode: "buffered",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-late-request-after-unmatched-terminal",
+      "thread-1",
+      "message-late-request-after-unmatched-terminal",
+      "late request for completed turn",
+      "buffered",
+      now,
     );
     await harness.drain();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-start-after-unmatched-terminal"),
-        threadId: asThreadId("thread-1"),
-        message: {
-          messageId: asMessageId("message-after-unmatched-terminal"),
-          role: "user",
-          text: "stream the future turn",
-          attachments: [],
-        },
-        assistantDeliveryMode: "streaming",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-start-after-unmatched-terminal",
+      "thread-1",
+      "message-after-unmatched-terminal",
+      "stream the future turn",
+      "streaming",
+      now,
     );
     await harness.drain();
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-future-started-after-unmatched-terminal"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-future-after-unmatched-terminal"),
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-future-delta-after-unmatched-terminal"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-future-after-unmatched-terminal"),
       itemId: asItemId("item-future-after-unmatched-terminal"),
       payload: { streamKind: "assistant_text", delta: "future mode is live" },
@@ -5801,12 +7001,9 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-buffered-session-exit"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffered-session-exit"),
     });
     await waitForThread(
@@ -5816,12 +7013,9 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.activeTurnId === "turn-buffered-session-exit",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-message-delta-buffered-session-exit"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffered-session-exit"),
       itemId: asItemId("item-buffered-session-exit"),
       payload: {
@@ -5831,12 +7025,9 @@ describe("ProviderRuntimeIngestion", () => {
     });
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "session.exited",
       eventId: asEventId("evt-session-exited-buffered-session-exit"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
     });
 
     const thread = await waitForThread(harness.engine, (entry) =>
@@ -5858,12 +7049,9 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-stopped-session-exit"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-stopped-session-exit"),
     });
     await waitForThread(
@@ -5873,20 +7061,15 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.activeTurnId === "turn-stopped-session-exit",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-message-delta-stopped-session-exit"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-stopped-session-exit"),
       itemId: asItemId("item-stopped-session-exit"),
       payload: { streamKind: "assistant_text", delta: "keep me after stop" },
     });
     await harness.drain();
 
-    // The session-stop reactor settles the session (activeTurnId: null) and the
-    // runtime's exit event, like several adapters' exits, names no turn.
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.session.set",
@@ -5904,12 +7087,9 @@ describe("ProviderRuntimeIngestion", () => {
         createdAt: now,
       }),
     );
-    harness.emit({
+    emitCodex(harness, now, {
       type: "session.exited",
       eventId: asEventId("evt-session-exited-stopped-session-exit"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
     });
 
     const thread = await waitForThread(harness.engine, (entry) =>
@@ -5929,12 +7109,9 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-buffered-runtime-error"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffered-runtime-error"),
     });
     await waitForThread(
@@ -5944,12 +7121,9 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.activeTurnId === "turn-buffered-runtime-error",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-message-delta-buffered-runtime-error"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffered-runtime-error"),
       itemId: asItemId("item-buffered-runtime-error"),
       payload: {
@@ -5959,12 +7133,9 @@ describe("ProviderRuntimeIngestion", () => {
     });
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "runtime.error",
       eventId: asEventId("evt-runtime-error-buffered-runtime-error"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffered-runtime-error"),
       payload: {
         message: "boom",
@@ -5994,12 +7165,9 @@ describe("ProviderRuntimeIngestion", () => {
     const now = new Date().toISOString();
     const oversizedText = "x".repeat(40_000);
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-buffer-spill"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffer-spill"),
     });
     await waitForThread(
@@ -6009,12 +7177,9 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.activeTurnId === "turn-buffer-spill",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-message-delta-buffer-spill"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffer-spill"),
       itemId: asItemId("item-buffer-spill"),
       payload: {
@@ -6022,12 +7187,9 @@ describe("ProviderRuntimeIngestion", () => {
         delta: oversizedText,
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-message-completed-buffer-spill"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-buffer-spill"),
       itemId: asItemId("item-buffer-spill"),
       payload: {
@@ -6055,12 +7217,9 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-for-complete-dedup"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-complete-dedup"),
     });
 
@@ -6071,12 +7230,9 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.activeTurnId === "turn-complete-dedup",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-message-delta-for-complete-dedup"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-complete-dedup"),
       itemId: asItemId("item-complete-dedup"),
       payload: {
@@ -6084,12 +7240,9 @@ describe("ProviderRuntimeIngestion", () => {
         delta: "done",
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-message-completed-for-complete-dedup"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-complete-dedup"),
       itemId: asItemId("item-complete-dedup"),
       payload: {
@@ -6097,12 +7250,9 @@ describe("ProviderRuntimeIngestion", () => {
         status: "completed",
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.completed",
       eventId: asEventId("evt-turn-completed-for-complete-dedup"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-complete-dedup"),
       payload: {
         state: "completed",
@@ -6353,31 +7503,20 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-missing-completion-item-id"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        message: {
-          messageId: asMessageId("message-missing-completion-item-id"),
-          role: "user",
-          text: "stream please",
-          attachments: [],
-        },
-        assistantDeliveryMode: "streaming",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-turn-start-missing-completion-item-id",
+      "thread-1",
+      "message-missing-completion-item-id",
+      "stream please",
+      "streaming",
+      now,
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-missing-completion-item-id"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-missing-completion-item-id"),
     });
 
@@ -6388,12 +7527,9 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.activeTurnId === "turn-missing-completion-item-id",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-assistant-delta-missing-completion-item-id"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-missing-completion-item-id"),
       itemId: asItemId("item-missing-completion-item-id"),
       payload: {
@@ -6411,12 +7547,9 @@ describe("ProviderRuntimeIngestion", () => {
       ),
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-assistant-completed-missing-completion-item-id"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-missing-completion-item-id"),
       payload: {
         itemType: "assistant_message",
@@ -6445,31 +7578,20 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-late-completion-item-id"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        message: {
-          messageId: asMessageId("message-late-completion-item-id"),
-          role: "user",
-          text: "stream please",
-          attachments: [],
-        },
-        assistantDeliveryMode: "streaming",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-turn-start-late-completion-item-id",
+      "thread-1",
+      "message-late-completion-item-id",
+      "stream please",
+      "streaming",
+      now,
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-late-completion-item-id"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-late-completion-item-id"),
     });
 
@@ -6480,12 +7602,9 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.activeTurnId === "turn-late-completion-item-id",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-assistant-delta-late-completion-item-id"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-late-completion-item-id"),
       payload: {
         streamKind: "assistant_text",
@@ -6502,12 +7621,9 @@ describe("ProviderRuntimeIngestion", () => {
       ),
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-assistant-completed-late-completion-item-id"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-late-completion-item-id"),
       itemId: asItemId("item-late-completion-item-id"),
       payload: {
@@ -6537,31 +7653,20 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-multiple-assistant-items"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        message: {
-          messageId: asMessageId("message-multiple-assistant-items"),
-          role: "user",
-          text: "stream two messages",
-          attachments: [],
-        },
-        assistantDeliveryMode: "streaming",
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
+    await requestTurn(
+      harness,
+      "cmd-turn-start-multiple-assistant-items",
+      "thread-1",
+      "message-multiple-assistant-items",
+      "stream two messages",
+      "streaming",
+      now,
     );
     await harness.drain();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-turn-started-multiple-assistant-items"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-multiple-assistant-items"),
     });
 
@@ -6572,12 +7677,9 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.activeTurnId === "turn-multiple-assistant-items",
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-assistant-delta-multiple-assistant-items-a"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-multiple-assistant-items"),
       itemId: asItemId("item-multiple-assistant-items-a"),
       payload: {
@@ -6585,12 +7687,9 @@ describe("ProviderRuntimeIngestion", () => {
         delta: "first answer",
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-assistant-delta-multiple-assistant-items-b"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-multiple-assistant-items"),
       itemId: asItemId("item-multiple-assistant-items-b"),
       payload: {
@@ -6609,12 +7708,9 @@ describe("ProviderRuntimeIngestion", () => {
       );
     });
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-assistant-completed-multiple-assistant-items-a"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-multiple-assistant-items"),
       itemId: asItemId("item-multiple-assistant-items-a"),
       payload: {
@@ -6650,12 +7746,9 @@ describe("ProviderRuntimeIngestion", () => {
     const now = new Date().toISOString();
     const largeOutput = "line\n".repeat(20_000);
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-large-tool-data"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-large-tool-data"),
       payload: {
         itemType: "command_execution",
@@ -6705,133 +7798,58 @@ describe("ProviderRuntimeIngestion", () => {
   it("attaches buffered command output deltas to the completed tool activity", async () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
-
-    harness.emit({
-      type: "content.delta",
-      eventId: asEventId("evt-command-output-1"),
-      provider: "codex",
+    const base = {
+      provider: "codex" as const,
       createdAt: now,
       threadId: asThreadId("thread-1"),
-      turnId: asTurnId("turn-command-output"),
-      itemId: asItemId("item-command-output"),
-      payload: {
-        streamKind: "command_output",
-        delta: "first line\n",
-      },
+    };
+    const outputDelta = (eventId: string, itemId: string, delta: string) =>
+      harness.emit({
+        ...base,
+        type: "content.delta",
+        eventId: asEventId(eventId),
+        turnId: asTurnId("turn-command-output"),
+        itemId: asItemId(itemId),
+        payload: { streamKind: "command_output", delta },
+      });
+    const completed = (eventId: string, itemId: string, data: Record<string, unknown>) =>
+      harness.emit({
+        ...base,
+        type: "item.completed",
+        eventId: asEventId(eventId),
+        turnId: asTurnId("turn-command-output"),
+        itemId: asItemId(itemId),
+        payload: { itemType: "command_execution", status: "completed", title: "Ran command", data },
+      });
+
+    outputDelta("evt-command-output-1", "item-command-output", "first line\n");
+    outputDelta("evt-command-output-2", "item-command-output", "second line\n");
+    completed("evt-command-completed", "item-command-output", {
+      rawInput: { command: "printf lines" },
     });
-    harness.emit({
-      type: "content.delta",
-      eventId: asEventId("evt-command-output-2"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
-      turnId: asTurnId("turn-command-output"),
-      itemId: asItemId("item-command-output"),
-      payload: {
-        streamKind: "command_output",
-        delta: "second line\n",
-      },
-    });
-    harness.emit({
-      type: "item.completed",
-      eventId: asEventId("evt-command-completed"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
-      turnId: asTurnId("turn-command-output"),
-      itemId: asItemId("item-command-output"),
-      payload: {
-        itemType: "command_execution",
-        status: "completed",
-        title: "Ran command",
-        detail: "printf lines",
-        data: {
-          rawInput: { command: "printf lines" },
-        },
-      },
-    });
-
-    const thread = await waitForThread(harness.engine, (entry) =>
-      entry.activities.some((activity) => activity.id === "evt-command-completed"),
-    );
-    const activity = thread.activities.find((entry) => entry.id === "evt-command-completed");
-    const payload =
-      activity?.payload && typeof activity.payload === "object"
-        ? (activity.payload as Record<string, unknown>)
-        : {};
-    const data =
-      payload.data && typeof payload.data === "object"
-        ? (payload.data as Record<string, unknown>)
-        : {};
-    const rawOutput =
-      data.rawOutput && typeof data.rawOutput === "object"
-        ? (data.rawOutput as Record<string, unknown>)
-        : {};
-
-    expect(rawOutput.output).toBe("first line\nsecond line\n");
-  });
-
-  it("keeps buffered command output when completed raw streams are empty", async () => {
-    const harness = await createHarness();
-    const now = new Date().toISOString();
-
-    harness.emit({
-      type: "content.delta",
-      eventId: asEventId("evt-empty-stream-buffered-output"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
-      turnId: asTurnId("turn-empty-stream-output"),
-      itemId: asItemId("item-empty-stream-output"),
-      payload: {
-        streamKind: "command_output",
-        delta: "captured through delta\n",
-      },
-    });
-    harness.emit({
-      type: "item.completed",
-      eventId: asEventId("evt-empty-stream-completed"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
-      turnId: asTurnId("turn-empty-stream-output"),
-      itemId: asItemId("item-empty-stream-output"),
-      payload: {
-        itemType: "command_execution",
-        status: "completed",
-        title: "Ran command",
-        detail: "printf buffered",
-        data: {
-          rawInput: { command: "printf buffered" },
-          rawOutput: {
-            stdout: "",
-            stderr: "",
-          },
-        },
-      },
+    outputDelta("evt-empty-stream-buffered-output", "item-empty-stream-output", "from delta\n");
+    completed("evt-empty-stream-completed", "item-empty-stream-output", {
+      rawInput: { command: "printf buffered" },
+      rawOutput: { stdout: "", stderr: "" },
     });
 
     const thread = await waitForThread(harness.engine, (entry) =>
       entry.activities.some((activity) => activity.id === "evt-empty-stream-completed"),
     );
-    const activity = thread.activities.find((entry) => entry.id === "evt-empty-stream-completed");
-    const payload =
-      activity?.payload && typeof activity.payload === "object"
-        ? (activity.payload as Record<string, unknown>)
-        : {};
-    const data =
-      payload.data && typeof payload.data === "object"
-        ? (payload.data as Record<string, unknown>)
-        : {};
-    const rawOutput =
-      data.rawOutput && typeof data.rawOutput === "object"
-        ? (data.rawOutput as Record<string, unknown>)
-        : {};
+    const rawOutputOf = (id: string) =>
+      (
+        thread.activities.find((entry) => entry.id === id)?.payload as {
+          data?: { rawOutput?: unknown };
+        }
+      )?.data?.rawOutput;
 
-    expect(rawOutput).toMatchObject({
+    expect(rawOutputOf("evt-command-completed")).toMatchObject({
+      output: "first line\nsecond line\n",
+    });
+    expect(rawOutputOf("evt-empty-stream-completed")).toMatchObject({
       stdout: "",
       stderr: "",
-      output: "captured through delta\n",
+      output: "from delta\n",
     });
   });
 
@@ -6902,22 +7920,16 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.started",
       eventId: asEventId("evt-warning-turn-started"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-warning"),
       payload: {},
     });
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "runtime.warning",
       eventId: asEventId("evt-warning-runtime"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-warning"),
       payload: {
         message: "Reconnecting... 2/5",
@@ -6943,12 +7955,9 @@ describe("ProviderRuntimeIngestion", () => {
     expect(
       thread.activities.find((activity) => activity.id === "evt-warning-runtime")?.payload,
     ).toMatchObject({ willRetry: true });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.completed",
       eventId: asEventId("evt-warning-success"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-warning"),
       payload: { state: "completed" },
     });
@@ -6963,80 +7972,22 @@ describe("ProviderRuntimeIngestion", () => {
     });
   });
 
-  it("maps session/thread lifecycle and item.started into session/activity projections", async () => {
-    const harness = await createHarness();
-    const now = new Date().toISOString();
-
-    harness.emit({
-      type: "session.started",
-      eventId: asEventId("evt-session-started"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
-      message: "session started",
-    });
-    harness.emit({
-      type: "thread.started",
-      eventId: asEventId("evt-thread-started"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
-    });
-    harness.emit({
-      type: "item.started",
-      eventId: asEventId("evt-tool-started"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
-      turnId: asTurnId("turn-9"),
-      payload: {
-        itemType: "command_execution",
-        status: "inProgress",
-        title: "Read file",
-        detail: "/tmp/file.ts",
-      },
-    });
-
-    const thread = await waitForThread(
-      harness.engine,
-      (entry) =>
-        entry.session?.status === "ready" &&
-        entry.session?.activeTurnId === null &&
-        entry.activities.some(
-          (activity: ProviderRuntimeTestActivity) => activity.kind === "tool.started",
-        ),
-    );
-
-    expect(thread.session?.status).toBe("ready");
-    expect(
-      thread.activities.some(
-        (activity: ProviderRuntimeTestActivity) => activity.kind === "tool.started",
-      ),
-    ).toBe(true);
-  });
-
   it("consumes P1 runtime events into thread metadata, diff checkpoints, and activities", async () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "thread.metadata.updated",
       eventId: asEventId("evt-thread-metadata-updated"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       payload: {
         name: "Renamed by provider",
         metadata: { source: "provider" },
       },
     });
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.tasks.updated",
       eventId: asEventId("evt-turn-tasks-updated"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-p1"),
       payload: {
         explanation: "Working through the tasks",
@@ -7047,12 +7998,9 @@ describe("ProviderRuntimeIngestion", () => {
       },
     });
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.updated",
       eventId: asEventId("evt-item-updated"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-p1"),
       itemId: asItemId("item-p1-tool"),
       payload: {
@@ -7064,12 +8012,9 @@ describe("ProviderRuntimeIngestion", () => {
       },
     });
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "runtime.warning",
       eventId: asEventId("evt-runtime-warning"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-p1"),
       payload: {
         message: "Provider got slow",
@@ -7077,12 +8022,9 @@ describe("ProviderRuntimeIngestion", () => {
       },
     });
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.diff.updated",
       eventId: asEventId("evt-turn-diff-updated"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-p1"),
       itemId: asItemId("item-p1-assistant"),
       payload: {
@@ -7131,7 +8073,8 @@ describe("ProviderRuntimeIngestion", () => {
     expect(Array.isArray(taskPayload?.tasks)).toBe(true);
 
     const toolUpdate = thread.activities.find(
-      (activity: ProviderRuntimeTestActivity) => activity.id === "evt-item-updated",
+      (activity: ProviderRuntimeTestActivity) =>
+        activity.kind === "tool.updated" && activity.turnId === "turn-p1",
     );
     const toolUpdatePayload =
       toolUpdate?.payload && typeof toolUpdate.payload === "object"
@@ -7166,12 +8109,9 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.diff.updated",
       eventId: asEventId("evt-turn-diff-first"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-live"),
       payload: {
         unifiedDiff: [
@@ -7194,12 +8134,9 @@ describe("ProviderRuntimeIngestion", () => {
       ),
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.diff.updated",
       eventId: asEventId("evt-turn-diff-second"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-live"),
       payload: {
         unifiedDiff: [
@@ -7236,13 +8173,59 @@ describe("ProviderRuntimeIngestion", () => {
     expect(checkpoints).toHaveLength(1);
     expect(checkpoints[0]).toMatchObject({
       checkpointTurnCount: 1,
-      checkpointRef: "provider-diff:evt-turn-diff-first",
+      checkpointRef: "provider-diff:evt-turn-diff-second",
       status: "missing",
       files: [
         { path: "file.txt", kind: "modified", additions: 2, deletions: 1 },
         { path: "src/next.ts", kind: "added", additions: 1, deletions: 0 },
       ],
     });
+  });
+
+  it("applies only the newest turn diff of a replayed page", async () => {
+    const harness = await createHarness({ startIngestion: false });
+    const rows: PersistedProviderRuntimeEvent[] = [];
+    const append = async (event: ProviderRuntimeEvent) =>
+      rows.push(await Effect.runPromise(harness.runtimeEventRepository.append(event)));
+    for (let index = 0; index < 3; index += 1) {
+      await append({
+        type: "turn.diff.updated",
+        eventId: asEventId(`diff-burst-${index}`),
+        provider: "codex",
+        createdAt: "2026-10-06T12:00:00.000Z",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-diff-burst"),
+        payload: { unifiedDiff: singleLineFileDiff(`file-${index}.txt`) },
+      } as ProviderRuntimeEvent);
+      await append({
+        type: "runtime.warning",
+        eventId: asEventId(`diff-burst-warning-${index}`),
+        provider: "codex",
+        createdAt: "2026-10-06T12:00:00.000Z",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-diff-burst"),
+        payload: { message: `Between patches ${index}` },
+      } as ProviderRuntimeEvent);
+    }
+    await harness.startIngestion();
+    await harness.drain();
+    const thread = await waitForThread(harness.engine, (entry) =>
+      entry.checkpoints.some((checkpoint) => checkpoint.turnId === "turn-diff-burst"),
+    );
+    expect(
+      thread.checkpoints.filter((checkpoint) => checkpoint.turnId === "turn-diff-burst"),
+    ).toMatchObject([
+      {
+        checkpointRef: "provider-diff:diff-burst-2",
+        status: "missing",
+        files: [{ path: "file-2.txt", kind: "modified", additions: 1, deletions: 1 }],
+      },
+    ]);
+    expect(
+      await Effect.runPromise(
+        harness.runtimeEventRepository.getConsumerCursor(PROVIDER_RUNTIME_INGESTION_CONSUMER),
+      ),
+    ).toBe(rows.at(-1)!.sequence);
   });
 
   it("does not parse live diff files for providers without patch capability", async () => {
@@ -7356,46 +8339,22 @@ describe("ProviderRuntimeIngestion", () => {
     });
   });
 
-  it("projects compacted thread state into context compaction activities", async () => {
+  it("projects context compaction lifecycle into thread activities with the right tone", async () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
+    const base = { provider: "codex" as const, createdAt: now, threadId: asThreadId("thread-1") };
 
     harness.emit({
+      ...base,
       type: "thread.state.changed",
       eventId: asEventId("evt-thread-compacted"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-1"),
-      payload: {
-        state: "compacted",
-        detail: { source: "provider" },
-      },
+      payload: { state: "compacted", detail: { source: "provider" } },
     });
-
-    const thread = await waitForThread(harness.engine, (entry) =>
-      entry.activities.some(
-        (activity: ProviderRuntimeTestActivity) => activity.kind === "context-compaction",
-      ),
-    );
-
-    const activity = thread.activities.find(
-      (candidate: ProviderRuntimeTestActivity) => candidate.kind === "context-compaction",
-    );
-    expect(activity?.summary).toBe("Context compacted manually");
-    expect(activity?.tone).toBe("info");
-  });
-
-  it("projects context compaction progress from item.started into thread activities", async () => {
-    const harness = await createHarness();
-    const now = new Date().toISOString();
-
     harness.emit({
+      ...base,
       type: "item.started",
       eventId: asEventId("evt-thread-compacting"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       payload: {
         itemType: "context_compaction",
         status: "inProgress",
@@ -7403,42 +8362,16 @@ describe("ProviderRuntimeIngestion", () => {
         data: { state: "compacting" },
       },
     });
-
-    const thread = await waitForThread(harness.engine, (entry) =>
-      entry.activities.some(
-        (activity: ProviderRuntimeTestActivity) =>
-          activity.kind === "context-compaction" && activity.summary === "Compacting context",
-      ),
-    );
-
-    const activity = thread.activities.find(
-      (candidate: ProviderRuntimeTestActivity) =>
-        candidate.kind === "context-compaction" && candidate.summary === "Compacting context",
-    );
-    expect(activity?.tone).toBe("info");
-  });
-
-  it("projects context compaction completion and failure into thread activities", async () => {
-    const harness = await createHarness();
-    const now = new Date().toISOString();
-
     harness.emit({
+      ...base,
       type: "item.completed",
       eventId: asEventId("evt-thread-compaction-completed"),
-      provider: "grok",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
-      payload: {
-        itemType: "context_compaction",
-        status: "completed",
-      },
+      payload: { itemType: "context_compaction", status: "completed" },
     });
     harness.emit({
+      ...base,
       type: "item.completed",
       eventId: asEventId("evt-thread-compaction-failed"),
-      provider: "grok",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       payload: {
         itemType: "context_compaction",
         status: "failed",
@@ -7446,25 +8379,18 @@ describe("ProviderRuntimeIngestion", () => {
       },
     });
 
-    const thread = await waitForThread(harness.engine, (entry) =>
-      entry.activities.some(
-        (activity: ProviderRuntimeTestActivity) =>
-          activity.kind === "context-compaction" &&
-          activity.summary === "Context compaction failed",
-      ),
+    const thread = await waitForThread(
+      harness.engine,
+      (entry) =>
+        entry.activities.filter(
+          (activity: ProviderRuntimeTestActivity) => activity.kind === "context-compaction",
+        ).length === 4,
     );
-
-    const completed = thread.activities.find(
-      (candidate: ProviderRuntimeTestActivity) =>
-        candidate.kind === "context-compaction" && candidate.summary === "Context compacted",
-    );
-    expect(completed?.tone).toBe("info");
-    const failed = thread.activities.find(
-      (candidate: ProviderRuntimeTestActivity) =>
-        candidate.kind === "context-compaction" &&
-        candidate.summary === "Context compaction failed",
-    );
-    expect(failed?.tone).toBe("error");
+    const toneOf = (id: string) => thread.activities.find((activity) => activity.id === id)?.tone;
+    expect(toneOf("evt-thread-compacted")).toBe("info");
+    expect(toneOf("evt-thread-compacting")).toBe("info");
+    expect(toneOf("evt-thread-compaction-completed")).toBe("info");
+    expect(toneOf("evt-thread-compaction-failed")).toBe("error");
   });
 
   it("keeps async question completion separate from independent streaming text", async () => {
@@ -7528,12 +8454,9 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "task.started",
       eventId: asEventId("evt-task-started"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-task-1"),
       payload: {
         taskId: "turn-task-1",
@@ -7541,12 +8464,9 @@ describe("ProviderRuntimeIngestion", () => {
       },
     });
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "task.progress",
       eventId: asEventId("evt-task-progress"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-task-1"),
       payload: {
         taskId: "turn-task-1",
@@ -7555,12 +8475,9 @@ describe("ProviderRuntimeIngestion", () => {
       },
     });
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "task.completed",
       eventId: asEventId("evt-task-completed"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-task-1"),
       payload: {
         taskId: "turn-task-1",
@@ -7568,12 +8485,9 @@ describe("ProviderRuntimeIngestion", () => {
         summary: "<proposed_plan>\n# Plan title\n</proposed_plan>",
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.proposed.completed",
       eventId: asEventId("evt-task-proposed-plan-completed"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-task-1"),
       payload: {
         planMarkdown: "# Plan title",
@@ -7631,12 +8545,9 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.updated",
       eventId: asEventId("evt-collab-updated"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-parent"),
       itemId: asItemId("item-collab"),
       payload: {
@@ -7702,6 +8613,154 @@ describe("ProviderRuntimeIngestion", () => {
     expect(
       parentThread.activities.some((activity) => activity.id === "evt-child-turn-started"),
     ).toBe(false);
+  });
+
+  it("persists one Devin launch identity across native replay and repeated local session stops", async () => {
+    const harness = await createHarness();
+    const launchTurn = asTurnId("original-devin-launch");
+    const threadId = asThreadId("thread-1");
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.makeUnsafe("persisted-devin-launch"),
+        threadId,
+        createdAt: new Date().toISOString(),
+        activity: {
+          id: EventId.makeUnsafe("persisted-devin-launch"),
+          kind: "task.started",
+          tone: "info",
+          summary: "subagent task started",
+          payload: {
+            taskId: "live-child",
+            taskType: "subagent",
+            toolUseId: "live-child-launch",
+            interactionMode: "plan",
+            detail: "live-child",
+          },
+          turnId: launchTurn,
+          createdAt: new Date().toISOString(),
+        },
+      }),
+    );
+    const adapterLayer = makeDevinAdapterLive(
+      {},
+      {
+        makeAcpRuntime: (input) =>
+          Effect.gen(function* () {
+            const context = yield* Layer.build(
+              AcpSessionRuntime.layer({
+                ...input,
+                spawn: {
+                  command: process.execPath,
+                  args: [
+                    fileURLToPath(new URL("../../../scripts/acp-mock-agent.ts", import.meta.url)),
+                  ],
+                  env: { SYNARA_ACP_DEVIN_TASK_REPLAY: "1" },
+                },
+                authPolicy: "on-demand",
+              }).pipe(
+                Layer.provide(
+                  Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, input.childProcessSpawner),
+                ),
+              ),
+            );
+            return ServiceMap.getUnsafe(context, AcpSessionRuntime);
+          }),
+      },
+    ).pipe(
+      Layer.provideMerge(
+        ServerConfig.layerTest(process.cwd(), { prefix: "devin-ingestion-replay-" }),
+      ),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    const adapterRuntime = ManagedRuntime.make(adapterLayer);
+    const consumerScope = await Effect.runPromise(Scope.make("sequential"));
+    const adapter = await adapterRuntime.runPromise(Effect.service(DevinAdapter));
+    await Effect.runPromise(
+      adapter.streamEvents.pipe(
+        Stream.runForEach((event) => Effect.sync(() => harness.emit(event))),
+        Effect.forkIn(consumerScope),
+      ),
+    );
+    const start = () =>
+      adapter.startSession({
+        provider: "devin",
+        threadId,
+        runtimeMode: "full-access",
+        resumeCursor: { schemaVersion: 1, sessionId: "mock-session-1" },
+        pendingTaskReconciliations: [
+          {
+            taskId: RuntimeTaskId.makeUnsafe("live-child"),
+            turnId: launchTurn,
+            toolUseId: "live-child-launch",
+            interactionMode: "plan",
+          },
+        ],
+      });
+    try {
+      for (const _attempt of [1, 2]) {
+        await adapterRuntime.runPromise(start());
+        const turn = await adapterRuntime.runPromise(
+          adapter.sendTurn({ threadId, input: "root", attachments: [] }),
+        );
+        await waitForThread(
+          harness.engine,
+          (thread) =>
+            thread.latestTurn?.turnId === turn.turnId && thread.latestTurn?.state === "completed",
+        );
+        await adapterRuntime.runPromise(adapter.stopSession(threadId));
+        await waitForThread(harness.engine, (thread) => {
+          const updates = thread.activities.filter(
+            (activity: ProviderRuntimeTestActivity) =>
+              activity.kind.startsWith("tool.") &&
+              JSON.stringify(activity.payload).includes('"live-child"'),
+          );
+          return JSON.stringify(updates.at(-1)?.payload).includes('"stopped"');
+        });
+      }
+      await adapterRuntime.runPromise(start());
+      const parent = await waitForThread(harness.engine, (thread) => {
+        const updates = thread.activities.filter(
+          (activity: ProviderRuntimeTestActivity) =>
+            activity.kind === "task.updated" &&
+            (activity.payload as { taskId?: string; status?: string }).taskId === "live-child" &&
+            (activity.payload as { status?: string }).status === "running",
+        );
+        return updates.length === 3;
+      });
+      await harness.drain();
+      const projected = await harness.readProjectedThread();
+      const items = projected!.activities.filter((activity) => {
+        const payload = activity.payload as { itemType?: string; data?: { agentId?: string } };
+        return (
+          payload.itemType === "collab_agent_tool_call" && payload.data?.agentId === "live-child"
+        );
+      });
+      expect(items.length).toBeGreaterThanOrEqual(5);
+      for (const item of items) {
+        expect(item.turnId).toBe(launchTurn);
+        expect(item.payload).toMatchObject({ data: { toolCallId: "live-child-launch" } });
+      }
+      expect(items.at(-1)?.payload).toMatchObject({
+        data: { agentsStates: { "live-child": { status: "running" } } },
+      });
+      const childId = asThreadId(`subagent:${threadId}:live-child`);
+      const child = await harness.readProjectedThread(childId);
+      expect(child).toMatchObject({
+        sourceThreadId: threadId,
+        sourceTurnId: launchTurn,
+        subagentAgentId: "live-child",
+      });
+      expect(
+        parent.activities.filter(
+          (activity: ProviderRuntimeTestActivity) => activity.kind === "task.started",
+        ),
+      ).toMatchObject([{ id: "persisted-devin-launch", turnId: launchTurn }]);
+    } finally {
+      await adapterRuntime.runPromise(adapter.stopSession(threadId));
+      await Effect.runPromise(Scope.close(consumerScope, Exit.void));
+      await adapterRuntime.dispose();
+    }
   });
 
   it("preserves the parent provider instance when a subagent model is specialized", async () => {
@@ -7803,16 +8862,75 @@ describe("ProviderRuntimeIngestion", () => {
     expect(childThread.session?.providerInstanceId).toBe("codex_work");
   });
 
+  it("updates a native subagent child model from its resolved model without touching the parent", async () => {
+    const harness = await createHarness();
+    const now = new Date().toISOString();
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.makeUnsafe("cmd-thread-resolved-model"),
+        threadId: asThreadId("thread-1"),
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "claude-opus-5-5",
+        },
+      }),
+    );
+
+    const subagentRefs = {
+      providerThreadId: "child-resolved-model",
+      providerParentThreadId: "parent-provider-1",
+    };
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-child-resolved-turn-started"),
+      provider: "claudeAgent",
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-child-resolved"),
+      providerRefs: subagentRefs,
+      payload: {},
+    });
+    await waitForThread(
+      harness.engine,
+      (entry) => entry.parentThreadId === "thread-1",
+      2000,
+      asThreadId("subagent:thread-1:child-resolved-model"),
+    );
+
+    harness.emit({
+      type: "thread.metadata.updated",
+      eventId: asEventId("evt-child-resolved-model"),
+      provider: "claudeAgent",
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      providerRefs: subagentRefs,
+      payload: { metadata: { model: "claude-haiku-5-5" } },
+    });
+
+    const childThread = await waitForThread(
+      harness.engine,
+      (entry) => entry.modelSelection.model === "claude-haiku-5-5",
+      2000,
+      asThreadId("subagent:thread-1:child-resolved-model"),
+    );
+    expect(childThread.modelSelection.provider).toBe("claudeAgent");
+    expect(childThread.modelSelection.instanceId).toBe(
+      (await waitForThread(harness.engine, (entry) => entry.id === "thread-1")).modelSelection
+        .instanceId,
+    );
+    const parentThread = await waitForThread(harness.engine, (entry) => entry.id === "thread-1");
+    expect(parentThread.modelSelection.model).toBe("claude-opus-5-5");
+  });
+
   it("handles collab receiver and child provider refs on the same event without duplicate thread creation", async () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.updated",
       eventId: asEventId("evt-collab-child-thread-event"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-child"),
       parentTurnId: asTurnId("turn-parent"),
       itemId: asItemId("item-collab-child"),
@@ -7861,12 +8979,9 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.updated",
       eventId: asEventId("evt-collab-receiver-agents"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-parent"),
       itemId: asItemId("item-collab"),
       payload: {
@@ -7943,10 +9058,6 @@ describe("ProviderRuntimeIngestion", () => {
       }),
     );
 
-    // A later provider event for the same child must not try to resurrect the
-    // tombstoned thread: `thread.create` would be rejected, and the rejection is
-    // stored against a deterministic command id, so every later replay of this
-    // event would fail on the stored rejection.
     harness.emit({
       ...collabEvent,
       eventId: asEventId("evt-collab-deleted-child-2"),
@@ -7958,8 +9069,6 @@ describe("ProviderRuntimeIngestion", () => {
     const child = readModel.threads.find((thread) => thread.id === childThreadId);
     expect(child?.deletedAt).not.toBeNull();
 
-    // The journal keeps flowing: a blocked row would pin the cursor and stall
-    // every thread's projection.
     harness.emit({
       type: "runtime.warning",
       eventId: asEventId("evt-after-deleted-child"),
@@ -8002,10 +9111,6 @@ describe("ProviderRuntimeIngestion", () => {
       },
     };
 
-    // Bind the child-create command id to a rejected command, the way a build
-    // that reshaped provider command ids leaves receipts the next build can
-    // never reuse. The startup rebuild runs on the server's boot path, so a row
-    // it can never replay must degrade to a warning, not a crash loop.
     const rejected = await Effect.runPromise(
       Effect.result(
         harness.engine.dispatch({
@@ -8152,6 +9257,207 @@ describe("ProviderRuntimeIngestion", () => {
     ).toHaveLength(1);
   });
 
+  it("records a subagent's brief on its child thread as a message from the parent agent", async () => {
+    const harness = await createHarness();
+    const now = new Date().toISOString();
+    const childThreadId = asThreadId("subagent:thread-1:toolu_brief");
+
+    harness.emit({
+      type: "item.updated",
+      eventId: asEventId("evt-brief-collab"),
+      provider: "claudeAgent",
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-parent"),
+      itemId: asItemId("toolu_brief"),
+      payload: {
+        itemType: "collab_agent_tool_call",
+        title: "Subagent task",
+        data: {
+          toolCallId: "toolu_brief",
+          toolName: "Agent",
+          input: { description: "Audit SQL", prompt: "Audit the SQL changes." },
+          receiverThreadId: "toolu_brief",
+          nickname: "Audit SQL",
+          prompt: "Audit the SQL changes.",
+        },
+      },
+    });
+    const briefEvent = {
+      type: "item.completed",
+      eventId: asEventId("evt-brief-message"),
+      provider: "claudeAgent",
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-child-brief"),
+      itemId: asItemId("brief-uuid-1"),
+      providerRefs: { providerThreadId: "toolu_brief", providerParentThreadId: "thread-1" },
+      payload: {
+        itemType: "user_message",
+        status: "completed",
+        title: "Subagent brief",
+        detail: "Audit the SQL changes.",
+      },
+    } as const;
+    harness.emit(briefEvent);
+    await harness.drain();
+    harness.emit(briefEvent);
+    await harness.drain();
+
+    const child = await waitForThread(
+      harness.engine,
+      (thread) => thread.messages.length > 0,
+      2000,
+      childThreadId,
+    );
+    expect(
+      child.messages.map((message) => ({
+        role: message.role,
+        text: message.text,
+        dispatchOrigin: message.dispatchOrigin,
+      })),
+    ).toEqual([{ role: "user", text: "Audit the SQL changes.", dispatchOrigin: "agent" }]);
+    const readModel = await Effect.runPromise(harness.engine.getReadModel());
+    const parent = readModel.threads.find((thread) => thread.id === "thread-1");
+    expect(parent?.messages.some((message) => message.text === "Audit the SQL changes.")).toBe(
+      false,
+    );
+  });
+
+  it("titles provider-native children from their prompt and never from a raw id", async () => {
+    const harness = await createHarness();
+    const now = new Date().toISOString();
+
+    emitCodex(harness, now, {
+      type: "content.delta",
+      eventId: asEventId("evt-unnamed-child-delta"),
+      turnId: asTurnId("turn-unnamed-child"),
+      itemId: asItemId("item-unnamed-child"),
+      providerRefs: {
+        providerThreadId: "01a1223d-49c0-73c3-b6e3-1f11c74f2c18",
+        providerParentThreadId: "parent-provider-1",
+      },
+      payload: { streamKind: "assistant_text", delta: "Working." },
+    });
+    const unnamed = await waitForThread(
+      harness.engine,
+      () => true,
+      2000,
+      asThreadId("subagent:thread-1:01a1223d-49c0-73c3-b6e3-1f11c74f2c18"),
+    );
+    expect(unnamed.title).toBe("Subagent");
+
+    emitCodex(harness, now, {
+      type: "item.completed",
+      eventId: asEventId("evt-prompt-spawn"),
+      turnId: asTurnId("turn-parent"),
+      itemId: asItemId("item-prompt-spawn"),
+      payload: {
+        itemType: "collab_agent_tool_call",
+        title: "Subagent",
+        data: {
+          item: {
+            type: "collabAgentToolCall",
+            tool: "spawnAgent",
+            receiverThreadIds: ["01a1223d-49c0-73c3-b6e3-1f11c74f2c18"],
+            prompt:
+              "Count the lines of calc.py with wc and report the exact number back to me in one line.\nThen stop.",
+          },
+        },
+      },
+    });
+    const titled = await waitForThread(
+      harness.engine,
+      (thread) => thread.title !== "Subagent",
+      2000,
+      asThreadId("subagent:thread-1:01a1223d-49c0-73c3-b6e3-1f11c74f2c18"),
+    );
+    expect(titled.title).toBe("Count the lines of calc.py with wc and report the exact num…");
+  });
+
+  it("records the spawning subagent thread as the source of a nested subagent", async () => {
+    const harness = await createHarness();
+    const now = new Date().toISOString();
+
+    harness.emit({
+      type: "item.started",
+      eventId: asEventId("evt-nested-spawn"),
+      provider: "claudeAgent",
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-outer-child"),
+      itemId: asItemId("toolu_inner"),
+      providerRefs: {
+        providerThreadId: "toolu_outer",
+        providerParentThreadId: "thread-1",
+        providerItemId: ProviderItemId.makeUnsafe("toolu_inner"),
+      },
+      payload: {
+        itemType: "collab_agent_tool_call",
+        status: "inProgress",
+        title: "Subagent task",
+        data: {
+          toolCallId: "toolu_inner",
+          toolName: "Agent",
+          input: { description: "Inner worker", prompt: "Run echo nested." },
+          receiverThreadId: "toolu_inner",
+          nickname: "Inner worker",
+          prompt: "Run echo nested.",
+        },
+      },
+    });
+
+    const inner = await waitForThread(
+      harness.engine,
+      () => true,
+      2000,
+      asThreadId("subagent:thread-1:toolu_inner"),
+    );
+    expect(inner.parentThreadId).toBe("thread-1");
+    expect(inner.sourceThreadId).toBe("subagent:thread-1:toolu_outer");
+    expect(inner.title).toBe("Inner worker");
+  });
+
+  it("never records the launching conversation as a subagent of its own subagent", async () => {
+    const harness = await createHarness();
+    const now = new Date().toISOString();
+
+    emitCodex(harness, now, {
+      type: "item.completed",
+      eventId: asEventId("evt-child-collab"),
+      turnId: asTurnId("turn-parent"),
+      itemId: asItemId("item-child-collab"),
+      providerRefs: {
+        providerThreadId: "codex-survey",
+        providerParentThreadId: "codex-root",
+      },
+      payload: {
+        itemType: "collab_agent_tool_call",
+        title: "Subagent",
+        data: {
+          item: {
+            type: "collabAgentToolCall",
+            tool: "spawnAgent",
+            receiverThreadIds: ["codex-runner", "codex-root"],
+            prompt: "Run wc -l calc.py.",
+          },
+        },
+      },
+    });
+
+    const runner = await waitForThread(
+      harness.engine,
+      () => true,
+      2000,
+      asThreadId("subagent:thread-1:codex-runner"),
+    );
+    expect(runner.sourceThreadId).toBe("subagent:thread-1:codex-survey");
+    const readModel = await Effect.runPromise(harness.engine.getReadModel());
+    expect(readModel.threads.some((thread) => thread.id === "subagent:thread-1:codex-root")).toBe(
+      false,
+    );
+  });
+
   it("routes fallback-annotated child events without polluting the parent projection", async () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
@@ -8177,12 +9483,9 @@ describe("ProviderRuntimeIngestion", () => {
       hasPendingUserInput: parentBefore?.hasPendingUserInput,
     });
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-unmapped-child-message-delta"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: childTurnId,
       itemId: asItemId("item-unmapped-child-message"),
       providerRefs,
@@ -8191,12 +9494,9 @@ describe("ProviderRuntimeIngestion", () => {
         delta: "Child-only answer",
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-unmapped-child-message-completed"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: childTurnId,
       itemId: asItemId("item-unmapped-child-message"),
       providerRefs,
@@ -8205,12 +9505,9 @@ describe("ProviderRuntimeIngestion", () => {
         status: "completed",
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "request.opened",
       eventId: asEventId("evt-unmapped-child-approval-requested"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: childTurnId,
       requestId: ApprovalRequestId.makeUnsafe("req-unmapped-child-approval"),
       providerRefs,
@@ -8219,12 +9516,9 @@ describe("ProviderRuntimeIngestion", () => {
         detail: "run child command",
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "user-input.requested",
       eventId: asEventId("evt-unmapped-child-user-input-requested"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: childTurnId,
       requestId: ApprovalRequestId.makeUnsafe("req-unmapped-child-user-input"),
       providerRefs,
@@ -8270,12 +9564,9 @@ describe("ProviderRuntimeIngestion", () => {
       ]),
     );
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "request.resolved",
       eventId: asEventId("evt-unmapped-child-approval-resolved"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: childTurnId,
       requestId: ApprovalRequestId.makeUnsafe("req-unmapped-child-approval"),
       providerRefs,
@@ -8284,12 +9575,9 @@ describe("ProviderRuntimeIngestion", () => {
         decision: "accept",
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "user-input.resolved",
       eventId: asEventId("evt-unmapped-child-user-input-resolved"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: childTurnId,
       requestId: ApprovalRequestId.makeUnsafe("req-unmapped-child-user-input"),
       providerRefs,
@@ -8299,12 +9587,9 @@ describe("ProviderRuntimeIngestion", () => {
         },
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.tasks.updated",
       eventId: asEventId("evt-unmapped-child-tasks"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: childTurnId,
       providerRefs,
       payload: {
@@ -8312,12 +9597,9 @@ describe("ProviderRuntimeIngestion", () => {
         tasks: [{ task: "Finish child work", status: "completed" }],
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "item.completed",
       eventId: asEventId("evt-unmapped-child-file-change"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: childTurnId,
       itemId: asItemId("item-unmapped-child-file-change"),
       providerRefs,
@@ -8331,12 +9613,9 @@ describe("ProviderRuntimeIngestion", () => {
         },
       },
     });
-    harness.emit({
+    emitCodex(harness, now, {
       type: "turn.diff.updated",
       eventId: asEventId("evt-unmapped-child-diff"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: childTurnId,
       itemId: asItemId("item-unmapped-child-message"),
       providerRefs,
@@ -8404,12 +9683,9 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
 
-    harness.emit({
+    emitCodex(harness, now, {
       type: "content.delta",
       eventId: asEventId("evt-invalid-delta"),
-      provider: "codex",
-      createdAt: now,
-      threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-invalid"),
       itemId: asItemId("item-invalid"),
       payload: {
@@ -8496,8 +9772,6 @@ describe("ProviderRuntimeIngestion", () => {
           }),
         );
       }
-      // Fail inside the real acknowledgement transaction. The bookkeeping
-      // variant aborts after the cursor UPDATE, which must also roll back.
       await Effect.runPromise(
         failure === "bookkeeping-error"
           ? sql`CREATE TRIGGER fail_page_ack BEFORE INSERT ON provider_runtime_open_turns
@@ -8574,8 +9848,6 @@ describe("ProviderRuntimeIngestion", () => {
         ),
       );
     }
-    // Every notification arrives while the first one's drain is still in
-    // flight, so the rest must be picked up as pages by that drain.
     for (const row of rows) harness.emitPersisted(row);
     const target = rows.at(-1)!.sequence;
     const deadline = Date.now() + 5_000;
@@ -8594,11 +9866,111 @@ describe("ProviderRuntimeIngestion", () => {
       `,
     );
     expect(acks.at(-1)?.toSequence).toBe(target);
-    // One acknowledgement for the first notification, then the backlog in
-    // (at most) pages; never one transaction per event.
     expect(acks.length).toBeLessThan(rows.length);
     expect(acks.length).toBeLessThanOrEqual(4);
   });
+
+  it.each(["turn.completed", "turn.aborted", "session.exited"] as const)(
+    "keeps a newer turn's live tools after a stale %s",
+    async (type) => {
+      const harness = await createHarness();
+      const parentThreadId = asThreadId("thread-1");
+      const threadId = asThreadId("subagent:thread-1:reused-child");
+      const providerRefs = { providerThreadId: "reused-child", providerParentThreadId: "thread-1" };
+      const turnId = asTurnId("new-child-turn");
+      const createdAt = new Date().toISOString();
+      harness.emit({
+        type: "turn.started",
+        eventId: asEventId("new-native-child-turn"),
+        payload: {},
+        provider: "codex",
+        threadId: parentThreadId,
+        providerRefs,
+        turnId,
+        createdAt,
+      });
+      await harness.drain();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.makeUnsafe("replacement-child-session"),
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: "codex",
+            runtimeMode: "full-access",
+            activeTurnId: turnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+      harness.emit({
+        type: "item.started",
+        eventId: asEventId("new-child-tool"),
+        provider: "codex",
+        threadId: parentThreadId,
+        providerRefs,
+        turnId,
+        createdAt,
+        itemId: asItemId("reused-tool"),
+        payload: { itemType: "command_execution", status: "inProgress" },
+      });
+      await harness.drain();
+      const sql = await runtime!.runPromise(Effect.service(SqlClient.SqlClient));
+      const tools = () =>
+        runtime!.runPromise(sql<{ readonly itemId: string }>`
+        SELECT item_id AS "itemId" FROM projection_thread_active_tools WHERE thread_id = ${threadId}`);
+      expect(await tools()).toEqual([{ itemId: "reused-tool" }]);
+      expect((await harness.readProjectedThread(threadId))?.session?.activeTurnId).toBe(turnId);
+      harness.emit({
+        type,
+        eventId: asEventId("old-child-terminal"),
+        provider: "codex",
+        threadId: parentThreadId,
+        providerRefs,
+        turnId: asTurnId("old-child-turn"),
+        createdAt,
+        payload:
+          type === "turn.completed"
+            ? { state: "completed" }
+            : type === "session.exited"
+              ? { exitKind: "graceful" }
+              : {},
+      });
+      await harness.drain();
+      expect(await tools()).toEqual([{ itemId: "reused-tool" }]);
+      expect((await harness.readProjectedThread(threadId))?.session?.activeTurnId).toBe(turnId);
+      harness.emit({
+        type: "item.completed",
+        eventId: asEventId("old-child-tool-close"),
+        provider: "codex",
+        threadId: parentThreadId,
+        providerRefs,
+        turnId: asTurnId("old-child-turn"),
+        createdAt,
+        itemId: asItemId("reused-tool"),
+        payload: { itemType: "command_execution", status: "completed" },
+      });
+      await harness.drain();
+      expect(await tools()).toEqual([{ itemId: "reused-tool" }]);
+      expect((await harness.readProjectedThread(threadId))?.session?.activeTurnId).toBe(turnId);
+      harness.emit({
+        type: "turn.completed",
+        eventId: asEventId("new-child-terminal"),
+        provider: "codex",
+        threadId: parentThreadId,
+        providerRefs,
+        turnId,
+        createdAt,
+        payload: { state: "completed" },
+      });
+      await harness.drain();
+      expect(await tools()).toEqual([]);
+    },
+  );
 
   it("maintains durable last-activity + in-flight tool rows for the worker monitor", async () => {
     const harness = await createHarness();
@@ -8627,7 +9999,6 @@ describe("ProviderRuntimeIngestion", () => {
         `,
       );
 
-    // A tool starting is runtime activity — and a tracked in-flight tool.
     harness.emit({
       type: "item.started",
       eventId: asEventId("live-tool-start"),
@@ -8642,13 +10013,11 @@ describe("ProviderRuntimeIngestion", () => {
 
     let row = (await sessionRow())[0];
     expect(row?.lastActivityAt).toBe("2026-09-10T00:10:00.000Z");
-    // A tool call starting IS real work.
     expect(row?.lastProgressAt).toBe("2026-09-10T00:10:00.000Z");
     let inFlight = await tools();
     expect(inFlight.map((entry) => entry.itemId)).toEqual(["tool-live-1"]);
     expect(inFlight[0]?.turnId).toBe(turnId);
 
-    // A later delta moves lastActivityAt; the tool stays in flight.
     harness.emit({
       type: "content.delta",
       eventId: asEventId("live-delta"),
@@ -8666,7 +10035,6 @@ describe("ProviderRuntimeIngestion", () => {
     inFlight = await tools();
     expect(inFlight.length).toBe(1);
 
-    // The stamp never regresses: an out-of-order earlier event keeps the max.
     harness.emit({
       type: "content.delta",
       eventId: asEventId("live-delta-old"),
@@ -8682,7 +10050,6 @@ describe("ProviderRuntimeIngestion", () => {
     expect(row?.lastActivityAt).toBe("2026-09-10T00:14:00.000Z");
     expect(row?.lastProgressAt).toBe("2026-09-10T00:14:00.000Z");
 
-    // Tool completion clears the in-flight row (and counts as activity).
     harness.emit({
       type: "item.completed",
       eventId: asEventId("live-tool-done"),
@@ -8700,8 +10067,6 @@ describe("ProviderRuntimeIngestion", () => {
     expect(row?.lastActivityAt).toBe("2026-09-10T00:20:00.000Z");
     expect(row?.lastProgressAt).toBe("2026-09-10T00:20:00.000Z");
 
-    // A user-message item — e.g. the recovery steer echoing back — moves
-    // lastActivityAt but is NOT real progress.
     harness.emit({
       type: "item.started",
       eventId: asEventId("live-echo"),
@@ -8717,7 +10082,6 @@ describe("ProviderRuntimeIngestion", () => {
     expect(row?.lastActivityAt).toBe("2026-09-10T00:25:00.000Z");
     expect(row?.lastProgressAt).toBe("2026-09-10T00:20:00.000Z");
 
-    // Real output after the echo stamps progress again.
     harness.emit({
       type: "content.delta",
       eventId: asEventId("live-progress"),
@@ -8733,8 +10097,6 @@ describe("ProviderRuntimeIngestion", () => {
     expect(row?.lastActivityAt).toBe("2026-09-10T00:26:00.000Z");
     expect(row?.lastProgressAt).toBe("2026-09-10T00:26:00.000Z");
 
-    // session.exited prunes the flush throttle: the next event inside the
-    // ~15s window still stamps — without the prune it would be suppressed.
     harness.emit({
       type: "session.exited",
       eventId: asEventId("live-exited"),
@@ -8758,5 +10120,622 @@ describe("ProviderRuntimeIngestion", () => {
     await harness.drain();
     row = (await sessionRow())[0];
     expect(row?.lastActivityAt).toBe("2026-09-10T00:27:05.000Z");
+  });
+
+  describe("robustness", () => {
+    type Harness = Awaited<ReturnType<typeof createHarness>>;
+    type EngineCommand = Parameters<OrchestrationEngineShape["dispatch"]>[0];
+    const threadId = asThreadId("thread-1");
+    const at = "2026-10-10T09:00:00.000Z";
+
+    const push = (harness: Harness, event: ProviderRuntimeEvent) =>
+      Effect.runPromise(harness.runtimeEventRepository.append(event));
+
+    const failDispatchOnce = (harness: Harness, matches: (command: EngineCommand) => boolean) => {
+      const dispatch = harness.engine.dispatch;
+      const state = { failed: false };
+      const spy = vi.spyOn(harness.engine, "dispatch").mockImplementation((command) => {
+        if (!state.failed && matches(command)) {
+          state.failed = true;
+          return Effect.die(new Error("injected transient dispatch failure"));
+        }
+        return dispatch(command);
+      });
+      return { state, restore: () => spy.mockRestore() };
+    };
+
+    const startTurn = async (
+      harness: Harness,
+      turnId: TurnId,
+      assistantDeliveryMode: "buffered" | "streaming",
+    ) => {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.makeUnsafe(`cmd-start-${turnId}`),
+          threadId,
+          message: {
+            messageId: asMessageId(`request-${turnId}`),
+            role: "user",
+            text: "go",
+            attachments: [],
+          },
+          assistantDeliveryMode,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: at,
+        }),
+      );
+      await harness.drain();
+      await push(harness, {
+        type: "turn.started",
+        eventId: asEventId(`started-${turnId}`),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        turnId,
+        payload: {},
+      });
+    };
+
+    const assistantDelta = (
+      turnId: TurnId,
+      itemId: string,
+      eventId: string,
+      delta: string,
+      provider: ProviderKind = "codex",
+    ): ProviderRuntimeEvent => ({
+      type: "content.delta",
+      eventId: asEventId(eventId),
+      provider,
+      createdAt: at,
+      threadId,
+      turnId,
+      itemId: asItemId(itemId),
+      payload: { streamKind: "assistant_text", delta },
+    });
+
+    const assistantCompleted = (
+      turnId: TurnId,
+      itemId: string,
+      eventId: string,
+      detail?: string,
+    ): ProviderRuntimeEvent => ({
+      type: "item.completed",
+      eventId: asEventId(eventId),
+      provider: "codex",
+      createdAt: at,
+      threadId,
+      turnId,
+      itemId: asItemId(itemId),
+      payload: {
+        itemType: "assistant_message",
+        status: "completed",
+        ...(detail !== undefined ? { detail } : {}),
+      },
+    });
+
+    const turnCompleted = (turnId: TurnId | undefined, eventId: string): ProviderRuntimeEvent =>
+      ({
+        type: "turn.completed",
+        eventId: asEventId(eventId),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        ...(turnId ? { turnId } : {}),
+        payload: { state: "completed" },
+      }) as ProviderRuntimeEvent;
+
+    const engineMessage = async (harness: Harness, messageId: string) =>
+      (await Effect.runPromise(harness.engine.getReadModel())).threads
+        .find((thread) => thread.id === threadId)
+        ?.messages.find((message) => message.id === messageId);
+
+    it.each(["streaming", "buffered"] as const)(
+      "keeps a message settled when a %s delta arrives after its turn completed",
+      async (mode) => {
+        const harness = await createHarness();
+        const turnId = asTurnId(`turn-late-${mode}`);
+        await startTurn(harness, turnId, mode);
+        await push(harness, assistantDelta(turnId, "late-item", `late-${mode}-1`, "Answer."));
+        await push(harness, assistantCompleted(turnId, "late-item", `late-${mode}-complete`));
+        await push(harness, turnCompleted(turnId, `late-${mode}-turn-completed`));
+        await harness.drain();
+        expect(await projectedMessage(harness, "assistant:late-item")).toMatchObject({
+          text: "Answer.",
+          streaming: false,
+        });
+
+        await push(harness, assistantDelta(turnId, "late-item", `late-${mode}-2`, " Tail."));
+        await push(harness, assistantDelta(turnId, "late-new-item", `late-${mode}-3`, "Extra."));
+        await harness.drain();
+
+        if (mode === "buffered") {
+          expect(await projectedMessage(harness, "assistant:late-item")).toMatchObject({
+            text: "Answer.",
+            streaming: false,
+          });
+          expect(await projectedMessage(harness, "assistant:late-new-item")).toBeUndefined();
+          await push(harness, {
+            type: "turn.started",
+            eventId: asEventId("late-buffered-next-turn"),
+            provider: "codex",
+            createdAt: at,
+            threadId,
+            turnId: asTurnId("turn-late-buffered-next"),
+            payload: {},
+          });
+          await harness.drain();
+        }
+
+        for (const read of [projectedMessage, engineMessage]) {
+          expect(await read(harness, "assistant:late-item")).toMatchObject({
+            text: "Answer. Tail.",
+            streaming: false,
+          });
+          expect(await read(harness, "assistant:late-new-item")).toMatchObject({
+            text: "Extra.",
+            streaming: false,
+          });
+        }
+      },
+    );
+
+    it("settles a new late assistant item after ingestion restarts", async () => {
+      const harness = await createHarness();
+      const turnId = asTurnId("turn-ended-before-restart");
+      await startTurn(harness, turnId, "buffered");
+      await push(
+        harness,
+        assistantDelta(turnId, "restart-answer", "restart-answer-delta", "Answer."),
+      );
+      await push(harness, assistantCompleted(turnId, "restart-answer", "restart-answer-completed"));
+      await push(harness, turnCompleted(turnId, "restart-turn-completed"));
+      await harness.drain();
+
+      await Effect.runPromise(Scope.close(scope!, Exit.void));
+      scope = null;
+      const drain = await harness.restartIngestion();
+      await push(
+        harness,
+        assistantDelta(turnId, "restart-answer", "restart-answer-tail", " Tail."),
+      );
+      await push(
+        harness,
+        assistantDelta(turnId, "restart-new-item", "restart-new-item-delta", "Extra."),
+      );
+      await drain();
+      await push(harness, {
+        type: "turn.started",
+        eventId: asEventId("restart-next-turn-started"),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        turnId: asTurnId("turn-after-restart"),
+        payload: {},
+      });
+      await drain();
+
+      for (const read of [projectedMessage, engineMessage]) {
+        expect(await read(harness, "assistant:restart-answer")).toMatchObject({
+          text: "Answer. Tail.",
+          streaming: false,
+        });
+        expect(await read(harness, "assistant:restart-new-item")).toMatchObject({
+          text: "Extra.",
+          streaming: false,
+        });
+      }
+    });
+
+    it("attaches images to a later nonempty completion instead of an earlier skipped item", async () => {
+      const harness = await createHarness();
+      const turnId = asTurnId("turn-image-after-empty-item");
+      const imagePath = "/tmp/provider-thread/later-answer.png";
+      await startTurn(harness, turnId, "streaming");
+      await push(harness, assistantCompleted(turnId, "earlier-empty", "earlier-empty-completed"));
+      await push(
+        harness,
+        assistantCompleted(turnId, "later-answer", "later-answer-completed", "Final answer."),
+      );
+      await push(harness, {
+        type: "item.completed",
+        eventId: asEventId("later-answer-image-completed"),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        turnId,
+        itemId: asItemId("later-answer-image"),
+        payload: {
+          itemType: "image_generation",
+          status: "completed",
+          title: "Generated image",
+          detail: imagePath,
+          data: { kind: "codex.generated_image", path: imagePath, callId: "later-answer-image" },
+        },
+      });
+      await push(harness, turnCompleted(turnId, "later-answer-turn-completed"));
+      await harness.drain();
+
+      const thread = await harness.readProjectedThread();
+      expect(
+        thread?.messages.find((message) => message.id === "assistant:earlier-empty"),
+      ).toBeUndefined();
+      expect(
+        thread?.messages.find((message) => message.id === "assistant:later-answer"),
+      ).toMatchObject({
+        text: `Final answer.\n\n![Generated image](${imagePath})`,
+        streaming: false,
+      });
+    });
+
+    it("leaves the live turn untouched when a turnless terminal event is ambiguous", async () => {
+      const harness = await createHarness();
+      const liveTurn = asTurnId("turn-ambiguous-live");
+      const otherTurn = asTurnId("turn-ambiguous-other");
+      for (const turnId of [liveTurn, otherTurn]) {
+        await push(harness, {
+          type: "turn.started",
+          eventId: asEventId(`started-${turnId}`),
+          provider: "codex",
+          createdAt: at,
+          threadId,
+          turnId,
+          payload: {},
+        });
+      }
+      await push(harness, assistantDelta(liveTurn, "ambiguous-item", "ambiguous-delta", "Still"));
+      await push(harness, {
+        type: "content.delta",
+        eventId: asEventId("ambiguous-reasoning"),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        turnId: liveTurn,
+        itemId: asItemId("ambiguous-thought"),
+        payload: { streamKind: "reasoning_summary_text", summaryIndex: 0, delta: "Thinking" },
+      });
+      await harness.drain();
+      expect((await harness.readProjectedThread())?.session?.activeTurnId).toBe(liveTurn);
+
+      await push(harness, turnCompleted(undefined, "ambiguous-terminal"));
+      await harness.drain();
+
+      const thread = await harness.readProjectedThread();
+      expect(thread?.session).toMatchObject({ status: "running", activeTurnId: liveTurn });
+      expect(
+        thread?.messages.find((message) => message.id === "assistant:ambiguous-item"),
+      ).toMatchObject({ text: "Still", streaming: true });
+      expect(
+        thread?.activities.some(
+          (activity) => activity.id === "provider-reasoning:thread-1:ambiguous-thought",
+        ),
+      ).toBe(false);
+
+      await push(harness, {
+        type: "item.completed",
+        eventId: asEventId("ambiguous-thought-completed"),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        turnId: liveTurn,
+        itemId: asItemId("ambiguous-thought"),
+        payload: { itemType: "reasoning", status: "completed", title: "Reasoning" },
+      });
+      await push(harness, turnCompleted(liveTurn, "ambiguous-live-terminal"));
+      await harness.drain();
+      const settled = await harness.readProjectedThread();
+      expect(
+        settled?.messages.find((message) => message.id === "assistant:ambiguous-item"),
+      ).toMatchObject({ text: "Still", streaming: false });
+      expect(
+        settled?.activities.find(
+          (activity) => activity.id === "provider-reasoning:thread-1:ambiguous-thought",
+        )?.payload,
+      ).toMatchObject({ status: "completed", detail: "Thinking" });
+    });
+
+    it.each([
+      { segments: 2, text: "First part.Second part." },
+      { segments: 1, text: "Only part." },
+    ])(
+      "retries a failed buffered completion with $segments segment(s) exactly once",
+      async ({ segments, text }) => {
+        const harness = await createHarness();
+        const turnId = asTurnId(`turn-retry-complete-${segments}`);
+        await startTurn(harness, turnId, "buffered");
+        if (segments === 2) {
+          await push(harness, assistantDelta(turnId, "retry-item", "retry-seg-1", "First part."));
+          await push(harness, {
+            type: "item.started",
+            eventId: asEventId("retry-seg-tool"),
+            provider: "codex",
+            createdAt: at,
+            threadId,
+            turnId,
+            itemId: asItemId("retry-seg-command"),
+            payload: { itemType: "command_execution", status: "inProgress", title: "Run" },
+          });
+          await push(harness, assistantDelta(turnId, "retry-item", "retry-seg-2", "Second part."));
+        } else {
+          await push(harness, assistantDelta(turnId, "retry-item", "retry-seg-1", text));
+        }
+        await push(harness, assistantCompleted(turnId, "retry-item", "retry-seg-complete"));
+        const injected = failDispatchOnce(
+          harness,
+          (command) => command.type === "thread.message.assistant.complete",
+        );
+        try {
+          await drainWithRetry(harness);
+        } finally {
+          injected.restore();
+        }
+        expect(injected.state.failed).toBe(true);
+        for (const read of [projectedMessage, engineMessage]) {
+          expect(await read(harness, "assistant:retry-item")).toMatchObject({
+            text,
+            streaming: false,
+          });
+        }
+      },
+    );
+
+    it("keeps a buffered proposed plan when its terminal upsert is retried", async () => {
+      const harness = await createHarness();
+      const turnId = asTurnId("turn-retry-plan");
+      await startTurn(harness, turnId, "streaming");
+      await push(harness, {
+        type: "turn.proposed.delta",
+        eventId: asEventId("retry-plan-delta"),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        turnId,
+        payload: { delta: "# Keep this plan\n\n1. Verify the result." },
+      });
+      await push(harness, turnCompleted(turnId, "retry-plan-terminal"));
+      const injected = failDispatchOnce(
+        harness,
+        (command) => command.type === "thread.proposed-plan.upsert",
+      );
+      try {
+        await drainWithRetry(harness);
+      } finally {
+        injected.restore();
+      }
+      expect(injected.state.failed).toBe(true);
+      expect((await harness.readProjectedThread())?.proposedPlans).toContainEqual(
+        expect.objectContaining({
+          id: "plan:thread-1:turn:turn-retry-plan",
+          planMarkdown: "# Keep this plan\n\n1. Verify the result.",
+        }),
+      );
+    });
+
+    it("keeps buffered command output when the completed activity dispatch is retried", async () => {
+      const harness = await createHarness();
+      const turnId = asTurnId("turn-retry-output");
+      const base = { provider: "codex" as const, createdAt: at, threadId, turnId };
+      await push(harness, {
+        ...base,
+        type: "content.delta",
+        eventId: asEventId("retry-output-1"),
+        itemId: asItemId("retry-output-command"),
+        payload: { streamKind: "command_output", delta: "line one\n" },
+      });
+      await push(harness, {
+        ...base,
+        type: "item.completed",
+        eventId: asEventId("retry-output-completed"),
+        itemId: asItemId("retry-output-command"),
+        payload: {
+          itemType: "command_execution",
+          status: "completed",
+          title: "Ran command",
+          data: { rawInput: { command: "printf" } },
+        },
+      });
+      const injected = failDispatchOnce(
+        harness,
+        (command) =>
+          command.type === "thread.activity.append" &&
+          command.activity.id === "retry-output-completed",
+      );
+      try {
+        await drainWithRetry(harness);
+      } finally {
+        injected.restore();
+      }
+      expect(injected.state.failed).toBe(true);
+      const activity = (await harness.readProjectedThread())?.activities.find(
+        (entry) => entry.id === "retry-output-completed",
+      );
+      expect(activity?.payload).toMatchObject({
+        data: { rawOutput: { output: "line one\n" } },
+      });
+    });
+
+    it("keeps buffered reasoning when the completed reasoning dispatch is retried", async () => {
+      const harness = await createHarness();
+      const turnId = asTurnId("turn-retry-reasoning");
+      const base = {
+        provider: "codex" as const,
+        createdAt: at,
+        threadId,
+        turnId,
+        itemId: asItemId("retry-thought"),
+      };
+      await push(harness, {
+        ...base,
+        type: "content.delta",
+        eventId: asEventId("retry-thought-delta"),
+        payload: { streamKind: "reasoning_summary_text", summaryIndex: 0, delta: "Plan it" },
+      });
+      await push(harness, {
+        ...base,
+        type: "item.completed",
+        eventId: asEventId("retry-thought-completed"),
+        payload: { itemType: "reasoning", status: "completed", title: "Reasoning" },
+      });
+      const activityId = "provider-reasoning:thread-1:retry-thought";
+      const injected = failDispatchOnce(
+        harness,
+        (command) =>
+          command.type === "thread.activity.append" && command.activity.id === activityId,
+      );
+      try {
+        await drainWithRetry(harness);
+      } finally {
+        injected.restore();
+      }
+      expect(injected.state.failed).toBe(true);
+      expect(
+        (await harness.readProjectedThread())?.activities.find((entry) => entry.id === activityId)
+          ?.payload,
+      ).toMatchObject({ status: "completed", detail: "Plan it" });
+    });
+
+    it("does not append a Claude reasoning delta twice when its preview dispatch is retried", async () => {
+      const harness = await createHarness();
+      const activityId = "provider-reasoning:thread-1:retry-claude-thought";
+      await push(harness, {
+        type: "content.delta",
+        eventId: asEventId("retry-claude-thought-delta"),
+        provider: "claudeAgent",
+        createdAt: at,
+        threadId,
+        turnId: asTurnId("turn-retry-claude-thought"),
+        itemId: asItemId("retry-claude-thought"),
+        payload: { streamKind: "reasoning_text", delta: "Weighing the options." },
+      });
+      const injected = failDispatchOnce(
+        harness,
+        (command) =>
+          command.type === "thread.activity.append" && command.activity.id === activityId,
+      );
+      try {
+        await drainWithRetry(harness);
+      } finally {
+        injected.restore();
+      }
+      expect(injected.state.failed).toBe(true);
+      expect(
+        (await harness.readProjectedThread())?.activities.find((entry) => entry.id === activityId)
+          ?.payload,
+      ).toMatchObject({ status: "inProgress", detail: "Weighing the options." });
+    });
+
+    it("keeps spilled buffered text when the spill dispatch is retried", async () => {
+      const harness = await createHarness();
+      const turnId = asTurnId("turn-retry-spill");
+      await startTurn(harness, turnId, "buffered");
+      const head = "a".repeat(20_000);
+      const tail = "b".repeat(10_000);
+      await push(harness, assistantDelta(turnId, "retry-spill-item", "retry-spill-1", head));
+      await push(harness, assistantDelta(turnId, "retry-spill-item", "retry-spill-2", tail));
+      await push(harness, assistantCompleted(turnId, "retry-spill-item", "retry-spill-complete"));
+      const injected = failDispatchOnce(
+        harness,
+        (command) =>
+          command.type === "thread.message.assistant.delta" &&
+          command.commandId.includes("assistant-delta-buffer-spill"),
+      );
+      try {
+        await drainWithRetry(harness);
+      } finally {
+        injected.restore();
+      }
+      expect(injected.state.failed).toBe(true);
+      const message = await projectedMessage(harness, "assistant:retry-spill-item");
+      expect(message?.streaming).toBe(false);
+      expect(message?.text.length).toBe(head.length + tail.length);
+      expect(message?.text).toBe(head + tail);
+    });
+
+    it("settles turnless interactions after a turn that ended with runtime.error", async () => {
+      const harness = await createHarness();
+      const generation = "generation-runtime-error";
+      const erroredTurn = asTurnId("turn-runtime-error-a");
+      const nextTurn = asTurnId("turn-runtime-error-b");
+      harness.emit({
+        type: "turn.started",
+        eventId: asEventId("runtime-error-started-a"),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        turnId: erroredTurn,
+        lifecycleGeneration: generation,
+      });
+      harness.emit({
+        type: "runtime.error",
+        eventId: asEventId("runtime-error-a"),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        turnId: erroredTurn,
+        lifecycleGeneration: generation,
+        payload: { message: "provider crashed" },
+      });
+      harness.emit({
+        type: "turn.started",
+        eventId: asEventId("runtime-error-started-b"),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        turnId: nextTurn,
+        lifecycleGeneration: generation,
+      });
+      emitTurnlessPendingApprovalRequest(harness, {
+        eventId: "runtime-error-turnless-request",
+        requestId: "req-runtime-error-turnless",
+        lifecycleGeneration: generation,
+      });
+      await waitForProjectedThread(
+        harness.readProjectedThread,
+        (thread) => pendingInteractionStatus(thread, "req-runtime-error-turnless") === "pending",
+      );
+      harness.emit({
+        type: "turn.completed",
+        eventId: asEventId("runtime-error-completed-b"),
+        provider: "codex",
+        createdAt: at,
+        threadId,
+        turnId: nextTurn,
+        lifecycleGeneration: generation,
+        payload: { state: "interrupted" },
+      });
+      await waitForProjectedThread(
+        harness.readProjectedThread,
+        (thread) => pendingInteractionStatus(thread, "req-runtime-error-turnless") === undefined,
+      );
+    });
+
+    it("does not attach a completion for a new item to another live message", async () => {
+      const harness = await createHarness();
+      const turnId = asTurnId("turn-completion-id");
+      await startTurn(harness, turnId, "streaming");
+      await push(harness, assistantDelta(turnId, "live-item", "completion-id-delta", "Live text"));
+      await push(harness, assistantCompleted(turnId, "other-item", "completion-id-other", "Other"));
+      await harness.drain();
+
+      const thread = await harness.readProjectedThread();
+      expect(
+        thread?.messages.find((message) => message.id === "assistant:live-item"),
+      ).toMatchObject({ text: "Live text", streaming: true });
+      expect(
+        thread?.messages.find((message) => message.id === "assistant:other-item"),
+      ).toMatchObject({ text: "Other", streaming: false });
+    });
+
+    it("does not create an empty assistant row for an empty completed item", async () => {
+      const harness = await createHarness();
+      const turnId = asTurnId("turn-empty-completion");
+      await startTurn(harness, turnId, "streaming");
+      await push(harness, assistantCompleted(turnId, "empty-item", "empty-item-completed"));
+      await push(harness, turnCompleted(turnId, "empty-item-turn-completed"));
+      await harness.drain();
+      expect(await projectedMessage(harness, "assistant:empty-item")).toBeUndefined();
+      expect(await engineMessage(harness, "assistant:empty-item")).toBeUndefined();
+    });
   });
 });

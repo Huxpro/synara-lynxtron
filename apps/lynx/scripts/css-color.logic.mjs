@@ -11,13 +11,12 @@ const NAMED_COLORS = Object.freeze({
 
 function srgbToLinear(channel255) {
   const c = channel255 / 255;
-  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
 }
 
 function linearToSrgb255(channel) {
   const clamped = Math.min(1, Math.max(0, channel));
-  const encoded =
-    clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+  const encoded = clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * clamped ** (1 / 2.4) - 0.055;
   return encoded * 255;
 }
 
@@ -30,7 +29,7 @@ function extendedSrgbToLinear(channel255) {
 function linearToExtendedSrgb255(channel) {
   const magnitude = Math.abs(channel);
   const encoded =
-    magnitude <= 0.0031308 ? 12.92 * magnitude : 1.055 * Math.pow(magnitude, 1 / 2.4) - 0.055;
+    magnitude <= 0.0031308 ? 12.92 * magnitude : 1.055 * magnitude ** (1 / 2.4) - 0.055;
   return Math.sign(channel) * encoded * 255;
 }
 
@@ -60,9 +59,9 @@ export function extendedSrgb255ToOklab(r, g, b) {
 }
 
 function oklabToLinearSrgb(l, a, b) {
-  const l_ = Math.pow(l + 0.3963377774 * a + 0.2158037573 * b, 3);
-  const m_ = Math.pow(l - 0.1055613458 * a - 0.0638541728 * b, 3);
-  const s_ = Math.pow(l - 0.0894841775 * a - 1.291485548 * b, 3);
+  const l_ = (l + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+  const m_ = (l - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+  const s_ = (l - 0.0894841775 * a - 1.291485548 * b) ** 3;
   return [
     4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_,
     -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_,

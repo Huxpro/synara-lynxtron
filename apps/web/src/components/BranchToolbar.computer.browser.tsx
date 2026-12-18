@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { cleanup, render } from "vitest-browser-react";
+import "../index.css";
 import { RuntimeUsageControls } from "./BranchToolbar";
 
 afterEach(() => cleanup());
@@ -31,5 +32,6 @@ describe("task-invoked Computer", () => {
       .not.toBeInTheDocument();
     await page.getByRole("menuitemradio", { name: /Full access/ }).click();
     expect(onRuntime).toHaveBeenCalledExactlyOnceWith("full-access");
+    await expect.element(page.getByRole("menu")).not.toBeInTheDocument();
   });
 });

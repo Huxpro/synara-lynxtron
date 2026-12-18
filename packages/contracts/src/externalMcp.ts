@@ -17,6 +17,7 @@ export const ExternalMcpCapability = Schema.Literals([
   "tasks:create",
   "tasks:wait",
   "tasks:read",
+  "tasks:message",
   "tasks:read-project",
   "runtime:local",
   "runtime:full-access",
@@ -32,17 +33,12 @@ export const ExternalMcpClientKind = Schema.Literals([
 ]);
 export type ExternalMcpClientKind = typeof ExternalMcpClientKind.Type;
 
-// "all" grants every current AND future project; the effective project set is
-// recomputed on every request, so newly added projects are visible immediately.
+// all grants every current and future project; the effective project set is recomputed on every request.
 export const ExternalMcpProjectScope = Schema.Literals(["all", "selected"]);
 export type ExternalMcpProjectScope = typeof ExternalMcpProjectScope.Type;
 
 export const ExternalMcpIntegrationId = TrimmedNonEmptyString;
 export type ExternalMcpIntegrationId = typeof ExternalMcpIntegrationId.Type;
-
-export const ExternalMcpConcurrencyLimit = Schema.NullOr(
-  Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).check(Schema.isLessThanOrEqualTo(100)),
-);
 
 export const ExternalMcpProjectGrant = Schema.Struct({
   projectId: ProjectId,
@@ -72,7 +68,7 @@ export const ExternalMcpIntegration = Schema.Struct({
   pairedAt: Schema.NullOr(IsoDateTime),
   revokedAt: Schema.NullOr(IsoDateTime),
   rateLimitPerMinute: Schema.Int,
-  concurrencyLimit: ExternalMcpConcurrencyLimit,
+  concurrencyLimit: Schema.Int,
   clientKind: ExternalMcpClientKind,
   stdio: ExternalMcpStdioConfiguration,
 });
@@ -80,8 +76,6 @@ export type ExternalMcpIntegration = typeof ExternalMcpIntegration.Type;
 
 export const ExternalMcpCreateIntegrationInput = Schema.Struct({
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
-  // With projectScope "all" the project list is ignored; with "selected"
-  // (the default) the service requires at least one project id.
   projectScope: Schema.optional(ExternalMcpProjectScope),
   projectIds: Schema.optional(Schema.Array(ProjectId).check(Schema.isMaxLength(100))),
   capabilities: Schema.Array(ExternalMcpCapability)
@@ -91,15 +85,8 @@ export const ExternalMcpCreateIntegrationInput = Schema.Struct({
     Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).check(Schema.isLessThanOrEqualTo(365)),
   ),
   clientKind: Schema.optional(ExternalMcpClientKind),
-  concurrencyLimit: Schema.optional(ExternalMcpConcurrencyLimit),
 });
 export type ExternalMcpCreateIntegrationInput = typeof ExternalMcpCreateIntegrationInput.Type;
-
-export const ExternalMcpUpdateIntegrationInput = Schema.Struct({
-  integrationId: ExternalMcpIntegrationId,
-  concurrencyLimit: ExternalMcpConcurrencyLimit,
-});
-export type ExternalMcpUpdateIntegrationInput = typeof ExternalMcpUpdateIntegrationInput.Type;
 
 export const ExternalMcpCreateIntegrationResult = Schema.Struct({
   integration: ExternalMcpIntegration,
@@ -146,11 +133,18 @@ export const ExternalMcpCreateTaskInput = Schema.Struct({
   environment: Schema.optional(Schema.Literals(["local", "worktree"])),
   runtimeMode: Schema.optional(RuntimeMode),
   baseRef: Schema.optional(TrimmedNonEmptyString),
-  // Requires the "computer:control" integration capability. Created tasks get
-  // the computer tool family with per-action approval gating unchanged.
   enableComputerControl: Schema.optional(Schema.Boolean),
 }).annotate({ parseOptions: { onExcessProperty: "error" } });
 export type ExternalMcpCreateTaskInput = typeof ExternalMcpCreateTaskInput.Type;
+
+export const ExternalMcpSendMessageInput = Schema.Struct({
+  threadId: ThreadId,
+  message: TrimmedNonEmptyString.check(Schema.isMaxLength(EXTERNAL_MCP_MAX_PROMPT_CHARS)),
+  requestId: Schema.optional(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(EXTERNAL_MCP_MAX_REQUEST_ID_LENGTH)),
+  ),
+}).annotate({ parseOptions: { onExcessProperty: "error" } });
+export type ExternalMcpSendMessageInput = typeof ExternalMcpSendMessageInput.Type;
 
 export const ExternalMcpReadTaskInput = Schema.Struct({
   threadId: ThreadId,

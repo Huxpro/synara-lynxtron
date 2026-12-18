@@ -1,13 +1,24 @@
-// FILE: SidebarActivityView.logic.ts
-// Purpose: Pure grouping/sorting model for the sidebar Activity view (threads as tasks).
-// Exports: eligibility, stable ordering, settle helpers, and the view-model builder.
+export { resolveActivityDayStartMs } from "@synara/shared/inboxDay";
 
-import type { ProjectId, ThreadId } from "@synara/contracts";
+import type {
+  OrchestrationThreadPullRequest,
+  OrchestrationThreadPullRequestLink,
+  ProjectId,
+  ThreadId,
+} from "@synara/contracts";
+import {
+  compareLinkedPullRequests,
+  pullRequestLinkKey,
+  visiblePullRequestLinks,
+} from "@synara/shared/threadPullRequestLinks";
 import type { SidebarThreadSummary } from "../types";
 import {
+  groupSidebarThreadFamilies,
   hasUnseenCompletion,
   hasUnseenSnoozeReturn,
   isThreadActivelyWorking,
+  nestAgentCreatedThreadEntries,
+  type ThreadStatusPill,
 } from "./Sidebar.logic";
 
 export function isThreadRunningForActivity(
@@ -16,15 +27,11 @@ export function isThreadRunningForActivity(
   return isThreadActivelyWorking(thread) || thread.session?.status === "connecting";
 }
 
-/**
- * Threads that belong in the task feed: top-level, not archived, and having run
- * at least once, or explicitly snoozed/reminded. Ordinary drafts stay out,
- * but a thread whose very first turn is starting up already counts as work.
- */
-export function isActivityThread(thread: SidebarThreadSummary): boolean {
+export function isActivityThread(thread: SidebarThreadSummary, preparingWorktree = false): boolean {
   if (thread.archivedAt != null) return false;
   if (thread.parentThreadId) return false;
   return (
+    preparingWorktree ||
     thread.snoozedUntil != null ||
     thread.snoozeReminderAt != null ||
     thread.latestTurn !== null ||
@@ -50,7 +57,6 @@ function parseTimestampMs(value: string | null | undefined): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-/** Human sends and intentional reminder wakeups move rows; background work and reads do not. */
 export type ActivityRecencyInput = Pick<
   SidebarThreadSummary,
   "createdAt" | "latestHumanMessageAt" | "snoozeReminderAt"
@@ -69,11 +75,7 @@ export function resolveActivityRecencyMs(thread: ActivityRecencyInput): number {
   return parseTimestampMs(resolveActivityRecencyIso(thread));
 }
 
-/**
- * Last resort so equal timestamps still produce one fixed order: without it the
- * rows would follow whatever order the incoming thread list happened to have on
- * that render, which is exactly the flicker this sort is meant to prevent.
- */
+/** Last-resort tie-break so equal timestamps keep one fixed order instead of following the incoming list order and flickering. */
 function compareThreadIds(
   left: Pick<SidebarThreadSummary, "id">,
   right: Pick<SidebarThreadSummary, "id">,
@@ -83,22 +85,13 @@ function compareThreadIds(
 
 export interface ActivityViewModel {
   pinned: SidebarThreadSummary[];
-  /**
-   * Unpinned, idle chats with an unsent composer message, other than the open one;
-   * they lead the feed until sent or cleared.
-   */
   drafts: SidebarThreadSummary[];
   active: SidebarThreadSummary[];
   settled: SidebarThreadSummary[];
   snoozed: SidebarThreadSummary[];
 }
 
-/**
- * True when an unsent composer draft should lift the thread into Drafts (or to
- * the top of Pinned). The open thread and threads that are working or starting
- * a turn keep their place, so typing a follow-up never makes a row jump; their
- * pencil glyph still marks the draft.
- */
+/** The open thread and working threads keep their place so typing a follow-up never makes a row jump. */
 function isParkedActivityDraft(
   thread: Pick<SidebarThreadSummary, "id" | "hasLiveTailWork" | "session" | "latestTurn">,
   input: {
@@ -115,18 +108,13 @@ function isParkedActivityDraft(
   );
 }
 
-/**
- * Pinned, draft, and active rows follow human sends; explicitly settled rows keep
- * settlement order. Pinned drafts stay pinned but lead that section.
- */
 export function buildActivityViewModel(input: {
   threads: readonly SidebarThreadSummary[];
   pinnedThreadIdSet: ReadonlySet<ThreadId>;
   draftThreadIdSet?: ReadonlySet<ThreadId>;
-  /** The open thread: its draft is being typed, so it never moves to Drafts. */
+  preparingThreadIdSet?: ReadonlySet<ThreadId>;
   activeThreadId?: ThreadId | null;
   settledOverrideByThreadId?: ReadonlyMap<ThreadId, boolean>;
-  /** Project scope as a set so merged scopes (all project-less chats) filter as one. */
   projectFilterIds?: ReadonlySet<ProjectId> | null;
 }): ActivityViewModel {
   const projectFilterIds = input.projectFilterIds ?? null;
@@ -134,7 +122,8 @@ export function buildActivityViewModel(input: {
     draftThreadIdSet: input.draftThreadIdSet ?? null,
     activeThreadId: input.activeThreadId ?? null,
   };
-  const isDraft = (thread: SidebarThreadSummary) => isParkedActivityDraft(thread, draftOptions);
+  const isDraft = (thread: SidebarThreadSummary) =>
+    !input.preparingThreadIdSet?.has(thread.id) && isParkedActivityDraft(thread, draftOptions);
   const pinned: SidebarThreadSummary[] = [];
   const drafts: SidebarThreadSummary[] = [];
   const active: SidebarThreadSummary[] = [];
@@ -142,10 +131,9 @@ export function buildActivityViewModel(input: {
   const snoozed: SidebarThreadSummary[] = [];
 
   for (const thread of input.threads) {
-    if (!isActivityThread(thread)) continue;
+    if (!isActivityThread(thread, input.preparingThreadIdSet?.has(thread.id))) continue;
     if (projectFilterIds !== null && !projectFilterIds.has(thread.projectId)) continue;
-    // The server clears snooze on expiry. Client clocks must not surface a thread
-    // before that durable update, and pins cannot bypass the user's snooze.
+    // The server clears snooze on expiry; client clocks must not surface a thread before that durable update, and pins cannot bypass snooze.
     if (thread.snoozedUntil != null) {
       snoozed.push(thread);
       continue;
@@ -174,8 +162,7 @@ export function buildActivityViewModel(input: {
   drafts.sort(compareRecency);
   active.sort(compareRecency);
   settled.sort((left, right) => {
-    // Optimistically settled threads have no settledAt yet; their latest
-    // activity stands in so they surface at the top of the section.
+    // Optimistically settled threads have no settledAt yet, so their latest activity stands in.
     const leftSettledMs = parseTimestampMs(left.settledAt) || resolveActivityRecencyMs(left);
     const rightSettledMs = parseTimestampMs(right.settledAt) || resolveActivityRecencyMs(right);
     return rightSettledMs - leftSettledMs || compareThreadIds(left, right);
@@ -205,10 +192,6 @@ export function resolveActivityDateBucket(
   return "earlier";
 }
 
-/**
- * Splits an already-ordered active list into calendar sections. Ordering is
- * preserved inside each bucket; Earlier can collapse the long tail.
- */
 export function splitActivityThreadsByDateBucket(
   threads: readonly SidebarThreadSummary[],
   nowMs: number,
@@ -224,7 +207,6 @@ export function splitActivityThreadsByDateBucket(
   return buckets;
 }
 
-/** How the feed lays out its sections: calendar buckets or one block per project. */
 export type ActivityGroupMode = "time" | "project";
 
 export type ActivityProjectGroup =
@@ -241,7 +223,6 @@ export type ActivityProjectGroup =
       threads: SidebarThreadSummary[];
     };
 
-/** Groups the feed by project, ordered by each project's most recent human send. */
 export function groupActivityThreadsByProject(
   threads: readonly SidebarThreadSummary[],
   isRealProject: (projectId: ProjectId) => boolean,
@@ -274,8 +255,7 @@ export function groupActivityThreadsByProject(
           },
     );
   }
-  // Precomputed so the comparator stays O(1) per call instead of rescanning
-  // every thread of both groups on each comparison.
+  // Precomputed so the comparator stays O(1) per call instead of rescanning every thread on each comparison.
   const recencyByKey = new Map<string, number>();
   for (const group of groupByKey.values()) {
     let recencyMs = 0;
@@ -297,18 +277,14 @@ export type ActivityScopeOption =
   | { kind: "project"; projectId: ProjectId; threadCount: number }
   | { kind: "chats"; projectIds: ProjectId[]; threadCount: number };
 
-/**
- * Scope menu entries: every real project with eligible activity, busiest first.
- * Project-less chats (chat/group-kind containers) collapse into ONE "Synara"
- * entry instead of one look-alike row per hidden container project.
- */
 export function collectActivityScopeOptions(
   threads: readonly SidebarThreadSummary[],
   isRealProject: (projectId: ProjectId) => boolean,
+  preparingThreadIdSet?: ReadonlySet<ThreadId>,
 ): ActivityScopeOption[] {
   const countByProjectId = new Map<ProjectId, number>();
   for (const thread of threads) {
-    if (!isActivityThread(thread)) continue;
+    if (!isActivityThread(thread, preparingThreadIdSet?.has(thread.id))) continue;
     countByProjectId.set(thread.projectId, (countByProjectId.get(thread.projectId) ?? 0) + 1);
   }
 
@@ -329,15 +305,9 @@ export function collectActivityScopeOptions(
   return options.toSorted((left, right) => right.threadCount - left.threadCount);
 }
 
-/** The project scope the feed is pinned to, or null for every project. */
 export type ActivityScopeSelection = ProjectId | "chats" | null;
 
-/**
- * The scope the feed can actually honor. A selection whose option has left the
- * menu — its last thread was archived, settled away, or moved — falls back to
- * "all projects" instead of filtering the feed down to nothing behind a scope
- * the user can no longer see.
- */
+/** A selection whose option left the menu falls back to all projects instead of filtering the feed down to nothing. */
 export function resolveActivityScope(
   scopeSelection: ActivityScopeSelection,
   scopeOptions: readonly ActivityScopeOption[],
@@ -355,56 +325,298 @@ export function resolveActivityScope(
   return { scope: scopeSelection, projectFilterIds: new Set([scopeSelection]) };
 }
 
-export const ACTIVITY_RECENT_LIMIT = 5;
+export type ActivityPriorityTier = "waiting" | "unread" | "working";
 
-/**
- * Recent turns over at 4am, not midnight: a session that runs past midnight is
- * still the same working day, and resetting the section out from under a live
- * session is worse than carrying it a few hours longer.
- */
-export const ACTIVITY_DAY_START_HOUR = 4;
+const ACTIVITY_PRIORITY_TIER_BY_STATUS: Record<ThreadStatusPill["label"], ActivityPriorityTier> = {
+  "Pending Approval": "waiting",
+  "Awaiting Input": "waiting",
+  "Plan Ready": "waiting",
+  Completed: "unread",
+  Reminder: "unread",
+  Working: "working",
+  Connecting: "working",
+  "Preparing worktree": "working",
+  "In Background": "working",
+};
 
-/** Start of the working day `nowMs` belongs to, in local time. */
-export function resolveActivityDayStartMs(nowMs: number): number {
-  const dayStart = new Date(nowMs);
-  dayStart.setHours(ACTIVITY_DAY_START_HOUR, 0, 0, 0);
-  if (dayStart.getTime() > nowMs) dayStart.setDate(dayStart.getDate() - 1);
-  return dayStart.getTime();
+const ACTIVITY_PRIORITY_TIER_RANK: Record<ActivityPriorityTier, number> = {
+  waiting: 0,
+  unread: 1,
+  working: 2,
+};
+
+export function resolveActivityPriorityTier(
+  status: Pick<ThreadStatusPill, "label"> | null,
+): ActivityPriorityTier | null {
+  return status === null ? null : ACTIVITY_PRIORITY_TIER_BY_STATUS[status.label];
 }
 
-/** The five most recent human sends or reminders in the current working day. */
-export function splitRecentActivityThreads(
-  active: readonly SidebarThreadSummary[],
-  options: { nowMs: number; limit?: number },
-): { recent: SidebarThreadSummary[]; rest: SidebarThreadSummary[] } {
-  const limit = options.limit ?? ACTIVITY_RECENT_LIMIT;
-  const dayStartMs = resolveActivityDayStartMs(options.nowMs);
-  const recent = active
-    .filter(
-      (thread) =>
-        resolveActivityRecencyMs(thread) >= dayStartMs &&
-        (thread.latestHumanMessageAt != null || thread.snoozeReminderAt != null),
-    )
-    .toSorted(
-      (left, right) =>
-        resolveActivityRecencyMs(right) - resolveActivityRecencyMs(left) ||
-        compareThreadIds(left, right),
-    )
-    .slice(0, limit);
-  const recentThreadIds = new Set(recent.map((thread) => thread.id));
+type ActivityPriorityTierResolver = (thread: SidebarThreadSummary) => ActivityPriorityTier | null;
+
+export function mostUrgentActivityPriorityTier(
+  left: ActivityPriorityTier | null,
+  right: ActivityPriorityTier | null,
+): ActivityPriorityTier | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return ACTIVITY_PRIORITY_TIER_RANK[right] < ACTIVITY_PRIORITY_TIER_RANK[left] ? right : left;
+}
+
+export function resolveChildThreadsTier(
+  children: readonly SidebarThreadSummary[],
+  resolveTier: ActivityPriorityTierResolver,
+): ActivityPriorityTier | null {
+  let tier: ActivityPriorityTier | null = null;
+  for (const child of children) {
+    tier = mostUrgentActivityPriorityTier(tier, resolveTier(child));
+    if (tier === "waiting") break;
+  }
+  return tier;
+}
+
+export type ChildThreadsTone = "waiting" | "active" | "quiet";
+
+export function resolveChildThreadsTone(tier: ActivityPriorityTier | null): ChildThreadsTone {
+  if (tier === "waiting") return "waiting";
+  return tier === null ? "quiet" : "active";
+}
+
+export function resolveActivityRowPullRequests(
+  rowPullRequest: OrchestrationThreadPullRequest | null,
+  links: ReadonlyArray<OrchestrationThreadPullRequestLink> | null | undefined,
+): OrchestrationThreadPullRequest[] {
+  if (rowPullRequest === null) return [];
+  const rowKey = pullRequestLinkKey(rowPullRequest.url);
+  const others = visiblePullRequestLinks(links)
+    .filter((link) => pullRequestLinkKey(link.pullRequest.url) !== rowKey)
+    .toSorted(compareLinkedPullRequests)
+    .map((link) => link.pullRequest);
+  return [rowPullRequest, ...others];
+}
+
+export function resolveActivityRowEmphasis(status: Pick<ThreadStatusPill, "label"> | null): {
+  titleEmphasized: boolean;
+  replySeen: boolean;
+} {
+  const tier = resolveActivityPriorityTier(status);
+  return { titleEmphasized: tier === "waiting" || tier === "unread", replySeen: tier === null };
+}
+
+export interface ActivityChildFamilies {
+  roots: SidebarThreadSummary[];
+  childrenByRootId: ReadonlyMap<ThreadId, readonly SidebarThreadSummary[]>;
+}
+
+const NO_THREAD_IDS: ReadonlySet<ThreadId> = new Set();
+
+export function groupActivityChildFamilies(
+  threads: readonly SidebarThreadSummary[],
+  detachedIds: ReadonlySet<ThreadId> = NO_THREAD_IDS,
+): ActivityChildFamilies {
+  const snoozedIds = new Set(
+    threads.filter((thread) => thread.snoozedUntil != null).map((thread) => thread.id),
+  );
+  const familyDetachedIds = new Set([...detachedIds, ...snoozedIds]);
+  for (const thread of threads) {
+    if (thread.sourceThreadId && snoozedIds.has(thread.sourceThreadId)) {
+      familyDetachedIds.add(thread.id);
+    }
+  }
+  const families = groupSidebarThreadFamilies(
+    nestAgentCreatedThreadEntries(threads, NO_THREAD_IDS, familyDetachedIds),
+  );
+  const roots: SidebarThreadSummary[] = [];
+  const childrenByRootId = new Map<ThreadId, readonly SidebarThreadSummary[]>();
+  for (const [root, ...descendants] of families) {
+    if (!root) continue;
+    roots.push(root.thread);
+    if (descendants.length > 0) {
+      childrenByRootId.set(
+        root.rowId,
+        descendants.map((entry) => entry.thread),
+      );
+    }
+  }
+  return { roots, childrenByRootId };
+}
+
+export function splitActivityFamilyChildren(
+  children: readonly SidebarThreadSummary[],
+  input: {
+    resolveTier: ActivityPriorityTierResolver;
+    activeThreadId: ThreadId | null;
+    showQuiet: boolean;
+  },
+): { visible: SidebarThreadSummary[]; quietCount: number } {
+  if (input.showQuiet) return { visible: [...children], quietCount: 0 };
+  const visible: SidebarThreadSummary[] = [];
+  let quietCount = 0;
+  for (const child of children) {
+    if (input.resolveTier(child) !== null || child.id === input.activeThreadId) {
+      visible.push(child);
+    } else {
+      quietCount += 1;
+    }
+  }
+  return { visible, quietCount };
+}
+
+export function expandActivityFamilyThreadIds(
+  threadIds: readonly ThreadId[],
+  visibleChildIdsByRootId: ReadonlyMap<ThreadId, readonly ThreadId[]>,
+): ThreadId[] {
+  if (visibleChildIdsByRootId.size === 0) return [...threadIds];
+  return threadIds.flatMap((id) => [id, ...(visibleChildIdsByRootId.get(id) ?? [])]);
+}
+
+function compareActivityPriority(
+  left: SidebarThreadSummary,
+  right: SidebarThreadSummary,
+  tierById: ReadonlyMap<ThreadId, ActivityPriorityTier>,
+): number {
+  return (
+    ACTIVITY_PRIORITY_TIER_RANK[tierById.get(left.id)!] -
+      ACTIVITY_PRIORITY_TIER_RANK[tierById.get(right.id)!] ||
+    resolveActivityRecencyMs(right) - resolveActivityRecencyMs(left) ||
+    compareThreadIds(left, right)
+  );
+}
+
+export interface ActivityPriorityState {
+  readonly threadIds: readonly ThreadId[];
+  readonly sortedAtMs: number;
+}
+
+export function resolveActivityPriority(input: {
+  candidates: readonly SidebarThreadSummary[];
+  resolveTier: ActivityPriorityTierResolver;
+  previous: ActivityPriorityState | null;
+  nowMs: number;
+}): { threads: SidebarThreadSummary[]; state: ActivityPriorityState } {
+  const candidateById = new Map(input.candidates.map((thread) => [thread.id, thread]));
+  const tierById = new Map<ThreadId, ActivityPriorityTier>();
+  for (const thread of input.candidates) {
+    const tier = input.resolveTier(thread);
+    if (tier !== null) tierById.set(thread.id, tier);
+  }
+  const byPriority = (left: SidebarThreadSummary, right: SidebarThreadSummary) =>
+    compareActivityPriority(left, right, tierById);
+
+  const previous = input.previous;
+  if (previous === null) {
+    const threads = input.candidates
+      .filter((thread) => tierById.has(thread.id))
+      .toSorted(byPriority);
+    return {
+      threads,
+      state: { threadIds: threads.map((thread) => thread.id), sortedAtMs: input.nowMs },
+    };
+  }
+
+  const listedIds = new Set(previous.threadIds);
+  const createdSinceSort: SidebarThreadSummary[] = [];
+  const joinedSinceSort: SidebarThreadSummary[] = [];
+  for (const thread of input.candidates) {
+    if (listedIds.has(thread.id) || !tierById.has(thread.id)) continue;
+    if (parseTimestampMs(thread.createdAt) > previous.sortedAtMs) createdSinceSort.push(thread);
+    else joinedSinceSort.push(thread);
+  }
+  const created = createdSinceSort.toSorted(
+    (left, right) =>
+      parseTimestampMs(right.createdAt) - parseTimestampMs(left.createdAt) ||
+      compareThreadIds(left, right),
+  );
+  const joined = joinedSinceSort.toSorted(byPriority);
+  const threads = [...created];
+  for (const threadId of previous.threadIds) {
+    const thread = candidateById.get(threadId);
+    if (thread) threads.push(thread);
+  }
+  threads.push(...joined);
+  // A row briefly not a candidate (Done then undone, a reconnect) keeps its slot so it returns where it was.
   return {
-    recent,
-    rest: active.filter((thread) => !recentThreadIds.has(thread.id)),
+    threads,
+    state: {
+      threadIds: [
+        ...created.map((thread) => thread.id),
+        ...previous.threadIds,
+        ...joined.map((thread) => thread.id),
+      ],
+      sortedAtMs: previous.sortedAtMs,
+    },
   };
 }
 
-/**
- * Rows a collapsible, paged Activity section mounts. The open thread is always
- * kept on screen, the way the classic project list reveals it past its page cap:
- * past the page it joins `visible`, and under a collapsed header it is returned
- * as `revealed` so the section can show it without expanding. Section state is
- * untouched, so the row drops back into place once another thread is opened.
- */
+export function excludeActivityPriorityThreads(
+  model: Pick<ActivityViewModel, "pinned" | "drafts" | "active">,
+  priority: readonly SidebarThreadSummary[],
+): Pick<ActivityViewModel, "pinned" | "drafts" | "active"> {
+  if (priority.length === 0) {
+    return { pinned: model.pinned, drafts: model.drafts, active: model.active };
+  }
+  const priorityIds = new Set(priority.map((thread) => thread.id));
+  const notInPriority = (thread: SidebarThreadSummary) => !priorityIds.has(thread.id);
+  return {
+    pinned: model.pinned.filter(notInPriority),
+    drafts: model.drafts.filter(notInPriority),
+    active: model.active.filter(notInPriority),
+  };
+}
+
+export function activityPriorityStatesEqual(
+  left: ActivityPriorityState | null,
+  right: ActivityPriorityState | null,
+): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  return (
+    left.sortedAtMs === right.sortedAtMs &&
+    left.threadIds.length === right.threadIds.length &&
+    left.threadIds.every((threadId, index) => threadId === right.threadIds[index])
+  );
+}
+
+function collectThreadsNeedingAttention(
+  threads: readonly SidebarThreadSummary[],
+  activeThreadId: ThreadId | null,
+  resolveTier: ActivityPriorityTierResolver,
+): { threads: SidebarThreadSummary[]; tierById: Map<ThreadId, ActivityPriorityTier> } {
+  const tierById = new Map<ThreadId, ActivityPriorityTier>();
+  const needing: SidebarThreadSummary[] = [];
+  for (const thread of threads) {
+    if (thread.id === activeThreadId || thread.snoozedUntil != null) continue;
+    if (!isActivityThread(thread)) continue;
+    const tier = resolveTier(thread);
+    if (tier !== "waiting" && tier !== "unread") continue;
+    tierById.set(thread.id, tier);
+    needing.push(thread);
+  }
+  return { threads: needing, tierById };
+}
+
+export function hasActivityNeedingAttention(
+  threads: readonly SidebarThreadSummary[],
+  activeThreadId: ThreadId | null,
+  resolveTier: ActivityPriorityTierResolver,
+): boolean {
+  return collectThreadsNeedingAttention(threads, activeThreadId, resolveTier).threads.length > 0;
+}
+
+export function findNextThreadNeedingAttention(
+  threads: readonly SidebarThreadSummary[],
+  activeThreadId: ThreadId | null,
+  resolveTier: ActivityPriorityTierResolver,
+): ThreadId | null {
+  const needing = collectThreadsNeedingAttention(threads, null, resolveTier);
+  const ordered = needing.threads.toSorted((left, right) =>
+    compareActivityPriority(left, right, needing.tierById),
+  );
+  if (ordered.length === 0) return null;
+  const currentIndex = ordered.findIndex((thread) => thread.id === activeThreadId);
+  const next = ordered[(currentIndex + 1) % ordered.length];
+  return next && next.id !== activeThreadId ? next.id : null;
+}
+
 export function resolveActivitySectionRows<T extends Pick<SidebarThreadSummary, "id">>(
   rows: readonly T[],
   options: { open: boolean; previewLimit: number; activeThreadId: ThreadId | null },
@@ -423,18 +635,13 @@ export function resolveActivitySectionRows<T extends Pick<SidebarThreadSummary, 
   return { visible, revealed: [] };
 }
 
-/**
- * Computes the rows that are actually mounted in Activity render order. The
- * Sidebar consumes this same list for jump shortcuts, next/previous navigation,
- * prewarming, and live PR refreshes so hidden classic-project state cannot leak
- * into the Activity surface.
- */
+/** The sidebar uses this same list for jump shortcuts, navigation, prewarming and PR refreshes so hidden classic-project state cannot leak in. */
 export function collectVisibleActivityThreadIds(input: {
   groupMode: ActivityGroupMode;
   pinnedOpen: boolean;
   pinned: readonly SidebarThreadSummary[];
+  priority: readonly SidebarThreadSummary[];
   drafts: readonly SidebarThreadSummary[];
-  recent: readonly SidebarThreadSummary[];
   today: readonly SidebarThreadSummary[];
   yesterday: readonly SidebarThreadSummary[];
   earlierOpen: boolean;
@@ -442,7 +649,6 @@ export function collectVisibleActivityThreadIds(input: {
   projectGroups: readonly (readonly SidebarThreadSummary[])[];
   settledOpen: boolean;
   settled: readonly SidebarThreadSummary[];
-  /** The open thread shown under a collapsed header; mounted whatever the section state. */
   revealed?: {
     pinned: readonly SidebarThreadSummary[];
     earlier: readonly SidebarThreadSummary[];
@@ -455,7 +661,7 @@ export function collectVisibleActivityThreadIds(input: {
   if (input.groupMode === "project") {
     for (const group of input.projectGroups) visible.push(...group);
   } else {
-    visible.push(...input.drafts, ...input.recent, ...input.today, ...input.yesterday);
+    visible.push(...input.priority, ...input.drafts, ...input.today, ...input.yesterday);
     if (input.earlierOpen) visible.push(...input.earlier);
     if (input.revealed) visible.push(...input.revealed.earlier);
   }
@@ -464,7 +670,6 @@ export function collectVisibleActivityThreadIds(input: {
   return [...new Set(visible.map((thread) => thread.id))];
 }
 
-/** Threads "Mark all as read" should visit: eligible feed rows with an unseen completion. */
 export function collectUnreadActivityThreads(
   threads: readonly SidebarThreadSummary[],
 ): SidebarThreadSummary[] {
@@ -476,11 +681,7 @@ export function collectUnreadActivityThreads(
   );
 }
 
-/**
- * The visit that reads an activity thread: its latest completion, or the snooze reminder
- * when the chat came back from snooze after it. Like opening the chat, this uses the
- * server's reminder time rather than this device's clock.
- */
+/** Uses the server's reminder time rather than this device's clock, like opening the chat does. */
 export function resolveActivityThreadReadAt(thread: SidebarThreadSummary): string | undefined {
   const completedAt = thread.latestTurn?.completedAt ?? undefined;
   const reminderAt = thread.snoozeReminderAt ?? undefined;
@@ -490,10 +691,11 @@ export function resolveActivityThreadReadAt(thread: SidebarThreadSummary): strin
     : reminderAt;
 }
 
-/** The open thread is already being read even if its visited timestamp update is one render late. */
-export function hasUnreadActivity(
+export function markActivityThreadsRead(
   threads: readonly SidebarThreadSummary[],
-  activeThreadId: ThreadId | null,
-): boolean {
-  return collectUnreadActivityThreads(threads).some((thread) => thread.id !== activeThreadId);
+  onMarkThreadRead: (threadId: ThreadId, readAt: string | undefined) => void,
+): void {
+  for (const thread of threads) {
+    onMarkThreadRead(thread.id, resolveActivityThreadReadAt(thread));
+  }
 }

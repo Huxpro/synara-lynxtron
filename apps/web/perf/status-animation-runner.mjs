@@ -1,6 +1,3 @@
-// Isolated macOS status-animation probe: node apps/web/perf/status-animation-runner.mjs <artifacts>.
-// Expects baseline-dist and status-dist production perf builds inside <artifacts>.
-// Uses synthetic content and its own Electron profile; never connects to Synara or a provider.
 import { createRequire } from "node:module";
 import { writeFileSync, readdirSync, statSync } from "node:fs";
 import { resolve, join } from "node:path";
@@ -14,7 +11,7 @@ const electronPath = createRequire(join(root, "apps/desktop/package.json"))("ele
 const assets = join(artifacts, "baseline-dist/assets");
 const css = readdirSync(assets)
   .filter((file) => file.endsWith(".css"))
-  .sort((a, b) => statSync(join(assets, b)).size - statSync(join(assets, a)).size)[0];
+  .toSorted((a, b) => statSync(join(assets, b)).size - statSync(join(assets, a)).size)[0];
 const fixture = join(artifacts, "status.html");
 writeFileSync(
   fixture,
@@ -63,7 +60,7 @@ try {
         const finalAssets = join(artifacts, "status-dist/assets");
         const finalCss = readdirSync(finalAssets)
           .filter((f) => f.endsWith(".css"))
-          .sort(
+          .toSorted(
             (a, b) => statSync(join(finalAssets, b)).size - statSync(join(finalAssets, a)).size,
           )[0];
         await page.evaluate(

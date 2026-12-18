@@ -1,7 +1,4 @@
-// FILE: appSnapAttach.ts
-// Purpose: Shared completion flow for an AppSnap capture once its target thread is known.
-// Layer: Web composer domain
-// Depends on: composer draft image intake, toast notifications, and optional bridge acknowledgement.
+import { readExecutionContext } from "./lib/hosts/executionContext";
 
 import type { DesktopAppSnapCapture, ThreadId } from "@synara/contracts";
 
@@ -13,6 +10,8 @@ export async function attachAppSnapCapture(
   capture: DesktopAppSnapCapture,
   acknowledge?: () => Promise<void>,
 ): Promise<"persisted" | "unverified"> {
+  if (readExecutionContext()?.remote)
+    throw new Error("AppSnap is unavailable for remote workspaces.");
   const persistenceResult = await insertAppSnapCaptureIntoDraft(threadId, capture);
 
   const unverifiedDescription =

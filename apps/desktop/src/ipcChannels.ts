@@ -1,13 +1,10 @@
-// FILE: ipcChannels.ts
-// Purpose: Defines the data-only IPC channel contract shared by Electron main and preload.
-// Layer: Desktop IPC contract
-
 export const DESKTOP_IPC_CHANNELS = {
   pickFolder: "desktop:pick-folder",
   saveFile: "desktop:save-file",
   confirm: "desktop:confirm",
   setTheme: "desktop:set-theme",
   setWindowMaterial: "desktop:set-window-material",
+  windowTranslucency: "desktop:window-translucency",
   getAppIcon: "desktop:get-app-icon",
   setAppIcon: "desktop:set-app-icon",
   contextMenu: "desktop:context-menu",
@@ -26,18 +23,39 @@ export const DESKTOP_IPC_CHANNELS = {
   windowState: "desktop:window-state",
   customTitleBarGetState: "desktop:custom-title-bar-get-state",
   customTitleBarSetPreference: "desktop:custom-title-bar-set-preference",
+  customTitleBarSetRoundedCorners: "desktop:custom-title-bar-set-rounded-corners",
   customTitleBarRelaunch: "desktop:custom-title-bar-relaunch",
+  keepAwake: {
+    getState: "desktop:keep-awake-get-state",
+    setEnabled: "desktop:keep-awake-set-enabled",
+    setRemoteAccessAllowed: "desktop:keep-awake-set-remote-access-allowed",
+  },
+  notchIsland: {
+    getState: "desktop:notch-island-get-state",
+    setEnabled: "desktop:notch-island-set-enabled",
+    setEntitled: "desktop:notch-island-set-entitled",
+    publishSnapshot: "desktop:notch-island-publish-snapshot",
+    publishChat: "desktop:notch-island-publish-chat",
+    chatCommand: "desktop:notch-island-chat-command",
+  },
+  miniChat: {
+    open: "desktop:mini-chat-open",
+    setCompact: "desktop:mini-chat-set-compact",
+    setCompactHeight: "desktop:mini-chat-set-compact-height",
+    dockChat: "desktop:mini-chat-dock-chat",
+    openThreadInApp: "desktop:mini-chat-open-thread-in-app",
+  },
   menuAction: "desktop:menu-action",
   setMenuShortcuts: "desktop:set-menu-shortcuts",
+  setAttentionBadgeCount: "desktop:set-attention-badge-count",
+  quickChat: {
+    setShortcuts: "desktop:quick-chat-set-shortcuts",
+  },
   quitConfirmationRequest: "desktop:quit-confirmation-request",
   quitConfirmationResponse: "desktop:quit-confirmation-response",
-  beta: {
-    getState: "desktop:beta-get-state",
-    launch: "desktop:beta-launch",
-    install: "desktop:beta-install",
-    importAndLaunch: "desktop:beta-import-and-launch",
-    leave: "desktop:beta-leave",
-  },
+  quitConfirmationBegin: "desktop:quit-confirmation-begin",
+  quitConfirmationRepeat: "desktop:quit-confirmation-repeat",
+  quitConfirmationWithdrawn: "desktop:quit-confirmation-withdrawn",
   betaDiagnostics: {
     enabled: "desktop:beta-diagnostics-enabled",
     rendererReady: "desktop:beta-diagnostics-renderer-ready",
@@ -45,6 +63,11 @@ export const DESKTOP_IPC_CHANNELS = {
     recordActivity: "desktop:beta-diagnostics-record-activity",
     reportIssue: "desktop:beta-diagnostics-report-issue",
     getReportStatus: "desktop:beta-diagnostics-report-status",
+  },
+  productAnalytics: {
+    getState: "desktop:product-analytics-get-state",
+    setEnabled: "desktop:product-analytics-set-enabled",
+    track: "desktop:product-analytics-track",
   },
   updateState: "desktop:update-state",
   updateGetState: "desktop:update-get-state",
@@ -55,9 +78,13 @@ export const DESKTOP_IPC_CHANNELS = {
   notificationsShow: "desktop:notifications-show",
   zoomFactor: "desktop:zoom-factor",
   zoomFactorChanged: "desktop:zoom-factor-changed",
+  remoteResourceUrl: "desktop:remote-resource-url",
   wsUrl: "desktop:get-ws-url",
+  backendReady: "desktop:backend-ready",
   transcribeVoice: "desktop:server-transcribe-voice",
   computerPreviewFrame: "computerPreview.frame",
+  computerPreviewSubscribe: "desktop:computer-preview-subscribe",
+  computerPreviewUnsubscribe: "desktop:computer-preview-unsubscribe",
   computerSetCursorStyle: "desktop:computer-set-cursor-style",
   audioLevel: {
     setSource: "desktop:audio-level-set-source",
@@ -141,6 +168,5 @@ export const DESKTOP_IPC_CHANNELS = {
 export const BROWSER_IPC_CHANNELS = DESKTOP_IPC_CHANNELS.browser;
 export const BROWSER_ANNOTATION_GUEST_COMMAND_CHANNEL = "desktop:browser-annotations-guest-command";
 export const APPSNAP_IPC_CHANNELS = DESKTOP_IPC_CHANNELS.appSnap;
-export const BETA_IPC_CHANNELS = DESKTOP_IPC_CHANNELS.beta;
 export const DESKTOP_WS_URL_CHANNEL = DESKTOP_IPC_CHANNELS.wsUrl;
 export const SERVER_TRANSCRIBE_VOICE_CHANNEL = DESKTOP_IPC_CHANNELS.transcribeVoice;

@@ -1,11 +1,75 @@
-import { Schema, Struct } from "effect";
 import {
+  CanvasStreamEvent,
+  CanvasBindChatInput,
+  CanvasCreateInput,
+  CanvasDuplicateInput,
+  CanvasListInput,
+  CanvasPageChangeInput,
+  CanvasPageLayoutInput,
+  CanvasResourceUpdateInput,
+  CanvasWorkInput,
+  CanvasAddFontInput,
+  CanvasAssetInput,
+  CanvasCopyAssetsInput,
+  CanvasCommentChangeInput,
+  CanvasEditLayersInput,
+  CanvasImportImageInput,
+  CanvasRestoreFramesInput,
+  CanvasRestoreTurnInput,
+  CanvasSubmitRenderInput,
+  CanvasChatSelectionInput,
+  CanvasTurnActivityInput,
+} from "./canvasLibrary";
+import {
+  AccountSaveInboxRecapInput,
+  ListSavedInboxRecapsInput,
+  SavedInboxRecapIdInput,
+} from "./inboxRecaps";
+import { RemoteAgentCall } from "./remoteAgentGateway";
+import {
+  RemoteThreadHandoffInput,
+  RemoteThreadHandoffReceiveInput,
+  RemoteThreadHandoffSource,
+  RemoteThreadHandoffWorkspaceInput,
+} from "./remoteThreadHandoff";
+import { RemoteAccessInput } from "./remotePairing";
+import { Schema, Struct } from "effect";
+import { ServerDesktopUpdateInput } from "./desktopUpdate";
+import { EditorDebugStartInput, EditorDebugActionInput, EditorDebugPollInput } from "./editorDebug";
+import { EditorIntelligenceInput } from "./editorIntelligence";
+import {
+  FindProjectImportSessionsInput,
   LoadProjectImportHistoryInput,
   ImportProjectInput,
   ListProjectImportsInput,
+  ListProjectImportThreadsInput,
 } from "./projectImport";
-import { NonNegativeInt, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas";
+import {
+  boundedTrimmedNonEmptyString,
+  NonNegativeInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas";
 
+import {
+  ACCOUNT_NAME_MAX_LENGTH,
+  AccountHost,
+  AccountDeleteInput,
+  AccountAuthenticateOtpInput,
+  AccountBeginSsoInput,
+  AccountCompleteSsoInput,
+  AccountOpenVerificationUrlInput,
+  AccountSendOtpInput,
+  AccountUpdateProfileInput,
+  AccountUploadAvatarInput,
+} from "./account";
+import { LinkDeviceApproveRequest } from "./hostAuth";
+import { EndHostSessionInput } from "./hostSessions";
+import { HostsConnectInput, HostsDisconnectInput } from "./hostConnection";
+import { ConfirmSyncKeyPairingRequest, SyncKeyPairingRequest } from "./hostSecrets";
+import { AccountUsageSummaryInput } from "./accountUsage";
+import { AccountBillingCheckoutRequest } from "./accountBilling";
 import {
   AutomationCancelRunInput,
   AutomationArchiveRunInput,
@@ -20,6 +84,7 @@ import {
   AutomationUpdateInput,
 } from "./automation";
 import { TodoCreateInput, TodoDeleteInput, TodoStreamEvent, TodoUpdateInput } from "./todo";
+import { SecretRequestAnswerStruct } from "./secretRequest";
 import {
   ProjectAgentConfigureInput,
   ProjectAgentLinkProjectInput,
@@ -55,6 +120,34 @@ import {
   ProjectAgentLibraryStatusInput,
   ProjectAgentResolveWorkerInput,
 } from "./projectAgent";
+import {
+  MateStreamEvent,
+  MatesCancelDelegationInput,
+  MatesCardActionInput,
+  MatesCreateInput,
+  MatesEnsureMainInput,
+  MatesListInput,
+  MatesMergeInput,
+  MatesMergeProofInput,
+  MatesRemoveInput,
+  MatesStopAllInput,
+  MatesReactInput,
+  MatesMarkReadInput,
+  MatesAddRuleInput,
+  MatesRemoveRuleInput,
+  MatesSubscribeInput,
+  MatesSuggestInput,
+  MatesUpdateBranchInput,
+  MatesUpdateInput,
+  MatesUpdateSettingsInput,
+} from "./mates";
+import {
+  ChatRecapStreamEvent,
+  ChatRecapsListInput,
+  ChatRecapsMarkAllReadInput,
+  ChatRecapsMarkReadInput,
+  ChatRecapsSubscribeInput,
+} from "./chatRecaps";
 import {
   ClientOrchestrationCommand,
   OrchestrationEvent,
@@ -97,6 +190,7 @@ import {
   GitPullRequestSnapshotInput,
   GitReadWorkingTreeDiffInput,
   GitRemoveWorktreeInput,
+  GitRunWorktreeSetupInput,
   GitRemoveIndexLockInput,
   GitRunStackedActionInput,
   GitStageFilesInput,
@@ -130,6 +224,7 @@ import {
   ProjectPrewarmSearchIndexInput,
   ProjectResolveWorkspaceFileReferencesInput,
   ProjectResolveOutOfRootFileReferenceInput,
+  ProjectResolveEntryInput,
   ProjectRunDevServerInput,
   ProjectSearchEntriesInput,
   ProjectSearchContentInput,
@@ -138,7 +233,9 @@ import {
   ProjectWriteFileInput,
 } from "./project";
 import { StudioListThreadOutputsInput } from "./studio";
-import { FilesystemBrowseInput } from "./filesystem";
+import { ArtifactRequest } from "./artifact";
+import { OrchestrationGetInlineVisualInput } from "./inlineVisual";
+import { FilesystemBrowseInput, FilesystemCreateFolderInput } from "./filesystem";
 import {
   DEVICE_WS_CHANNELS,
   DEVICE_WS_METHODS,
@@ -170,6 +267,7 @@ import {
   ServerEditKeybindingsInput,
   ServerReadThreadDiagnosticsInput,
   ServerGenerateAutomationIntentInput,
+  ServerGenerateComposerPredictionInput,
   ServerGenerateThreadRecapInput,
   ServerKeepAwakeUpdatedPayload,
   ServerLifecycleStreamEvent,
@@ -180,6 +278,7 @@ import {
   ServerListProviderUsageInput,
   ServerProviderStatusesUpdatedPayload,
   ServerSettingsUpdatedPayload,
+  ServerPreviewWebsiteInput,
   ServerStopLocalServerInput,
   ServerVoicePrewarmInput,
   ServerVoiceTranscriptionInput,
@@ -188,6 +287,7 @@ import {
   StatsGetProfileStatsInput,
   StatsGetProfileTokenStatsInput,
   StatsGetRecapInput,
+  StatsGetUsageAnalyticsInput,
 } from "./stats";
 import {
   ProviderListCommandsInput,
@@ -199,10 +299,11 @@ import {
   ProviderListSkillsInput,
   ProviderSkillsCatalogInput,
 } from "./providerDiscovery";
-import { ProviderCompactThreadInput } from "./provider";
+import { ProviderCompactThreadInput, ProviderPrewarmThreadInput } from "./provider";
 import {
   PullRequestActionInput,
   PullRequestCommentInput,
+  PullRequestEditTitleInput,
   PullRequestDetailInput,
   PullRequestSetPinnedInput,
 } from "./pullRequests";
@@ -214,29 +315,64 @@ import {
 } from "./githubInbox";
 import {
   ExternalMcpCreateIntegrationInput,
-  ExternalMcpUpdateIntegrationInput,
   ExternalMcpRefreshPairingInput,
   ExternalMcpRevokeIntegrationInput,
 } from "./externalMcp";
+import {
+  McpConnectorConnectInput,
+  McpConnectorDisconnectInput,
+  McpConnectorResolveProposalInput,
+  McpConnectorGetProposalInput,
+  McpConnectorCompleteAuthorizationInput,
+} from "./mcpConnectors";
 import {
   GitHubProjectProvisionInput,
   GitHubProjectProvisionProgressEvent,
 } from "./githubProjectProvisioning";
 
-// ── WebSocket RPC Method Names ───────────────────────────────────────
+const HostsEntityId = boundedTrimmedNonEmptyString(256);
+
+export const HostsUpdateInput = Schema.Struct({
+  hostId: HostsEntityId,
+  discoverable: Schema.optional(Schema.Boolean),
+  name: Schema.optional(boundedTrimmedNonEmptyString(ACCOUNT_NAME_MAX_LENGTH)),
+});
+export type HostsUpdateInput = typeof HostsUpdateInput.Type;
+
+export const HostsHostInput = Schema.Struct({ hostId: HostsEntityId });
+export type HostsHostInput = typeof HostsHostInput.Type;
+
+export const HostsRevokeDeviceInput = Schema.Struct({ deviceId: HostsEntityId });
+export type HostsRevokeDeviceInput = typeof HostsRevokeDeviceInput.Type;
+
+export const HostsEnrollmentResult = Schema.Struct({
+  host: Schema.NullOr(AccountHost),
+  organizationMemberCount: Schema.NullOr(NonNegativeInt),
+  discoverabilityAcknowledged: Schema.Boolean,
+});
+export type HostsEnrollmentResult = typeof HostsEnrollmentResult.Type;
 
 export const WS_METHODS = {
-  // Project registry methods
+  agentGatewayCall: "agentGateway.call",
+  remoteThreadHandoff: "orchestration.remoteThreadHandoff",
+  remoteThreadHandoffExport: "orchestration.remoteThreadHandoffExport",
+  remoteThreadHandoffReceive: "orchestration.remoteThreadHandoffReceive",
+  remoteThreadHandoffWorkspace: "orchestration.remoteThreadHandoffWorkspace",
   projectsDiscoverScripts: "projects.discoverScripts",
   projectsListDirectories: "projects.listDirectories",
   projectsSearchEntries: "projects.searchEntries",
   projectsSearchLocalEntries: "projects.searchLocalEntries",
   projectsSearchContent: "projects.searchContent",
   projectsPrewarmSearchIndex: "projects.prewarmSearchIndex",
+  editorIntelligence: "editor.intelligence",
+  editorDebugStart: "editor.debug.start",
+  editorDebugAction: "editor.debug.action",
+  editorDebugPoll: "editor.debug.poll",
   projectsReadFile: "projects.readFile",
   projectsSubscribeFileChange: "projects.subscribeFileChange",
   projectsResolveWorkspaceFileReferences: "projects.resolveWorkspaceFileReferences",
   projectsResolveOutOfRootFileReference: "projects.resolveOutOfRootFileReference",
+  projectsResolveEntry: "projects.resolveEntry",
   projectsCreateLocalFilePreviewGrant: "projects.createLocalFilePreviewGrant",
   projectsInspectPdf: "projects.inspectPdf",
   projectsWriteFile: "projects.writeFile",
@@ -246,16 +382,13 @@ export const WS_METHODS = {
   subscribeProjectDevServerEvents: "projects.subscribeDevServerEvents",
   projectsProvisionFromGitHub: "projects.provisionFromGitHub",
 
-  // Studio methods
   studioListThreadOutputs: "studio.listThreadOutputs",
 
-  // Filesystem browse methods
   filesystemBrowse: "filesystem.browse",
+  filesystemCreateFolder: "filesystem.createFolder",
 
-  // Shell methods
   shellOpenInEditor: "shell.openInEditor",
 
-  // Git methods
   gitPull: "git.pull",
   gitGithubRepository: "git.githubRepository",
   gitStatus: "git.status",
@@ -271,6 +404,7 @@ export const WS_METHODS = {
   gitCreateWorktree: "git.createWorktree",
   gitCreateDetachedWorktree: "git.createDetachedWorktree",
   gitRemoveWorktree: "git.removeWorktree",
+  gitRunWorktreeSetup: "git.runWorktreeSetup",
   gitCreateBranch: "git.createBranch",
   gitCheckout: "git.checkout",
   gitStashAndCheckout: "git.stashAndCheckout",
@@ -285,7 +419,6 @@ export const WS_METHODS = {
   gitPullRequestSnapshot: "git.pullRequestSnapshot",
   gitPreparePullRequestThread: "git.preparePullRequestThread",
 
-  // GitHub inbox and global pull request methods
   githubInboxList: "githubInbox.list",
   githubInboxIssueDetail: "githubInbox.issueDetail",
   githubInboxIssueComment: "githubInbox.issueComment",
@@ -293,11 +426,11 @@ export const WS_METHODS = {
   pullRequestsDiff: "pullRequests.diff",
   pullRequestsAction: "pullRequests.action",
   pullRequestsComment: "pullRequests.comment",
+  pullRequestsEditTitle: "pullRequests.editTitle",
   pullRequestsSetPinned: "pullRequests.setPinned",
   pullRequestsGetAutoFix: "pullRequests.getAutoFix",
   pullRequestsSetAutoFix: "pullRequests.setAutoFix",
 
-  // Terminal methods
   terminalOpen: "terminal.open",
   terminalWrite: "terminal.write",
   terminalAckOutput: "terminal.ackOutput",
@@ -306,20 +439,29 @@ export const WS_METHODS = {
   terminalRestart: "terminal.restart",
   terminalClose: "terminal.close",
 
-  // Server meta
   serverGetRuntimeStatus: "server.getRuntimeStatus",
   serverGetConfig: "server.getConfig",
   serverGetEnvironment: "server.getEnvironment",
+  serverDesktopUpdateStatus: "server.desktopUpdateStatus",
+  serverDesktopUpdate: "server.desktopUpdate",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverRefreshProviders: "server.refreshProviders",
   serverUpdateProvider: "server.updateProvider",
   serverListExternalMcpIntegrations: "server.listExternalMcpIntegrations",
   serverCreateExternalMcpIntegration: "server.createExternalMcpIntegration",
-  serverUpdateExternalMcpIntegration: "server.updateExternalMcpIntegration",
   serverRevokeExternalMcpIntegration: "server.revokeExternalMcpIntegration",
   serverRefreshExternalMcpPairing: "server.refreshExternalMcpPairing",
+  serverListMcpConnectors: "server.listMcpConnectors",
+  serverListMcpConnectorProposals: "server.listMcpConnectorProposals",
+  serverResolveMcpConnectorProposal: "server.resolveMcpConnectorProposal",
+  serverGetMcpConnectorProposal: "server.getMcpConnectorProposal",
+  serverCompleteMcpConnectorAuthorization: "server.completeMcpConnectorAuthorization",
+  serverConnectMcpConnector: "server.connectMcpConnector",
+  serverDisconnectMcpConnector: "server.disconnectMcpConnector",
+  serverGetMcpConnectorSetup: "server.getMcpConnectorSetup",
   serverListWorktrees: "server.listWorktrees",
+  serverPreviewWebsite: "server.previewWebsite",
   serverListLocalServers: "server.listLocalServers",
   serverStopLocalServer: "server.stopLocalServer",
   serverGetProviderUsageSnapshot: "server.getProviderUsageSnapshot",
@@ -328,11 +470,13 @@ export const WS_METHODS = {
   statsGetProfileStats: "stats.getProfileStats",
   statsGetProfileTokenStats: "stats.getProfileTokenStats",
   statsGetRecap: "stats.getRecap",
+  statsGetUsageAnalytics: "stats.getUsageAnalytics",
   serverGetDiagnostics: "server.getDiagnostics",
   serverReadThreadDiagnostics: "server.readThreadDiagnostics",
   serverPrewarmVoice: "server.prewarmVoice",
   serverTranscribeVoice: "server.transcribeVoice",
   serverGenerateThreadRecap: "server.generateThreadRecap",
+  serverGenerateComposerPrediction: "server.generateComposerPrediction",
   serverGenerateAutomationIntent: "server.generateAutomationIntent",
   serverUpsertKeybinding: "server.upsertKeybinding",
   serverEditKeybindings: "server.editKeybindings",
@@ -342,13 +486,12 @@ export const WS_METHODS = {
   subscribeServerKeepAwake: "server.subscribeKeepAwake",
   subscribeServerSettings: "server.subscribeSettings",
 
-  // Streaming subscriptions
   subscribeTerminalEvents: "terminal.subscribeEvents",
   subscribeOrchestrationDomainEvents: "orchestration.subscribeDomainEvents",
 
-  // Provider discovery
   providerGetComposerCapabilities: "provider.getComposerCapabilities",
   providerCompactThread: "provider.compactThread",
+  providerPrewarmThread: "provider.prewarmThread",
   providerListCommands: "provider.listCommands",
   providerListSkills: "provider.listSkills",
   providerListSkillsCatalog: "provider.listSkillsCatalog",
@@ -357,7 +500,47 @@ export const WS_METHODS = {
   providerListModels: "provider.listModels",
   providerListAgents: "provider.listAgents",
 
-  // Automation methods
+  accountStatus: "account.status",
+  accountRecordOpening: "account.recordOpening",
+  accountBillingStatus: "account.billingStatus",
+  accountBillingCheckout: "account.billingCheckout",
+  accountBillingPortal: "account.billingPortal",
+  accountSendOtp: "account.sendOtp",
+  accountAuthenticateOtp: "account.authenticateOtp",
+  accountBeginSso: "account.beginSso",
+  accountCompleteSso: "account.completeSso",
+  accountCancelSso: "account.cancelSso",
+  accountUsageSummary: "account.usageSummary",
+  accountSaveInboxRecap: "account.saveInboxRecap",
+  accountListInboxRecaps: "account.listInboxRecaps",
+  accountDeleteInboxRecap: "account.deleteInboxRecap",
+  accountUpdateProfile: "account.updateProfile",
+  accountUploadAvatar: "account.uploadAvatar",
+  accountDeleteAvatar: "account.deleteAvatar",
+  accountDelete: "account.delete",
+  accountSignOut: "account.signOut",
+  accountOpenVerificationUrl: "account.openVerificationUrl",
+
+  hostsList: "hosts.list",
+  hostsUpdate: "hosts.update",
+  hostsDelete: "hosts.delete",
+  hostsListDevices: "hosts.listDevices",
+  hostsRevokeDevice: "hosts.revokeDevice",
+  hostsApproveDeviceLink: "hosts.approveDeviceLink",
+  hostsRequestGrant: "hosts.requestGrant",
+  hostsEnrollment: "hosts.enrollment",
+  hostsUnlinkLocalHost: "hosts.unlinkLocalHost",
+  hostsListSessions: "hosts.listSessions",
+  hostsEndSession: "hosts.endSession",
+  hostsBeginSyncKeyPairing: "hosts.beginSyncKeyPairing",
+  hostsOfferSyncKey: "hosts.offerSyncKey",
+  hostsReceiveSyncKey: "hosts.receiveSyncKey",
+  hostsConfirmSyncKey: "hosts.confirmSyncKey",
+  hostsRemoteAccess: "hosts.remoteAccess",
+  hostsConnect: "hosts.connect",
+  hostsDisconnect: "hosts.disconnect",
+  hostsListConnections: "hosts.listConnections",
+
   automationList: "automation.list",
   automationGetMemory: "automation.getMemory",
   automationCreate: "automation.create",
@@ -370,12 +553,35 @@ export const WS_METHODS = {
   automationResolveProposal: "automation.resolveProposal",
   subscribeAutomationEvents: "automation.subscribe",
 
-  // Todo methods (the Tasks view)
+  subscribeCanvasEvents: "canvas.subscribe",
+  canvasList: "canvas.list",
+  canvasGet: "canvas.get",
+  canvasGetAsset: "canvas.getAsset",
+  canvasCopyAssets: "canvas.copyAssets",
+  canvasCreate: "canvas.create",
+  canvasCreateFolder: "canvas.createFolder",
+  canvasUpdate: "canvas.update",
+  canvasDuplicate: "canvas.duplicate",
+  canvasChangePages: "canvas.changePages",
+  canvasBindChat: "canvas.bindChat",
+  canvasLayout: "canvas.layout",
+  canvasEditLayers: "canvas.editLayers",
+  canvasRestoreFrames: "canvas.restoreFrames",
+  canvasChangeComments: "canvas.changeComments",
+  canvasImportImage: "canvas.importImage",
+  canvasFontCatalog: "canvas.fontCatalog",
+  canvasAddFont: "canvas.addFont",
+  canvasTurnActivity: "canvas.turnActivity",
+  canvasRestoreTurn: "canvas.restoreTurn",
+  canvasSubmitRender: "canvas.submitRender",
+  canvasSetChatSelection: "canvas.setChatSelection",
   todoList: "todo.list",
   todoCreate: "todo.create",
   todoUpdate: "todo.update",
   todoDelete: "todo.delete",
   subscribeTodoEvents: "todo.subscribe",
+
+  secretRequestAnswer: "secretRequest.answer",
   projectAgentGetOverview: "projectAgent.getOverview",
   projectAgentListSummaries: "projectAgent.listSummaries",
   projectAgentConfigure: "projectAgent.configure",
@@ -414,12 +620,36 @@ export const WS_METHODS = {
   projectAgentLibraryStatus: "projectAgent.library.status",
   projectAgentResolveWorker: "projectAgent.resolveWorker",
   subscribeProjectAgentEvents: "projectAgent.subscribe",
-} as const;
 
-// ── Push Event Channels ──────────────────────────────────────────────
+  matesList: "mates.list",
+  matesEnsureMain: "mates.ensureMain",
+  matesCreate: "mates.create",
+  matesUpdate: "mates.update",
+  matesRemove: "mates.remove",
+  matesUpdateSettings: "mates.updateSettings",
+  matesCardAction: "mates.cardAction",
+  matesSuggest: "mates.suggest",
+  matesCancelDelegation: "mates.cancelDelegation",
+  matesMergeProof: "mates.mergeProof",
+  matesMerge: "mates.merge",
+  matesUpdateBranch: "mates.updateBranch",
+  matesApplyLocal: "mates.applyLocal",
+  matesStopAll: "mates.stopAll",
+  matesReact: "mates.react",
+  matesMarkRead: "mates.markRead",
+  matesAddRule: "mates.addRule",
+  matesRemoveRule: "mates.removeRule",
+  subscribeMatesEvents: "mates.subscribe",
+
+  inboxRecapsList: "inbox.recaps.list",
+  inboxRecapsMarkRead: "inbox.recaps.markRead",
+  inboxRecapsMarkAllRead: "inbox.recaps.markAllRead",
+  subscribeInboxRecapsEvents: "inbox.recaps.subscribe",
+} as const;
 
 export const WS_CHANNELS = {
   automationEvent: "automation.event",
+  canvasEvent: "canvas.event",
   todoEvent: "todo.event",
   gitActionProgress: "git.actionProgress",
   gitWorktreeSetupProgress: "git.worktreeSetupProgress",
@@ -427,6 +657,8 @@ export const WS_CHANNELS = {
   terminalEvent: "terminal.event",
   projectDevServerEvent: "project.devServerEvent",
   projectAgentEvent: "projectAgent.event",
+  matesEvent: "mates.event",
+  inboxRecapsEvent: "inbox.recaps.event",
   serverWelcome: "server.welcome",
   serverMaintenanceUpdated: "server.maintenanceUpdated",
   serverConfigUpdated: "server.configUpdated",
@@ -434,8 +666,6 @@ export const WS_CHANNELS = {
   serverKeepAwakeUpdated: "server.keepAwakeUpdated",
   serverSettingsUpdated: "server.settingsUpdated",
 } as const;
-
-// -- Tagged Union of all request body schemas ─────────────────────────
 
 const tagRequestBody = <const Tag extends string, const Fields extends Schema.Struct.Fields>(
   tag: Tag,
@@ -448,7 +678,6 @@ const tagRequestBody = <const Tag extends string, const Fields extends Schema.St
   );
 
 const WebSocketRequestBody = Schema.Union([
-  // Orchestration methods
   tagRequestBody(
     ORCHESTRATION_WS_METHODS.dispatchCommand,
     Schema.Struct({ command: ClientOrchestrationCommand }),
@@ -456,6 +685,11 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(ORCHESTRATION_WS_METHODS.importThread, OrchestrationImportThreadInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.settleTurnDispatch, OrchestrationSettleTurnDispatchInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.listProjectImports, ListProjectImportsInput),
+  tagRequestBody(ORCHESTRATION_WS_METHODS.listProjectImportThreads, ListProjectImportThreadsInput),
+  tagRequestBody(
+    ORCHESTRATION_WS_METHODS.findProjectImportSessions,
+    FindProjectImportSessionsInput,
+  ),
   tagRequestBody(ORCHESTRATION_WS_METHODS.importProject, ImportProjectInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.loadProjectImportHistory, LoadProjectImportHistoryInput),
   tagRequestBody(
@@ -472,19 +706,24 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(ORCHESTRATION_WS_METHODS.repairState, OrchestrationRepairStateInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.getTurnDiff, OrchestrationGetTurnDiffInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.getFullThreadDiff, OrchestrationGetFullThreadDiffInput),
+  tagRequestBody(ORCHESTRATION_WS_METHODS.artifact, ArtifactRequest),
+  tagRequestBody(ORCHESTRATION_WS_METHODS.getInlineVisual, OrchestrationGetInlineVisualInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.replayEvents, OrchestrationReplayEventsInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.subscribeShell, OrchestrationSubscribeShellInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.unsubscribeShell, OrchestrationUnsubscribeShellInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.subscribeThread, OrchestrationSubscribeThreadInput),
   tagRequestBody(ORCHESTRATION_WS_METHODS.unsubscribeThread, OrchestrationUnsubscribeThreadInput),
 
-  // Project Search
   tagRequestBody(WS_METHODS.projectsDiscoverScripts, ProjectDiscoverScriptsInput),
   tagRequestBody(WS_METHODS.projectsListDirectories, ProjectListDirectoriesInput),
   tagRequestBody(WS_METHODS.projectsSearchEntries, ProjectSearchEntriesInput),
   tagRequestBody(WS_METHODS.projectsSearchLocalEntries, ProjectSearchLocalEntriesInput),
   tagRequestBody(WS_METHODS.projectsSearchContent, ProjectSearchContentInput),
   tagRequestBody(WS_METHODS.projectsPrewarmSearchIndex, ProjectPrewarmSearchIndexInput),
+  tagRequestBody(WS_METHODS.editorIntelligence, EditorIntelligenceInput),
+  tagRequestBody(WS_METHODS.editorDebugStart, EditorDebugStartInput),
+  tagRequestBody(WS_METHODS.editorDebugAction, EditorDebugActionInput),
+  tagRequestBody(WS_METHODS.editorDebugPoll, EditorDebugPollInput),
   tagRequestBody(WS_METHODS.projectsReadFile, ProjectReadFileInput),
   tagRequestBody(WS_METHODS.projectsSubscribeFileChange, ProjectWatchFileInput),
   tagRequestBody(
@@ -495,6 +734,7 @@ const WebSocketRequestBody = Schema.Union([
     WS_METHODS.projectsResolveOutOfRootFileReference,
     ProjectResolveOutOfRootFileReferenceInput,
   ),
+  tagRequestBody(WS_METHODS.projectsResolveEntry, ProjectResolveEntryInput),
   tagRequestBody(
     WS_METHODS.projectsCreateLocalFilePreviewGrant,
     ProjectCreateLocalFilePreviewGrantInput,
@@ -507,13 +747,11 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.subscribeProjectDevServerEvents, Schema.Struct({})),
   tagRequestBody(WS_METHODS.projectsProvisionFromGitHub, GitHubProjectProvisionInput),
 
-  // Filesystem browse
-  // Studio
   tagRequestBody(WS_METHODS.studioListThreadOutputs, StudioListThreadOutputsInput),
 
   tagRequestBody(WS_METHODS.filesystemBrowse, FilesystemBrowseInput),
+  tagRequestBody(WS_METHODS.filesystemCreateFolder, FilesystemCreateFolderInput),
 
-  // Device pane (macOS only; the server refuses these off darwin)
   tagRequestBody(DEVICE_WS_METHODS.list, DeviceListInput),
   tagRequestBody(DEVICE_WS_METHODS.boot, DeviceBootInput),
   tagRequestBody(DEVICE_WS_METHODS.shutdown, DeviceShutdownInput),
@@ -535,10 +773,8 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(DEVICE_WS_METHODS.scrollToElement, DeviceScrollToElementInput),
   tagRequestBody(DEVICE_WS_METHODS.subscribeEvents, Schema.Struct({})),
 
-  // Shell methods
   tagRequestBody(WS_METHODS.shellOpenInEditor, OpenInEditorInput),
 
-  // Git methods
   tagRequestBody(WS_METHODS.gitPull, GitPullInput),
   tagRequestBody(WS_METHODS.gitGithubRepository, GitHubRepositoryInput),
   tagRequestBody(WS_METHODS.gitStatus, GitStatusInput),
@@ -554,6 +790,7 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.gitCreateWorktree, GitCreateWorktreeInput),
   tagRequestBody(WS_METHODS.gitCreateDetachedWorktree, GitCreateDetachedWorktreeInput),
   tagRequestBody(WS_METHODS.gitRemoveWorktree, GitRemoveWorktreeInput),
+  tagRequestBody(WS_METHODS.gitRunWorktreeSetup, GitRunWorktreeSetupInput),
   tagRequestBody(WS_METHODS.gitCreateBranch, GitCreateBranchInput),
   tagRequestBody(WS_METHODS.gitCheckout, GitCheckoutInput),
   tagRequestBody(WS_METHODS.gitStashAndCheckout, GitStashAndCheckoutInput),
@@ -568,21 +805,19 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.gitPullRequestSnapshot, GitPullRequestSnapshotInput),
   tagRequestBody(WS_METHODS.gitPreparePullRequestThread, GitPreparePullRequestThreadInput),
 
-  // Global pull requests
   tagRequestBody(WS_METHODS.pullRequestsDetail, PullRequestDetailInput),
   tagRequestBody(WS_METHODS.pullRequestsDiff, PullRequestDetailInput),
   tagRequestBody(WS_METHODS.pullRequestsAction, PullRequestActionInput),
   tagRequestBody(WS_METHODS.pullRequestsComment, PullRequestCommentInput),
+  tagRequestBody(WS_METHODS.pullRequestsEditTitle, PullRequestEditTitleInput),
   tagRequestBody(WS_METHODS.pullRequestsSetPinned, PullRequestSetPinnedInput),
   tagRequestBody(WS_METHODS.pullRequestsGetAutoFix, PullRequestAutoFixGetInput),
   tagRequestBody(WS_METHODS.pullRequestsSetAutoFix, PullRequestAutoFixSetInput),
 
-  // GitHub inbox (pull requests and issues)
   tagRequestBody(WS_METHODS.githubInboxList, GitHubInboxListInput),
   tagRequestBody(WS_METHODS.githubInboxIssueDetail, GitHubIssueDetailInput),
   tagRequestBody(WS_METHODS.githubInboxIssueComment, GitHubIssueCommentInput),
 
-  // Terminal methods
   tagRequestBody(WS_METHODS.terminalOpen, TerminalOpenInput),
   tagRequestBody(WS_METHODS.terminalWrite, TerminalWriteInput),
   tagRequestBody(WS_METHODS.terminalAckOutput, TerminalAckOutputInput),
@@ -591,20 +826,36 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.terminalRestart, TerminalRestartInput),
   tagRequestBody(WS_METHODS.terminalClose, TerminalCloseInput),
 
-  // Server meta
   tagRequestBody(WS_METHODS.serverGetRuntimeStatus, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverGetConfig, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverGetEnvironment, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.serverDesktopUpdateStatus, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.serverDesktopUpdate, ServerDesktopUpdateInput),
   tagRequestBody(WS_METHODS.serverGetSettings, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverUpdateSettings, ServerUpdateSettingsInput),
   tagRequestBody(WS_METHODS.serverRefreshProviders, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverUpdateProvider, ServerProviderUpdateInput),
   tagRequestBody(WS_METHODS.serverListExternalMcpIntegrations, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverCreateExternalMcpIntegration, ExternalMcpCreateIntegrationInput),
-  tagRequestBody(WS_METHODS.serverUpdateExternalMcpIntegration, ExternalMcpUpdateIntegrationInput),
   tagRequestBody(WS_METHODS.serverRevokeExternalMcpIntegration, ExternalMcpRevokeIntegrationInput),
   tagRequestBody(WS_METHODS.serverRefreshExternalMcpPairing, ExternalMcpRefreshPairingInput),
+  tagRequestBody(WS_METHODS.serverListMcpConnectors, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.serverListMcpConnectorProposals, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.serverResolveMcpConnectorProposal, McpConnectorResolveProposalInput),
+  tagRequestBody(WS_METHODS.serverGetMcpConnectorProposal, McpConnectorGetProposalInput),
+  tagRequestBody(
+    WS_METHODS.serverCompleteMcpConnectorAuthorization,
+    McpConnectorCompleteAuthorizationInput,
+  ),
+  Schema.Union([
+    tagRequestBody(WS_METHODS.serverConnectMcpConnector, McpConnectorConnectInput.members[0]),
+    tagRequestBody(WS_METHODS.serverConnectMcpConnector, McpConnectorConnectInput.members[1]),
+    tagRequestBody(WS_METHODS.serverConnectMcpConnector, McpConnectorConnectInput.members[2]),
+  ]),
+  tagRequestBody(WS_METHODS.serverDisconnectMcpConnector, McpConnectorDisconnectInput),
+  tagRequestBody(WS_METHODS.serverGetMcpConnectorSetup, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverListWorktrees, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.serverPreviewWebsite, ServerPreviewWebsiteInput),
   tagRequestBody(WS_METHODS.serverListLocalServers, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverStopLocalServer, ServerStopLocalServerInput),
   tagRequestBody(WS_METHODS.serverGetProviderUsageSnapshot, ServerGetProviderUsageSnapshotInput),
@@ -613,18 +864,23 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.statsGetProfileStats, StatsGetProfileStatsInput),
   tagRequestBody(WS_METHODS.statsGetProfileTokenStats, StatsGetProfileTokenStatsInput),
   tagRequestBody(WS_METHODS.statsGetRecap, StatsGetRecapInput),
+  tagRequestBody(WS_METHODS.statsGetUsageAnalytics, StatsGetUsageAnalyticsInput),
   tagRequestBody(WS_METHODS.serverGetDiagnostics, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverReadThreadDiagnostics, ServerReadThreadDiagnosticsInput),
   tagRequestBody(WS_METHODS.serverPrewarmVoice, ServerVoicePrewarmInput),
   tagRequestBody(WS_METHODS.serverTranscribeVoice, ServerVoiceTranscriptionInput),
   tagRequestBody(WS_METHODS.serverGenerateThreadRecap, ServerGenerateThreadRecapInput),
+  tagRequestBody(
+    WS_METHODS.serverGenerateComposerPrediction,
+    ServerGenerateComposerPredictionInput,
+  ),
   tagRequestBody(WS_METHODS.serverGenerateAutomationIntent, ServerGenerateAutomationIntentInput),
   tagRequestBody(WS_METHODS.serverUpsertKeybinding, KeybindingRule),
   tagRequestBody(WS_METHODS.serverEditKeybindings, ServerEditKeybindingsInput),
 
-  // Provider discovery
   tagRequestBody(WS_METHODS.providerGetComposerCapabilities, ProviderGetComposerCapabilitiesInput),
   tagRequestBody(WS_METHODS.providerCompactThread, ProviderCompactThreadInput),
+  tagRequestBody(WS_METHODS.providerPrewarmThread, ProviderPrewarmThreadInput),
   tagRequestBody(WS_METHODS.providerListCommands, ProviderListCommandsInput),
   tagRequestBody(WS_METHODS.providerListSkills, ProviderListSkillsInput),
   tagRequestBody(WS_METHODS.providerListSkillsCatalog, ProviderSkillsCatalogInput),
@@ -633,7 +889,53 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.providerListModels, ProviderListModelsInput),
   tagRequestBody(WS_METHODS.providerListAgents, ProviderListAgentsInput),
 
-  // Automation methods
+  tagRequestBody(WS_METHODS.accountStatus, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.accountRecordOpening, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.accountBillingStatus, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.accountBillingCheckout, AccountBillingCheckoutRequest),
+  tagRequestBody(WS_METHODS.accountBillingPortal, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.accountSendOtp, AccountSendOtpInput),
+  tagRequestBody(WS_METHODS.accountAuthenticateOtp, AccountAuthenticateOtpInput),
+  tagRequestBody(WS_METHODS.accountBeginSso, AccountBeginSsoInput),
+  tagRequestBody(WS_METHODS.accountCompleteSso, AccountCompleteSsoInput),
+  tagRequestBody(WS_METHODS.accountCancelSso, AccountCompleteSsoInput),
+  tagRequestBody(WS_METHODS.accountUsageSummary, AccountUsageSummaryInput),
+  tagRequestBody(WS_METHODS.accountSaveInboxRecap, AccountSaveInboxRecapInput),
+  tagRequestBody(WS_METHODS.accountListInboxRecaps, ListSavedInboxRecapsInput),
+  tagRequestBody(WS_METHODS.accountDeleteInboxRecap, SavedInboxRecapIdInput),
+  tagRequestBody(WS_METHODS.accountUpdateProfile, AccountUpdateProfileInput),
+  tagRequestBody(WS_METHODS.accountUploadAvatar, AccountUploadAvatarInput),
+  tagRequestBody(WS_METHODS.accountDeleteAvatar, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.accountDelete, AccountDeleteInput),
+  tagRequestBody(WS_METHODS.accountSignOut, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.accountOpenVerificationUrl, AccountOpenVerificationUrlInput),
+
+  tagRequestBody(WS_METHODS.agentGatewayCall, RemoteAgentCall),
+  tagRequestBody(WS_METHODS.remoteThreadHandoff, RemoteThreadHandoffInput),
+  tagRequestBody(WS_METHODS.remoteThreadHandoffExport, RemoteThreadHandoffSource),
+  tagRequestBody(WS_METHODS.remoteThreadHandoffReceive, RemoteThreadHandoffReceiveInput),
+  tagRequestBody(WS_METHODS.remoteThreadHandoffWorkspace, RemoteThreadHandoffWorkspaceInput),
+
+  tagRequestBody(WS_METHODS.hostsList, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.hostsUpdate, HostsUpdateInput),
+  tagRequestBody(WS_METHODS.hostsDelete, HostsHostInput),
+  tagRequestBody(WS_METHODS.hostsListDevices, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.hostsRevokeDevice, HostsRevokeDeviceInput),
+  tagRequestBody(WS_METHODS.hostsApproveDeviceLink, LinkDeviceApproveRequest),
+  tagRequestBody(WS_METHODS.hostsRequestGrant, HostsHostInput),
+  tagRequestBody(WS_METHODS.hostsEnrollment, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.hostsUnlinkLocalHost, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.hostsListSessions, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.hostsEndSession, EndHostSessionInput),
+  tagRequestBody(WS_METHODS.hostsBeginSyncKeyPairing, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.hostsOfferSyncKey, SyncKeyPairingRequest),
+  tagRequestBody(WS_METHODS.hostsReceiveSyncKey, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.hostsConfirmSyncKey, ConfirmSyncKeyPairingRequest),
+  tagRequestBody(WS_METHODS.hostsRemoteAccess, RemoteAccessInput),
+  tagRequestBody(WS_METHODS.hostsConnect, HostsConnectInput),
+  tagRequestBody(WS_METHODS.hostsDisconnect, HostsDisconnectInput),
+  tagRequestBody(WS_METHODS.hostsListConnections, Schema.Struct({})),
+
   tagRequestBody(WS_METHODS.automationList, AutomationListInput),
   tagRequestBody(WS_METHODS.automationGetMemory, AutomationGetMemoryInput),
   tagRequestBody(WS_METHODS.automationCreate, AutomationCreateInput),
@@ -646,12 +948,34 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.automationResolveProposal, AutomationResolveProposalInput),
   tagRequestBody(WS_METHODS.subscribeAutomationEvents, Schema.Struct({})),
 
-  // Todo methods
+  tagRequestBody(WS_METHODS.subscribeCanvasEvents, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.canvasList, CanvasListInput),
+  tagRequestBody(WS_METHODS.canvasGet, CanvasWorkInput),
+  tagRequestBody(WS_METHODS.canvasGetAsset, CanvasAssetInput),
+  tagRequestBody(WS_METHODS.canvasCopyAssets, CanvasCopyAssetsInput),
+  tagRequestBody(WS_METHODS.canvasCreate, CanvasCreateInput),
+  tagRequestBody(WS_METHODS.canvasCreateFolder, CanvasCreateInput),
+  tagRequestBody(WS_METHODS.canvasUpdate, CanvasResourceUpdateInput),
+  tagRequestBody(WS_METHODS.canvasDuplicate, CanvasDuplicateInput),
+  tagRequestBody(WS_METHODS.canvasChangePages, CanvasPageChangeInput),
+  tagRequestBody(WS_METHODS.canvasBindChat, CanvasBindChatInput),
+  tagRequestBody(WS_METHODS.canvasLayout, CanvasPageLayoutInput),
+  tagRequestBody(WS_METHODS.canvasEditLayers, CanvasEditLayersInput),
+  tagRequestBody(WS_METHODS.canvasRestoreFrames, CanvasRestoreFramesInput),
+  tagRequestBody(WS_METHODS.canvasChangeComments, CanvasCommentChangeInput),
+  tagRequestBody(WS_METHODS.canvasImportImage, CanvasImportImageInput),
+  tagRequestBody(WS_METHODS.canvasFontCatalog, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.canvasAddFont, CanvasAddFontInput),
+  tagRequestBody(WS_METHODS.canvasTurnActivity, CanvasTurnActivityInput),
+  tagRequestBody(WS_METHODS.canvasRestoreTurn, CanvasRestoreTurnInput),
+  tagRequestBody(WS_METHODS.canvasSubmitRender, CanvasSubmitRenderInput),
+  tagRequestBody(WS_METHODS.canvasSetChatSelection, CanvasChatSelectionInput),
   tagRequestBody(WS_METHODS.todoList, Schema.Struct({})),
   tagRequestBody(WS_METHODS.todoCreate, TodoCreateInput),
   tagRequestBody(WS_METHODS.todoUpdate, TodoUpdateInput),
   tagRequestBody(WS_METHODS.todoDelete, TodoDeleteInput),
   tagRequestBody(WS_METHODS.subscribeTodoEvents, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.secretRequestAnswer, SecretRequestAnswerStruct).pipe(Schema.redact),
   tagRequestBody(WS_METHODS.projectAgentGetOverview, ProjectAgentGetOverviewInput),
   tagRequestBody(WS_METHODS.projectAgentListSummaries, ProjectAgentListSummariesInput),
   tagRequestBody(WS_METHODS.projectAgentConfigure, ProjectAgentConfigureInput),
@@ -690,6 +1014,28 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.projectAgentLibraryStatus, ProjectAgentLibraryStatusInput),
   tagRequestBody(WS_METHODS.projectAgentResolveWorker, ProjectAgentResolveWorkerInput),
   tagRequestBody(WS_METHODS.subscribeProjectAgentEvents, ProjectAgentSubscribeInput),
+  tagRequestBody(WS_METHODS.matesList, MatesListInput),
+  tagRequestBody(WS_METHODS.matesEnsureMain, MatesEnsureMainInput),
+  tagRequestBody(WS_METHODS.matesCreate, MatesCreateInput),
+  tagRequestBody(WS_METHODS.matesUpdate, MatesUpdateInput),
+  tagRequestBody(WS_METHODS.matesRemove, MatesRemoveInput),
+  tagRequestBody(WS_METHODS.matesUpdateSettings, MatesUpdateSettingsInput),
+  tagRequestBody(WS_METHODS.matesCardAction, MatesCardActionInput),
+  tagRequestBody(WS_METHODS.matesSuggest, MatesSuggestInput),
+  tagRequestBody(WS_METHODS.matesCancelDelegation, MatesCancelDelegationInput),
+  tagRequestBody(WS_METHODS.matesMergeProof, MatesMergeProofInput),
+  tagRequestBody(WS_METHODS.matesMerge, MatesMergeInput),
+  tagRequestBody(WS_METHODS.matesUpdateBranch, MatesUpdateBranchInput),
+  tagRequestBody(WS_METHODS.matesStopAll, MatesStopAllInput),
+  tagRequestBody(WS_METHODS.matesReact, MatesReactInput),
+  tagRequestBody(WS_METHODS.matesMarkRead, MatesMarkReadInput),
+  tagRequestBody(WS_METHODS.matesAddRule, MatesAddRuleInput),
+  tagRequestBody(WS_METHODS.matesRemoveRule, MatesRemoveRuleInput),
+  tagRequestBody(WS_METHODS.subscribeMatesEvents, MatesSubscribeInput),
+  tagRequestBody(WS_METHODS.inboxRecapsList, ChatRecapsListInput),
+  tagRequestBody(WS_METHODS.inboxRecapsMarkRead, ChatRecapsMarkReadInput),
+  tagRequestBody(WS_METHODS.inboxRecapsMarkAllRead, ChatRecapsMarkAllReadInput),
+  tagRequestBody(WS_METHODS.subscribeInboxRecapsEvents, ChatRecapsSubscribeInput),
 ]);
 
 export const WebSocketRequest = Schema.Struct({
@@ -732,8 +1078,11 @@ export interface WsPushPayloadByChannel {
   readonly [WS_CHANNELS.serverKeepAwakeUpdated]: typeof ServerKeepAwakeUpdatedPayload.Type;
   readonly [WS_CHANNELS.serverSettingsUpdated]: typeof ServerSettingsUpdatedPayload.Type;
   readonly [WS_CHANNELS.automationEvent]: typeof AutomationStreamEvent.Type;
+  readonly [WS_CHANNELS.canvasEvent]: typeof CanvasStreamEvent.Type;
   readonly [WS_CHANNELS.todoEvent]: typeof TodoStreamEvent.Type;
   readonly [WS_CHANNELS.projectAgentEvent]: typeof ProjectAgentStreamEvent.Type;
+  readonly [WS_CHANNELS.matesEvent]: typeof MateStreamEvent.Type;
+  readonly [WS_CHANNELS.inboxRecapsEvent]: typeof ChatRecapStreamEvent.Type;
   readonly [WS_CHANNELS.gitActionProgress]: typeof GitActionProgressEvent.Type;
   readonly [WS_CHANNELS.gitWorktreeSetupProgress]: typeof GitWorktreeSetupProgressEvent.Type;
   readonly [WS_CHANNELS.projectProvisionProgress]: typeof GitHubProjectProvisionProgressEvent.Type;
@@ -785,10 +1134,16 @@ export const WsPushAutomationEvent = makeWsPushSchema(
   WS_CHANNELS.automationEvent,
   AutomationStreamEvent,
 );
+export const WsPushCanvasEvent = makeWsPushSchema(WS_CHANNELS.canvasEvent, CanvasStreamEvent);
 export const WsPushTodoEvent = makeWsPushSchema(WS_CHANNELS.todoEvent, TodoStreamEvent);
 export const WsPushProjectAgentEvent = makeWsPushSchema(
   WS_CHANNELS.projectAgentEvent,
   ProjectAgentStreamEvent,
+);
+export const WsPushMatesEvent = makeWsPushSchema(WS_CHANNELS.matesEvent, MateStreamEvent);
+export const WsPushInboxRecapsEvent = makeWsPushSchema(
+  WS_CHANNELS.inboxRecapsEvent,
+  ChatRecapStreamEvent,
 );
 export const WsPushGitActionProgress = makeWsPushSchema(
   WS_CHANNELS.gitActionProgress,
@@ -833,8 +1188,11 @@ export const WsPushChannelSchema = Schema.Literals([
   WS_CHANNELS.serverKeepAwakeUpdated,
   WS_CHANNELS.serverSettingsUpdated,
   WS_CHANNELS.automationEvent,
+  WS_CHANNELS.canvasEvent,
   WS_CHANNELS.todoEvent,
   WS_CHANNELS.projectAgentEvent,
+  WS_CHANNELS.matesEvent,
+  WS_CHANNELS.inboxRecapsEvent,
   WS_CHANNELS.terminalEvent,
   WS_CHANNELS.projectDevServerEvent,
   DEVICE_WS_CHANNELS.event,
@@ -853,8 +1211,11 @@ export const WsPush = Schema.Union([
   WsPushServerKeepAwakeUpdated,
   WsPushServerSettingsUpdated,
   WsPushAutomationEvent,
+  WsPushCanvasEvent,
   WsPushTodoEvent,
   WsPushProjectAgentEvent,
+  WsPushMatesEvent,
+  WsPushInboxRecapsEvent,
   WsPushGitActionProgress,
   WsPushGitWorktreeSetupProgress,
   WsPushProjectProvisionProgress,
@@ -877,8 +1238,6 @@ export const WsPushEnvelopeBase = Schema.Struct({
   data: Schema.Unknown,
 });
 export type WsPushEnvelopeBase = typeof WsPushEnvelopeBase.Type;
-
-// ── Union of all server → client messages ─────────────────────────────
 
 export const WsResponse = Schema.Union([WebSocketResponse, WsPush]);
 export type WsResponse = typeof WsResponse.Type;

@@ -8,19 +8,27 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { QueuedComposerTurn } from "../composerDraftStore";
+import {
+  createLocalDispatchSnapshot,
+  LOCAL_DISPATCH_TURN_TAKEOVER_TIMEOUT_MS,
+} from "../components/ChatView.logic";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { resetComposerDraftStore } from "../composerDraftStoreTestFixtures";
 import { useStore } from "../store";
 import { initialState } from "../storeState";
 import { makeActivity, makeState, makeThread } from "../storeTestFixtures";
 import type { Thread, ThreadSession } from "../types";
+import { updateThreadDispatch, useThreadDispatchStore } from "./chatDispatchStore";
+import * as queuedDispatch from "./queuedComposerDispatch";
 import {
   armQueuedComposerSteerGate,
+  cancelQueuedComposerWorktreeHandoff,
   claimQueuedComposerAutoDispatch,
   clearQueuedComposerAutoDispatchRetry,
   endQueuedComposerAutoDispatch,
   getQueuedComposerAutoDispatchRetryDelay,
   getQueuedComposerSteerGate,
+  holdQueuedComposerTurnsForStop,
   isQueuedComposerAwaitingTurnStart,
   releaseQueuedComposerAutoDispatch,
   recordQueuedComposerAutoDispatchFailure,
@@ -30,6 +38,8 @@ import {
   tryBeginQueuedComposerAutoDispatch,
   type QueuedComposerAutoDispatchGates,
 } from "./queuedComposerDrain";
+import { deriveQueuedComposerPause } from "./queuedComposerPause";
+import { makeUsageLimitRecovery } from "../storeTestFixtures";
 
 const THREAD_ID = ThreadId.makeUnsafe("thread-1");
 const LIVE_TURN_ID = TurnId.makeUnsafe("turn-live");
@@ -105,6 +115,20 @@ function makeSession(status: ThreadSession["status"], activeTurnId?: TurnId): Th
   };
 }
 
+function makeLatestTurn(
+  state: NonNullable<Thread["latestTurn"]>["state"],
+  turnId: TurnId = LIVE_TURN_ID,
+): NonNullable<Thread["latestTurn"]> {
+  return {
+    turnId,
+    state,
+    requestedAt: "2026-03-13T11:59:00.000Z",
+    startedAt: "2026-03-13T11:59:01.000Z",
+    completedAt: state === "running" ? null : "2026-03-13T12:00:30.000Z",
+    assistantMessageId: null,
+  };
+}
+
 function seedThread(thread: Thread): void {
   useStore.setState(makeState(thread));
 }
@@ -129,6 +153,25 @@ describe("shouldAutoDispatchQueuedComposerTurn", () => {
     expect(shouldAutoDispatchQueuedComposerTurn({ ...OPEN_GATES, isSendBusy: true })).toBe(false);
   });
 
+  it("drains a resumed closed provider session only while the transport is available", () => {
+    expect(
+      shouldAutoDispatchQueuedComposerTurn({
+        ...OPEN_GATES,
+        phase: "disconnected",
+        canResumeClosedSession: true,
+        isTransportAvailable: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAutoDispatchQueuedComposerTurn({
+        ...OPEN_GATES,
+        phase: "disconnected",
+        canResumeClosedSession: true,
+        isTransportAvailable: false,
+      }),
+    ).toBe(false);
+  });
+
   it("blocks drain while a steer gate, approval, or user input is outstanding", () => {
     expect(
       shouldAutoDispatchQueuedComposerTurn({
@@ -150,6 +193,156 @@ describe("shouldAutoDispatchQueuedComposerTurn", () => {
       false,
     );
   });
+
+  it("blocks drain while the queue is paused after a stop or failure", () => {
+    expect(shouldAutoDispatchQueuedComposerTurn({ ...OPEN_GATES, isQueuePaused: true })).toBe(
+      false,
+    );
+    expect(shouldAutoDispatchQueuedComposerTurn({ ...OPEN_GATES, isQueuePaused: false })).toBe(
+      true,
+    );
+  });
+});
+
+describe("deriveQueuedComposerPause", () => {
+  it.each(["waiting", "resuming"] as const)(
+    "keeps local drafts held during host %s even after Resume",
+    (state) => {
+      const recovery = makeUsageLimitRecovery({ state, resetAt: "2026-01-01T00:00:00.000Z" });
+      expect(
+        deriveQueuedComposerPause({
+          latestTurn: null,
+          activities: [],
+          threadError: null,
+          queuedTurnCount: 1,
+          stoppedTurnId: null,
+          resumedTurnId: recovery.turnId,
+          usageLimitRecovery: recovery,
+        }),
+      ).toEqual({ reason: "usage-limit", turnId: recovery.turnId });
+    },
+  );
+
+  const base = {
+    activities: [],
+    threadError: null,
+    queuedTurnCount: 2,
+    stoppedTurnId: null,
+    resumedTurnId: null,
+  } as const;
+
+  it("keeps sending after a turn that ended normally or is still running", () => {
+    expect(deriveQueuedComposerPause({ ...base, latestTurn: null })).toBeNull();
+    expect(
+      deriveQueuedComposerPause({ ...base, latestTurn: makeLatestTurn("completed") }),
+    ).toBeNull();
+    expect(
+      deriveQueuedComposerPause({
+        ...base,
+        stoppedTurnId: LIVE_TURN_ID,
+        latestTurn: makeLatestTurn("running"),
+      }),
+    ).toBeNull();
+  });
+
+  it("pauses after a user stop even when the provider settles the turn as completed", () => {
+    for (const state of ["interrupted", "completed"] as const) {
+      expect(
+        deriveQueuedComposerPause({
+          ...base,
+          stoppedTurnId: LIVE_TURN_ID,
+          latestTurn: makeLatestTurn(state),
+        }),
+      ).toEqual({ reason: "stopped", turnId: LIVE_TURN_ID });
+    }
+  });
+
+  it("does not pause for an interrupt the user did not request, such as a steer", () => {
+    expect(
+      deriveQueuedComposerPause({ ...base, latestTurn: makeLatestTurn("interrupted") }),
+    ).toBeNull();
+  });
+
+  it("pauses after a failed turn", () => {
+    expect(deriveQueuedComposerPause({ ...base, latestTurn: makeLatestTurn("error") })).toEqual({
+      reason: "error",
+      turnId: LIVE_TURN_ID,
+    });
+  });
+
+  it("names a usage limit that ended the turn", () => {
+    const rateLimited = makeActivity({
+      kind: "account.rate-limited",
+      payload: { status: "rejected" },
+      turnId: LIVE_TURN_ID,
+      createdAt: "2026-03-13T12:00:20.000Z",
+    });
+    expect(
+      deriveQueuedComposerPause({
+        ...base,
+        activities: [rateLimited],
+        latestTurn: makeLatestTurn("completed"),
+      }),
+    ).toEqual({ reason: "usage-limit", turnId: LIVE_TURN_ID });
+    expect(
+      deriveQueuedComposerPause({
+        ...base,
+        threadError: "Claude usage limit reached. Try again later.",
+        latestTurn: makeLatestTurn("error"),
+      }),
+    ).toEqual({ reason: "usage-limit", turnId: LIVE_TURN_ID });
+  });
+
+  it("does not pause a newer completed turn for a late rejection owned by an older turn", () => {
+    expect(
+      deriveQueuedComposerPause({
+        ...base,
+        latestTurn: makeLatestTurn("completed"),
+        activities: [
+          makeActivity({
+            kind: "account.rate-limited",
+            payload: { status: "rejected" },
+            turnId: TurnId.makeUnsafe("turn-older"),
+            createdAt: "2026-03-13T12:00:20.000Z",
+          }),
+        ],
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps a stop pause through a turn the server promoted from its own queue", () => {
+    expect(
+      deriveQueuedComposerPause({
+        ...base,
+        stoppedTurnId: LIVE_TURN_ID,
+        latestTurn: makeLatestTurn("completed", TurnId.makeUnsafe("turn-server-promoted")),
+      }),
+    ).toEqual({ reason: "stopped", turnId: "turn-server-promoted" });
+  });
+
+  it("releases a failure pause on Resume, on an empty queue, or after a newer normal turn", () => {
+    expect(
+      deriveQueuedComposerPause({
+        ...base,
+        queuedTurnCount: 0,
+        latestTurn: makeLatestTurn("error"),
+      }),
+    ).toBeNull();
+    expect(
+      deriveQueuedComposerPause({
+        ...base,
+        resumedTurnId: LIVE_TURN_ID,
+        latestTurn: makeLatestTurn("error"),
+      }),
+    ).toBeNull();
+    expect(
+      deriveQueuedComposerPause({
+        ...base,
+        resumedTurnId: LIVE_TURN_ID,
+        latestTurn: makeLatestTurn("completed", TurnId.makeUnsafe("turn-sent-by-hand")),
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("queued composer drain watcher", () => {
@@ -169,10 +362,95 @@ describe("queued composer drain watcher", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
     resetQueuedComposerDrainForTests();
     resetComposerDraftStore();
-    useStore.setState(initialState);
+    useThreadDispatchStore.setState(useThreadDispatchStore.getInitialState(), true);
+    useStore.setState(useStore.getInitialState(), true);
   });
+
+  it.each([1, 2])(
+    "keeps draining when one of two watchers unsubscribes %i times",
+    async (times) => {
+      const leave = startQueuedComposerDrainWatcher();
+      for (let i = 0; i < times; i++) leave();
+      seedThread(makeThread({ id: THREAD_ID, session: makeSession("ready") }));
+      useComposerDraftStore
+        .getState()
+        .enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("remaining"));
+      await flushDrain();
+      expect(dispatch).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["pending tick", "late view release"])(
+    "leaves the queue intact after the last watcher stops (%s)",
+    async (trigger) => {
+      resetQueuedComposerDrainForTests();
+      const headless = vi
+        .spyOn(queuedDispatch, "dispatchQueuedComposerTurnHeadless")
+        .mockResolvedValue(true);
+      const stop = startQueuedComposerDrainWatcher({ dispatch });
+      seedThread(makeThread({ id: THREAD_ID, session: makeSession("ready") }));
+      if (trigger === "late view release") {
+        claimQueuedComposerAutoDispatch(THREAD_ID);
+        stop();
+      }
+      useComposerDraftStore.getState().enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("deferred"));
+      if (trigger === "pending tick") stop();
+      else releaseQueuedComposerAutoDispatch(THREAD_ID);
+      await flushDrain();
+      expect(headless).not.toHaveBeenCalled();
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(useComposerDraftStore.getState().draftsByThreadId[THREAD_ID]?.queuedTurns[0]?.id).toBe(
+        "deferred",
+      );
+
+      const stopNext = startQueuedComposerDrainWatcher({ dispatch });
+      await flushDrain();
+      expect(dispatch).toHaveBeenCalledOnce();
+      stopNext();
+    },
+  );
+
+  it.each([null, "waiting", "resuming"] as const)(
+    "sends a closed provider's failed queue head after Resume once host recovery %s clears",
+    async (hostRecoveryState) => {
+      resetQueuedComposerDrainForTests();
+      const closedThread = makeThread({
+        id: THREAD_ID,
+        session: makeSession("closed"),
+        latestTurn: makeLatestTurn("error"),
+        usageLimitRecovery: hostRecoveryState
+          ? makeUsageLimitRecovery({ state: hostRecoveryState, turnId: LIVE_TURN_ID })
+          : null,
+      });
+      seedThread(closedThread);
+      useComposerDraftStore
+        .getState()
+        .enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("queued-failed"));
+      startQueuedComposerDrainWatcher({ dispatch });
+      await flushDrain();
+      expect(dispatch).not.toHaveBeenCalled();
+
+      useComposerDraftStore.getState().resumeQueuedTurns(THREAD_ID, LIVE_TURN_ID);
+      await flushDrain();
+      if (hostRecoveryState) {
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(
+          useComposerDraftStore.getState().draftsByThreadId[THREAD_ID]?.queuedTurns,
+        ).toHaveLength(1);
+        expect(getQueuedComposerAutoDispatchRetryDelay(THREAD_ID, "queued-failed")).toBeUndefined();
+        seedThread({ ...closedThread, usageLimitRecovery: null });
+        await flushDrain();
+      }
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(dispatch.mock.calls[0]?.[0].queuedTurn.id).toBe("queued-failed");
+      expect(
+        useComposerDraftStore.getState().draftsByThreadId[THREAD_ID]?.queuedTurns ?? [],
+      ).toHaveLength(0);
+    },
+  );
 
   it("holds every cache review status without consuming retries and resumes after clearance", async () => {
     vi.useFakeTimers();
@@ -342,6 +620,97 @@ describe("queued composer drain watcher", () => {
     expect(useComposerDraftStore.getState().draftsByThreadId[THREAD_ID]?.queuedTurns ?? []).toEqual(
       [],
     );
+  });
+
+  it("waits for a restored queue head's images before sending it", async () => {
+    seedThread(makeThread({ id: THREAD_ID, session: makeSession("ready") }));
+    const pendingImage = {
+      id: "img-1",
+      name: "image.png",
+      mimeType: "image/png",
+      sizeBytes: 4,
+      blobKey: `${THREAD_ID}:queued-queued-1-img-1`,
+    };
+    useComposerDraftStore.getState().enqueueQueuedTurn(THREAD_ID, {
+      ...makeQueuedChatTurn("queued-1"),
+      pendingBlobImages: [pendingImage],
+    } as QueuedComposerTurn);
+
+    await flushDrain();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    const file = new File([new Uint8Array(4)], "image.png", { type: "image/png" });
+    useComposerDraftStore.getState().resolveQueuedTurnPendingImages(THREAD_ID, "queued-1", {
+      images: [{ type: "image", ...pendingImage, previewUrl: "blob:restored-image", file }],
+    });
+
+    await vi.waitFor(() => {
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    });
+    const sent = dispatch.mock.calls[0]?.[0].queuedTurn;
+    expect(sent?.kind === "chat" ? sent.images.map((image) => image.id) : []).toEqual(["img-1"]);
+  });
+
+  it("holds a background queue after a stopped turn until the user resumes it", async () => {
+    seedThread(
+      makeThread({
+        id: THREAD_ID,
+        session: makeSession("running", LIVE_TURN_ID),
+        latestTurn: makeLatestTurn("running"),
+      }),
+    );
+    useComposerDraftStore.getState().enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("queued-1"));
+    useComposerDraftStore.getState().enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("queued-2"));
+    holdQueuedComposerTurnsForStop(THREAD_ID);
+
+    seedThread(
+      makeThread({
+        id: THREAD_ID,
+        session: makeSession("ready"),
+        latestTurn: makeLatestTurn("completed"),
+      }),
+    );
+    await flushDrain();
+    await flushDrain();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(
+      useComposerDraftStore.getState().draftsByThreadId[THREAD_ID]?.queuedTurns.map((t) => t.id),
+    ).toEqual(["queued-1", "queued-2"]);
+
+    useComposerDraftStore.getState().resumeQueuedTurns(THREAD_ID, LIVE_TURN_ID);
+    await vi.waitFor(() => {
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    });
+    expect(dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ queuedTurn: expect.objectContaining({ id: "queued-1" }) }),
+    );
+  });
+
+  it("withdraws the stop hold when the stop request fails", async () => {
+    seedThread(
+      makeThread({
+        id: THREAD_ID,
+        session: makeSession("running", LIVE_TURN_ID),
+        latestTurn: makeLatestTurn("running"),
+      }),
+    );
+    useComposerDraftStore.getState().enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("queued-1"));
+    const releaseHold = holdQueuedComposerTurnsForStop(THREAD_ID);
+    expect(useComposerDraftStore.getState().draftsByThreadId[THREAD_ID]?.queueStoppedTurnId).toBe(
+      LIVE_TURN_ID,
+    );
+
+    releaseHold();
+    seedThread(
+      makeThread({
+        id: THREAD_ID,
+        session: makeSession("ready"),
+        latestTurn: makeLatestTurn("completed"),
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("waits for the dispatched background turn to start before sending the next item", async () => {
@@ -630,6 +999,90 @@ describe("queued composer drain watcher", () => {
     await vi.waitFor(() => {
       expect(dispatch).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("keeps holding the queue for a send ChatView made just before it unmounted", async () => {
+    vi.useFakeTimers();
+    const idleThread = makeThread({ id: THREAD_ID, session: makeSession("ready") });
+    seedThread(idleThread);
+    claimQueuedComposerAutoDispatch(THREAD_ID);
+    useComposerDraftStore
+      .getState()
+      .enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("queued-after-chat-send"));
+    updateThreadDispatch(THREAD_ID, (current) => ({
+      ...current,
+      localDispatch: createLocalDispatchSnapshot(idleThread),
+    }));
+    releaseQueuedComposerAutoDispatch(THREAD_ID);
+    await flushDrain();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(isQueuedComposerAwaitingTurnStart(THREAD_ID)).toBe(true);
+
+    seedThread(makeThread({ id: THREAD_ID, session: makeSession("running", LIVE_TURN_ID) }));
+    await flushDrain();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    seedThread(idleThread);
+    await vi.waitFor(() => {
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    });
+    expect(dispatch.mock.calls[0]?.[0].queuedTurn.id).toBe("queued-after-chat-send");
+  });
+
+  it("keeps waiting after the composer marker clears until the lost-turn deadline", async () => {
+    vi.useFakeTimers();
+    const idleThread = makeThread({ id: THREAD_ID, session: makeSession("ready") });
+    seedThread(idleThread);
+    claimQueuedComposerAutoDispatch(THREAD_ID);
+    useComposerDraftStore
+      .getState()
+      .enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("queued-after-lost-send"));
+    updateThreadDispatch(THREAD_ID, (current) => ({
+      ...current,
+      localDispatch: createLocalDispatchSnapshot(idleThread),
+    }));
+    releaseQueuedComposerAutoDispatch(THREAD_ID);
+    await flushDrain();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    updateThreadDispatch(THREAD_ID, (current) => ({ ...current, localDispatch: null }));
+    await flushDrain();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(LOCAL_DISPATCH_TURN_TAKEOVER_TIMEOUT_MS + 1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits through long worktree setup without polling and drains after cancellation", async () => {
+    vi.useFakeTimers();
+    const idleThread = makeThread({ id: THREAD_ID, session: makeSession("ready") });
+    seedThread(idleThread);
+    claimQueuedComposerAutoDispatch(THREAD_ID);
+    const messageId = MessageId.makeUnsafe("worktree-send");
+    updateThreadDispatch(THREAD_ID, (current) => ({
+      ...current,
+      localDispatch: createLocalDispatchSnapshot(idleThread, {
+        worktreeSetupStepId: "create-branch",
+        expectedUserMessageId: messageId,
+      }),
+    }));
+    useComposerDraftStore
+      .getState()
+      .enqueueQueuedTurn(THREAD_ID, makeQueuedChatTurn("after-setup"));
+    releaseQueuedComposerAutoDispatch(THREAD_ID);
+    await flushDrain();
+
+    await vi.advanceTimersByTimeAsync(LOCAL_DISPATCH_TURN_TAKEOVER_TIMEOUT_MS + 1);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+
+    updateThreadDispatch(THREAD_ID, (current) => ({ ...current, localDispatch: null }));
+    await flushDrain();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    cancelQueuedComposerWorktreeHandoff(THREAD_ID, messageId);
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+    expect(dispatch.mock.calls[0]?.[0].queuedTurn.id).toBe("after-setup");
   });
 
   it("restores the shared steer gate after ChatView unmounts and remounts during the interrupt gap", async () => {

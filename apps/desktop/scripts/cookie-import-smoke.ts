@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { BetterWright, NetworkPolicy } from "betterwright";
 import { configureElectronNetwork } from "betterwright/electron";
 import { synaraHostTarget } from "../src/browserAutomation/betterwrightHostTarget";
@@ -13,8 +13,6 @@ void (async () => {
   const home = await mkdtemp(join(tmpdir(), "synara-import-native-"));
   app.setPath("userData", join(home, "electron"));
   await app.whenReady();
-  // Generate the source here so this smoke can never select a personal profile.
-  // Resolve from this module so the fixture is found from any working directory.
   process.env.HOME = execFileSync(
     "node",
     [join(import.meta.dirname, "synthetic-cookie-profile.mjs")],

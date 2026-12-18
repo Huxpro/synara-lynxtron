@@ -2,6 +2,7 @@ import { fireEvent, render } from "@lynx-js/react/testing-library";
 import { describe, expect, it, rs } from "@rstest/core";
 
 import { ThreadId, type ProjectId } from "@synara/contracts";
+import type { ThreadStatusPill } from "@synara-web/components/Sidebar.logic";
 import type { SidebarThreadSummary } from "@synara-web/types";
 
 import { SidebarActivityView, type ActivityProject } from "./SidebarActivityView.lynx";
@@ -77,7 +78,10 @@ function thread(overrides: Partial<SidebarThreadSummary> & { id: string }): Side
   } as SidebarThreadSummary;
 }
 
-function renderActivity(threads: readonly SidebarThreadSummary[]) {
+function renderActivity(
+  threads: readonly SidebarThreadSummary[],
+  resolveThreadStatus: (threadId: ThreadId) => ThreadStatusPill | null = () => null,
+) {
   const handlers = {
     onOpenThread: rs.fn(),
     onSetThreadSettled: rs.fn(),
@@ -96,7 +100,7 @@ function renderActivity(threads: readonly SidebarThreadSummary[]) {
       pinnedThreadIdSet={new Set()}
       settledOverrideByThreadId={new Map()}
       threadsHydrated
-      resolveThreadStatus={() => null}
+      resolveThreadStatus={resolveThreadStatus}
       renderThreadHoverCard={() => null}
       {...handlers}
     />,
@@ -111,20 +115,44 @@ function texts(selector: string): string[] {
 }
 
 describe("Lynx sidebar Activity view", () => {
-  it("lists recent work as two-line task rows under the scope header", () => {
+  it("lists today's work as two-line task rows under the scope header", () => {
     renderActivity([
       thread({ id: ThreadId.makeUnsafe("Fixture secondary") }),
       thread({ id: ThreadId.makeUnsafe("Fixture transcript") }),
     ]);
 
     expect(texts(".AppSidebarActivityScope")).toEqual(["All activity"]);
-    expect(texts(".AppSidebarActivitySectionLabel")).toEqual(["Recent"]);
+    expect(texts(".AppSidebarActivitySectionLabel")).toEqual(["Today"]);
     expect(texts(".AppSidebarActivityRowTitle")).toHaveLength(2);
     expect(texts(".AppSidebarActivityRowProject")).toEqual([
       "synara-fixture-app",
       "synara-fixture-app",
     ]);
     expect(texts(".AppSidebarActivityRowBranchText")).toEqual(["main", "main"]);
+  });
+
+  it("leads with a Priority section: waiting, then unread, each thread listed once", () => {
+    const status = (label: ThreadStatusPill["label"]) => ({ label }) as ThreadStatusPill;
+    const statusById: Record<string, ThreadStatusPill> = {
+      unread: status("Completed"),
+      waiting: status("Awaiting Input"),
+    };
+    renderActivity(
+      [
+        thread({ id: ThreadId.makeUnsafe("quiet") }),
+        thread({ id: ThreadId.makeUnsafe("unread") }),
+        thread({ id: ThreadId.makeUnsafe("waiting") }),
+      ],
+      (threadId) => statusById[threadId] ?? null,
+    );
+
+    expect(texts(".AppSidebarActivitySectionLabel")).toEqual(["Priority", "Today"]);
+    expect(texts(".AppSidebarActivityRowTitle")).toHaveLength(3);
+    const sections = Array.from(
+      elementTree.root?.querySelectorAll(".AppSidebarActivitySection") ?? [],
+    );
+    expect(sections[0]?.querySelectorAll(".AppSidebarActivityRowTitle")).toHaveLength(2);
+    expect(sections[1]?.querySelectorAll(".AppSidebarActivityRowTitle")).toHaveLength(1);
   });
 
   it("files settled threads under a collapsed Done section", () => {

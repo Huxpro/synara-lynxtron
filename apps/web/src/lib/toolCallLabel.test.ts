@@ -1,16 +1,51 @@
 import { describe, expect, it } from "vitest";
+import { t } from "~/i18n";
 import {
   deriveFriendlyCommandTarget,
+  deriveCommandReadTargets,
   deriveInlineCommandCall,
+  deriveLiteralCommand,
   deriveReadableCommandDisplay,
   deriveReadableToolTitle,
   deriveSynaraMcpToolTitle,
+  extractMcpServerName,
   extractWebFetchUrl,
+  humanizeMcpToolPair,
+  isCodeModeToolName,
   isSynaraBrowserToolCall,
   normalizeCompactToolLabel,
+  parseMcpToolPair,
   resolveCommandVisualKind,
   sanitizeSynaraMcpToolPreview,
 } from "./toolCallLabel";
+
+const sourceTranslate: typeof t = (message, values) => t(message, { ...values, lng: "en" });
+
+describe("tool presentation", () => {
+  it("derives English cache titles through a source translator", () => {
+    const read = { fallbackLabel: "Tool", requestKind: "file-read" } as const;
+    const command = {
+      fallbackLabel: "Tool",
+      itemType: "command_execution",
+      command: "cat Settings",
+      isRunning: true,
+    } as const;
+    const computer = { fallbackLabel: "Tool", payload: { name: "computer_click" } };
+    const synara = { toolName: "synara_read_thread", status: "running" } as const;
+    expect(deriveReadableToolTitle(read, sourceTranslate)).toBe("Read");
+    expect(deriveReadableToolTitle(command, sourceTranslate)).toBe("Reading");
+    expect(deriveReadableToolTitle(computer, sourceTranslate)).toBe("Click");
+    expect(deriveSynaraMcpToolTitle(synara, sourceTranslate)).toBe("Synara is reading a thread");
+    expect(deriveReadableCommandDisplay("rg Settings .", true, sourceTranslate)).toEqual({
+      verb: "Searching",
+      target: "for Settings in current directory",
+      fullCommand: "rg Settings .",
+    });
+    expect(
+      deriveSynaraMcpToolTitle({ toolName: "synara_settings", status: "running" }, sourceTranslate),
+    ).toBe("Synara is handling settings");
+  });
+});
 
 describe("extractWebFetchUrl", () => {
   it("pulls the url out of a WebFetch argument summary", () => {
@@ -49,6 +84,57 @@ describe("extractWebFetchUrl", () => {
     ).toBeNull();
     expect(extractWebFetchUrl({ toolName: "WebFetch", detail: '{"prompt":"hi"}' })).toBeNull();
     expect(extractWebFetchUrl({ toolName: "WebFetch", detail: undefined })).toBeNull();
+  });
+});
+
+describe("extractMcpServerName", () => {
+  it("reads the server from Claude's mcp__server__tool names", () => {
+    expect(extractMcpServerName("mcp__superx_so_connector__get_me", null)).toBe(
+      "superx_so_connector",
+    );
+  });
+
+  it("reads Codex's nested { server, tool } pair", () => {
+    expect(
+      extractMcpServerName("get_me", {
+        data: { item: { type: "mcpToolCall", server: "stripe", tool: "list_customers" } },
+      }),
+    ).toBe("stripe");
+  });
+
+  it("is null for tools that are not MCP calls", () => {
+    expect(extractMcpServerName("Bash", { data: { item: { command: "ls" } } })).toBeNull();
+    expect(extractMcpServerName(undefined, null)).toBeNull();
+  });
+});
+
+describe("parseMcpToolPair", () => {
+  it("splits Code Mode server.tool and Claude mcp__server__tool identifiers", () => {
+    expect(parseMcpToolPair("searxng.web_url_read")).toEqual({
+      server: "searxng",
+      tool: "web_url_read",
+    });
+    expect(parseMcpToolPair("mcp__gitea__issue_create")).toEqual({
+      server: "gitea",
+      tool: "issue_create",
+    });
+    expect(humanizeMcpToolPair("gitea-mcp.issue_create")).toBe("Gitea MCP: Issue Create");
+  });
+
+  it("rejects paths and plain names that are not MCP pairs", () => {
+    expect(parseMcpToolPair("src/app.ts")).toBeNull();
+    expect(parseMcpToolPair("https://example.com/a.b")).toBeNull();
+    expect(parseMcpToolPair("execute")).toBeNull();
+  });
+});
+
+describe("isCodeModeToolName", () => {
+  it("recognizes the execute wrapper and ignores ordinary tools", () => {
+    expect(isCodeModeToolName("execute")).toBe(true);
+    expect(isCodeModeToolName("Execute")).toBe(true);
+    expect(isCodeModeToolName("code_mode")).toBe(true);
+    expect(isCodeModeToolName("bash")).toBe(false);
+    expect(isCodeModeToolName(undefined)).toBe(false);
   });
 });
 
@@ -371,6 +457,37 @@ describe("deriveFriendlyCommandTarget", () => {
   });
 });
 
+describe("deriveLiteralCommand", () => {
+  it("drops the shell wrapper and cd preamble but keeps pipes and quotes", () => {
+    expect(deriveLiteralCommand(`/bin/zsh -lc 'cd /repo && rg -n "a b" src | head -5'`)).toBe(
+      `rg -n "a b" src | head -5`,
+    );
+    expect(deriveLiteralCommand(`find . -name "*.md" -not -path "./.git/*"`)).toBe(
+      `find . -name "*.md" -not -path "./.git/*"`,
+    );
+  });
+});
+
+describe("deriveCommandReadTargets", () => {
+  it("names the files of a plain read", () => {
+    expect(deriveCommandReadTargets("cat calc.py")).toEqual(["calc.py"]);
+    expect(deriveCommandReadTargets("head -n 20 README.md")).toEqual(["README.md"]);
+    expect(deriveCommandReadTargets("sed -n '1,40p' apps/web/src/app.ts")).toEqual(["src/app.ts"]);
+    expect(deriveCommandReadTargets("cat a.txt b.txt")).toEqual(["a.txt", "b.txt"]);
+  });
+
+  it("refuses anything that is not only a read", () => {
+    expect(deriveCommandReadTargets("cat a.txt | grep foo")).toBeNull();
+    expect(deriveCommandReadTargets("cat a.txt && rm b")).toBeNull();
+    expect(deriveCommandReadTargets("cat a.txt > b.txt")).toBeNull();
+    expect(deriveCommandReadTargets("sed -i 's/a/b/' a.txt")).toBeNull();
+    expect(deriveCommandReadTargets("sed 's/a/b/' a.txt")).toBeNull();
+    expect(deriveCommandReadTargets("cat")).toBeNull();
+    expect(deriveCommandReadTargets("ls")).toBeNull();
+    expect(deriveCommandReadTargets("find . -name '*.md'")).toBeNull();
+  });
+});
+
 describe("deriveInlineCommandCall", () => {
   it("shows the actual command call without the shell wrapper", () => {
     expect(deriveInlineCommandCall(`/bin/zsh -lc 'rg -n "tool call" apps/web/src'`)).toBe(
@@ -380,15 +497,21 @@ describe("deriveInlineCommandCall", () => {
 });
 
 describe("resolveCommandVisualKind", () => {
-  it("detects read-only inspection commands (read/search/find/list)", () => {
-    expect(resolveCommandVisualKind("cat package.json")).toBe("inspect");
-    expect(resolveCommandVisualKind("sed -n 1,40p src/app.ts")).toBe("inspect");
-    expect(resolveCommandVisualKind("head -n 20 README.md")).toBe("inspect");
-    expect(resolveCommandVisualKind(`rg -n "tool call" apps/web/src`)).toBe("inspect");
-    expect(resolveCommandVisualKind("grep -R foo .")).toBe("inspect");
-    expect(resolveCommandVisualKind("find . -name '*.ts'")).toBe("inspect");
-    expect(resolveCommandVisualKind("ls -la src")).toBe("inspect");
-    expect(resolveCommandVisualKind(`/bin/zsh -lc 'rg -n "x" src'`)).toBe("inspect");
+  it("separates file reads from searches", () => {
+    expect(resolveCommandVisualKind("cat package.json")).toBe("read");
+    expect(resolveCommandVisualKind("sed -n 1,40p src/app.ts")).toBe("read");
+    expect(resolveCommandVisualKind("head -n 20 README.md")).toBe("read");
+    expect(resolveCommandVisualKind(`rg -n "tool call" apps/web/src`)).toBe("search");
+    expect(resolveCommandVisualKind("grep -R foo .")).toBe("search");
+    expect(resolveCommandVisualKind("find . -name '*.ts'")).toBe("search");
+    expect(resolveCommandVisualKind(`/bin/zsh -lc 'rg -n "x" src'`)).toBe("search");
+  });
+
+  it("keeps listings, in-place edits and piped reads on the terminal glyph", () => {
+    expect(resolveCommandVisualKind("ls -la src")).toBe("terminal");
+    expect(resolveCommandVisualKind("ls")).toBe("terminal");
+    expect(resolveCommandVisualKind("sed -i 's/a/b/' src/app.ts")).toBe("terminal");
+    expect(resolveCommandVisualKind("cat a.txt && rm -rf dist")).toBe("terminal");
   });
 
   it("does not treat mutating or executing commands as inspections", () => {

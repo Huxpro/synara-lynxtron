@@ -1,9 +1,3 @@
-// FILE: KanbanView.tsx
-// Purpose: Kanban control-center page shell — header chrome plus the nested
-//          overview (all projects) / single-project board navigation.
-// Layer: Kanban route surface
-// Exports: KanbanView (default)
-
 import type { ProjectId } from "@synara/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -20,6 +14,7 @@ import { useStore } from "../../store";
 import { NewTaskButton } from "../tasks/NewTaskButton";
 import { TasksViewSwitch } from "../tasks/TasksViewSwitch";
 import { RouteSurface, RouteSurfaceHeader } from "../RouteSurface";
+import { WorkspaceSurfaceComputerPicker } from "../hosts/ComputerPicker";
 import { KanbanNewTaskDialog } from "./KanbanNewTaskDialog";
 import { KanbanOverview } from "./KanbanOverview";
 import { KanbanProjectBoardView } from "./KanbanProjectBoardView";
@@ -27,13 +22,16 @@ import { useKanbanBoard } from "./useKanbanBoard";
 import { useKanbanCardContextMenu } from "./useKanbanCardContextMenu";
 import { overviewVisibleKanbanCards, type KanbanCard } from "./kanban.logic";
 import { useKanbanUiStore, type KanbanViewMode } from "../../kanbanUiStore";
+import { useTranslation } from "~/i18n";
 
-const BOARD_VIEW_OPTIONS: ReadonlyArray<{ value: KanbanViewMode; label: string }> = [
-  { value: "v2", label: "Attention" },
-  { value: "classic", label: "Classic" },
+const BOARD_VIEW_OPTIONS: ReadonlyArray<{ value: KanbanViewMode; labelKey: string }> = [
+  { value: "v2", labelKey: "common:attention" },
+  { value: "classic", labelKey: "common:classic" },
 ];
 
 export default function KanbanView({ projectId }: { projectId: string | null }) {
+  const { t } = useTranslation();
+
   const navigate = useNavigate();
   const board = useKanbanBoard();
   const threadsHydrated = useStore((state) => state.threadsHydrated);
@@ -51,9 +49,6 @@ export default function KanbanView({ projectId }: { projectId: string | null }) 
   );
   const nowMs = useNowMs(hasActiveCardWork);
 
-  // PR badges resolve like the sidebar's: live git status per checkout validates the
-  // persisted PR instead of trusting stale lastKnownPr metadata. Scoped to the cards the
-  // current surface renders (one board, or each overview column's capped list).
   const allProjects = useStore((state) => state.projects);
   const projectCwdById = useMemo(
     () => new Map(allProjects.map((project) => [project.id, project.cwd] as const)),
@@ -97,8 +92,6 @@ export default function KanbanView({ projectId }: { projectId: string | null }) 
   const handleNewTaskInProjectBoard = () => {
     handleNewTask(projectBoardId);
   };
-  // The Draft column's "+" implies "add a card here" — seed the dialog's
-  // "Send as draft" toggle so the task parks in Draft instead of dispatching.
   const handleNewDraftInProjectBoard = () => {
     handleNewTask(projectBoardId, { sendAsDraft: true });
   };
@@ -107,10 +100,6 @@ export default function KanbanView({ projectId }: { projectId: string | null }) 
     name: project.projectName,
   }));
 
-  // Kanban-scoped ⌥⌘T: open the New task dialog targeting the current board (or
-  // unscoped on the overview). A ref mirrors the open state so a repeat press
-  // doesn't remount an already-open dialog and wipe a half-typed prompt — and so
-  // the listener stays registered once instead of re-binding on every open/close.
   const isNewTaskDialogOpenRef = useRef(false);
   useEffect(() => {
     isNewTaskDialogOpenRef.current = newTaskDialog !== null;
@@ -133,8 +122,6 @@ export default function KanbanView({ projectId }: { projectId: string | null }) 
   }, [handleNewTask, newTaskProjectOptions.length, projectBoardId]);
 
   useEffect(() => {
-    // Unknown/stale project id (deleted project, old link): fall back to the overview
-    // instead of a blank board — but only once hydration can tell stale from loading.
     if (projectId !== null && projectBoard === null && threadsHydrated) {
       void navigate({ to: "/kanban", replace: true });
     }
@@ -158,28 +145,32 @@ export default function KanbanView({ projectId }: { projectId: string | null }) 
     <RouteInsetSurface>
       <RouteSurface>
         <RouteSurfaceHeader>
+          <WorkspaceSurfaceComputerPicker path="/kanban" />
           <div className="flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]">
             {projectBoard ? (
               <Button
                 size="icon-xs"
                 variant="ghost"
                 onClick={handleBackToOverview}
-                aria-label="Back to all projects"
+                aria-label={t("common:view_backToAllProjects")}
               >
                 <ArrowLeftIcon className="size-3.5" />
               </Button>
             ) : null}
             <h2 className="max-w-[clamp(16rem,50vw,40rem)] truncate text-ui-lg font-medium text-foreground">
-              {projectBoard ? projectBoard.projectName : "Kanban"}
+              {projectBoard ? projectBoard.projectName : t("workspace:view_kanban")}
             </h2>
-            <span className="shrink-0 text-ui leading-snug text-muted-foreground/70">
-              {projectBoard ? projectBoard.totalCount : board.totalCount} tasks
+            <span className="shrink-0 text-ui leading-snug text-muted-foreground">
+              {projectBoard ? projectBoard.totalCount : board.totalCount} {t("common:view_tasks")}
             </span>
             {projectBoard ? null : <TasksViewSwitch current="kanban" />}
             <FilterPillGroup
-              ariaLabel="Board view"
+              ariaLabel={t("common:boardView")}
               value={kanbanViewMode}
-              options={BOARD_VIEW_OPTIONS}
+              options={BOARD_VIEW_OPTIONS.map((option) => ({
+                value: option.value,
+                label: t(option.labelKey),
+              }))}
               onChange={setKanbanViewMode}
             />
             <NewTaskButton

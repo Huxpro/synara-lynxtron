@@ -1,15 +1,8 @@
-// FILE: trustedOrigins.ts
-// Purpose: Shared origin checks for browser-facing HTTP/WS routes that expose
-//          local machine data only to Synara's own app surfaces.
-// Layer: Server HTTP/security utility
-// Exports: normalizeCorsOrigin, isTrustedAppOrigin,
-//          shouldRejectUntrustedRequestOrigin
-
 import {
-  SYNARA_BETA_DESKTOP_ORIGIN,
   SYNARA_CANARY_DESKTOP_ORIGIN,
   SYNARA_CUA_DESKTOP_ORIGIN,
   SYNARA_DESKTOP_ORIGIN,
+  SYNARA_REMOTE_DESKTOP_ORIGIN,
 } from "@synara/shared/desktopIdentity";
 
 import type { ServerConfigShape } from "./config";
@@ -19,7 +12,7 @@ export const DESKTOP_APP_CORS_ORIGINS: ReadonlySet<string> = new Set([
   SYNARA_DESKTOP_ORIGIN,
   SYNARA_CANARY_DESKTOP_ORIGIN,
   SYNARA_CUA_DESKTOP_ORIGIN,
-  SYNARA_BETA_DESKTOP_ORIGIN,
+  SYNARA_REMOTE_DESKTOP_ORIGIN,
 ]);
 
 export function normalizeCorsOrigin(rawOrigin: string | ReadonlyArray<string> | undefined) {
@@ -47,8 +40,6 @@ function normalizeHostForComparison(host: string): string {
   return (host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host).toLowerCase();
 }
 
-// Same-origin is trusted for local loopback, explicitly configured hosts, and
-// wildcard binds where remote-reachable auth/session policy is the real gate.
 function isTrustedRequestOriginHost(requestOrigin: string, config: ServerConfigShape): boolean {
   if (config.publicUrl && !isLoopbackHost(config.host)) {
     return false;
@@ -66,8 +57,6 @@ function isTrustedRequestOriginHost(requestOrigin: string, config: ServerConfigS
     return false;
   }
   if (isWildcardHost(config.host)) {
-    // Wildcard binds are explicit remote-reachable mode; same-origin browser
-    // requests should pass this CSRF gate and let auth/session policy decide.
     return true;
   }
   return normalizeHostForComparison(requestHost) === normalizeHostForComparison(config.host);
@@ -88,9 +77,6 @@ export function isTrustedAppOrigin(input: {
   );
 }
 
-// WebSocket handshakes must reject browser origins that are present but invalid,
-// opaque (`Origin: null`), or unrelated. Requests without an Origin header are
-// CLI/non-browser style and remain allowed for local tooling.
 export function shouldRejectUntrustedRequestOrigin(input: {
   readonly rawOrigin: string | ReadonlyArray<string> | undefined;
   readonly requestOrigin: string;
@@ -122,9 +108,14 @@ export function shouldRejectAuthMutationOrigin(input: {
   return shouldRejectUntrustedRequestOrigin(input);
 }
 
-/** Remote-reachable sockets always require a real authenticated session. */
 export function requiresWebSocketAuthentication(
-  config: Pick<ServerConfigShape, "authToken" | "host" | "publicUrl">,
+  config: Pick<ServerConfigShape, "authToken" | "host" | "publicUrl" | "sshForwardPort">,
 ): boolean {
-  return Boolean(config.authToken) || Boolean(config.publicUrl) || !isLoopbackHost(config.host);
+  return (
+    Boolean(config.authToken) ||
+    Boolean(config.publicUrl) ||
+    !isLoopbackHost(config.host) ||
+    // sshd's forwarded socket looks like a same-machine process, so an SSH forward withdraws local trust server-wide (ADR 0013).
+    config.sshForwardPort !== undefined
+  );
 }

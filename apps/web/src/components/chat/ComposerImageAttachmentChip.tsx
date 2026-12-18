@@ -1,8 +1,3 @@
-// FILE: ComposerImageAttachmentChip.tsx
-// Purpose: Renders image attachments, including source-aware AppSnap cards.
-// Layer: Chat composer presentation
-// Depends on: composer draft image metadata, shared chip styles, and expanded image preview helpers.
-
 import { WindowIcon } from "~/lib/icons";
 import { type ComposerImageAttachment } from "../../composerDraftStore";
 import { normalizeComposerImageSource } from "../../lib/composerImageSource";
@@ -13,9 +8,10 @@ import {
   DraftAttachmentWarningIcon,
 } from "./DraftAttachmentWarning";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
+import { useTranslation } from "~/i18n";
 
 interface ComposerImageAttachmentChipProps {
-  image: ComposerImageAttachment;
+  image: Pick<ComposerImageAttachment, "id" | "name" | "previewUrl" | "source">;
   images: readonly ComposerImageAttachment[];
   nonPersisted: boolean;
   onExpandImage: (preview: ExpandedImagePreview) => void;
@@ -29,7 +25,8 @@ export function ComposerImageAttachmentChip({
   onExpandImage,
   onRemoveImage,
 }: ComposerImageAttachmentChipProps) {
-  // Normalize here so a legacy "appshot" provenance still renders as an AppSnap.
+  const { t } = useTranslation();
+
   const appSnapSource = normalizeComposerImageSource(image.source) ?? null;
   const previewImage = () => {
     const preview = buildExpandedImagePreview(images, image.id);
@@ -40,8 +37,6 @@ export function ComposerImageAttachmentChip({
   if (appSnapSource) {
     const appName = appSnapSource.appName?.trim() || "Captured app";
     const windowTitle = appSnapSource.windowTitle?.trim() || null;
-    // Lead with the captured window title, but avoid repeating an app whose title
-    // merely echoes its name (e.g. "ChatGPT / ChatGPT").
     const provenance =
       windowTitle && windowTitle.localeCompare(appName, undefined, { sensitivity: "accent" }) !== 0
         ? `${windowTitle} / ${appName}`
@@ -53,7 +48,7 @@ export function ComposerImageAttachmentChip({
         <button
           type="button"
           className="relative flex size-full items-center justify-center overflow-hidden bg-[var(--color-background-secondary)] p-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-          aria-label={`Preview AppSnap from ${appName}`}
+          aria-label={t("chat:previewAppSnapFrom", { value0: appName })}
           title={provenance}
           onClick={previewImage}
         >
@@ -64,8 +59,8 @@ export function ComposerImageAttachmentChip({
               className="max-h-full max-w-full rounded-md object-contain"
             />
           ) : (
-            <span className="flex size-full items-center justify-center text-ui-xs font-medium text-muted-foreground/70">
-              IMG
+            <span className="flex size-full items-center justify-center text-ui-xs font-medium text-[var(--color-text-foreground-tertiary)]">
+              {t("chat:iMG")}
             </span>
           )}
 
@@ -105,7 +100,7 @@ export function ComposerImageAttachmentChip({
 
         <AttachmentRemoveButton
           size="sm"
-          label={`Remove AppSnap from ${appName}`}
+          label={t("chat:removeAppSnapFrom", { value0: appName })}
           className="opacity-70 transition-opacity duration-150 hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100"
           onRemove={() => onRemoveImage(image.id)}
         />
@@ -118,15 +113,15 @@ export function ComposerImageAttachmentChip({
       <button
         type="button"
         className="block size-16 overflow-hidden rounded-xl border border-[color:var(--color-border-light)] bg-[var(--color-background-elevated-secondary)] transition-colors hover:border-[color:var(--color-border)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        aria-label={`Preview ${image.name}`}
+        aria-label={t("chat:preview", { value0: image.name })}
         title={image.name}
         onClick={previewImage}
       >
         {image.previewUrl ? (
           <img src={image.previewUrl} alt={image.name} className="size-full object-cover" />
         ) : (
-          <span className="flex size-full items-center justify-center text-ui-xs font-medium text-muted-foreground/70">
-            IMG
+          <span className="flex size-full items-center justify-center text-ui-xs font-medium text-[var(--color-text-foreground-tertiary)]">
+            {t("chat:iMG")}
           </span>
         )}
       </button>
@@ -146,7 +141,7 @@ export function ComposerImageAttachmentChip({
 
       <AttachmentRemoveButton
         size="md"
-        label={`Remove ${image.name}`}
+        label={t("workspace:remove", { value0: image.name })}
         onRemove={() => onRemoveImage(image.id)}
       />
     </div>

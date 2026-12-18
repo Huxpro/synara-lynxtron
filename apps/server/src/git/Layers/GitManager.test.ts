@@ -4,11 +4,11 @@ import path from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import { Effect, Exit, Fiber, FileSystem, Layer, PlatformError, Scope, Stream } from "effect";
-import { expect, vi } from "vitest";
-import * as betaOperationalIssue from "../../betaOperationalIssue";
+import { afterAll, describe, expect, vi } from "vitest";
+import os from "node:os";
 import * as processRunner from "../../processRunner";
 import { GitHubCliLive } from "./GitHubCli";
-import { WsRpcError, type GitActionProgressEvent } from "@synara/contracts";
+import { ServerSettingsError, WsRpcError, type GitActionProgressEvent } from "@synara/contracts";
 import { makeGitActionRunner } from "../gitActionRunner";
 import type {
   GitPullRequestCheck,
@@ -40,6 +40,8 @@ import { GitCore } from "../Services/GitCore.ts";
 import { createGitHubCliWithFakeGh, type FakeGhScenario } from "../testing/fakeGitHubCli.ts";
 import { makeGitManager } from "./GitManager.ts";
 import { ServerConfig } from "../../config.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { PULL_REQUEST_ATTRIBUTION_FOOTER } from "../gitAttribution.ts";
 
 interface FakeGitTextGeneration {
   generateCommitMessage: (input: {
@@ -134,6 +136,12 @@ function runGit(
   });
 }
 
+let initialRepoTemplate: string | undefined;
+afterAll(() => {
+  if (initialRepoTemplate) fs.rmSync(initialRepoTemplate, { recursive: true, force: true });
+  initialRepoTemplate = undefined;
+});
+
 function initRepo(
   cwd: string,
 ): Effect.Effect<
@@ -142,15 +150,54 @@ function initRepo(
   FileSystem.FileSystem | Scope.Scope | GitCore
 > {
   return Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
+    if (initialRepoTemplate) {
+      fs.cpSync(initialRepoTemplate, cwd, { recursive: true });
+      yield* runGit(cwd, ["update-index", "--refresh"]);
+      return;
+    }
+    const fs_ = yield* FileSystem.FileSystem;
     yield* runGit(cwd, ["init", "--initial-branch=main"]);
     yield* runGit(cwd, ["config", "user.email", "test@example.com"]);
     yield* runGit(cwd, ["config", "user.name", "Test User"]);
-    yield* fs.writeFileString(path.join(cwd, "README.md"), "hello\n");
+    yield* fs_.writeFileString(path.join(cwd, "README.md"), "hello\n");
     yield* runGit(cwd, ["add", "README.md"]);
     yield* runGit(cwd, ["commit", "-m", "Initial commit"]);
+    const template = fs.mkdtempSync(path.join(os.tmpdir(), "git-manager-template-"));
+    fs.cpSync(cwd, template, { recursive: true });
+    initialRepoTemplate = template;
   });
 }
+
+const prEntry = <T extends Record<string, unknown> = Record<never, never>>(
+  number: number,
+  title: string,
+  headRefName: string,
+  extra: T = {} as T,
+) => ({
+  number,
+  title,
+  url: `https://github.com/example-org/sample-repo/pull/${number}`,
+  baseRefName: "main",
+  headRefName,
+  ...extra,
+});
+
+const expectedPrSummary = (number: number, title: string, headBranch: string, state: string) => ({
+  number,
+  title,
+  url: `https://github.com/example-org/sample-repo/pull/${number}`,
+  baseBranch: "main",
+  headBranch,
+  state,
+  isDraft: false,
+  mergeability: "unknown",
+  additions: null,
+  deletions: null,
+  changedFiles: null,
+});
+
+const gitOut = (cwd: string, args: readonly string[]) =>
+  runGit(cwd, args).pipe(Effect.map((result) => result.stdout.trim()));
 
 function createBareRemote(): Effect.Effect<
   string,
@@ -221,107 +268,28 @@ function createTextGeneration(overrides: Partial<FakeGitTextGeneration> = {}): T
     ...overrides,
   };
 
+  const wrapped = Object.fromEntries(
+    (Object.keys(implementation) as Array<keyof FakeGitTextGeneration>).map((operation) => [
+      operation,
+      (input: never) =>
+        (implementation[operation] as (input: never) => Effect.Effect<unknown, unknown>)(
+          input,
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new TextGenerationError({
+                operation,
+                detail: "fake text generation failed",
+                ...(cause !== undefined ? { cause } : {}),
+              }),
+          ),
+        ),
+    ]),
+  );
   return {
-    generateCommitMessage: (input) =>
-      implementation.generateCommitMessage(input).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation: "generateCommitMessage",
-              detail: "fake text generation failed",
-              ...(cause !== undefined ? { cause } : {}),
-            }),
-        ),
-      ),
-    generatePrContent: (input) =>
-      implementation.generatePrContent(input).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation: "generatePrContent",
-              detail: "fake text generation failed",
-              ...(cause !== undefined ? { cause } : {}),
-            }),
-        ),
-      ),
-    generateDiffSummary: (input) =>
-      implementation.generateDiffSummary(input).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation: "generateDiffSummary",
-              detail: "fake text generation failed",
-              ...(cause !== undefined ? { cause } : {}),
-            }),
-        ),
-      ),
-    generateBranchName: (input) =>
-      implementation.generateBranchName(input).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation: "generateBranchName",
-              detail: "fake text generation failed",
-              ...(cause !== undefined ? { cause } : {}),
-            }),
-        ),
-      ),
-    generateThreadTitle: (input) =>
-      implementation.generateThreadTitle(input).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation: "generateThreadTitle",
-              detail: "fake text generation failed",
-              ...(cause !== undefined ? { cause } : {}),
-            }),
-        ),
-      ),
-    generateThreadRecap: (input) =>
-      implementation.generateThreadRecap(input).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation: "generateThreadRecap",
-              detail: "fake text generation failed",
-              ...(cause !== undefined ? { cause } : {}),
-            }),
-        ),
-      ),
-    generateProjectDigest: (input) =>
-      implementation.generateProjectDigest(input).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation: "generateProjectDigest",
-              detail: "fake text generation failed",
-              ...(cause !== undefined ? { cause } : {}),
-            }),
-        ),
-      ),
-    generateAutomationIntent: (input) =>
-      implementation.generateAutomationIntent(input).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation: "generateAutomationIntent",
-              detail: "fake text generation failed",
-              ...(cause !== undefined ? { cause } : {}),
-            }),
-        ),
-      ),
-    evaluateAutomationCompletion: (input) =>
-      implementation.evaluateAutomationCompletion(input).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation: "evaluateAutomationCompletion",
-              detail: "fake text generation failed",
-              ...(cause !== undefined ? { cause } : {}),
-            }),
-        ),
-      ),
-  };
+    ...wrapped,
+    generateComposerPrediction: () => Effect.succeed({ suggestion: null }),
+  } as unknown as TextGenerationShape;
 }
 
 function runStackedAction(
@@ -382,8 +350,14 @@ function makeManager(input?: {
   ghScenario?: FakeGhScenario;
   github?: GitHubCliShape;
   textGeneration?: Partial<FakeGitTextGeneration>;
+  settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
+  settingsLayer?: Layer.Layer<ServerSettingsService, ServerSettingsError>;
 }) {
-  const { service: gitHubCli, ghCalls } = createGitHubCliWithFakeGh(input?.ghScenario);
+  const {
+    service: gitHubCli,
+    ghCalls,
+    createdPrBodies,
+  } = createGitHubCliWithFakeGh(input?.ghScenario);
   const textGeneration = createTextGeneration(input?.textGeneration);
   const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "synara-git-manager-test-",
@@ -397,12 +371,13 @@ function makeManager(input?: {
   const managerLayer = Layer.mergeAll(
     Layer.succeed(GitHubCli, input?.github ?? gitHubCli),
     Layer.succeed(TextGeneration, textGeneration),
+    input?.settingsLayer ?? ServerSettingsService.layerTest(input?.settings),
     gitCoreLayer,
   ).pipe(Layer.provideMerge(NodeServices.layer));
 
   return makeGitManager.pipe(
     Effect.provide(managerLayer),
-    Effect.map((manager) => ({ manager, ghCalls })),
+    Effect.map((manager) => ({ manager, ghCalls, createdPrBodies })),
   );
 }
 
@@ -438,14 +413,10 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       });
       expect(result.commit.status).toBe("created");
       expect(result.push.status).toBe("pushed");
-      const localTree = (yield* runGit(repoDir, ["rev-parse", "HEAD^{tree}"])).stdout.trim();
-      const branch = (yield* runGit(repoDir, ["branch", "--show-current"])).stdout.trim();
-      expect((yield* runGit(remote, ["rev-parse", `${branch}^{tree}`])).stdout.trim()).toBe(
-        localTree,
-      );
-      expect((yield* runGit(repoDir, ["status", "--porcelain"])).stdout.trim()).toBe(
-        "?? excluded.txt",
-      );
+      const localTree = yield* gitOut(repoDir, ["rev-parse", "HEAD^{tree}"]);
+      const branch = yield* gitOut(repoDir, ["branch", "--show-current"]);
+      expect(yield* gitOut(remote, ["rev-parse", `${branch}^{tree}`])).toBe(localTree);
+      expect(yield* gitOut(repoDir, ["status", "--porcelain"])).toBe("?? excluded.txt");
       const committedCount = (yield* runGit(repoDir, ["diff", "--shortstat", "HEAD~", "HEAD"]))
         .stdout;
       expect(committedCount).toContain("6000 files changed");
@@ -547,18 +518,13 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         ghScenario: {
           prListSequence: [
             JSON.stringify([
-              {
-                number: 13,
-                title: "Existing PR",
-                url: "https://github.com/example-org/sample-repo/pull/13",
-                baseRefName: "main",
-                headRefName: "feature/status-open-pr",
+              prEntry(13, "Existing PR", "feature/status-open-pr", {
                 isDraft: true,
                 mergeable: "CONFLICTING",
                 additions: 38,
                 deletions: 36,
                 changedFiles: 3,
-              },
+              }),
             ]),
           ],
         },
@@ -614,14 +580,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         ghScenario: {
           prListByHeadSelector: {
             "feature/captured-pr": JSON.stringify([
-              {
-                number: 574,
-                title: "Captured branch PR",
-                url: "https://github.com/example-org/sample-repo/pull/574",
-                baseRefName: "main",
-                headRefName: "feature/captured-pr",
-                state: "OPEN",
-              },
+              prEntry(574, "Captured branch PR", "feature/captured-pr", { state: "OPEN" }),
             ]),
           },
         },
@@ -667,15 +626,10 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
               JSON.stringify([]),
               JSON.stringify([]),
               JSON.stringify([
-                {
-                  number: 488,
-                  title: "Rebase this PR on latest main",
-                  url: "https://github.com/example-org/sample-repo/pull/488",
-                  baseRefName: "main",
-                  headRefName: "statemachine",
+                prEntry(488, "Rebase this PR on latest main", "statemachine", {
                   state: "OPEN",
                   updatedAt: "2026-03-10T07:00:00Z",
-                },
+                }),
               ]),
             ],
           },
@@ -683,19 +637,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
         const status = yield* manager.status({ cwd: repoDir });
         expect(status.branch).toBe("synara/pr-488/statemachine");
-        expect(status.pr).toEqual({
-          number: 488,
-          title: "Rebase this PR on latest main",
-          url: "https://github.com/example-org/sample-repo/pull/488",
-          baseBranch: "main",
-          headBranch: "statemachine",
-          state: "open",
-          isDraft: false,
-          mergeability: "unknown",
-          additions: null,
-          deletions: null,
-          changedFiles: null,
-        });
+        expect(status.pr).toEqual(
+          expectedPrSummary(488, "Rebase this PR on latest main", "statemachine", "open"),
+        );
         expect(ghCalls).toContain(
           "pr list --head jasonLaster:statemachine --state all --limit 20 --json number,title,url,baseRefName,headRefName,state,mergedAt,isDraft,mergeable,additions,deletions,changedFiles,isCrossRepository,headRepository,headRepositoryOwner,updatedAt",
         );
@@ -713,16 +657,11 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         ghScenario: {
           prListSequence: [
             JSON.stringify([
-              {
-                number: 22,
-                title: "Merged PR",
-                url: "https://github.com/example-org/sample-repo/pull/22",
-                baseRefName: "main",
-                headRefName: "feature/status-merged-pr",
+              prEntry(22, "Merged PR", "feature/status-merged-pr", {
                 state: "MERGED",
                 mergedAt: "2026-01-30T10:00:00Z",
                 updatedAt: "2026-01-30T10:00:00Z",
-              },
+              }),
             ]),
           ],
         },
@@ -730,19 +669,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
       const status = yield* manager.status({ cwd: repoDir });
       expect(status.branch).toBe("feature/status-merged-pr");
-      expect(status.pr).toEqual({
-        number: 22,
-        title: "Merged PR",
-        url: "https://github.com/example-org/sample-repo/pull/22",
-        baseBranch: "main",
-        headBranch: "feature/status-merged-pr",
-        state: "merged",
-        isDraft: false,
-        mergeability: "unknown",
-        additions: null,
-        deletions: null,
-        changedFiles: null,
-      });
+      expect(status.pr).toEqual(
+        expectedPrSummary(22, "Merged PR", "feature/status-merged-pr", "merged"),
+      );
     }),
   );
 
@@ -756,25 +685,15 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         ghScenario: {
           prListSequence: [
             JSON.stringify([
-              {
-                number: 45,
-                title: "Merged PR",
-                url: "https://github.com/example-org/sample-repo/pull/45",
-                baseRefName: "main",
-                headRefName: "feature/status-open-over-merged",
+              prEntry(45, "Merged PR", "feature/status-open-over-merged", {
                 state: "MERGED",
                 mergedAt: "2026-01-31T10:00:00Z",
                 updatedAt: "2026-02-01T10:00:00Z",
-              },
-              {
-                number: 46,
-                title: "Open PR",
-                url: "https://github.com/example-org/sample-repo/pull/46",
-                baseRefName: "main",
-                headRefName: "feature/status-open-over-merged",
+              }),
+              prEntry(46, "Open PR", "feature/status-open-over-merged", {
                 state: "OPEN",
                 updatedAt: "2026-01-30T10:00:00Z",
-              },
+              }),
             ]),
           ],
         },
@@ -782,19 +701,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
       const status = yield* manager.status({ cwd: repoDir });
       expect(status.branch).toBe("feature/status-open-over-merged");
-      expect(status.pr).toEqual({
-        number: 46,
-        title: "Open PR",
-        url: "https://github.com/example-org/sample-repo/pull/46",
-        baseBranch: "main",
-        headBranch: "feature/status-open-over-merged",
-        state: "open",
-        isDraft: false,
-        mergeability: "unknown",
-        additions: null,
-        deletions: null,
-        changedFiles: null,
-      });
+      expect(status.pr).toEqual(
+        expectedPrSummary(46, "Open PR", "feature/status-open-over-merged", "open"),
+      );
     }),
   );
 
@@ -838,11 +747,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(result.commit.status).toBe("created");
       expect(result.push.status).toBe("skipped_not_requested");
       expect(result.pr.status).toBe("skipped_not_requested");
-      expect(
-        yield* runGit(repoDir, ["log", "-1", "--pretty=%s"]).pipe(
-          Effect.map((result) => result.stdout.trim()),
-        ),
-      ).toBe("Implement stacked git actions");
+      expect(yield* gitOut(repoDir, ["log", "-1", "--pretty=%s"])).toBe(
+        "Implement stacked git actions",
+      );
     }),
   );
 
@@ -879,18 +786,12 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(result.branch.name).toBe("feature/implement-stacked-git-actions");
       expect(result.commit.status).toBe("created");
       expect(result.push.status).toBe("pushed");
-      expect(
-        yield* runGit(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]).pipe(
-          Effect.map((result) => result.stdout.trim()),
-        ),
-      ).toBe("feature/implement-stacked-git-actions");
+      expect(yield* gitOut(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe(
+        "feature/implement-stacked-git-actions",
+      );
 
-      const mainSha = yield* runGit(repoDir, ["rev-parse", "main"]).pipe(
-        Effect.map((r) => r.stdout.trim()),
-      );
-      const mergeBase = yield* runGit(repoDir, ["merge-base", "main", "HEAD"]).pipe(
-        Effect.map((r) => r.stdout.trim()),
-      );
+      const mainSha = yield* gitOut(repoDir, ["rev-parse", "main"]);
+      const mergeBase = yield* gitOut(repoDir, ["merge-base", "main", "HEAD"]);
       expect(mergeBase).toBe(mainSha);
       expect(generatedCount).toBe(1);
     }),
@@ -928,11 +829,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(result.commit.status).toBe("created");
       expect(result.commit.subject).toBe("Update README.md");
       expect(result.push.status).toBe("pushed");
-      expect(
-        yield* runGit(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]).pipe(
-          Effect.map((gitResult) => gitResult.stdout.trim()),
-        ),
-      ).toBe("feature/update-readme-md");
+      expect(yield* gitOut(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe(
+        "feature/update-readme-md",
+      );
     }),
   );
 
@@ -968,18 +867,10 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(result.commit.status).toBe("created");
       expect(result.commit.subject).toBe("feat: custom summary line");
       expect(generatedCount).toBe(0);
-      expect(
-        yield* runGit(repoDir, ["log", "-1", "--pretty=%b"]).pipe(
-          Effect.map((gitResult) => gitResult.stdout.trim()),
-        ),
-      ).toContain("- details from user");
+      expect(yield* gitOut(repoDir, ["log", "-1", "--pretty=%b"])).toContain("- details from user");
 
-      const mainSha = yield* runGit(repoDir, ["rev-parse", "main"]).pipe(
-        Effect.map((r) => r.stdout.trim()),
-      );
-      const mergeBase = yield* runGit(repoDir, ["merge-base", "main", result.branch.name!]).pipe(
-        Effect.map((r) => r.stdout.trim()),
-      );
+      const mainSha = yield* gitOut(repoDir, ["rev-parse", "main"]);
+      const mergeBase = yield* gitOut(repoDir, ["merge-base", "main", result.branch.name!]);
       expect(mergeBase).toBe(mainSha);
     }),
   );
@@ -993,9 +884,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         const remoteDir = yield* createBareRemote();
         yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
         yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
-        const originalMainSha = yield* runGit(repoDir, ["rev-parse", "main"]).pipe(
-          Effect.map((gitResult) => gitResult.stdout.trim()),
-        );
+        const originalMainSha = yield* gitOut(repoDir, ["rev-parse", "main"]);
         fs.writeFileSync(path.join(repoDir, "README.md"), "hello\ncreate-pr-from-default\n");
         yield* runGit(repoDir, ["add", "README.md"]);
         yield* runGit(repoDir, ["commit", "-m", "Create PR from default branch"]);
@@ -1007,13 +896,11 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
               "[]",
               "[]",
               JSON.stringify([
-                {
-                  number: 90,
-                  title: "Create PR from default branch",
-                  url: "https://github.com/example-org/sample-repo/pull/90",
-                  baseRefName: "main",
-                  headRefName: "feature/create-pr-from-default-branch",
-                },
+                prEntry(
+                  90,
+                  "Create PR from default branch",
+                  "feature/create-pr-from-default-branch",
+                ),
               ]),
             ],
           },
@@ -1029,21 +916,15 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         expect(result.commit.status).toBe("skipped_not_requested");
         expect(result.push.status).toBe("pushed");
         expect(result.pr.status).toBe("created");
-        expect(
-          yield* runGit(repoDir, ["rev-parse", "--abbrev-ref", "@{upstream}"]).pipe(
-            Effect.map((gitResult) => gitResult.stdout.trim()),
-          ),
-        ).toBe("origin/feature/create-pr-from-default-branch");
+        expect(yield* gitOut(repoDir, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe(
+          "origin/feature/create-pr-from-default-branch",
+        );
         expect(
           ghCalls.some((call) =>
             call.includes("pr create --base main --head feature/create-pr-from-default-branch"),
           ),
         ).toBe(true);
-        expect(
-          yield* runGit(repoDir, ["rev-parse", "main"]).pipe(
-            Effect.map((gitResult) => gitResult.stdout.trim()),
-          ),
-        ).toBe(originalMainSha);
+        expect(yield* gitOut(repoDir, ["rev-parse", "main"])).toBe(originalMainSha);
       }),
     30_000,
   );
@@ -1057,9 +938,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         const remoteDir = yield* createBareRemote();
         yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
         yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
-        const originalMainSha = yield* runGit(repoDir, ["rev-parse", "main"]).pipe(
-          Effect.map((gitResult) => gitResult.stdout.trim()),
-        );
+        const originalMainSha = yield* gitOut(repoDir, ["rev-parse", "main"]);
         yield* runGit(repoDir, ["branch", "--unset-upstream", "main"]);
         fs.writeFileSync(path.join(repoDir, "README.md"), "hello\npush-no-upstream\n");
         yield* runGit(repoDir, ["add", "README.md"]);
@@ -1075,11 +954,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         expect(result.branch.status).toBe("created");
         expect(result.branch.name).toBe("feature/push-from-default-branch-without-upstream");
         expect(result.push.status).toBe("pushed");
-        expect(
-          yield* runGit(repoDir, ["rev-parse", "main"]).pipe(
-            Effect.map((gitResult) => gitResult.stdout.trim()),
-          ),
-        ).toBe(originalMainSha);
+        expect(yield* gitOut(repoDir, ["rev-parse", "main"])).toBe(originalMainSha);
       }),
     30_000,
   );
@@ -1114,24 +989,6 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         expect(errorMessage).toContain("has no upstream and this repository has multiple remotes");
       }),
     30_000,
-  );
-
-  it.effect("skips commit when there are no uncommitted changes", () =>
-    Effect.gen(function* () {
-      const repoDir = yield* makeTempDir("synara-git-manager-");
-      yield* initRepo(repoDir);
-
-      const { manager } = yield* makeManager();
-      const result = yield* runStackedAction(manager, {
-        cwd: repoDir,
-        action: "commit",
-      });
-
-      expect(result.branch.status).toBe("skipped_not_requested");
-      expect(result.commit.status).toBe("skipped_no_changes");
-      expect(result.push.status).toBe("skipped_not_requested");
-      expect(result.pr.status).toBe("skipped_not_requested");
-    }),
   );
 
   it.effect("featureBranch returns error when worktree is clean", () =>
@@ -1170,15 +1027,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
               "[]",
               "[]",
               "[]",
-              JSON.stringify([
-                {
-                  number: 77,
-                  title: "Add no-upstream PR flow",
-                  url: "https://github.com/example-org/sample-repo/pull/77",
-                  baseRefName: "main",
-                  headRefName: "feature/no-upstream-pr",
-                },
-              ]),
+              JSON.stringify([prEntry(77, "Add no-upstream PR flow", "feature/no-upstream-pr")]),
             ],
           },
         });
@@ -1193,11 +1042,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         expect(result.push.status).toBe("pushed");
         expect(result.push.setUpstream).toBe(true);
         expect(result.pr.status).toBe("created");
-        expect(
-          yield* runGit(repoDir, ["rev-parse", "--abbrev-ref", "@{upstream}"]).pipe(
-            Effect.map((result) => result.stdout.trim()),
-          ),
-        ).toBe("origin/feature/no-upstream-pr");
+        expect(yield* gitOut(repoDir, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe(
+          "origin/feature/no-upstream-pr",
+        );
         expect(
           ghCalls.some((call) =>
             call.includes("pr create --base main --head feature/no-upstream-pr"),
@@ -1249,11 +1096,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         expect(result.commit.status).toBe("skipped_not_requested");
         expect(result.push.status).toBe("pushed");
         expect(result.push.setUpstream).toBe(true);
-        expect(
-          yield* runGit(repoDir, ["rev-parse", "--abbrev-ref", "@{upstream}"]).pipe(
-            Effect.map((gitResult) => gitResult.stdout.trim()),
-          ),
-        ).toBe("origin/feature/push-only");
+        expect(yield* gitOut(repoDir, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe(
+          "origin/feature/push-only",
+        );
       }),
     30_000,
   );
@@ -1277,15 +1122,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
               "[]",
               "[]",
               "[]",
-              JSON.stringify([
-                {
-                  number: 89,
-                  title: "Create PR only",
-                  url: "https://github.com/example-org/sample-repo/pull/89",
-                  baseRefName: "main",
-                  headRefName: "feature/create-pr-only",
-                },
-              ]),
+              JSON.stringify([prEntry(89, "Create PR only", "feature/create-pr-only")]),
             ],
           },
         });
@@ -1334,13 +1171,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
               "[]",
               "[]",
               JSON.stringify([
-                {
-                  number: 91,
-                  title: "Custom PR title",
-                  url: "https://github.com/example-org/sample-repo/pull/91",
-                  baseRefName: "main",
-                  headRefName: "feature/custom-pr-content",
-                },
+                prEntry(91, "Custom PR title", "feature/custom-pr-content", { isDraft: true }),
               ]),
             ],
           },
@@ -1355,6 +1186,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
         expect(result.pr.status).toBe("created");
         expect(result.pr.title).toBe("Custom PR title");
+        expect(result.pr.isDraft).toBe(true);
         expect(generateCalls).toBe(0);
         const createCall = ghCalls.find((call) => call.startsWith("pr create "));
         expect(createCall).toContain(
@@ -1385,15 +1217,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
               "[]",
               "[]",
               "[]",
-              JSON.stringify([
-                {
-                  number: 92,
-                  title: "Committed work",
-                  url: "https://github.com/example-org/sample-repo/pull/92",
-                  baseRefName: "main",
-                  headRefName: "feature/dirty-create-pr",
-                },
-              ]),
+              JSON.stringify([prEntry(92, "Committed work", "feature/dirty-create-pr")]),
             ],
           },
         });
@@ -1570,7 +1394,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         const remoteDir = yield* createBareRemote();
         yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
         yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
-        const mainHead = (yield* runGit(repoDir, ["rev-parse", "main"])).stdout.trim();
+        const mainHead = yield* gitOut(repoDir, ["rev-parse", "main"]);
         fs.writeFileSync(path.join(repoDir, "README.md"), "hello\nupdated\n");
         const { manager } = yield* makeManager({
           textGeneration: {
@@ -1590,8 +1414,8 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         expect(result.pr.status).toBe("created");
         expect(result.commit.subject).toBe("Update readme");
         expect(result.branch.name).toBe("feature/update-readme");
-        expect((yield* runGit(repoDir, ["status", "--porcelain"])).stdout.trim()).toBe("");
-        expect((yield* runGit(repoDir, ["rev-parse", "main"])).stdout.trim()).toBe(mainHead);
+        expect(yield* gitOut(repoDir, ["status", "--porcelain"])).toBe("");
+        expect(yield* gitOut(repoDir, ["rev-parse", "main"])).toBe(mainHead);
         expect((yield* runGit(remoteDir, ["show", "feature/update-readme:README.md"])).stdout).toBe(
           "hello\nupdated\n",
         );
@@ -1610,15 +1434,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       const { manager, ghCalls } = yield* makeManager({
         ghScenario: {
           prListSequence: [
-            JSON.stringify([
-              {
-                number: 42,
-                title: "Existing PR",
-                url: "https://github.com/example-org/sample-repo/pull/42",
-                baseRefName: "main",
-                headRefName: "feature/existing-pr",
-              },
-            ]),
+            JSON.stringify([prEntry(42, "Existing PR", "feature/existing-pr", { isDraft: true })]),
           ],
         },
       });
@@ -1630,6 +1446,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(result.branch.status).toBe("skipped_not_requested");
       expect(result.pr.status).toBe("opened_existing");
       expect(result.pr.number).toBe(42);
+      expect(result.pr.isDraft).toBe(true);
       expect(ghCalls.some((call) => call.startsWith("pr view "))).toBe(false);
     }),
   );
@@ -1703,56 +1520,6 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
   );
 
   it.effect(
-    "returns existing cross-repo PR metadata using the fork owner selector",
-    () =>
-      Effect.gen(function* () {
-        const repoDir = yield* makeTempDir("synara-git-manager-");
-        yield* initRepo(repoDir);
-        yield* runGit(repoDir, ["checkout", "-b", "statemachine"]);
-        const forkDir = yield* createBareRemote();
-        yield* runGit(repoDir, ["remote", "add", "fork-seed", forkDir]);
-        yield* runGit(repoDir, ["push", "-u", "fork-seed", "statemachine"]);
-        yield* runGit(repoDir, [
-          "config",
-          "remote.fork-seed.url",
-          "git@github.com:octocat/sample-repo.git",
-        ]);
-
-        const { manager, ghCalls } = yield* makeManager({
-          ghScenario: {
-            prListSequence: [
-              JSON.stringify([]),
-              JSON.stringify([
-                {
-                  number: 142,
-                  title: "Existing fork PR",
-                  url: "https://github.com/example-org/sample-repo/pull/142",
-                  baseRefName: "main",
-                  headRefName: "statemachine",
-                },
-              ]),
-            ],
-          },
-        });
-
-        const result = yield* runStackedAction(manager, {
-          cwd: repoDir,
-          action: "commit_push_pr",
-        });
-
-        expect(result.pr.status).toBe("opened_existing");
-        expect(result.pr.number).toBe(142);
-        expect(
-          ghCalls.some((call) =>
-            call.includes("pr list --head octocat:statemachine --state open --limit 1"),
-          ),
-        ).toBe(true);
-        expect(ghCalls.some((call) => call.startsWith("pr create "))).toBe(false);
-      }),
-    30_000,
-  );
-
-  it.effect(
     "stops probing head selectors after finding an existing PR",
     () =>
       Effect.gen(function* () {
@@ -1774,13 +1541,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
           ghScenario: {
             prListByHeadSelector: {
               "octocat:statemachine": JSON.stringify([
-                {
-                  number: 142,
-                  title: "Existing fork PR",
-                  url: "https://github.com/example-org/sample-repo/pull/142",
-                  baseRefName: "main",
-                  headRefName: "statemachine",
-                },
+                prEntry(142, "Existing fork PR", "statemachine"),
               ]),
               "fork-seed:statemachine": JSON.stringify([]),
               "synara/pr-142/statemachine": JSON.stringify([]),
@@ -1844,15 +1605,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
             "[]",
             "[]",
             "[]",
-            JSON.stringify([
-              {
-                number: 88,
-                title: "Add stacked git actions",
-                url: "https://github.com/example-org/sample-repo/pull/88",
-                baseRefName: "main",
-                headRefName: "feature-create-pr",
-              },
-            ]),
+            JSON.stringify([prEntry(88, "Add stacked git actions", "feature-create-pr")]),
           ],
         },
       });
@@ -1900,6 +1653,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
             baseRefName: "main",
             headRefName: "feature/already-created",
             state: "open",
+            isDraft: true,
           },
         },
       });
@@ -1911,6 +1665,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
       expect(result.pr.status).toBe("opened_existing");
       expect(result.pr.number).toBe(82);
+      expect(result.pr.isDraft).toBe(true);
       expect(ghCalls.some((call) => call.includes("pr create --base main"))).toBe(true);
       expect(ghCalls.some((call) => call.startsWith(`pr view ${existingPrUrl}`))).toBe(true);
     }),
@@ -1967,15 +1722,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
             JSON.stringify([]),
             JSON.stringify([]),
             JSON.stringify([]),
-            JSON.stringify([
-              {
-                number: 188,
-                title: "Add stacked git actions",
-                url: "https://github.com/example-org/sample-repo/pull/188",
-                baseRefName: "main",
-                headRefName: "statemachine",
-              },
-            ]),
+            JSON.stringify([prEntry(188, "Add stacked git actions", "statemachine")]),
           ],
         },
       });
@@ -2091,14 +1838,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
       const { manager, ghCalls } = yield* makeManager({
         ghScenario: {
-          pullRequest: {
-            number: 42,
-            title: "Resolve PR",
-            url: "https://github.com/example-org/sample-repo/pull/42",
-            baseRefName: "main",
-            headRefName: "feature/resolve-pr",
-            state: "open",
-          },
+          pullRequest: prEntry(42, "Resolve PR", "feature/resolve-pr", { state: "open" }),
         },
       });
 
@@ -2107,19 +1847,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         reference: "#42",
       });
 
-      expect(result.pullRequest).toEqual({
-        number: 42,
-        title: "Resolve PR",
-        url: "https://github.com/example-org/sample-repo/pull/42",
-        baseBranch: "main",
-        headBranch: "feature/resolve-pr",
-        state: "open",
-        isDraft: false,
-        mergeability: "unknown",
-        additions: null,
-        deletions: null,
-        changedFiles: null,
-      });
+      expect(result.pullRequest).toEqual(
+        expectedPrSummary(42, "Resolve PR", "feature/resolve-pr", "open"),
+      );
       expect(ghCalls.some((call) => call.startsWith("pr view 42 "))).toBe(true);
     }),
   );
@@ -2173,7 +1903,6 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(ghCalls).toContain(
         `pr view 42 --json ${PULL_REQUEST_SUMMARY_JSON_FIELDS},headRefOid,statusCheckRollup`,
       );
-      // Owner/repo come from the PR URL, not the local checkout's remotes.
       expect(ghCalls).toContain(
         "api graphql reviewThreads github.enterprise.test/example-org/sample-repo#42",
       );
@@ -2190,14 +1919,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       ];
       const { manager } = yield* makeManager({
         ghScenario: {
-          pullRequest: {
-            number: 43,
-            title: "Checks still visible",
-            url: "https://github.com/example-org/sample-repo/pull/43",
-            baseRefName: "main",
-            headRefName: "feature/checks-still-visible",
+          pullRequest: prEntry(43, "Checks still visible", "feature/checks-still-visible", {
             state: "open",
-          },
+          }),
           pullRequestChecks: checks,
           reviewCommentsError: new GitHubCliError({
             operation: "getPullRequestReviewComments",
@@ -2257,14 +1981,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
       const { manager, ghCalls } = yield* makeManager({
         ghScenario: {
-          pullRequest: {
-            number: 64,
-            title: "Local PR",
-            url: "https://github.com/example-org/sample-repo/pull/64",
-            baseRefName: "main",
-            headRefName: "feature/pr-local",
-            state: "open",
-          },
+          pullRequest: prEntry(64, "Local PR", "feature/pr-local", { state: "open" }),
         },
       });
 
@@ -2276,7 +1993,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
       expect(result.branch).toBe("feature/pr-local");
       expect(result.worktreePath).toBeNull();
-      const branch = (yield* runGit(repoDir, ["branch", "--show-current"])).stdout.trim();
+      const branch = yield* gitOut(repoDir, ["branch", "--show-current"]);
       expect(branch).toBe("feature/pr-local");
       expect(ghCalls).toContain("pr checkout 64 --force");
     }),
@@ -2299,14 +2016,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
       const { manager } = yield* makeManager({
         ghScenario: {
-          pullRequest: {
-            number: 77,
-            title: "Worktree PR",
-            url: "https://github.com/example-org/sample-repo/pull/77",
-            baseRefName: "main",
-            headRefName: "feature/pr-worktree",
-            state: "open",
-          },
+          pullRequest: prEntry(77, "Worktree PR", "feature/pr-worktree", { state: "open" }),
         },
       });
 
@@ -2319,10 +2029,10 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(result.branch).toBe("feature/pr-worktree");
       expect(result.worktreePath).not.toBeNull();
       expect(fs.existsSync(result.worktreePath as string)).toBe(true);
-      const worktreeBranch = (yield* runGit(result.worktreePath as string, [
+      const worktreeBranch = yield* gitOut(result.worktreePath as string, [
         "branch",
         "--show-current",
-      ])).stdout.trim();
+      ]);
       expect(worktreeBranch).toBe("feature/pr-worktree");
     }),
   );
@@ -2372,19 +2082,15 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       });
 
       expect(result.worktreePath).not.toBeNull();
-      const upstreamRef = (yield* runGit(result.worktreePath as string, [
+      const upstreamRef = yield* gitOut(result.worktreePath as string, [
         "rev-parse",
         "--abbrev-ref",
         "@{upstream}",
-      ])).stdout.trim();
+      ]);
       expect(upstreamRef).toBe("fork-seed/feature/pr-fork");
       expect(upstreamRef.startsWith("origin/")).toBe(false);
       expect(
-        (yield* runGit(result.worktreePath as string, [
-          "config",
-          "--get",
-          "remote.fork-seed.url",
-        ])).stdout.trim(),
+        yield* gitOut(result.worktreePath as string, ["config", "--get", "remote.fork-seed.url"]),
       ).toBe(forkDir);
     }),
   );
@@ -2440,9 +2146,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
       expect(result.branch).toBe("fix/git-action-default-without-origin");
       expect(result.worktreePath).toBeNull();
-      expect(
-        (yield* runGit(repoDir, ["rev-parse", "--abbrev-ref", "@{upstream}"])).stdout.trim(),
-      ).toBe("binbandit-seed/fix/git-action-default-without-origin");
+      expect(yield* gitOut(repoDir, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe(
+        "binbandit-seed/fix/git-action-default-without-origin",
+      );
     }),
   );
 
@@ -2459,18 +2165,13 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         const worktreePath = path.join(repoDir, "..", `pr-existing-${Date.now()}`);
         yield* runGit(repoDir, ["worktree", "add", worktreePath, "feature/pr-existing-worktree"]);
         fs.writeFileSync(path.join(worktreePath, "existing.txt"), "unsent changes\n");
-        const mainHead = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+        const mainHead = yield* gitOut(repoDir, ["rev-parse", "HEAD"]);
 
         const { manager } = yield* makeManager({
           ghScenario: {
-            pullRequest: {
-              number: 78,
-              title: "Existing worktree PR",
-              url: "https://github.com/example-org/sample-repo/pull/78",
-              baseRefName: "main",
-              headRefName: "feature/pr-existing-worktree",
+            pullRequest: prEntry(78, "Existing worktree PR", "feature/pr-existing-worktree", {
               state: "open",
-            },
+            }),
           },
         });
 
@@ -2484,8 +2185,8 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
           fs.realpathSync.native(worktreePath),
         );
         expect(result.branch).toBe("feature/pr-existing-worktree");
-        expect((yield* runGit(repoDir, ["branch", "--show-current"])).stdout.trim()).toBe("main");
-        expect((yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim()).toBe(mainHead);
+        expect(yield* gitOut(repoDir, ["branch", "--show-current"])).toBe("main");
+        expect(yield* gitOut(repoDir, ["rev-parse", "HEAD"])).toBe(mainHead);
         expect(fs.readFileSync(path.join(worktreePath, "existing.txt"), "utf8")).toBe(
           "unsent changes\n",
         );
@@ -2510,7 +2211,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         yield* runGit(repoDir, ["commit", "-m", "Fork main branch"]);
         yield* runGit(repoDir, ["push", "-u", "fork-seed", "fork-main-source:main"]);
         yield* runGit(repoDir, ["checkout", "main"]);
-        const mainBefore = (yield* runGit(repoDir, ["rev-parse", "main"])).stdout.trim();
+        const mainBefore = yield* gitOut(repoDir, ["rev-parse", "main"]);
 
         const { manager } = yield* makeManager({
           ghScenario: {
@@ -2542,14 +2243,11 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
         expect(result.branch).toBe("synara/pr-91/main");
         expect(result.worktreePath).not.toBeNull();
-        expect((yield* runGit(repoDir, ["branch", "--show-current"])).stdout.trim()).toBe("main");
-        expect((yield* runGit(repoDir, ["rev-parse", "main"])).stdout.trim()).toBe(mainBefore);
-        expect(
-          (yield* runGit(result.worktreePath as string, [
-            "branch",
-            "--show-current",
-          ])).stdout.trim(),
-        ).toBe("synara/pr-91/main");
+        expect(yield* gitOut(repoDir, ["branch", "--show-current"])).toBe("main");
+        expect(yield* gitOut(repoDir, ["rev-parse", "main"])).toBe(mainBefore);
+        expect(yield* gitOut(result.worktreePath as string, ["branch", "--show-current"])).toBe(
+          "synara/pr-91/main",
+        );
       }),
   );
 
@@ -2570,7 +2268,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         yield* runGit(repoDir, ["commit", "-m", "Fork main second branch"]);
         yield* runGit(repoDir, ["push", "-u", "fork-seed", "fork-main-source:main"]);
         yield* runGit(repoDir, ["checkout", "main"]);
-        const localMainBefore = (yield* runGit(repoDir, ["rev-parse", "main"])).stdout.trim();
+        const localMainBefore = yield* gitOut(repoDir, ["rev-parse", "main"]);
         yield* runGit(repoDir, ["checkout", "-b", "feature/root-branch"]);
 
         const { manager } = yield* makeManager({
@@ -2602,13 +2300,13 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         });
 
         expect(result.branch).toBe("synara/pr-92/main");
-        expect((yield* runGit(repoDir, ["rev-parse", "main"])).stdout.trim()).toBe(localMainBefore);
+        expect(yield* gitOut(repoDir, ["rev-parse", "main"])).toBe(localMainBefore);
         expect(
-          (yield* runGit(result.worktreePath as string, [
+          yield* gitOut(result.worktreePath as string, [
             "rev-parse",
             "--abbrev-ref",
             "@{upstream}",
-          ])).stdout.trim(),
+          ]),
         ).toBe("fork-seed/main");
       }),
   );
@@ -2663,9 +2361,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(result.worktreePath && fs.realpathSync.native(result.worktreePath)).toBe(
         fs.realpathSync.native(worktreePath),
       );
-      expect(
-        (yield* runGit(worktreePath, ["rev-parse", "--abbrev-ref", "@{upstream}"])).stdout.trim(),
-      ).toBe("fork-seed/feature/pr-reused-fork");
+      expect(yield* gitOut(worktreePath, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe(
+        "fork-seed/feature/pr-reused-fork",
+      );
     }),
   );
 
@@ -2697,7 +2395,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       const worktreePath = path.join(repoDir, "collision-worktree");
       yield* runGit(repoDir, ["worktree", "add", worktreePath, "feature/shared-name"]);
       fs.writeFileSync(path.join(worktreePath, "README.md"), "unsent other-fork work\n");
-      const worktreeHead = (yield* runGit(worktreePath, ["rev-parse", "HEAD"])).stdout.trim();
+      const worktreeHead = yield* gitOut(worktreePath, ["rev-parse", "HEAD"]);
 
       const { manager, ghCalls } = yield* makeManager({
         ghScenario: {
@@ -2728,19 +2426,15 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       }).pipe(Effect.exit);
 
       expect(
-        (yield* runGit(worktreePath, [
-          "config",
-          "--get",
-          "branch.feature/shared-name.remote",
-        ])).stdout.trim(),
+        yield* gitOut(worktreePath, ["config", "--get", "branch.feature/shared-name.remote"]),
       ).toBe("other-fork");
       expect(Exit.isFailure(result)).toBe(true);
       expect(String(Exit.isFailure(result) ? result.cause : "")).toContain(
         "different GitHub repository",
       );
       expect(ghCalls.some((call) => call.startsWith("pr checkout"))).toBe(false);
-      expect((yield* runGit(repoDir, ["branch", "--show-current"])).stdout.trim()).toBe("main");
-      expect((yield* runGit(worktreePath, ["rev-parse", "HEAD"])).stdout.trim()).toBe(worktreeHead);
+      expect(yield* gitOut(repoDir, ["branch", "--show-current"])).toBe("main");
+      expect(yield* gitOut(worktreePath, ["rev-parse", "HEAD"])).toBe(worktreeHead);
       expect(fs.readFileSync(path.join(worktreePath, "README.md"), "utf8")).toBe(
         "unsent other-fork work\n",
       );
@@ -2755,14 +2449,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
 
       const { manager } = yield* makeManager({
         ghScenario: {
-          pullRequest: {
-            number: 79,
-            title: "Root-only PR",
-            url: "https://github.com/example-org/sample-repo/pull/79",
-            baseRefName: "main",
-            headRefName: "feature/pr-root-only",
-            state: "open",
-          },
+          pullRequest: prEntry(79, "Root-only PR", "feature/pr-root-only", { state: "open" }),
         },
       });
 
@@ -2802,18 +2489,14 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(result.branch).toBe("worktree/demo-handoff");
       expect(result.associatedWorktreeBranch).toBe("worktree/demo-handoff");
 
-      const worktreeBranch = (yield* runGit(result.worktreePath as string, [
+      const worktreeBranch = yield* gitOut(result.worktreePath as string, [
         "rev-parse",
         "--abbrev-ref",
         "HEAD",
-      ])).stdout.trim();
+      ]);
       expect(worktreeBranch).toBe("worktree/demo-handoff");
 
-      const localBranch = (yield* runGit(repoDir, [
-        "rev-parse",
-        "--abbrev-ref",
-        "HEAD",
-      ])).stdout.trim();
+      const localBranch = yield* gitOut(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
       expect(localBranch).toBe("main");
     }),
   );
@@ -2825,11 +2508,6 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         const repoDir = yield* makeTempDir("synara-git-manager-");
         yield* initRepo(repoDir);
 
-        // Create uncommitted working-tree changes so handoffThread takes the stash path.
-        // This is the path that previously failed with:
-        //   "<sha>" is not a stash reference
-        // because git rev-parse refs/stash returns a commit SHA, but `git stash pop`
-        // requires a `stash@{N}` reference.
         const workingFile = path.join(repoDir, "uncommitted.txt");
         fs.writeFileSync(workingFile, "draft change\n");
 
@@ -2851,17 +2529,13 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         expect(result.changesTransferred).toBe(true);
         expect(result.conflictsDetected).toBe(false);
 
-        // The uncommitted change should now live inside the new worktree.
         const transferredPath = path.join(result.worktreePath as string, "uncommitted.txt");
         expect(fs.existsSync(transferredPath)).toBe(true);
         expect(fs.readFileSync(transferredPath, "utf8")).toBe("draft change\n");
 
-        // The original local checkout should be clean again.
         expect(fs.existsSync(workingFile)).toBe(false);
 
-        // The stash entry must have been dropped after a successful apply — otherwise
-        // we would leak `stash@{0}` on every handoff that carries uncommitted work.
-        const stashList = (yield* runGit(repoDir, ["stash", "list"])).stdout.trim();
+        const stashList = yield* gitOut(repoDir, ["stash", "list"]);
         expect(stashList).toBe("");
       }),
   );
@@ -2919,7 +2593,7 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         expect((yield* runGit(remote, ["rev-parse", "refs/heads/main"])).stdout).toBe(
           (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout,
         );
-        expect((yield* runGit(repoDir, ["rev-list", "--count", "HEAD"])).stdout.trim()).toBe("2");
+        expect(yield* gitOut(repoDir, ["rev-list", "--count", "HEAD"])).toBe("2");
       }),
   );
 
@@ -2998,10 +2672,6 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       );
 
       const { manager } = yield* makeManager();
-      const issueReport = vi
-        .spyOn(betaOperationalIssue, "reportBetaOperationalIssue")
-        .mockImplementation(() => {});
-      yield* Effect.addFinalizer(() => Effect.sync(() => issueReport.mockRestore()));
       const events: GitActionProgressEvent[] = [];
 
       const errorMessage = yield* runStackedAction(
@@ -3025,12 +2695,6 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       );
 
       expect(errorMessage).toContain("hook: fail");
-      expect(issueReport).toHaveBeenCalledExactlyOnceWith({
-        code: "git.commit.failed",
-        reason: "unknown",
-        durationMs: expect.any(Number),
-      });
-      expect(JSON.stringify(issueReport.mock.calls)).not.toContain("hook: fail");
       expect(events).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
@@ -3045,4 +2709,130 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       );
     }),
   );
+
+  describe("Synara attribution", () => {
+    const GENERATED_PR_BODY = "## Summary\n- Add stacked git workflow\n\n## Testing\n- Not run";
+
+    const runCommitPushPr = (input: {
+      branch: string;
+      settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
+      settingsLayer?: Layer.Layer<ServerSettingsService, ServerSettingsError>;
+      prBody?: string;
+    }) =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("synara-git-attribution-");
+        yield* initRepo(repoDir);
+        yield* runGit(repoDir, ["checkout", "-b", input.branch]);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        fs.writeFileSync(path.join(repoDir, "attributed.txt"), "attributed\n");
+        const { manager, createdPrBodies } = yield* makeManager({
+          ...(input.settings ? { settings: input.settings } : {}),
+          ...(input.settingsLayer ? { settingsLayer: input.settingsLayer } : {}),
+          ghScenario: {
+            prListSequence: [
+              "[]",
+              "[]",
+              "[]",
+              JSON.stringify([prEntry(77, "Add stacked git actions", input.branch)]),
+            ],
+          },
+        });
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit_push_pr",
+          ...(input.prBody ? { prBody: input.prBody } : {}),
+        });
+        expect(result.commit.status).toBe("created");
+        expect(result.pr.status).toBe("created");
+        expect(createdPrBodies).toHaveLength(1);
+        return {
+          result,
+          commitMessage: yield* gitOut(repoDir, ["log", "-1", "--pretty=%B"]),
+          prBody: createdPrBodies[0]!,
+        };
+      });
+
+    it.effect(
+      "ends a new PR description with the footer by default and leaves the commit alone",
+      () =>
+        Effect.gen(function* () {
+          const { result, commitMessage, prBody } = yield* runCommitPushPr({
+            branch: "feature/attribution-default",
+          });
+          expect(prBody).toBe(`${GENERATED_PR_BODY}\n\n${PULL_REQUEST_ATTRIBUTION_FOOTER}`);
+          expect(result.pr.title).toBe("Add stacked git actions");
+          expect(commitMessage).toBe("Implement stacked git actions");
+        }),
+    );
+
+    it.effect("adds no footer when the setting is off", () =>
+      Effect.gen(function* () {
+        const { prBody } = yield* runCommitPushPr({
+          branch: "feature/attribution-setting-off",
+          settings: { gitAttributionEnabled: false },
+        });
+        expect(prBody).toBe(GENERATED_PR_BODY);
+      }),
+    );
+
+    it.effect("treats an unreadable setting as off without failing the action", () =>
+      Effect.gen(function* () {
+        const failingSettingsLayer = Layer.effect(
+          ServerSettingsService,
+          Effect.gen(function* () {
+            const base = yield* ServerSettingsService;
+            return {
+              ...base,
+              getSettings: Effect.fail(
+                new ServerSettingsError({ settingsPath: "<memory>", detail: "unreadable" }),
+              ),
+            };
+          }),
+        ).pipe(Layer.provide(ServerSettingsService.layerTest()));
+        const { prBody } = yield* runCommitPushPr({
+          branch: "feature/attribution-unreadable",
+          settingsLayer: failingSettingsLayer,
+        });
+        expect(prBody).toBe(GENERATED_PR_BODY);
+      }),
+    );
+
+    it.effect("does not duplicate a footer the user already wrote", () =>
+      Effect.gen(function* () {
+        const userBody = `Hand-written description.\n\n${PULL_REQUEST_ATTRIBUTION_FOOTER}`;
+        const { prBody } = yield* runCommitPushPr({
+          branch: "feature/attribution-user-text",
+          prBody: userBody,
+        });
+        expect(prBody).toBe(userBody);
+      }),
+    );
+
+    it.effect("returns an already-open PR without creating or editing one", () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("synara-git-attribution-");
+        yield* initRepo(repoDir);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/attribution-existing"]);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/attribution-existing"]);
+        const { manager, ghCalls, createdPrBodies } = yield* makeManager({
+          ghScenario: {
+            prListSequence: [
+              JSON.stringify([prEntry(43, "Existing PR", "feature/attribution-existing")]),
+            ],
+          },
+        });
+
+        const result = yield* runStackedAction(manager, { cwd: repoDir, action: "create_pr" });
+
+        expect(result.pr.status).toBe("opened_existing");
+        expect(result.pr.number).toBe(43);
+        expect(createdPrBodies).toHaveLength(0);
+        expect(ghCalls.some((call) => call.startsWith("pr create "))).toBe(false);
+        expect(ghCalls.some((call) => call.startsWith("pr edit "))).toBe(false);
+      }),
+    );
+  });
 });

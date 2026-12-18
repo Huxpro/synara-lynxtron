@@ -25,9 +25,11 @@ export function SettingsNavigationComposition(props: {
     <SettingsNavigationRootElement>
       {groups.map((group) => (
         <SettingsNavigationGroupElement key={group.id} groupId={group.id}>
-          <SettingsNavigationGroupLabelElement groupId={group.id}>
-            {group.label}
-          </SettingsNavigationGroupLabelElement>
+          {group.hideLabel ? null : (
+            <SettingsNavigationGroupLabelElement groupId={group.id}>
+              {group.label}
+            </SettingsNavigationGroupLabelElement>
+          )}
           <SettingsNavigationListElement>
             {group.items.map((item) => (
               <SettingsNavigationItemElement key={item.id}>

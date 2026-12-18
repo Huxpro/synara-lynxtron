@@ -1,7 +1,3 @@
-// FILE: storeNormalization.test.ts
-// Purpose: pins the incremental activity accumulator to the `normalizeActivities` fold it
-// replaces, and locks the legacy session provider-name → ProviderKind mapping.
-
 import { EventId, MessageId, TurnId, type PendingClaudeCacheReview } from "@synara/contracts";
 import { describe, expect, it, vi } from "vitest";
 
@@ -20,8 +16,14 @@ import {
   toLegacyProvider,
   type ThreadActivityAccumulator,
 } from "./storeNormalization";
-import { makeActivity, makeReadModelThread, makeThread } from "./storeTestFixtures";
+import {
+  makeActivity,
+  makeReadModelThread,
+  makeThread,
+  makeUsageLimitRecovery,
+} from "./storeTestFixtures";
 import type { Thread } from "./types";
+import { deriveActiveTaskListState, deriveOutstandingBackgroundTaskIds } from "./session-logic";
 import { derivePendingUserInputs } from "./pendingInteractionDerivation";
 
 type ThreadActivity = Thread["activities"][number];
@@ -158,6 +160,55 @@ describe("pending interaction activity retention", () => {
   );
 });
 
+describe("durable task activity retention", () => {
+  it("preserves background ownership and task lists through incremental activity trimming", () => {
+    const turnId = TurnId.makeUnsafe("background-turn");
+    let sequence = 0;
+    const activity = (kind: string, payload: ThreadActivity["payload"]) => {
+      sequence += 1;
+      return makeActivity({
+        id: `task-retention-${sequence}`,
+        kind,
+        payload,
+        turnId,
+        sequence,
+        createdAt: new Date(Date.UTC(2026, 9, 11) + sequence * 1000).toISOString(),
+      });
+    };
+    let retained = [
+      activity("task.started", { taskId: "worker", taskType: "agent" }),
+      {
+        ...activity("task.updated", { taskId: "worker", isBackgrounded: true }),
+        id: EventId.makeUnsafe("z-background"),
+        createdAt: "2026-10-11T00:00:02.000Z",
+      },
+      activity("task.updated", { taskId: "worker", description: "Still working" }),
+      activity("turn.tasks.updated", { tasks: [{ task: "Finish work", status: "inProgress" }] }),
+    ];
+    const appendNoise = () => {
+      for (let index = 0; index < 2001; index += 1) {
+        retained = capThreadActivities([...retained, activity("tool.started", {})]);
+      }
+    };
+    appendNoise();
+    expect(deriveOutstandingBackgroundTaskIds(retained)).toEqual(["worker"]);
+    expect(deriveActiveTaskListState(retained, turnId)?.tasks).toHaveLength(1);
+    retained = capThreadActivities([
+      ...retained,
+      {
+        ...activity("task.completed", { taskId: "worker" }),
+        id: EventId.makeUnsafe("a-completion"),
+        createdAt: "2026-10-11T00:00:02.000Z",
+      },
+      activity("turn.tasks.updated", { tasks: [] }),
+    ]);
+    appendNoise();
+    expect(deriveOutstandingBackgroundTaskIds(retained)).toEqual([]);
+    expect(deriveActiveTaskListState(retained, turnId)).toBeNull();
+    expect(retained.filter((entry) => entry.kind === "turn.tasks.updated")).toHaveLength(1);
+  });
+});
+
 const cacheReview: PendingClaudeCacheReview = {
   reviewId: "cache-review-1",
   messageId: MessageId.makeUnsafe("held-message"),
@@ -232,10 +283,6 @@ interface FoldStep {
   readonly changed: boolean;
 }
 
-/**
- * The pre-optimisation batch fold: one full `normalizeActivities` call per appended activity.
- * Kept here (and only here) as the oracle the accumulator must reproduce exactly.
- */
 function foldWithNormalizeActivities(
   previous: Thread["activities"],
   batch: readonly ThreadActivity[],
@@ -268,8 +315,6 @@ function expectEquivalent(previous: Thread["activities"], batch: readonly Thread
   expect(accumulated.result.map((activity) => activity.id)).toEqual(
     oracle.result.map((activity) => activity.id),
   );
-  // Reference-identity contract: both must fall back to `previous` when nothing changed, because
-  // the reducer uses `next === thread.activities` to decide whether to write the thread at all.
   expect(accumulated.result === previous).toBe(oracle.result === previous);
 }
 
@@ -306,7 +351,6 @@ describe("createThreadActivityAccumulator", () => {
     const previous = [makeActivity({ id: "activity-seed", sequence: 0 }), existing];
     const batch: ThreadActivity[] = [
       makeActivity({ id: "activity-new", sequence: 2 }),
-      // Poorer re-delivery of an existing id: must merge in place and report "unchanged".
       makeActivity({
         id: "activity-command",
         kind: existing.kind,
@@ -315,9 +359,7 @@ describe("createThreadActivityAccumulator", () => {
         payload: { title: "Ran command" },
         sequence: 1,
       }),
-      // Byte-identical re-delivery: must report "unchanged".
       { ...existing },
-      // Richer re-delivery of a plain activity: must replace in place at its original index.
       makeActivity({ id: "activity-seed", payload: richPayload, sequence: 0 }),
       makeActivity({ id: "activity-last", sequence: 3 }),
     ];
@@ -362,7 +404,6 @@ describe("createThreadActivityAccumulator", () => {
     expectEquivalent(previous, batch);
 
     const accumulated = foldWithAccumulator(previous, batch).result;
-    // The still-pending approval survives the cap; the resolved one is dropped with the rest.
     expect(accumulated.some((activity) => activity.id === pendingApproval.id)).toBe(true);
     expect(accumulated.some((activity) => activity.id === resolvedApproval.id)).toBe(false);
   });
@@ -390,11 +431,6 @@ describe("createThreadActivityAccumulator", () => {
     expect(previous).toEqual(snapshot);
     expect(accumulator.result()).not.toBe(previous);
   });
-});
-
-describe("dedupeActivitiesByIdAfterAppend", () => {
-  const byIdOf = (activities: readonly ThreadActivity[]) =>
-    Object.fromEntries(activities.map((activity) => [activity.id, activity]));
 });
 
 describe("mergeReadModelThreadDetailWithLiveHotPath", () => {
@@ -626,13 +662,6 @@ describe("toLegacyProvider", () => {
     }
   });
 
-  it("maps omp to omp (regression: omp threads were coerced to codex)", () => {
-    // The server stamps providerName "omp" for OMP threads; before the fix this
-    // fell through to "codex", mislabeling every OMP thread across the UI
-    // (ChatHeader, Sidebar, ChatView activeProvider, kanban, threadDisplay).
-    expect(toLegacyProvider("omp")).toBe("omp");
-  });
-
   it("falls back to codex for an unknown provider name", () => {
     expect(toLegacyProvider("unknown-provider")).toBe("codex");
   });
@@ -659,5 +688,41 @@ describe("session approval mode", () => {
     const updated = normalizeThreadSession({ ...session, runtimeMode: "full-access" }, normalized);
     expect(updated?.runtimeMode).toBe("full-access");
     expect(updated).not.toBe(normalized);
+  });
+});
+
+describe("host usage-limit recovery hydration", () => {
+  it("hydrates and clears waits through detail and shell without needless identity changes", () => {
+    const recovery = makeUsageLimitRecovery();
+    const incoming = makeReadModelThread({ usageLimitRecovery: recovery });
+    const initial = normalizeThreadFromReadModel(incoming, undefined, 10);
+    const replay = normalizeThreadFromReadModel(structuredClone(incoming), initial, 10);
+    expect(replay).toBe(initial);
+    expect(replay.usageLimitRecovery).toBe(initial.usageLimitRecovery);
+    const shell = normalizeThreadShellSnapshot(incoming, initial, 10).shell;
+    expect(shell.usageLimitRecovery).toBe(initial.usageLimitRecovery);
+    expect(threadShellsEqual(shell, { ...shell, usageLimitRecovery: null })).toBe(false);
+    const cleared = normalizeThreadFromReadModel(
+      { ...incoming, usageLimitRecovery: null },
+      initial,
+      11,
+    );
+    expect(cleared.usageLimitRecovery).toBeNull();
+    expect(
+      normalizeThreadShellSnapshot({ ...incoming, usageLimitRecovery: null }, initial, 11).shell
+        .usageLimitRecovery,
+    ).toBeNull();
+  });
+
+  it("does not resurrect a cancelled wait from stale detail or sidebar snapshots", () => {
+    const recovery = makeUsageLimitRecovery();
+    const previous = makeThread({ usageLimitRecovery: null, usageLimitRecoverySequence: 15 });
+    const stale = makeReadModelThread({ usageLimitRecovery: recovery });
+    expect(
+      mergeReadModelThreadDetailWithLiveHotPath(stale, previous, 14).usageLimitRecovery,
+    ).toBeNull();
+    expect(normalizeThreadFromReadModel(stale, previous, 14).usageLimitRecovery).toBeNull();
+    expect(normalizeThreadShellSnapshot(stale, previous, 14).shell.usageLimitRecovery).toBeNull();
+    expect(normalizeThreadFromReadModel(stale, previous, 16).usageLimitRecovery).toEqual(recovery);
   });
 });

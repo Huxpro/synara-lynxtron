@@ -1,4 +1,4 @@
-import { ProjectId, ThreadId } from "@synara/contracts";
+import { ProjectId, ThreadId, type ProjectAgentSummary } from "@synara/contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AppState } from "../store";
@@ -7,9 +7,10 @@ import type { SidebarThreadSummary } from "../types";
 const harness = vi.hoisted(() => ({
   state: {} as AppState,
   coordinatorIds: new Set<string>(),
+  summaries: new Map<ProjectId, Pick<ProjectAgentSummary, "memberThreadIds">>(),
+  mateIds: new Set<ProjectId>() as ReadonlySet<ProjectId> | null,
 }));
 
-// Exercise the hook's real selectors and derivation without mounting unrelated UI.
 vi.mock("react", async () => ({
   ...(await vi.importActual<typeof import("react")>("react")),
   useMemo: <T>(factory: () => T) => factory(),
@@ -28,6 +29,17 @@ vi.mock("../workspacePathsStore", () => ({
 }));
 vi.mock("../components/chat/project/useProjectAgentSummaries", () => ({
   useCoordinatorThreadIds: () => harness.coordinatorIds,
+  useProjectAgentSummariesStore: (selector: (state: unknown) => unknown) =>
+    selector({ summariesByProjectId: harness.summaries }),
+}));
+
+vi.mock("../mates/mateHubs", () => ({
+  useMateProjectIds: () => harness.mateIds,
+}));
+
+vi.mock("../betaFeatures", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../betaFeatures")>()),
+  GROUPS_ON: true,
 }));
 
 import { useActivityThreads } from "./useActivityThreads";
@@ -67,6 +79,8 @@ function setThreads(threads: SidebarThreadSummary[]) {
 
 beforeEach(() => {
   harness.coordinatorIds = new Set();
+  harness.summaries = new Map();
+  harness.mateIds = new Set();
 });
 
 describe("useActivityThreads snooze visibility", () => {
@@ -99,4 +113,35 @@ describe("useActivityThreads snooze visibility", () => {
     expect(result.activityNonGroupThreads.map((thread) => thread.id)).toEqual(["returned"]);
     expect(result.visibleNonGroupThreads.map((thread) => thread.id)).toEqual(["returned"]);
   });
+});
+
+it("updates Home candidates when a repository thread becomes a hub member", () => {
+  const hubId = ProjectId.makeUnsafe("hub");
+  const worker = makeThread("worker");
+  const ordinary = makeThread("ordinary");
+  setThreads([worker, ordinary]);
+  harness.state.projects = [{ id: hubId, kind: "group", cwd: "/tmp/hub" }] as AppState["projects"];
+  const before = useActivityThreads({ hideAutomationRunThreads: true });
+  expect(before.visibleNonGroupThreads).toEqual([worker, ordinary]);
+  harness.summaries = new Map([[hubId, { memberThreadIds: [worker.id] }]]);
+  const after = useActivityThreads({ hideAutomationRunThreads: true });
+  expect(after.visibleNonGroupThreads).toEqual([ordinary]);
+  expect(after.activityNonGroupThreads).toEqual([ordinary]);
+  expect(after.groupThreads).toEqual([worker]);
+});
+
+it("lists a mate's task in Activity but leaves it out of the bell, Inbox and Home", () => {
+  const mateId = ProjectId.makeUnsafe("mate");
+  const task = makeThread("task");
+  const ordinary = makeThread("ordinary");
+  setThreads([task, ordinary]);
+  harness.state.projects = [
+    { id: mateId, kind: "group", cwd: "/tmp/mate" },
+  ] as AppState["projects"];
+  harness.summaries = new Map([[mateId, { memberThreadIds: [task.id] }]]);
+  harness.mateIds = new Set([mateId]);
+  const result = useActivityThreads({ hideAutomationRunThreads: true });
+  expect(result.activityNonGroupThreads).toEqual([task, ordinary]);
+  expect(result.visibleNonGroupThreads).toEqual([ordinary]);
+  expect(result.groupThreads).toEqual([]);
 });

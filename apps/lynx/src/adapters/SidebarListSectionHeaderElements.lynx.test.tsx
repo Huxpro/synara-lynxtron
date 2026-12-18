@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import {
   SidebarListSectionHeaderAddProjectElement,
   SidebarListSectionHeaderContainerElement,
+  SidebarListSectionHeaderMarkAllReadElement,
   SidebarListSectionHeaderSortElement,
   SidebarListSectionHeaderToolbarElement,
 } from "./SidebarListSectionHeaderElements.lynx";
@@ -30,6 +31,30 @@ describe("sidebar list section header actions", () => {
     fireEvent.focus(action);
     expect(action.getAttribute("class")).toContain("ui-focus");
     fireEvent.tap(action);
+    expect(onActivate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Mark all as read in place and inert when nothing is unread", () => {
+    const onActivate = rs.fn();
+    const { rerender } = render(
+      <SidebarListSectionHeaderMarkAllReadElement disabled onActivate={onActivate} />,
+    );
+    const disabled = elementTree.root?.querySelector(".SharedSidebarListSectionHeaderAction");
+    if (!disabled) throw new Error("expected the Mark all as read action");
+    expect(disabled.getAttribute("accessibility-label")).toBe("Mark all as read");
+    expect(disabled.getAttribute("class")).toContain(
+      "SharedSidebarListSectionHeaderAction--disabled",
+    );
+    fireEvent.tap(disabled);
+    expect(onActivate).not.toHaveBeenCalled();
+
+    rerender(
+      <SidebarListSectionHeaderMarkAllReadElement disabled={false} onActivate={onActivate} />,
+    );
+    const enabled = elementTree.root?.querySelector(".SharedSidebarListSectionHeaderAction");
+    if (!enabled) throw new Error("expected the Mark all as read action");
+    expect(enabled.getAttribute("class")).not.toContain("--disabled");
+    fireEvent.tap(enabled);
     expect(onActivate).toHaveBeenCalledTimes(1);
   });
 

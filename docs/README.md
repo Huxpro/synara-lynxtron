@@ -8,8 +8,11 @@ folder keeps a small set of focused guides that stay in sync with the repository
 - [Hubs](./hubs.md) — a coordinator that runs parallel threads with shared instructions, memory, and a Library.
 - [Providers](./providers.md) — what Synara manages and what stays provider-owned.
 - [External MCP integrations](./external-mcp.md) — pair another local app with a scoped Synara task surface.
+- [Connectors](./mcp-connectors.md) — sign in to remote MCP servers (Supabase, Linear, ...) for agents in Synara.
 - [Release process](./release.md) — release and signing setup checklist.
-- [Beta channel](../BETA.md) — the packaged Synara Beta flavor, its isolated update feed, and how beta releases are cut.
+- [Synara Remote](./remote.md) — the packaged Remote early-access flavor: identity, updater lane, account API and diagnostics.
+- [Linux server or VPS](./vps.md) — run agents on a server and control them from the iPhone or iPad app.
 - [Canary workflow](./canary.md) — install, update, operate, and roll back an isolated Canary build.
+- [Product end-to-end suite](./e2e-product.md) — one-command disposable stack covering sign-in, chat, steering, models, and provider recovery.
 
 Other material lives in [docs/archive](./archive/) for historical reference.

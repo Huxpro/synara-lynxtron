@@ -2,6 +2,11 @@ import type { OrchestrationEvent, ThreadId } from "@synara/contracts";
 
 export const THREAD_DETAIL_EVENT_TYPES = [
   "thread.message-sent",
+  "thread.turn-start-requested",
+  "thread.claude-cache-set",
+  "thread.claude-cache-response-requested",
+  "thread.session-stop-requested",
+  "thread.turn-interrupt-requested",
   "thread.async-user-input-answered",
   "thread.proposed-plan-upserted",
   "thread.activity-appended",
@@ -10,6 +15,7 @@ export const THREAD_DETAIL_EVENT_TYPES = [
   "thread.conversation-rolled-back",
   "thread.session-set",
   "thread.meta-updated",
+  "thread.interaction-mode-set",
   "thread.pinned-message-added",
   "thread.pinned-message-removed",
   "thread.pinned-message-done-set",

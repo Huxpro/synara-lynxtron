@@ -1,9 +1,3 @@
-// FILE: KanbanProjectBoardView.tsx
-// Purpose: Full 4-column board for one project — drag a Draft card onto In Progress to
-//          dispatch its prompt, or reorder drafts; other moves are derived-only.
-// Layer: UI component (owns the board DndContext)
-// Exports: KanbanProjectBoardView
-
 import {
   DndContext,
   DragOverlay,
@@ -27,6 +21,7 @@ import {
 import { Button } from "~/components/ui/button";
 import { toastManager } from "~/components/ui/toast";
 import { useProviderStatusesForLocalConfig } from "~/hooks/useProviderStatusesForLocalConfig";
+import { useNewChatDefault } from "~/hooks/useNewChatDefault";
 import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh";
 import { resolveProviderSendAvailabilityWithRefresh } from "~/lib/providerAvailability";
 import {
@@ -48,18 +43,16 @@ import {
 } from "./kanban.logic";
 import { useKanbanUiStore } from "../../kanbanUiStore";
 import type { KanbanCardContextMenuController } from "./useKanbanCardContextMenu";
+import { useTranslation } from "~/i18n";
 
 function resolveDropColumn(board: KanbanProjectBoard, overId: string): KanbanColumnKey | null {
   const columnDrop = parseKanbanColumnDropId(overId);
   if (columnDrop) {
-    // Awaiting you is derived-only (D1/S1-P6) — the drop is reported so the
-    // board can explain instead of silently no-op (L1), like the Done column.
     if (columnDrop.column === "awaitingYou") {
       return "awaitingYou";
     }
     return columnDrop.projectId === board.projectId ? columnDrop.column : null;
   }
-  // Sortable draft cards are the only non-column droppables on this board.
   return board.draft.some((card) => card.cardId === overId) ? "draft" : null;
 }
 
@@ -86,17 +79,17 @@ export function KanbanProjectBoardView({
   onNewTask: () => void;
   prByThreadId: KanbanCardPrLookup;
   nowMs?: number;
-  /** v2 four-column layout vs classic 3-column escape hatch. */
   viewMode: "classic" | "v2";
 }) {
+  const { t } = useTranslation();
+
   const { settings } = useAppSettings();
+  const newChatDefault = useNewChatDefault(settings);
   const assistantDeliveryMode = resolveAssistantDeliveryMode(settings);
   const providerInstances = useMemo(() => getProviderInstanceOptions(settings), [settings]);
   const providerStatuses = useProviderStatusesForLocalConfig();
   const refreshProviderStatuses = useRefreshProviderStatusesNow();
   const setDraftOrder = useKanbanUiStore((state) => state.setDraftOrder);
-  // Reorder against the full persisted order so hidden (filtered-out) cards
-  // keep their slots instead of being dropped from the stored order.
   const storedDraftOrder = useKanbanUiStore(
     (state) => state.draftOrderByProjectId[board.projectId],
   );
@@ -119,8 +112,7 @@ export function KanbanProjectBoardView({
   const needsReviewFilter = useKanbanUiStore((state) => state.kanbanNeedsReviewFilter);
   const setHasRevealedReviewFold = useKanbanUiStore((state) => state.setHasRevealedReviewFold);
   const [activeCard, setActiveCard] = useState<KanbanCard | null>(null);
-  // A completed drag still emits a click on the source card; swallow exactly that one
-  // so dropping a card never also opens its chat.
+  // A completed drag still emits a click on the source card; swallow exactly that one so dropping never opens its chat.
   const suppressClickRef = useRef(false);
 
   const sensors = useSensors(
@@ -136,7 +128,6 @@ export function KanbanProjectBoardView({
   };
 
   const handleMoveToInProgress = async (card: KanbanCard) => {
-    // Both a stale drag and a menu left open during a send must stand down.
     if (useKanbanUiStore.getState().optimisticDispatchByThreadId[card.threadId]) {
       return;
     }
@@ -144,7 +135,7 @@ export function KanbanProjectBoardView({
       threadId: card.threadId,
       projectId: card.projectId,
       thread: card.thread,
-      defaultProvider: settings.defaultProvider,
+      newChatDefault,
       providerInstances,
     });
     const sendAvailability = await resolveProviderSendAvailabilityWithRefresh({
@@ -160,14 +151,9 @@ export function KanbanProjectBoardView({
       });
       return;
     }
-    // The dispatch marks the optimistic overlay synchronously, so the card jumps
-    // to In Progress before any round-trip; failure results revert it. Drops
-    // dispatch WITH the drafted prompt saved as the thread goal (the AsGoal
-    // variant runs the same open-thread guards as plain dispatch, so
-    // non-dispatchable drops still fall back to opening the chat).
     const result = await dispatchKanbanDraftCardAsGoal({
       card,
-      defaultProvider: settings.defaultProvider,
+      newChatDefault,
       assistantDeliveryMode,
       providerOptions: getProviderStartOptions(settings, dispatchTarget.instanceId),
       providerInstances,
@@ -176,22 +162,22 @@ export function KanbanProjectBoardView({
       if (result.deferred) {
         toastManager.add({
           type: "info",
-          title: "Chat send in progress",
-          description: "The board stood down; the running chat send owns this turn.",
+          title: t("workspace:chatSendInProgress"),
+          description: t("workspace:theBoardStoodDownTheRunningChatSendOwns"),
         });
         return;
       }
       if (result.warning) {
         toastManager.add({
           type: "warning",
-          title: "Draft sent",
+          title: t("workspace:toast_draftSent"),
           description: result.warning,
         });
         return;
       }
       toastManager.add({
         type: "success",
-        title: "Draft sent",
+        title: t("workspace:toast_draftSent"),
         description: card.title,
       });
       return;
@@ -205,8 +191,6 @@ export function KanbanProjectBoardView({
   };
 
   const handleCardContextMenu = (card: KanbanCard, event: React.MouseEvent) => {
-    // Other columns are derived-only. Drafts requiring the chat composer are
-    // not manual moves either; use the same dispatch eligibility as the drop.
     const canMoveToInProgress =
       resolveDraftDropAction(card) === "dispatch" &&
       !card.isOptimisticDispatch &&
@@ -227,9 +211,6 @@ export function KanbanProjectBoardView({
     );
   };
 
-  // Keyboard reorder for draft cards that can not be dragged: Alt+ArrowUp/Down
-  // moves the focused card one slot, reusing the same order math as a drop.
-  // Other columns are derived-only, so their cards ignore reorder keys.
   const handleCardKeyDown = (card: KanbanCard, event: ReactKeyboardEvent) => {
     if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) {
       return;
@@ -287,7 +268,6 @@ export function KanbanProjectBoardView({
         if (board.draft.some((draftCard) => draftCard.cardId === overId)) {
           persistVisibleMove(visibleCardIds, activeId, overId);
         } else {
-          // Dropped on the column body itself: move to the end.
           persistVisibleMove(visibleCardIds, activeId, visibleCardIds.at(-1) ?? activeId);
         }
       }
@@ -300,16 +280,16 @@ export function KanbanProjectBoardView({
     if (targetColumn === "done") {
       toastManager.add({
         type: "info",
-        title: "Done is derived automatically",
-        description: "Cards move here when their runs complete.",
+        title: t("workspace:toast_doneDerived"),
+        description: t("workspace:toast_doneDerivedDescription"),
       });
       return;
     }
     if (targetColumn === "awaitingYou") {
       toastManager.add({
         type: "info",
-        title: "Awaiting you is derived automatically",
-        description: "Cards move here when they need your approval, input, or a retry.",
+        title: t("workspace:awaitingYouIsDerivedAutomatically"),
+        description: t("workspace:cardsMoveHereWhenTheyNeedYourApprovalInput"),
       });
     }
   };
@@ -332,7 +312,7 @@ export function KanbanProjectBoardView({
               <Button
                 size="xs"
                 variant="ghost"
-                className="text-ui-xs text-muted-foreground/80 hover:text-foreground"
+                className="text-ui-xs text-muted-foreground hover:text-foreground"
                 onClick={() => setHasRevealedReviewFold(!hasRevealedReviewFold)}
               >
                 {resolveReviewFoldToggleLabel(hasRevealedReviewFold, board.hiddenCount)}
@@ -373,8 +353,6 @@ export function KanbanProjectBoardView({
               cards={board.awaitingYou}
               onOpenCard={handleOpenCard}
               onCardContextMenu={handleCardContextMenu}
-              // Droppable so a drop onto it produces the explaining toast rather
-              // than silently falling through to empty space (L1).
               droppable
               activeCard={activeCard}
               prByThreadId={prByThreadId}

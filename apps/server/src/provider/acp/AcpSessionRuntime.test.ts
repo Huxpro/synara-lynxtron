@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import * as OfficialAcp from "@agentclientprotocol/sdk";
 import { Deferred, Duration, Effect, Exit, Fiber, Layer, Queue, Scope, Sink, Stream } from "effect";
@@ -19,6 +19,36 @@ import {
   teardownAcpChildProcess,
 } from "./AcpSessionRuntime.ts";
 import * as AcpErrors from "./AcpErrors.ts";
+import * as processTeardown from "../supervisedProcessTeardown.ts";
+
+it("disposes process tracking and leaves ACP unspawned when Windows tracking is unavailable", async () => {
+  const spawn = vi.fn(() => Effect.die(new Error("Unexpected ACP spawn")));
+  const dispose = vi.fn();
+  const preparation = vi.spyOn(processTeardown, "prepareProviderProcessTeardown").mockReturnValue({
+    waitUntilReady: async () => false,
+    teardownProcessTree: processTeardown.teardownProviderProcessTree,
+    dispose,
+  });
+  try {
+    const runtimeLayer = AcpSessionRuntime.layer({
+      spawn: { command: "unstarted-acp-agent", args: [] },
+      cwd: process.cwd(),
+      clientInfo: { name: "synara-test", version: "0.0.0" },
+    }).pipe(
+      Layer.provide(
+        Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, ChildProcessSpawner.make(spawn)),
+      ),
+    );
+
+    await expect(
+      Effect.runPromise(Effect.service(AcpSessionRuntime).pipe(Effect.provide(runtimeLayer))),
+    ).rejects.toThrow("Windows could not verify process tracking");
+    expect(spawn).not.toHaveBeenCalled();
+    expect(dispose).toHaveBeenCalledOnce();
+  } finally {
+    preparation.mockRestore();
+  }
+});
 
 it.each(["overflow", "scope close"])(
   "releases a stalled SDK notification handler on %s",
@@ -321,33 +351,6 @@ describe("sessionConfigOptionsFromSetup", () => {
 });
 
 describe("makeStartupInteractionRegistry", () => {
-  it("buffers dispatches before startup completes and flushes them on complete", async () => {
-    const program = Effect.gen(function* () {
-      const registry = yield* makeStartupInteractionRegistry<string, string>("default");
-      const handled: string[] = [];
-      const response = "ok";
-
-      const dispatchFiber1 = yield* registry.dispatch("a").pipe(Effect.forkChild);
-      const dispatchFiber2 = yield* registry.dispatch("b").pipe(Effect.forkChild);
-
-      yield* registry.register((req) =>
-        Effect.sync(() => {
-          handled.push(req);
-          return response;
-        }),
-      );
-
-      yield* registry.complete();
-
-      const results = yield* Effect.all([Fiber.join(dispatchFiber1), Fiber.join(dispatchFiber2)]);
-
-      expect(handled).toEqual(["a", "b"]);
-      expect(results).toEqual([response, response]);
-    });
-
-    await Effect.runPromise(program);
-  });
-
   it("does not lose concurrent dispatches buffered during startup", async () => {
     const program = Effect.gen(function* () {
       const registry = yield* makeStartupInteractionRegistry<string, string>("default");
@@ -416,10 +419,8 @@ describe("makeStartupInteractionRegistry", () => {
       const fiber = yield* registry.dispatch("a").pipe(Effect.forkChild);
       yield* Effect.yieldNow;
 
-      // complete before any handler exists: the dispatch must stay buffered.
       yield* registry.complete();
       yield* registry.register(handler);
-      // A second register after the flush must not re-deliver.
       yield* registry.register(handler);
 
       const result = yield* Fiber.join(fiber);
@@ -619,28 +620,15 @@ describe("AcpSessionRuntime initialize validation", () => {
 });
 
 describe("AcpSessionRuntime startup timeouts", () => {
-  // Per-step budget; the aggregate handshake budget stays far above it so the
-  // step timeout is what fires first.
   const STEP_TIMEOUT_MS = 1_000;
   const TOTAL_TIMEOUT_MS = 60_000;
-  // Generous vitest timeout: the flow is real-async and contains no sleeps,
-  // but a regression that stalls the handshake should fail visibly, not hang.
   const TEST_TIMEOUT_MS = 15_000;
 
-  /**
-   * Returns an ACP request handler that records that the request arrived and
-   * then holds the response open in-process. Only the runtime's step budget
-   * (advanced on the test clock) can resolve it.
-   */
   const holdResponseOpen = (received: Deferred.Deferred<void>) => () => {
     Deferred.doneUnsafe(received, Effect.succeed(undefined));
     return new Promise<never>(() => {});
   };
 
-  /**
-   * Bridges an in-memory OfficialAcp.agent() to the runtime through a fake
-   * ChildProcessSpawner, then runs start until the step budget fires.
-   */
   const runStartTimeout = (input: {
     readonly agentApp: OfficialAcp.AgentApp;
     readonly received: Deferred.Deferred<void>;

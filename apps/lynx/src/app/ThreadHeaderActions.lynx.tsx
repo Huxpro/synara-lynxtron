@@ -19,11 +19,9 @@ import {
   keybindingValueForCommand,
 } from "@synara-web/lib/projectScriptKeybindings";
 import { newCommandId } from "@synara-web/lib/utils";
-import {
-  commandForProjectScript,
-  nextProjectScriptId,
-  projectScriptRuntimeEnv,
-} from "@synara-web/projectScripts";
+import { t } from "~/i18n";
+import { projectScriptRuntimeEnv } from "@synara/shared/projectScripts";
+import { commandForProjectScript, nextProjectScriptId } from "@synara-web/projectScripts";
 import { DEFAULT_THREAD_TERMINAL_ID } from "@synara-web/types";
 import handoffSvg from "@synara-central-icons/arrow-left-right.svg?raw";
 
@@ -47,10 +45,7 @@ import { useThreadHandoff } from "../generated/threadHandoff.generated";
 import { OpenAIProviderIcon } from "../components/OpenAIProviderIcon.lynx";
 import type { ThreadHeaderSummary } from "./queries";
 import { withLeasedThreadDetail } from "./threadDetailLease.lynx";
-import {
-  resolveNativeContinueHandoffTargets,
-  resolveNativeThreadHandoffTargets,
-} from "./threadHandoff.lynx";
+import { resolveNativeThreadHandoffTargets } from "./threadHandoff.lynx";
 import { ProjectActionEditor, type ProjectActionEditorValue } from "./ProjectActionEditor.lynx";
 
 import "./thread-header-actions.css";
@@ -123,7 +118,6 @@ export function ThreadHeaderActions(props: {
     providerSettings: serverSettings.data?.providers ?? null,
     providerStatuses: serverConfig.data?.providers ?? [],
   });
-  const continueHandoffTargets = resolveNativeContinueHandoffTargets(thread, handoffTargets);
   const handoffAllowed = handoffTargets.length > 0;
   // Upstream's hook: `continueThreadHandoff` keeps the thread and switches who runs its
   // next turn; `createThreadHandoff` opens a new thread with the imported transcript.
@@ -152,13 +146,13 @@ export function ThreadHeaderActions(props: {
       const title =
         destination === "this-thread"
           ? "Could not hand off this thread"
-          : "Could not create handoff thread";
+          : t("chat:toast_couldNotCreateHandoffThread");
       const description =
         cause instanceof Error
           ? cause.message
           : destination === "this-thread"
             ? "An error occurred while handing off the thread."
-            : "An error occurred while creating the handoff thread.";
+            : t("chat:toast_couldNotCreateHandoffThreadDescription");
       toastManager.add({ type: "error", title, description });
       // Lynx has no toast surface yet; the header's inline error line shows it.
       setError(`${title}: ${description}`);
@@ -295,7 +289,7 @@ export function ThreadHeaderActions(props: {
                 className="ThreadHeaderTextAction"
                 disabled={!project || busy || !handoffAllowed || handoffTargets.length === 0}
                 size="xs"
-                variant="chrome-outline"
+                variant="chrome"
               />
             }
           >
@@ -310,25 +304,21 @@ export function ThreadHeaderActions(props: {
             side="bottom"
             sideOffset={4}
           >
-            {continueHandoffTargets.length > 0 ? (
-              <>
-                <MenuGroup className="ThreadHeaderHandoffGroup--this-thread">
-                  <MenuGroupLabel>Continue in this thread</MenuGroupLabel>
-                  {continueHandoffTargets.map((target) => (
-                    <MenuItem
-                      key={target.instanceId}
-                      onClick={() => void handOff(target, "this-thread")}
-                    >
-                      <OpenAIProviderIcon provider={target.provider} />
-                      <text className="ThreadHeaderHandoffItemLabel">{target.label}</text>
-                    </MenuItem>
-                  ))}
-                </MenuGroup>
-                <MenuSeparator />
-              </>
-            ) : null}
+            <MenuGroup className="ThreadHeaderHandoffGroup--this-thread">
+              <MenuGroupLabel>{t("chat:continueInThisThread")}</MenuGroupLabel>
+              {handoffTargets.map((target) => (
+                <MenuItem
+                  key={target.instanceId}
+                  onClick={() => void handOff(target, "this-thread")}
+                >
+                  <OpenAIProviderIcon provider={target.provider} />
+                  <text className="ThreadHeaderHandoffItemLabel">{target.label}</text>
+                </MenuItem>
+              ))}
+            </MenuGroup>
+            <MenuSeparator />
             <MenuGroup className="ThreadHeaderHandoffGroup--new-thread">
-              <MenuGroupLabel>Continue in a new thread</MenuGroupLabel>
+              <MenuGroupLabel>{t("chat:continueInANewThread")}</MenuGroupLabel>
               {handoffTargets.map((target) => (
                 <MenuItem
                   key={target.instanceId}

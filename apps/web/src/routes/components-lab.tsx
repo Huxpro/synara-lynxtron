@@ -4,7 +4,8 @@ import { ComponentsLabPage } from "~/components/ComponentsLabPage";
 import { resolveComponentsLabSearch } from "~/components/componentsLabSearch.logic";
 import { getLocationHash, getLocationSearch } from "~/platform/env";
 
-interface ComponentsLabSearch {
+// Exported because the generated route tree names it in a declaration (TS4023).
+export interface ComponentsLabSearch {
   readonly embed?: string | undefined;
   readonly state?: string | undefined;
   readonly story?: string | undefined;

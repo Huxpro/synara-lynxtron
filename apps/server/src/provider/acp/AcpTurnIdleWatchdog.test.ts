@@ -6,7 +6,19 @@ import {
   forkAcpTurnIdleWatchdog,
   isAcpTurnProgressEventTag,
   resolveAcpTurnIdleTimeoutMs,
+  turnIdleBudgetMs,
 } from "./AcpTurnIdleWatchdog.ts";
+
+describe("turn inactivity policy", () => {
+  it("inherits host defaults and resolves explicit minutes or off", () => {
+    for (const fallback of [600_000, 900_000, 1_800_000, 12345]) {
+      expect(turnIdleBudgetMs(undefined, fallback)).toBe(fallback);
+      expect(turnIdleBudgetMs({ readTurnIdleTimeout: () => "default" }, fallback)).toBe(fallback);
+      expect(turnIdleBudgetMs({ readTurnIdleTimeout: () => "20" }, fallback)).toBe(1_200_000);
+      expect(turnIdleBudgetMs({ readTurnIdleTimeout: () => "off" }, fallback)).toBe(Infinity);
+    }
+  });
+});
 
 describe("isAcpTurnProgressEventTag", () => {
   it("classifies genuine turn-progress events as progress", () => {
@@ -123,7 +135,6 @@ describe("forkAcpTurnIdleWatchdog", () => {
         scope,
         isTurnActive: () => active,
         isAwaitingHuman: () => false,
-        // Epoch baseline → the turn reads as effectively infinitely idle.
         lastActivityAt: () => 0,
         touchActivity: () => {},
         onIdleTimeout: (idleMs) =>
@@ -153,7 +164,6 @@ describe("forkAcpTurnIdleWatchdog", () => {
         scope,
         isTurnActive: () => true,
         isAwaitingHuman: () => false,
-        // Always "just now" → never crosses the 60s threshold.
         lastActivityAt: () => Date.now(),
         touchActivity: () => {},
         onIdleTimeout: () =>

@@ -8,7 +8,6 @@ import {
   deriveContextWindowMeterDisplay,
   deriveCumulativeCostUsd,
   deriveObservedClaudeContextBudget,
-  contextWindowMeterSectorPath,
   deriveLatestContextWindowState,
   deriveSelectedContextWindowSnapshot,
   formatContextWindowTokens,
@@ -307,6 +306,9 @@ describe("composer context budget label", () => {
   const model = "claude-fable-5-1";
   it.each([
     ["auto", "auto", 967000, model, "(1M)"],
+    ["auto", "auto", 367000, model, "(400k)"],
+    ["400k", "400k", 367000, model, "(400k)"],
+    ["400k", "1m", 367000, model, "(400k · 1M next)"],
     ["1m", "1m", 967000, `${model}[1m]`, "(1M)"],
     ["1m", "1m", 167000, model, "(200k)"],
     ["200k", "1m", 167000, model, "(200k · 1M next)"],
@@ -348,32 +350,15 @@ describe("composer context budget label", () => {
   );
 });
 
-describe("context window meter glyph", () => {
-  it("draws a filled sector from 12 o'clock, clockwise, closed at the centre", () => {
-    expect(contextWindowMeterSectorPath(0)).toBeNull();
-    // A quarter ends at 3 o'clock.
-    expect(contextWindowMeterSectorPath(25)).toBe(
-      "M 8 8 L 8 2.75 A 5.25 5.25 0 0 1 13.250 8.000 Z",
-    );
-    // More than half takes the large arc.
-    expect(contextWindowMeterSectorPath(75)).toContain("A 5.25 5.25 0 1 1");
-    // A full window is a whole disc, not a degenerate zero-length arc.
-    expect(contextWindowMeterSectorPath(100)).toBe(
-      "M 8 2.75 A 5.25 5.25 0 1 1 8 13.25 A 5.25 5.25 0 1 1 8 2.75 Z",
-    );
-  });
+const cache = (observedModel: string) => ({
+  model: observedModel,
+  observedAt: "2026-10-09T21:29:36.000Z",
+  state: "unknown" as const,
+  source: "request-usage" as const,
 });
 
 describe("observed Claude context budget", () => {
   const model = "claude-haiku-5-5";
-  const cache = (observedModel: string) => ({
-    model: observedModel,
-    observedAt: "2026-10-09T21:29:36.000Z",
-    state: "unknown" as const,
-    source: "request-usage" as const,
-  });
-  // Recorded from a live Claude Haiku 5.5 turn: provisional catalog budgets, then the
-  // end-of-turn correction, then the next turn's provisional budget again.
   const turnActivities = [
     makeActivity("configured", "context-window.configured", { cleared: true }),
     makeActivity("u1", "context-window.updated", {
@@ -391,7 +376,6 @@ describe("observed Claude context budget", () => {
       maxTokens: 200_000,
       claudeCache: cache(model),
     }),
-    // Task usage arrives without a cache observation.
     makeActivity("task", "context-window.updated", { usedTokens: 4000, maxTokens: 200_000 }),
   ];
 
@@ -422,8 +406,6 @@ describe("observed Claude context budget", () => {
   });
 
   it("holds across session restarts and compaction under the same configuration", () => {
-    // Recorded: a restarted session reconfigures Auto again, reports cache-only usage,
-    // then the provisional 200k before its 1M correction.
     expect(
       deriveObservedClaudeContextBudget([
         ...turnActivities,

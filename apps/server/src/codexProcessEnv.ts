@@ -1,9 +1,3 @@
-// FILE: codexProcessEnv.ts
-// Purpose: Builds the exact environment used when Synara launches Codex subprocesses.
-// Layer: Server runtime utility
-// Exports: Codex process env builder and browser-plugin overlay helpers.
-// Depends on: Codex home path helpers, shared Codex config parsing, login-shell env reader.
-
 import * as fs from "node:fs/promises";
 import { constants, lstatSync, readFileSync, readlinkSync, type BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -20,7 +14,10 @@ import {
 import {
   resolveBaseCodexHomePath,
   resolveCodexHomeOverlayAccountSegment,
+  resolveCodexImportOverlayPath,
   resolveSynaraCodexHomeOverlayPath,
+  SYNARA_CODEX_HOME_OVERLAY_DIR,
+  withoutInheritedCodexImportHome,
 } from "./codexHomePaths.ts";
 import {
   codexAuthFs,
@@ -33,23 +30,25 @@ import {
   codexPathsReferenceSameLocation,
   codexPathsReferenceSameLocationIo,
   resolveCodexPathIdentity,
+  resolveCodexPathIdentityIo,
 } from "./codexPathIdentity.ts";
 import {
   buildProviderChildEnvironment,
   registerProviderCredentialKey,
 } from "./providerChildEnvironment.ts";
+import { decodeJwtClaims } from "./jwtClaims.ts";
+import { isCodexApiKeyAuthRecord } from "./provider/codexAccountIdentity.ts";
+import {
+  compareCodexCliVersions,
+  MINIMUM_CODEX_ASYNC_COMPACTION_CLI_VERSION,
+} from "./provider/codexCliVersion.ts";
 
 const CODEX_PROCESS_SHELL_ENV_NAMES = ["PATH", "SSH_AUTH_SOCK"] as const;
 const CODEX_SQLITE_HOME_ENV_NAME = "CODEX_SQLITE_HOME";
 const CODEX_OVERLAY_SHARED_STATE_FILES = new Set(["auth.json"]);
 const CODEX_ACCOUNT_PRIVATE_STATE_FILES = new Set(["auth.json", "models_cache.json"]);
-// SQLite databases and their WAL/SHM/journal sidecars are never mirrored into
-// the overlay. SQLite derives sidecar paths from the path it opened the
-// database through, and on Windows deleting a sidecar through a symlink only
-// removes the link, so a per-file mirror lets Synara's app-server and an
-// external `codex` CLI end up with two WALs on one database. The overlay
-// instead points CODEX_SQLITE_HOME at the source home so every process opens
-// the same files through the same path.
+// SQLite DBs and sidecars are never mirrored: on Windows deleting a sidecar through a symlink only removes the link, leaving two WALs.
+// The overlay points CODEX_SQLITE_HOME at the source home so every process opens the same files.
 const CODEX_SQLITE_STATE_ENTRY_PATTERN = /^.+\.sqlite(?:-(?:wal|shm|journal))?$/;
 const SYNARA_CONFIG_SUPPRESSIONS_FILE = "synara-config-suppressions-v1.json";
 const LEGACY_SYNARA_SHARED_CONTINUATION_MARKER_FILE = "synara-shared-continuation-v1.json";
@@ -59,6 +58,7 @@ const SHARED_CONTINUATION_GENERATION_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SYNARA_SHARED_CONTINUATION_LOCK_DIRECTORY = ".synara-shared-continuation-v1.lock";
 const SYNARA_SHARED_CONTINUATION_LOCK_OWNER_FILE = "owner.json";
+const SYNARA_SHARED_CONTINUATION_LOCK_PUBLISH_INFIX = ".publish-";
 const SYNARA_SHARED_CONTINUATION_LOCK_QUARANTINE_INFIX = ".quarantine-";
 const SYNARA_SHARED_CONTINUATION_LOCK_TIMEOUT_MS = 10_000;
 const SYNARA_SHARED_CONTINUATION_LOCK_POLL_MS = 25;
@@ -74,15 +74,12 @@ export const SYNARA_COMPETING_BROWSER_PLUGIN_SECTION_HEADERS = [
 const MAX_CONFIG_SUPPRESSION_SECTIONS = 32;
 const MAX_CONFIG_SUPPRESSION_HEADER_LENGTH = 256;
 const codexOverlayPreparationQueues = new Map<string, Promise<void>>();
-// Retired local browser integrations used a stable six-character namespace.
-// Match the structural conflict without retaining any previous product name.
 const CONFLICTING_LOCAL_BROWSER_PLUGIN_SECTION_PATTERN =
   /^\[plugins\."[a-z0-9][a-z0-9-]{5}-browser@local"\]$/;
 
 export interface CodexProcessLaunchContext {
   readonly env: NodeJS.ProcessEnv;
   readonly authTracking: PreparedCodexAuthTracking;
-  /** Effective launch baseline recorded after authoritative pre/post validation. */
   readonly authFingerprint: string;
   readonly appServerArgs: readonly string[];
 }
@@ -137,7 +134,6 @@ export interface CodexAuthTrackingPreparationHooks {
 
 export interface CodexProcessEnvInput {
   readonly env?: NodeJS.ProcessEnv;
-  /** Account-scoped launches may use only credentials supplied by their instance. */
   readonly isolateProviderCredentials?: boolean;
   readonly explicitProviderEnvironment?: Readonly<Record<string, string>>;
   readonly homePath?: string;
@@ -147,10 +143,16 @@ export interface CodexProcessEnvInput {
   readonly readEnvironment?: ShellEnvironmentReader;
   readonly appendConfigToml?: string;
   readonly skipHomeOverlay?: boolean;
+  readonly codexImportHome?: string;
   readonly overlayEntryLinker?: CodexOverlayEntryLinker;
   readonly expectedSharedContinuationGeneration?: string;
   readonly allowLegacySharedContinuationMigration?: boolean;
 }
+
+type CodexSourceHomeInput = Pick<
+  CodexProcessEnvInput,
+  "env" | "homePath" | "shadowHomePath" | "accountId" | "explicitProviderEnvironment"
+>;
 
 export function hydrateCodexProviderCredentialEnvironment(input: {
   readonly env: NodeJS.ProcessEnv;
@@ -176,17 +178,13 @@ export function hydrateCodexProviderCredentialEnvironment(input: {
       const value = shellEnvironment[name];
       if (value?.trim()) env[name] = value;
     }
-  } catch {
-    // Login-shell probing is best effort; inherited provider credentials stay authoritative.
-  }
+  } catch {}
   return env;
 }
 
 export function buildCodexAppServerArgs(sourceHomePath: string): readonly string[] {
   const absoluteSourceHomePath = path.resolve(sourceHomePath);
-  // These are global clap options in the minimum supported Codex 0.105.0 and
-  // remain valid after the app-server subcommand. Keeping them last gives the
-  // managed values precedence over every user and project config layer.
+  // These are global clap options in Codex 0.105.0, the minimum supported; keep them last so managed values beat every config layer.
   return [
     "app-server",
     "--config",
@@ -202,9 +200,7 @@ export interface CodexOverlayEntryLinker {
 }
 
 export interface CodexOverlayConfigPublicationHooks {
-  /** Deterministic test seam. Production callers must omit this hook. */
   readonly beforeRename?: (temporaryPath: string, targetPath: string) => void | Promise<void>;
-  /** Deterministic cleanup-failure seam. Production callers must omit this hook. */
   readonly removeTemporaryFile?: (temporaryPath: string) => void | Promise<void>;
 }
 
@@ -213,6 +209,27 @@ export async function writeCodexOverlayConfigAtomically(
   contents: string,
   hooks: CodexOverlayConfigPublicationHooks = {},
 ): Promise<void> {
+  // Replacing identical config still emits filesystem change notifications; keep a private regular file, repair links and loose modes.
+  try {
+    const before = await fs.lstat(targetPath, { bigint: true });
+    if (
+      before.isFile() &&
+      before.nlink === 1n &&
+      (process.platform === "win32" || (before.mode & 0o7777n) === 0o600n) &&
+      (await fs.readFile(targetPath, "utf8")) === contents
+    ) {
+      const after = await fs.lstat(targetPath, { bigint: true });
+      if (
+        after.dev === before.dev &&
+        after.ino === before.ino &&
+        after.mode === before.mode &&
+        after.mtimeNs === before.mtimeNs &&
+        after.ctimeNs === before.ctimeNs
+      ) {
+        return;
+      }
+    }
+  } catch {}
   const temporaryPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await fs.writeFile(temporaryPath, contents, {
@@ -272,12 +289,30 @@ function parseManagedCodexConfig(config: string): {
   return { root, activeProfile };
 }
 
+export function codexBackgroundCompactionArgs(
+  cliVersion: string | undefined,
+  sourceConfig: string,
+): readonly string[] {
+  if (
+    !cliVersion ||
+    compareCodexCliVersions(cliVersion, MINIMUM_CODEX_ASYNC_COMPACTION_CLI_VERSION) < 0
+  ) {
+    return [];
+  }
+  // A --config override would take precedence over the user's profile, even for an explicit false.
+  const { root, activeProfile } = parseManagedCodexConfig(sourceConfig);
+  for (const config of [root, activeProfile]) {
+    const features = asRecord(config?.features);
+    if (features && Object.hasOwn(features, "async_compaction")) return [];
+  }
+  return ["--config", "features.async_compaction=true"];
+}
+
 function assertCodexSqliteHomeMatchesSource(input: {
   readonly sourceConfig: string;
   readonly sourceHomePath: string;
 }): void {
-  // Codex 0.105+ defines sqlite_home only on the root Config schema. A
-  // same-named profile key is ignored and cannot override this safety check.
+  // Codex 0.105+ defines sqlite_home only on the root Config schema; a same-named profile key is ignored, so cannot override this.
   const configured = parseManagedCodexConfig(input.sourceConfig).root.sqlite_home;
   if (configured === undefined) {
     return;
@@ -627,17 +662,6 @@ function codexAuthSecretSafeHash(value: string): string {
   return `sha256:${createHash("sha256").update(value).digest("hex")}`;
 }
 
-function readCodexAuthJwtClaims(value: unknown): Record<string, unknown> | undefined {
-  const token = codexAuthNonEmptyString(value);
-  const payload = token?.split(".")[1];
-  if (!payload) return undefined;
-  try {
-    return asRecord(JSON.parse(Buffer.from(payload, "base64url").toString("utf8")));
-  } catch {
-    return undefined;
-  }
-}
-
 function firstCodexAuthString(
   records: readonly (Record<string, unknown> | undefined)[],
   keys: readonly string[],
@@ -670,12 +694,14 @@ function readCodexPreparedAuthIdentity(content: Buffer | undefined): CodexPrepar
       return { state: "present", authMode: "unknown", identity: contentIdentity, fallback: true };
     }
     const tokens = asRecord(auth.tokens);
-    const idTokenClaims = readCodexAuthJwtClaims(tokens?.id_token ?? tokens?.idToken);
+    const idTokenClaims = decodeJwtClaims(
+      codexAuthNonEmptyString(tokens?.id_token ?? tokens?.idToken),
+    );
     const rawMode = codexAuthNonEmptyString(auth.auth_mode ?? auth.authMode)?.toLowerCase();
     const apiKey = codexAuthNonEmptyString(
       auth.OPENAI_API_KEY ?? auth.openai_api_key ?? auth.apiKey,
     );
-    if (rawMode === "apikey" || rawMode === "api-key" || (apiKey && !tokens)) {
+    if (isCodexApiKeyAuthRecord(auth)) {
       return {
         state: "present",
         authMode: "api-key",
@@ -716,9 +742,7 @@ function readCodexPreparedAuthIdentity(content: Buffer | undefined): CodexPrepar
       }
       return { state: "present", authMode: "chatgpt", identity: contentIdentity, fallback: true };
     }
-  } catch {
-    // Malformed auth still receives a deterministic, secret-safe identity.
-  }
+  } catch {}
   return { state: "present", authMode: "unknown", identity: contentIdentity, fallback: true };
 }
 
@@ -729,8 +753,6 @@ function preparedEffectiveAuthMatchesAuthoritative(
   const authoritative = readCodexPreparedAuthIdentity(
     readCodexPreparedHomeFileSnapshot(tracking.authSource, "auth.json"),
   );
-  // A changed fallback copy becomes independent state after an explicit logout;
-  // preserving that state is intentional and there is no source copy to race.
   if (authoritative.state === "missing") {
     return true;
   }
@@ -769,18 +791,133 @@ function* readCodexPreparedAuthTrackingFingerprintIo(
   });
 }
 
+export function resolveCodexProcessSourceEnvironment(
+  input: CodexSourceHomeInput = {},
+): NodeJS.ProcessEnv {
+  return runCodexAuthIoSync(resolveCodexProcessSourceEnvironmentIo(input));
+}
+
+function* optionalCodexEntryStatIo(entryPath: string): CodexAuthIo<BigIntStats | undefined> {
+  try {
+    return yield* codexAuthFs.lstat(entryPath);
+  } catch (cause) {
+    if (filesystemErrorCode(cause) === "ENOENT") return undefined;
+    throw cause;
+  }
+}
+
+function* resolveCodexProcessSourceEnvironmentIo(
+  input: CodexSourceHomeInput,
+): CodexAuthIo<NodeJS.ProcessEnv> {
+  const env = { ...withoutInheritedCodexImportHome(input.env ?? process.env) };
+  const accountId = input.accountId?.trim();
+  const sourceHint = env[CODEX_SQLITE_HOME_ENV_NAME]?.trim();
+  if (
+    input.homePath?.trim() ||
+    input.shadowHomePath?.trim() ||
+    (accountId && accountId !== "default") ||
+    Object.hasOwn(input.explicitProviderEnvironment ?? {}, "CODEX_HOME") ||
+    Object.hasOwn(input.explicitProviderEnvironment ?? {}, CODEX_SQLITE_HOME_ENV_NAME) ||
+    !env.CODEX_HOME?.trim() ||
+    !sourceHint
+  ) {
+    return env;
+  }
+  const overlayHomePath = resolveBaseCodexHomePath(env);
+  if (path.basename(overlayHomePath) !== SYNARA_CODEX_HOME_OVERLAY_DIR) return env;
+  const sourceHomePath = resolveBaseCodexHomePath(env, sourceHint);
+  try {
+    if (yield* codexPathsReferenceSameLocationIo(overlayHomePath, sourceHomePath)) return env;
+    const overlay = yield* bindCodexPreparedHomeSourceIo(overlayHomePath, {
+      label: "Inherited Codex overlay",
+      requireRealDirectory: true,
+    });
+    const source = yield* bindCodexPreparedHomeSourceIo(sourceHomePath, {
+      label: "Inherited Codex source",
+      requireRealDirectory: true,
+    });
+    if (overlay.kind !== "bound" || source.kind !== "bound") return env;
+    if ((yield* readCodexPreparedHomeFileSnapshotIo(overlay, "config.toml")) === undefined) {
+      return env;
+    }
+    const markerBytes = yield* readCodexPreparedHomeFileSnapshotIo(
+      source,
+      SYNARA_SHARED_CONTINUATION_MARKER_FILE,
+    );
+    if (markerBytes === undefined) return env;
+    const marker = JSON.parse(markerBytes.toString("utf8")) as {
+      version?: unknown;
+      sourceHomeIdentity?: unknown;
+      generation?: unknown;
+      migratedFromVersion?: unknown;
+    } | null;
+    if (
+      marker?.version !== SYNARA_SHARED_CONTINUATION_MARKER_VERSION ||
+      marker.sourceHomeIdentity !== (yield* resolveCodexPathIdentityIo(sourceHomePath)) ||
+      typeof marker.generation !== "string" ||
+      !SHARED_CONTINUATION_GENERATION_PATTERN.test(marker.generation) ||
+      (marker.migratedFromVersion !== undefined && marker.migratedFromVersion !== 1)
+    ) {
+      return env;
+    }
+    for (const entryName of sharedContinuationIdentityEntryNames()) {
+      const sourcePath = path.join(source.canonicalHomePath, entryName);
+      const overlayPath = path.join(overlay.canonicalHomePath, entryName);
+      const sourceStat = yield* codexAuthFs.lstat(sourcePath);
+      const overlayStat = yield* codexAuthFs.lstat(overlayPath);
+      const sourceHasExpectedType =
+        sharedContinuationEntryKind(entryName) === "dir"
+          ? sourceStat.isDirectory()
+          : sourceStat.isFile();
+      if (
+        !sourceHasExpectedType ||
+        !overlayStat.isSymbolicLink() ||
+        !(yield* codexPathsReferenceSameLocationIo(sourcePath, overlayPath))
+      ) {
+        return env;
+      }
+    }
+    const sourceAuthPath = path.join(source.canonicalHomePath, "auth.json");
+    const overlayAuthPath = path.join(overlay.canonicalHomePath, "auth.json");
+    const sourceAuth = yield* optionalCodexEntryStatIo(sourceAuthPath);
+    const overlayAuth = yield* optionalCodexEntryStatIo(overlayAuthPath);
+    if (sourceAuth || overlayAuth) {
+      if (
+        !sourceAuth?.isFile() ||
+        !overlayAuth?.isSymbolicLink() ||
+        !(yield* codexPathsReferenceSameLocationIo(sourceAuthPath, overlayAuthPath))
+      ) {
+        return env;
+      }
+    }
+    yield* assertLogicalHomeMatchesPreparedSourceIo({
+      logicalHomePath: overlayHomePath,
+      source: overlay,
+      label: "Inherited Codex overlay",
+    });
+    yield* assertLogicalHomeMatchesPreparedSourceIo({
+      logicalHomePath: sourceHomePath,
+      source,
+      label: "Inherited Codex source",
+    });
+    return { ...env, CODEX_HOME: source.canonicalHomePath };
+  } catch {
+    return env;
+  }
+}
+
 export function prepareCodexAuthTracking(
-  input: Pick<CodexProcessEnvInput, "env" | "homePath" | "shadowHomePath" | "accountId"> = {},
+  input: CodexSourceHomeInput = {},
   hooks: CodexAuthTrackingPreparationHooks = {},
 ): PreparedCodexAuthTracking {
   return runCodexAuthIoSync(prepareCodexAuthTrackingIo(input, hooks));
 }
 
 function* prepareCodexAuthTrackingIo(
-  input: Pick<CodexProcessEnvInput, "env" | "homePath" | "shadowHomePath" | "accountId"> = {},
+  input: CodexSourceHomeInput = {},
   hooks: CodexAuthTrackingPreparationHooks = {},
 ): CodexAuthIo<PreparedCodexAuthTracking> {
-  const env = { ...(input.env ?? process.env) };
+  const env = yield* resolveCodexProcessSourceEnvironmentIo(input);
   const sourceHomePath = resolveBaseCodexHomePath(env, input.homePath);
   const ambientHomePath = resolveBaseCodexHomePath(env);
   const hasDedicatedAccountHome =
@@ -876,10 +1013,11 @@ export async function readSynaraConfigSuppressions(markerPath: string): Promise<
 }
 
 function findConflictingLocalBrowserPluginSections(config: string): readonly string[] {
+  const parsed = splitConfigLines(config);
   return [
     ...new Set(
-      config
-        .split(/\r?\n/)
+      parsed.lines
+        .filter((_, index) => parsed.structural[index])
         .map((line) => line.trim())
         .filter((line) => CONFLICTING_LOCAL_BROWSER_PLUGIN_SECTION_PATTERN.test(line)),
     ),
@@ -900,6 +1038,7 @@ export function disableCodexConfigSections(
     }
   }
   const lines = config.split(/\r?\n/);
+  const { structural } = splitConfigLines(config);
   const output: string[] = [];
   let inTargetSection = false;
   const seenTargetSections = new Set<string>();
@@ -911,7 +1050,11 @@ export function disableCodexConfigSections(
     }
   };
 
-  for (const line of lines) {
+  for (const [index, line] of lines.entries()) {
+    if (!structural[index]) {
+      output.push(line);
+      continue;
+    }
     const tableName = normalizeTomlTableHeaderName(line);
     if (tableName !== undefined) {
       closeTargetSection();
@@ -922,7 +1065,13 @@ export function disableCodexConfigSections(
       continue;
     }
 
-    if (inTargetSection && /^\s*enabled\s*=/.test(line)) {
+    const enabledValueIndex = inTargetSection
+      ? findTomlKeyAssignmentValueIndex(line, "enabled")
+      : undefined;
+    if (enabledValueIndex !== undefined) {
+      if (!/^(?:true|false)[\t ]*(?:#.*)?$/.test(line.slice(enabledValueIndex))) {
+        throw new Error("Codex plugin enabled must be a boolean before Synara can disable it.");
+      }
       output.push("enabled = false");
       targetSectionHasEnabled = true;
       continue;
@@ -1039,8 +1188,6 @@ async function ensureCodexOverlaySymlink(
       targetStat.isSymbolicLink() ||
       CODEX_OVERLAY_SHARED_STATE_FILES.has(input.entryName)
     ) {
-      // Account-private state and auth must mirror the selected Codex home so
-      // external `codex login` changes are visible.
       await fs.rm(input.targetPath, { recursive: true, force: true });
     } else {
       return;
@@ -1240,6 +1387,47 @@ function sharedContinuationLockIsStale(snapshot: SharedContinuationLockSnapshot)
   return Date.now() - snapshot.createdAtMs >= SYNARA_SHARED_CONTINUATION_ORPHAN_LOCK_GRACE_MS;
 }
 
+function isSharedContinuationDirectoryRenameContention(error: unknown): boolean {
+  const code = errorCode(error);
+  return code === "EEXIST" || code === "ENOTEMPTY";
+}
+
+async function publishSharedContinuationLock(input: {
+  readonly lockPath: string;
+  readonly token: string;
+}): Promise<boolean> {
+  const temporaryLockPath = `${input.lockPath}${SYNARA_SHARED_CONTINUATION_LOCK_PUBLISH_INFIX}${randomUUID()}`;
+  let published = false;
+  try {
+    await fs.mkdir(temporaryLockPath, { mode: 0o700 });
+    await fs.writeFile(
+      path.join(temporaryLockPath, SYNARA_SHARED_CONTINUATION_LOCK_OWNER_FILE),
+      `${JSON.stringify({ token: input.token, pid: process.pid, createdAtMs: Date.now() })}\n`,
+      { encoding: "utf8", flag: "wx", mode: 0o600 },
+    );
+    if (await lstatIfExists(input.lockPath)) {
+      return false;
+    }
+    try {
+      await fs.rename(temporaryLockPath, input.lockPath);
+      published = true;
+      return true;
+    } catch (error) {
+      if (
+        !isSharedContinuationDirectoryRenameContention(error) &&
+        !(await lstatIfExists(input.lockPath))
+      ) {
+        throw error;
+      }
+      return false;
+    }
+  } finally {
+    if (!published) {
+      await fs.rm(temporaryLockPath, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
 async function withSharedContinuationLock<T>(
   sourceHomePath: string,
   operation: () => Promise<T>,
@@ -1254,40 +1442,9 @@ async function withSharedContinuationLock<T>(
   let ownership: SharedContinuationLockSnapshot | undefined;
 
   while (!ownership) {
-    let created = false;
-    try {
-      await fs.mkdir(lockPath, { mode: 0o700 });
-      created = true;
-    } catch (error) {
-      if (errorCode(error) !== "EEXIST") {
-        throw error;
-      }
-    }
-
-    if (created) {
-      const emptyOwnership = await readSharedContinuationLock(lockPath);
-      if (!emptyOwnership) {
-        throw new Error(`Codex continuation lock disappeared after creation at ${lockPath}.`);
-      }
-      try {
-        await fs.writeFile(
-          path.join(lockPath, SYNARA_SHARED_CONTINUATION_LOCK_OWNER_FILE),
-          `${JSON.stringify({ token, pid: process.pid, createdAtMs: Date.now() })}\n`,
-          { encoding: "utf8", flag: "wx", mode: 0o600 },
-        );
-      } catch (error) {
-        const current = await readSharedContinuationLock(lockPath);
-        if (current && sameSharedContinuationLock(emptyOwnership, current)) {
-          await quarantineObservedSharedContinuationLock({ observed: emptyOwnership });
-        }
-        throw error;
-      }
+    if (await publishSharedContinuationLock({ lockPath, token })) {
       const claimed = await readSharedContinuationLock(lockPath);
-      if (
-        !claimed ||
-        claimed.token !== token ||
-        !sameSharedContinuationLockDirectory(emptyOwnership, claimed)
-      ) {
+      if (!claimed || claimed.token !== token) {
         throw new Error(
           `Codex continuation lock ownership changed during acquisition at ${lockPath}; refusing to remove it.`,
         );
@@ -1308,9 +1465,7 @@ async function withSharedContinuationLock<T>(
     await sleep(SYNARA_SHARED_CONTINUATION_LOCK_POLL_MS);
   }
 
-  try {
-    return await operation();
-  } finally {
+  const release = async () => {
     const observed = await readSharedContinuationLock(lockPath);
     if (!observed || !sameSharedContinuationLock(ownership, observed)) {
       throw new Error(
@@ -1322,7 +1477,25 @@ async function withSharedContinuationLock<T>(
         `Lost ownership of Codex continuation lock ${lockPath} during release; no successor was removed.`,
       );
     }
+  };
+
+  let result: T;
+  try {
+    result = await operation();
+  } catch (operationError) {
+    try {
+      await release();
+    } catch (releaseError) {
+      throw new AggregateError(
+        [operationError, releaseError],
+        `${String(operationError)}\nCould not release the Codex continuation lock: ${String(releaseError)}`,
+        { cause: operationError },
+      );
+    }
+    throw operationError;
   }
+  await release();
+  return result;
 }
 
 function isSharedContinuationEntry(entryName: string): boolean {
@@ -1339,6 +1512,9 @@ function isSharedContinuationEntry(entryName: string): boolean {
 function isSharedContinuationLockEntry(entryName: string): boolean {
   return (
     entryName === SYNARA_SHARED_CONTINUATION_LOCK_DIRECTORY ||
+    entryName.startsWith(
+      `${SYNARA_SHARED_CONTINUATION_LOCK_DIRECTORY}${SYNARA_SHARED_CONTINUATION_LOCK_PUBLISH_INFIX}`,
+    ) ||
     entryName.startsWith(
       `${SYNARA_SHARED_CONTINUATION_LOCK_DIRECTORY}${SYNARA_SHARED_CONTINUATION_LOCK_QUARANTINE_INFIX}`,
     )
@@ -1533,9 +1709,6 @@ async function executeSharedContinuationMigration(
       break;
   }
 
-  // SQLite state is shared through CODEX_SQLITE_HOME so every process opens
-  // one canonical path and one set of sidecars. Other continuation entries are
-  // shared through the account overlay itself.
   if (isCodexSqliteStateEntry(migration.entryName)) {
     return;
   }
@@ -1697,9 +1870,7 @@ function readLegacySharedContinuationMarker(sourceHomePath: string): boolean {
     ) {
       return true;
     }
-  } catch {
-    // Report one fail-closed error for malformed and mismatched markers.
-  }
+  } catch {}
   throw new Error(
     `Codex shared continuation legacy marker at ${markerPath} is malformed or belongs to another source home.`,
   );
@@ -1730,9 +1901,7 @@ function readSharedContinuationV2Marker(
         ...(marker.migratedFromVersion === 1 ? { migratedFromVersion: 1 as const } : {}),
       };
     }
-  } catch {
-    // Report one fail-closed error for malformed and mismatched markers.
-  }
+  } catch {}
   throw new Error(
     `Codex shared continuation v2 marker at ${markerPath} is malformed or belongs to another source home.`,
   );
@@ -1937,14 +2106,11 @@ function selectedCodexOverlaySharesContinuationState(input: {
 }
 
 export function readCodexSharedContinuationGeneration(
-  input: {
-    readonly env?: NodeJS.ProcessEnv;
-    readonly homePath?: string;
-    readonly shadowHomePath?: string;
-    readonly accountId?: string;
-  } = {},
+  input: CodexSourceHomeInput & Pick<CodexProcessEnvInput, "codexImportHome"> = {},
 ): string | undefined {
-  const env = { ...(input.env ?? process.env) };
+  if (input.codexImportHome)
+    return readPreparedSharedCodexContinuationGeneration(input.codexImportHome);
+  const env = resolveCodexProcessSourceEnvironment(input);
   const sourceHomePath = resolveBaseCodexHomePath(env, input.homePath);
   const shadowHomePath = input.shadowHomePath
     ? resolveBaseCodexHomePath(env, input.shadowHomePath)
@@ -1979,22 +2145,10 @@ export function readCodexSharedContinuationGeneration(
   }
 }
 
-export function isCodexSharedContinuationStatePrepared(
-  input: {
-    readonly env?: NodeJS.ProcessEnv;
-    readonly homePath?: string;
-    readonly shadowHomePath?: string;
-    readonly accountId?: string;
-  } = {},
-): boolean {
+export function isCodexSharedContinuationStatePrepared(input: CodexSourceHomeInput = {}): boolean {
   return readCodexSharedContinuationGeneration(input) !== undefined;
 }
 
-/**
- * Removes SQLite links that earlier Synara releases mirrored into the overlay.
- * Only symlinks are removed: a regular database file in the overlay is left
- * untouched because Synara no longer owns or reads it.
- */
 async function removeLegacyCodexOverlaySqliteLinks(overlayHomePath: string): Promise<void> {
   for (const entry of await fs.readdir(overlayHomePath)) {
     if (!isCodexSqliteStateEntry(entry)) {
@@ -2007,32 +2161,121 @@ async function removeLegacyCodexOverlaySqliteLinks(overlayHomePath: string): Pro
   }
 }
 
-export function appendCodexConfigSection(config: string, section: string): string {
-  const trimmedSection = section.trim();
-  if (!trimmedSection) {
-    return config;
+type TomlMultilineDelimiter = '"""' | "'''";
+
+interface ConfigLines {
+  readonly lines: readonly string[];
+  readonly structural: readonly boolean[];
+}
+
+function countRun(line: string, index: number, char: string): number {
+  let count = 0;
+  while (line[index + count] === char) {
+    count += 1;
   }
-  if (config.includes(trimmedSection.split("\n")[0] ?? trimmedSection)) {
-    return config;
+  return count;
+}
+
+function scanTomlLine(
+  line: string,
+  open: TomlMultilineDelimiter | undefined,
+): TomlMultilineDelimiter | undefined {
+  let state = open;
+  let index = 0;
+  while (index < line.length) {
+    const char = line[index];
+    if (state === undefined) {
+      if (char === "#") {
+        return undefined;
+      }
+      if (line.startsWith('"""', index)) {
+        state = '"""';
+        index += 3;
+      } else if (line.startsWith("'''", index)) {
+        state = "'''";
+        index += 3;
+      } else if (char === '"') {
+        index += 1;
+        while (index < line.length && line[index] !== '"') {
+          index += line[index] === "\\" ? 2 : 1;
+        }
+        index += 1;
+      } else if (char === "'") {
+        const close = line.indexOf("'", index + 1);
+        if (close === -1) {
+          return undefined;
+        }
+        index = close + 1;
+      } else {
+        index += 1;
+      }
+      continue;
+    }
+    if (state === '"""' && char === "\\") {
+      index += 2;
+      continue;
+    }
+    const quotes = countRun(line, index, state[0] ?? "");
+    if (quotes >= 3) {
+      // TOML allows up to two extra quotes right before the closing delimiter.
+      state = undefined;
+      index += Math.min(quotes, 5);
+      continue;
+    }
+    index += Math.max(quotes, 1);
   }
+  return state;
+}
+
+function splitConfigLines(config: string): ConfigLines {
+  const lines = config.split("\n");
+  const structural: boolean[] = [];
+  let open: TomlMultilineDelimiter | undefined;
+  for (const line of lines) {
+    structural.push(open === undefined);
+    open = scanTomlLine(line, open);
+  }
+  return { lines, structural };
+}
+
+function findManagedConfigBlock(
+  config: ConfigLines,
+  from = 0,
+): { readonly begin: number; readonly end: number } | undefined {
+  let begin: number | undefined;
+  for (let index = from; index < config.lines.length; index += 1) {
+    if (!config.structural[index]) {
+      continue;
+    }
+    const rawLine = config.lines[index] ?? "";
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line === SYNARA_MANAGED_CODEX_CONFIG_BEGIN) {
+      begin = index;
+    } else if (line === SYNARA_MANAGED_CODEX_CONFIG_END && begin !== undefined) {
+      return { begin, end: index };
+    }
+  }
+  return undefined;
+}
+
+function appendConfigBlock(config: string, block: string): string {
   const base = config.trimEnd();
-  return base.length > 0 ? `${base}\n\n${trimmedSection}\n` : `${trimmedSection}\n`;
+  return base.length > 0 ? `${base}\n\n${block}\n` : `${block}\n`;
 }
 
 export const SYNARA_MANAGED_CODEX_CONFIG_BEGIN = "# >>> synara managed config >>>";
 export const SYNARA_MANAGED_CODEX_CONFIG_END = "# <<< synara managed config <<<";
 
 export function extractManagedCodexConfigSection(config: string): string | undefined {
-  const begin = config.indexOf(SYNARA_MANAGED_CODEX_CONFIG_BEGIN);
-  if (begin === -1) {
+  const parsed = splitConfigLines(config);
+  const block = findManagedConfigBlock(parsed);
+  if (!block) {
     return undefined;
   }
-  const contentStart = begin + SYNARA_MANAGED_CODEX_CONFIG_BEGIN.length;
-  const end = config.indexOf(SYNARA_MANAGED_CODEX_CONFIG_END, contentStart);
-  if (end === -1) {
-    return undefined;
-  }
-  const content = config.slice(contentStart, end).trim();
+  const content = parsed.lines
+    .slice(block.begin + 1, block.end)
+    .join("\n")
+    .trim();
   return content.length > 0 ? content : undefined;
 }
 
@@ -2130,9 +2373,10 @@ function findTomlTableHeader(config: string, header: string): TomlTableHeaderLoc
     return undefined;
   }
   let offset = 0;
-  for (const rawLine of config.split("\n")) {
+  const parsed = splitConfigLines(config);
+  for (const [index, rawLine] of parsed.lines.entries()) {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (normalizeTomlTableHeaderName(line) === target) {
+    if (parsed.structural[index] && normalizeTomlTableHeaderName(line) === target) {
       return { index: offset, end: offset + line.length };
     }
     offset += rawLine.length + 1;
@@ -2143,9 +2387,10 @@ function findTomlTableHeader(config: string, header: string): TomlTableHeaderLoc
 function findNextTomlTableHeaderIndex(config: string, start: number): number {
   const tail = config.slice(start);
   let offset = 0;
-  for (const rawLine of tail.split("\n")) {
+  const parsed = splitConfigLines(tail);
+  for (const [index, rawLine] of parsed.lines.entries()) {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (normalizeTomlTableHeaderName(line) !== undefined) {
+    if (parsed.structural[index] && normalizeTomlTableHeaderName(line) !== undefined) {
       return start + offset;
     }
     offset += rawLine.length + 1;
@@ -2160,8 +2405,9 @@ export function configHasTomlTableHeader(config: string, header: string): boolea
 function splitTomlTables(snippet: string): string[] {
   const tables: string[] = [];
   let current: string[] = [];
-  for (const line of snippet.split("\n")) {
-    if (/^\s*\[/.test(line) && current.length > 0) {
+  const parsed = splitConfigLines(snippet);
+  for (const [index, line] of parsed.lines.entries()) {
+    if (parsed.structural[index] && /^\s*\[/.test(line) && current.length > 0) {
       tables.push(current.join("\n").trim());
       current = [];
     }
@@ -2183,10 +2429,11 @@ function findTomlTableHeaderInNamespace(
   }
   const descendantPrefix = `${namespace.slice(0, -1)},`;
   let offset = 0;
-  for (const rawLine of config.split("\n")) {
+  const parsed = splitConfigLines(config);
+  for (const [index, rawLine] of parsed.lines.entries()) {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     const table = normalizeTomlTableHeaderName(line);
-    if (table === namespace || table?.startsWith(descendantPrefix)) {
+    if (parsed.structural[index] && (table === namespace || table?.startsWith(descendantPrefix))) {
       return { index: offset, end: offset + line.length };
     }
     offset += rawLine.length + 1;
@@ -2206,80 +2453,12 @@ function removeTomlTableNamespace(config: string, namespaceHeader: string): stri
   }
 }
 
-function maskTomlComments(input: string): string {
-  let result = "";
-  let quote: '"' | "'" | undefined;
-  let escaped = false;
-  let inComment = false;
-
-  for (const character of input) {
-    if (inComment) {
-      if (character === "\n" || character === "\r") {
-        inComment = false;
-        result += character;
-      } else {
-        result += " ";
-      }
-      continue;
-    }
-
-    if (quote) {
-      result += character;
-      if (quote === '"' && escaped) {
-        escaped = false;
-      } else if (quote === '"' && character === "\\") {
-        escaped = true;
-      } else if (character === quote) {
-        quote = undefined;
-      }
-      continue;
-    }
-
-    if (character === '"' || character === "'") {
-      quote = character;
-      result += character;
-    } else if (character === "#") {
-      inComment = true;
-      result += " ";
-    } else {
-      result += character;
-    }
+function findTomlKeyAssignmentValueIndex(line: string, key: string): number | undefined {
+  const match = /^[\t ]*("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[A-Za-z0-9_-]+)[\t ]*=[\t ]*/.exec(line);
+  if (!match || normalizeTomlTableHeaderName(`[${match[1]}]`) !== JSON.stringify([key])) {
+    return undefined;
   }
-
-  return result;
-}
-
-function findTomlArrayEnd(input: string, openBracketIndex: number): number | undefined {
-  let quote: '"' | "'" | undefined;
-  let escaped = false;
-  let depth = 0;
-
-  for (let index = openBracketIndex; index < input.length; index += 1) {
-    const character = input[index];
-    if (quote) {
-      if (quote === '"' && escaped) {
-        escaped = false;
-      } else if (quote === '"' && character === "\\") {
-        escaped = true;
-      } else if (character === quote) {
-        quote = undefined;
-      }
-      continue;
-    }
-
-    if (character === '"' || character === "'") {
-      quote = character;
-    } else if (character === "[") {
-      depth += 1;
-    } else if (character === "]") {
-      depth -= 1;
-      if (depth === 0) {
-        return index;
-      }
-    }
-  }
-
-  return undefined;
+  return match[0].length;
 }
 
 function mergeTomlStringArrayValues(
@@ -2299,28 +2478,38 @@ function mergeTomlStringArrayValues(
   const tableStart = headerMatch.end;
   const tableEnd = findNextTomlTableHeaderIndex(config, tableStart);
   const tableBody = config.slice(tableStart, tableEnd);
-  const activeTableBody = maskTomlComments(tableBody);
-  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const arrayPattern = new RegExp(`(^[\\t ]*${escapedKey}[\\t ]*=[\\t ]*\\[)`, "m");
-  const arrayMatch = arrayPattern.exec(activeTableBody);
+  const parsedBody = splitConfigLines(tableBody);
+  let openBracketIndex: number | undefined;
+  let offset = 0;
+  for (const [index, line] of parsedBody.lines.entries()) {
+    const valueIndex = parsedBody.structural[index]
+      ? findTomlKeyAssignmentValueIndex(line, key)
+      : undefined;
+    if (valueIndex !== undefined && line[valueIndex] === "[") {
+      openBracketIndex = offset + valueIndex;
+      break;
+    }
+    offset += line.length + 1;
+  }
 
-  if (arrayMatch) {
-    const openBracketIndex = arrayMatch.index + arrayMatch[0].lastIndexOf("[");
-    const closeBracketIndex = findTomlArrayEnd(activeTableBody, openBracketIndex);
-    if (closeBracketIndex === undefined) {
+  if (openBracketIndex !== undefined) {
+    // Decode values with the existing TOML parser: quoted token text inside a larger multiline value is not an exact env-var exclusion.
+    let existingValues: unknown;
+    try {
+      existingValues = parseToml(tableBody)[key];
+    } catch {
       return config;
     }
-    const activeArray = activeTableBody.slice(openBracketIndex + 1, closeBracketIndex);
-    const missing = additions.filter((value) => {
-      const escapedValue = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return !new RegExp(`(["'])${escapedValue}\\1`).test(activeArray);
-    });
+    if (!Array.isArray(existingValues)) {
+      return config;
+    }
+    const missing = additions.filter((value) => !existingValues.includes(value));
     if (missing.length === 0) {
       return config;
     }
 
     const insertAt = tableStart + openBracketIndex + 1;
-    const separator = activeArray.trim().length > 0 ? ", " : "";
+    const separator = existingValues.length > 0 ? ", " : "";
     return `${config.slice(0, insertAt)}${missing.map((value) => JSON.stringify(value)).join(", ")}${separator}${config.slice(insertAt)}`;
   }
 
@@ -2353,11 +2542,8 @@ function appendManagedCodexConfigSection(config: string, section: string): strin
       continue;
     }
     if (tableName === managedMcpTableName) {
-      // The session-scoped gateway entry is authoritative inside Synara's
-      // overlay. The user's source config remains untouched.
       overlayConfig = removeTomlTableNamespace(overlayConfig, SYNARA_MANAGED_MCP_TABLE_HEADER);
-      // Recover only the fields Synara generates for its HTTP gateway. Saved
-      // stdio fields (including multiline args/env) make Codex reject the config.
+      // Recover only the fields Synara generates for its HTTP gateway; saved stdio fields (multiline args/env) make Codex reject config.
       tables.push(
         [
           header,
@@ -2374,10 +2560,28 @@ function appendManagedCodexConfigSection(config: string, section: string): strin
   if (tables.length === 0) {
     return overlayConfig;
   }
-  return appendCodexConfigSection(
+  // Append directly: complete managed blocks were stripped above, and an unmatched begin marker must not suppress the new block.
+  return appendConfigBlock(
     overlayConfig,
     `${SYNARA_MANAGED_CODEX_CONFIG_BEGIN}\n${tables.join("\n\n")}\n${SYNARA_MANAGED_CODEX_CONFIG_END}`,
   );
+}
+
+function removeManagedCodexConfigSections(config: string): string {
+  const parsed = splitConfigLines(config);
+  const kept: string[] = [];
+  let index = 0;
+  while (index < parsed.lines.length) {
+    const block = findManagedConfigBlock(parsed, index);
+    if (!block) {
+      // No further complete block: keep everything, including an unmatched begin marker, so user config after it is never lost.
+      kept.push(...parsed.lines.slice(index));
+      break;
+    }
+    kept.push(...parsed.lines.slice(index, block.begin));
+    index = block.end + 1;
+  }
+  return kept.join("\n");
 }
 
 async function serializeCodexOverlayPreparation<A>(
@@ -2419,9 +2623,7 @@ async function prepareSynaraCodexHomeOverlayUnlocked(input: {
     throw cause;
   });
   assertCodexSqliteHomeMatchesSource({ sourceConfig, sourceHomePath });
-  // A genuinely distinct explicit home belongs to the account and may mirror
-  // private state. Repeating the shared CODEX_HOME explicitly must not turn it
-  // into an account-owned home or leak the default account's credentials.
+  // A distinct explicit home belongs to the account; repeating the shared CODEX_HOME must not make it account-owned or leak default credentials.
   const hasDedicatedAccountHome =
     Boolean(input.homePath?.trim()) &&
     path.resolve(sourceHomePath) !== path.resolve(resolveBaseCodexHomePath(input.env));
@@ -2432,8 +2634,7 @@ async function prepareSynaraCodexHomeOverlayUnlocked(input: {
     if (path.resolve(sourceHomePath) === path.resolve(shadowHomePath)) {
       throw new Error("Codex account shadow home must be different from CODEX_HOME.");
     }
-    // A symlinked shadow home aliases another account's credentials through the
-    // directory itself, bypassing the per-file symlink guard further down.
+    // A symlinked shadow home aliases another account's credentials via the directory itself, bypassing the per-file symlink guard.
     let shadowStat: Awaited<ReturnType<typeof fs.lstat>> | undefined;
     try {
       shadowStat = await fs.lstat(shadowHomePath);
@@ -2487,8 +2688,6 @@ async function prepareSynaraCodexHomeOverlayUnlocked(input: {
     return undefined;
   }
 
-  // Continuation preparation is all-or-nothing for default and account
-  // overlays. A host that cannot create the required links fails closed.
   const continuationMetadata = await prepareSharedCodexContinuationState({
     sourceHomePath,
     overlayHomePath,
@@ -2501,8 +2700,7 @@ async function prepareSynaraCodexHomeOverlayUnlocked(input: {
   await removeLegacyCodexOverlaySqliteLinks(overlayHomePath);
 
   try {
-    // Auth must get a best-effort link/copy before optional entries whose
-    // symlinks may fail on restricted Windows installs.
+    // Auth must get a best-effort link/copy before optional entries whose symlinks may fail on restricted Windows installs.
     for (const entry of prioritizeCodexOverlayEntries(await fs.readdir(sourceHomePath))) {
       if (
         entry === "config.toml" ||
@@ -2514,11 +2712,6 @@ async function prepareSynaraCodexHomeOverlayUnlocked(input: {
       ) {
         continue;
       }
-      // Account overlays only inherit account-private state when the source
-      // home is the account's own dedicated home. With a shadow home the
-      // private files are linked from there below; with a shared source home
-      // the account keeps its own login inside the overlay instead of
-      // silently reusing the default account's credentials.
       if (
         accountSegment &&
         CODEX_ACCOUNT_PRIVATE_STATE_FILES.has(entry) &&
@@ -2539,23 +2732,16 @@ async function prepareSynaraCodexHomeOverlayUnlocked(input: {
         input.overlayEntryLinker,
       );
     }
-  } catch {
-    // If the source home is partially missing, Codex can still start with the
-    // overlay config and create any required state lazily.
-  }
+  } catch {}
 
   if (accountSegment && !shadowHomePath && !hasDedicatedAccountHome) {
     for (const entry of CODEX_ACCOUNT_PRIVATE_STATE_FILES) {
       const targetPath = path.join(overlayHomePath, entry);
       try {
-        // Earlier builds symlinked shared auth into account overlays; drop the
-        // stale alias so the account's own login (a real file) takes its place.
         if ((await fs.lstat(targetPath)).isSymbolicLink()) {
           await fs.rm(targetPath, { force: true });
         }
-      } catch {
-        // Missing private state is created lazily by the account's own login.
-      }
+      } catch {}
     }
   }
 
@@ -2566,12 +2752,9 @@ async function prepareSynaraCodexHomeOverlayUnlocked(input: {
       try {
         sourceStat = await fs.lstat(sourcePath);
       } catch {
-        // Missing shadow homes should not prevent Codex from creating account
-        // state lazily, but existing private files must never be read or logged.
         continue;
       }
-      // Symlinked account-private state can silently alias another account's
-      // credentials, so it must always be a real file in the shadow home.
+      // Symlinked account-private state can silently alias another account's credentials, so it must be a real file in the shadow home.
       if (sourceStat.isSymbolicLink()) {
         throw new Error(
           `Codex account private state at ${sourcePath} is a symlink; it must be a real file so accounts cannot alias each other's private state.`,
@@ -2591,6 +2774,18 @@ async function prepareSynaraCodexHomeOverlayUnlocked(input: {
     }
   }
 
+  await writeManagedCodexOverlayConfig(overlayHomePath, sourceConfig, input.appendConfigToml);
+
+  assertSharedCodexContinuationGenerationPrepared(sourceHomePath, continuationMetadata.generation);
+
+  return overlayHomePath;
+}
+
+async function writeManagedCodexOverlayConfig(
+  overlayHomePath: string,
+  sourceConfig: string,
+  appendConfigToml: string | undefined,
+): Promise<void> {
   const suppressionMarkerPath = path.join(overlayHomePath, SYNARA_CONFIG_SUPPRESSIONS_FILE);
   const suppressedSections = [
     ...new Set([
@@ -2600,9 +2795,12 @@ async function prepareSynaraCodexHomeOverlayUnlocked(input: {
     ]),
   ].slice(0, MAX_CONFIG_SUPPRESSION_SECTIONS);
   const overlayConfigPath = path.join(overlayHomePath, "config.toml");
-  let overlayConfig = disableCodexConfigSections(sourceConfig, suppressedSections, true);
+  // A dev/Canary Synara started from another Synara's terminal inherits its CODEX_HOME; drop the parent's managed block.
+  let overlayConfig = removeManagedCodexConfigSections(
+    disableCodexConfigSections(sourceConfig, suppressedSections, true),
+  );
   const managedSection =
-    input.appendConfigToml ??
+    appendConfigToml ??
     (await fs
       .readFile(overlayConfigPath, "utf8")
       .then(extractManagedCodexConfigSection)
@@ -2621,10 +2819,6 @@ async function prepareSynaraCodexHomeOverlayUnlocked(input: {
   }
   await writeCodexOverlayConfigAtomically(overlayConfigPath, overlayConfig);
   await writeSynaraConfigSuppressions(suppressionMarkerPath, suppressedSections);
-
-  assertSharedCodexContinuationGenerationPrepared(sourceHomePath, continuationMetadata.generation);
-
-  return overlayHomePath;
 }
 
 async function prepareSynaraCodexHomeOverlay(input: {
@@ -2677,15 +2871,82 @@ type CodexHomeOverlayPreparationInput = Pick<
   | "accountId"
   | "appendConfigToml"
   | "overlayEntryLinker"
+  | "codexImportHome"
   | "expectedSharedContinuationGeneration"
   | "allowLegacySharedContinuationMigration"
+  | "explicitProviderEnvironment"
 >;
+
+async function ensurePrivateCodexDirectory(directory: string, create: boolean): Promise<void> {
+  if (create) {
+    await fs.mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+  }
+  if (!(await fs.lstat(directory)).isDirectory()) {
+    throw new Error("Synara's Codex import storage must be a real directory.");
+  }
+}
+
+async function preparePrivateCodexImportOverlay(
+  input: CodexHomeOverlayPreparationInput,
+  importHome: string,
+  policy: SharedContinuationSourcePolicy,
+): Promise<string> {
+  const account = await runCodexAuthIoAsync(prepareCodexAuthTrackingIo(input));
+  if (codexPathsReferenceSameLocation(importHome, path.dirname(account.sourceConfigPath))) {
+    throw new Error("Synara's Codex import storage must be separate from the account's history.");
+  }
+  const overlays = path.join(importHome, "overlays");
+  const overlay = resolveCodexImportOverlayPath(
+    importHome,
+    account.sourceConfigPath,
+    account.authoritativeAuthFilePath,
+  );
+  return serializeCodexOverlayPreparation(overlay, async () => {
+    await ensurePrivateCodexDirectory(importHome, policy === "create-if-missing");
+    await ensurePrivateCodexDirectory(overlays, true);
+    await ensurePrivateCodexDirectory(overlay, true);
+    const entries = await fs.readdir(importHome, { withFileTypes: true });
+    if (entries.some((entry) => isCodexSqliteStateEntry(entry.name) && !entry.isFile())) {
+      throw new Error("Synara's Codex import database must be a real file.");
+    }
+    await prepareSharedCodexContinuationState({
+      sourceHomePath: importHome,
+      overlayHomePath: overlay,
+      sourcePolicy: policy,
+      ...(input.expectedSharedContinuationGeneration
+        ? { sourceRequirements: { expectedGeneration: input.expectedSharedContinuationGeneration } }
+        : {}),
+    });
+    const authPath = path.join(overlay, "auth.json");
+    if (await lstatIfExists(account.authoritativeAuthFilePath)) {
+      await ensureCodexOverlaySymlink({
+        entryName: "auth.json",
+        sourcePath: account.authoritativeAuthFilePath,
+        targetPath: authPath,
+        type: "file",
+      });
+    } else {
+      await fs.rm(authPath, { force: true });
+    }
+    await writeManagedCodexOverlayConfig(
+      overlay,
+      account.sourceConfigSnapshot,
+      input.appendConfigToml,
+    );
+    return overlay;
+  });
+}
 
 async function prepareCodexHomeOverlayWithSourcePolicy(
   input: CodexHomeOverlayPreparationInput,
   continuationSourcePolicy: SharedContinuationSourcePolicy,
 ): Promise<string | undefined> {
-  const env = { ...(input.env ?? process.env) };
+  if (input.codexImportHome) {
+    return preparePrivateCodexImportOverlay(input, input.codexImportHome, continuationSourcePolicy);
+  }
+  const env = await runCodexAuthIoAsync(resolveCodexProcessSourceEnvironmentIo(input));
   return prepareSynaraCodexHomeOverlay({
     env,
     ...(input.homePath ? { homePath: input.homePath } : {}),
@@ -2710,17 +2971,12 @@ async function prepareCodexHomeOverlayWithSourcePolicy(
   });
 }
 
-/** Materializes the same managed Codex overlay used by a real process launch. */
 export async function prepareCodexHomeOverlay(
   input: CodexHomeOverlayPreparationInput = {},
 ): Promise<string | undefined> {
   return prepareCodexHomeOverlayWithSourcePolicy(input, "create-if-missing");
 }
 
-/**
- * Repairs only an overlay for persisted continuation state. The source marker
- * and required entries must already be healthy and are never recreated here.
- */
 export async function prepareCodexHomeOverlayFromPreparedContinuationSource(
   input: CodexHomeOverlayPreparationInput = {},
 ): Promise<string | undefined> {
@@ -2730,10 +2986,15 @@ export async function prepareCodexHomeOverlayFromPreparedContinuationSource(
 export async function buildCodexProcessEnv(
   input: CodexProcessEnvInput = {},
 ): Promise<NodeJS.ProcessEnv> {
-  const baseEnv = { ...(input.env ?? process.env) };
+  const baseEnv = await runCodexAuthIoAsync(resolveCodexProcessSourceEnvironmentIo(input));
   const sourceHomePath = resolveBaseCodexHomePath(baseEnv, input.homePath);
+  const continuationHome = input.codexImportHome ?? sourceHomePath;
   const overlayPreparationInput: CodexHomeOverlayPreparationInput = {
     env: baseEnv,
+    ...(input.codexImportHome ? { codexImportHome: input.codexImportHome } : {}),
+    ...(input.explicitProviderEnvironment
+      ? { explicitProviderEnvironment: input.explicitProviderEnvironment }
+      : {}),
     ...(input.homePath ? { homePath: input.homePath } : {}),
     ...(input.shadowHomePath ? { shadowHomePath: input.shadowHomePath } : {}),
     ...(input.accountId ? { accountId: input.accountId } : {}),
@@ -2761,9 +3022,7 @@ export async function buildCodexProcessEnv(
     ...(overlayHomePath || directAccountHomePath
       ? { CODEX_HOME: overlayHomePath ?? directAccountHomePath }
       : {}),
-    // Config sqlite_home has higher precedence and was validated before any
-    // overlay mutation. Route all future DB names and sidecars to one source.
-    [CODEX_SQLITE_HOME_ENV_NAME]: path.resolve(sourceHomePath),
+    [CODEX_SQLITE_HOME_ENV_NAME]: path.resolve(continuationHome),
   };
   const platform = input.platform ?? process.platform;
   const effectiveEnv = buildProviderChildEnvironment({
@@ -2803,14 +3062,12 @@ export async function buildCodexProcessEnv(
           effectiveEnv[providerEnvKey] = shellEnvironment[providerEnvKey];
         }
       }
-    } catch {
-      // Keep inherited environment if shell lookup fails.
-    }
+    } catch {}
   }
 
   if (input.expectedSharedContinuationGeneration) {
     assertSharedCodexContinuationGenerationPrepared(
-      sourceHomePath,
+      continuationHome,
       input.expectedSharedContinuationGeneration,
     );
   }
@@ -2821,13 +3078,24 @@ export async function buildCodexProcessEnv(
 export async function buildCodexProcessLaunchContext(
   input: CodexProcessEnvInput = {},
 ): Promise<CodexProcessLaunchContext> {
-  const baseEnv = { ...(input.env ?? process.env) };
-  const sourceHomePath = resolveBaseCodexHomePath(baseEnv, input.homePath);
   const initialAuthTracking = prepareCodexAuthTracking(input);
   const initialAuthFingerprint = readCodexPreparedAuthTrackingFingerprint(initialAuthTracking);
   const env = await buildCodexProcessEnv(input);
   const authTracking = prepareCodexAuthTracking(input);
   const authFingerprint = readCodexPreparedAuthTrackingFingerprint(authTracking);
+  const continuationHome = input.codexImportHome ?? path.dirname(authTracking.sourceConfigPath);
+  if (
+    !codexPathsReferenceSameLocation(
+      initialAuthTracking.sourceConfigPath,
+      authTracking.sourceConfigPath,
+    ) ||
+    !env[CODEX_SQLITE_HOME_ENV_NAME] ||
+    !codexPathsReferenceSameLocation(continuationHome, env[CODEX_SQLITE_HOME_ENV_NAME])
+  ) {
+    throw new Error(
+      "Codex source home changed during app-server launch preparation; retry the request.",
+    );
+  }
   const effectiveHomePath = resolveBaseCodexHomePath(env);
   const authIsMirroredFromAnotherHome = !codexPathsReferenceSameLocation(
     path.dirname(initialAuthTracking.authoritativeAuthFilePath),
@@ -2847,12 +3115,12 @@ export async function buildCodexProcessLaunchContext(
     env,
     authTracking,
     authFingerprint,
-    appServerArgs: buildCodexAppServerArgs(sourceHomePath),
+    appServerArgs: buildCodexAppServerArgs(continuationHome),
   };
 }
 
 export function readCodexAuthFingerprintAsync(
-  input: Pick<CodexProcessEnvInput, "env" | "homePath" | "shadowHomePath" | "accountId"> = {},
+  input: CodexSourceHomeInput = {},
   hooks: CodexAuthTrackingPreparationHooks = {},
 ): Promise<string> {
   return runCodexAuthIoAsync(

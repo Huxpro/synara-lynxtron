@@ -1,7 +1,3 @@
-// FILE: providerInstances.test.ts
-// Purpose: Verifies provider-instance routing helpers preserve exact account ids safely.
-// Layer: Shared runtime utility tests
-
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -15,7 +11,6 @@ import {
   codexAccountInstanceId,
   deriveProviderInstances,
   isUnresolvedAutomationInstanceId,
-  providerImportedDirectoryConfig,
   providerStartOptionsFromInstance,
   resolveProviderInstance,
   unresolvedAutomationInstanceId,
@@ -222,9 +217,6 @@ describe("provider instance resolution", () => {
   });
 
   it("keeps derived default instances following live legacy launch settings", () => {
-    // An explicit entry that only stores custom models must not freeze a copy
-    // of the launch settings: later edits to the legacy provider settings keep
-    // flowing into the derived default instance.
     const resolved = resolveProviderInstance(
       {
         ...DEFAULT_SERVER_SETTINGS,
@@ -451,21 +443,6 @@ describe("providerStartOptionsFromInstance profile directories", () => {
 
     expect(providerStartOptionsFromInstance(resolved!)?.omp?.environment).toEqual({
       OPENAI_API_KEY: "work-key",
-    });
-  });
-});
-
-describe("providerImportedDirectoryConfig", () => {
-  it.each([
-    ["codex", "homePath"],
-    ["claudeAgent", "configDir"],
-    ["pi", "agentDir"],
-    ["omp", "agentDir"],
-    ["cursor", "profileDir"],
-    ["devin", "profileDir"],
-  ] as const)("maps a %s import to %s", (provider, configKey) => {
-    expect(providerImportedDirectoryConfig(provider, "/profiles/imported")).toEqual({
-      [configKey]: "/profiles/imported",
     });
   });
 });

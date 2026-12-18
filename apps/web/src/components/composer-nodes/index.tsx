@@ -1,14 +1,3 @@
-/**
- * Composer Lexical Nodes
- *
- * Custom nodes for the composer editor:
- * - ComposerMentionNode: File/path mentions (@path)
- * - ComposerSkillNode: Skill mentions ($skill or /skill)
- * - ComposerSlashCommandNode: app-level slash commands (/automation, /goal, /computer-use)
- * - ComposerAgentMentionNode: Agent mentions (@alias(task))
- * - ComposerTerminalContextNode: Terminal context blocks
- */
-
 import {
   $applyNodeReplacement,
   DecoratorNode,
@@ -21,7 +10,7 @@ import {
 } from "lexical";
 import type { ProviderKind } from "@synara/contracts";
 import type { ReactElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderStaticMarkup } from "~/lib/renderStaticMarkup";
 
 import {
   INLINE_TERMINAL_CONTEXT_PLACEHOLDER,
@@ -47,10 +36,9 @@ import { slashCommandIcon } from "~/lib/slashCommandIcons";
 import type { ComposerSlashCommand } from "~/composerSlashCommands";
 import { InlineLinkChip } from "../InlineLinkChip";
 import { ComposerPendingTerminalContextChip } from "../chat/ComposerPendingTerminalContexts";
+import { createConnectorIconElement } from "../ConnectorIcon";
 import { createMentionChipIconElement, type MentionChipKind } from "../chat/MentionChipIcon";
 import { ProviderIcon } from "../ProviderIcon";
-
-// ── Serialized Types ──────────────────────────────────────────────────
 
 export type SerializedComposerMentionNode = Spread<
   {
@@ -110,10 +98,6 @@ export type SerializedComposerTerminalContextNode = Spread<
   SerializedLexicalNode
 >;
 
-// ── Helper Functions ──────────────────────────────────────────────────
-
-// Shared boilerplate for the imperative Lexical chip hosts: clear prior content
-// and make the token unselectable so the caret skips over it as one unit.
 function resetInlineChipContainer(container: HTMLElement): void {
   container.textContent = "";
   container.style.setProperty("user-select", "none");
@@ -129,24 +113,31 @@ function renderMentionChipDom(
   resetInlineChipContainer(container);
 
   const icon =
-    kind === "thread"
-      ? (() => {
-          const host = document.createElement("span");
-          host.className = COMPOSER_INLINE_CHIP_INLINE_ICON_CLASS_NAME;
-          host.innerHTML = renderToStaticMarkup(
-            <ProviderIcon
-              provider={provider}
-              className="size-full"
-              fallback={<MessageCircleIcon className="size-full" />}
-            />,
+    kind === "connector"
+      ? createConnectorIconElement(pathValue, COMPOSER_INLINE_CHIP_INLINE_ICON_CLASS_NAME)
+      : kind === "thread"
+        ? (() => {
+            const host = document.createElement("span");
+            host.className = COMPOSER_INLINE_CHIP_INLINE_ICON_CLASS_NAME;
+            host.innerHTML = renderStaticMarkup(
+              <ProviderIcon
+                provider={provider}
+                className="size-full"
+                fallback={<MessageCircleIcon className="size-full" />}
+              />,
+            );
+            return host;
+          })()
+        : createMentionChipIconElement(
+            pathValue,
+            kind,
+            COMPOSER_INLINE_CHIP_INLINE_ICON_CLASS_NAME,
           );
-          return host;
-        })()
-      : createMentionChipIconElement(pathValue, kind, COMPOSER_INLINE_CHIP_INLINE_ICON_CLASS_NAME);
 
   const label = document.createElement("span");
   label.className = COMPOSER_INLINE_CHIP_LABEL_CLASS_NAME;
-  label.textContent = kind === "thread" ? pathValue : basenameOfPath(pathValue);
+  label.textContent =
+    kind === "thread" || kind === "connector" ? pathValue : basenameOfPath(pathValue);
 
   container.append(icon, label);
 }
@@ -170,8 +161,6 @@ function renderSkillChipDom(container: HTMLElement, name: string): void {
   }
 }
 
-// Slash-command glyphs are static per command, so each one is rendered to markup
-// once and reused for every chip instance / DOM update.
 const slashCommandIconMarkupCache = new Map<ComposerSlashCommand, string>();
 
 function slashCommandIconMarkup(command: ComposerSlashCommand): string {
@@ -180,7 +169,7 @@ function slashCommandIconMarkup(command: ComposerSlashCommand): string {
     return cached;
   }
   const Icon = slashCommandIcon(command, MessageCircleIcon);
-  const markup = renderToStaticMarkup(
+  const markup = renderStaticMarkup(
     <Icon aria-hidden="true" className={COMPOSER_INLINE_CHIP_INLINE_ICON_CLASS_NAME} />,
   );
   slashCommandIconMarkupCache.set(command, markup);
@@ -227,8 +216,6 @@ function renderAgentMentionChipDom(container: HTMLElement, alias: string, color:
 function ComposerLinkDecorator(props: { url: string }) {
   return <InlineLinkChip url={props.url} />;
 }
-
-// ── ComposerMentionNode ───────────────────────────────────────────────
 
 export class ComposerMentionNode extends TextNode {
   __kind: MentionChipKind;
@@ -351,8 +338,6 @@ export function $createComposerMentionNode(
   return $applyNodeReplacement(new ComposerMentionNode(path, kind, provider, threadId));
 }
 
-// ── ComposerSkillNode ─────────────────────────────────────────────────
-
 export class ComposerSkillNode extends TextNode {
   __skillName: string;
 
@@ -425,8 +410,6 @@ export class ComposerSkillNode extends TextNode {
 export function $createComposerSkillNode(name: string): ComposerSkillNode {
   return $applyNodeReplacement(new ComposerSkillNode(name));
 }
-
-// ── ComposerSlashCommandNode ──────────────────────────────────────────
 
 export class ComposerSlashCommandNode extends TextNode {
   __command: ComposerSlashCommand;
@@ -503,8 +486,6 @@ export function $createComposerSlashCommandNode(
   return $applyNodeReplacement(new ComposerSlashCommandNode(command));
 }
 
-// ── ComposerAgentMentionNode ──────────────────────────────────────────
-
 export class ComposerAgentMentionNode extends TextNode {
   __alias: string;
   __color: string;
@@ -524,7 +505,6 @@ export class ComposerAgentMentionNode extends TextNode {
   }
 
   constructor(alias: string, color: string, key?: NodeKey) {
-    // The text content is just @alias - parentheses are regular text
     super(`@${alias}`, key);
     this.__alias = alias;
     this.__color = color;
@@ -585,8 +565,6 @@ export function $createComposerAgentMentionNode(
   return $applyNodeReplacement(new ComposerAgentMentionNode(alias, color));
 }
 
-// ── ComposerLinkNode ──────────────────────────────────────────────────
-
 export class ComposerLinkNode extends DecoratorNode<ReactElement> {
   __url: string;
 
@@ -641,8 +619,6 @@ export class ComposerLinkNode extends DecoratorNode<ReactElement> {
 export function $createComposerLinkNode(url: string): ComposerLinkNode {
   return $applyNodeReplacement(new ComposerLinkNode(url));
 }
-
-// ── ComposerTerminalContextNode ───────────────────────────────────────
 
 function ComposerTerminalContextDecorator(props: { context: TerminalContextDraft }) {
   return <ComposerPendingTerminalContextChip context={props.context} />;
@@ -708,8 +684,6 @@ export function $createComposerTerminalContextNode(
   return $applyNodeReplacement(new ComposerTerminalContextNode(context));
 }
 
-// ── Type Guards & Utilities ───────────────────────────────────────────
-
 export type ComposerInlineTokenNode =
   | ComposerMentionNode
   | ComposerSkillNode
@@ -731,7 +705,6 @@ export function isComposerInlineTokenNode(
   );
 }
 
-/** All node classes for Lexical registration */
 export const COMPOSER_NODE_CLASSES = [
   ComposerMentionNode,
   ComposerSkillNode,

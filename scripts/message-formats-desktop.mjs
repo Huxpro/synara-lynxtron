@@ -12,7 +12,7 @@
 //
 // usage:
 //   node scripts/message-formats-desktop.mjs [--thread main] [--out <dir>] [--shots]
-//     [--click-text "Worked for 13s"] [--label main] [--steps 12] [--blocks]
+//     [--click-text "Worked 13s"] [--label main] [--steps 12] [--blocks]
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";

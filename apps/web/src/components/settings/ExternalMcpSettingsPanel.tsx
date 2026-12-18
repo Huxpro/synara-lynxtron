@@ -2,11 +2,9 @@ import {
   ProjectId,
   type ExternalMcpCapability,
   type ExternalMcpCreateIntegrationResult,
-  type ExternalMcpIntegration,
-  type ExternalMcpUpdateIntegrationInput,
 } from "@synara/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { DisclosureChevron } from "~/components/ui/DisclosureChevron";
@@ -15,6 +13,7 @@ import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { toastManager } from "~/components/ui/toast";
 import { copyTextToClipboard } from "~/hooks/useCopyToClipboard";
+import { useNowMs } from "~/hooks/useNowMs";
 import { cn, getNavigatorPlatform } from "~/lib/utils";
 import { ensureNativeApi } from "~/nativeApi";
 import {
@@ -26,6 +25,7 @@ import {
   externalMcpSetupAction,
 } from "./externalMcpSetup";
 import { SettingsListRow, SettingsRow, SettingsSection } from "./SettingsPanelPrimitives";
+import { t, useTranslation } from "~/i18n";
 
 const INTEGRATIONS_QUERY_KEY = ["server", "externalMcpIntegrations"] as const;
 const PROJECTS_QUERY_KEY = ["orchestration", "externalMcpProjects"] as const;
@@ -41,10 +41,12 @@ function dateMillis(value: string): number {
   return Date.parse(value);
 }
 
-function formatDate(value: string | null): string {
-  if (!value) return "Never";
+function formatDate(value: string | null, translate: typeof t, formatLocale: string): string {
+  if (!value) return translate("settings:detail_never");
   const milliseconds = dateMillis(value);
-  return Number.isNaN(milliseconds) ? String(value) : new Date(milliseconds).toLocaleString();
+  return Number.isNaN(milliseconds)
+    ? String(value)
+    : new Date(milliseconds).toLocaleString(formatLocale);
 }
 
 function copyWithToast(value: string, title: string): void {
@@ -53,52 +55,15 @@ function copyWithToast(value: string, title: string): void {
     (error: unknown) =>
       toastManager.add({
         type: "error",
-        title: "Could not copy",
-        description: error instanceof Error ? error.message : "Clipboard access failed.",
+        title: t("settings:couldNotCopy"),
+        description: error instanceof Error ? error.message : t("git:clipboardAccessFailed"),
       }),
   );
 }
 
-function parseConcurrencyLimit(value: string): number | null | undefined {
-  if (value.trim() === "") return null;
-  const limit = Number(value);
-  return Number.isInteger(limit) && limit >= 1 && limit <= 100 ? limit : undefined;
-}
-
-function ConcurrencyLimitInput(props: {
-  value: string;
-  onChange: (value: string) => void;
-  label: string;
-  disabled?: boolean;
-}) {
-  return (
-    <div className="flex items-center gap-2">
-      <Input
-        type="number"
-        min={1}
-        max={100}
-        step={1}
-        className="w-28"
-        aria-label={props.label}
-        aria-invalid={parseConcurrencyLimit(props.value) === undefined}
-        placeholder="No limit"
-        value={props.value}
-        disabled={props.disabled}
-        onChange={(event) => props.onChange(event.target.value)}
-      />
-      <Button
-        size="xs"
-        variant="ghost"
-        disabled={props.disabled || props.value === ""}
-        onClick={() => props.onChange("")}
-      >
-        No limit
-      </Button>
-    </div>
-  );
-}
-
 export function ExternalMcpSettingsPanel(props: { active: boolean }) {
+  const { t, formatLocale } = useTranslation();
+
   const queryClient = useQueryClient();
   const [name, setName] = useState<string>(DEFAULT_NAME);
   const [allProjects, setAllProjects] = useState(true);
@@ -106,21 +71,12 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [allowProjectRead, setAllowProjectRead] = useState(false);
+  const [allowMessages, setAllowMessages] = useState(false);
   const [allowLocal, setAllowLocal] = useState(false);
   const [allowFullAccess, setAllowFullAccess] = useState(false);
   const [allowComputerControl, setAllowComputerControl] = useState(false);
-  const [concurrencyLimitDraft, setConcurrencyLimitDraft] = useState("");
-  const [editingIntegrationId, setEditingIntegrationId] = useState<string | null>(null);
-  const [editedConcurrencyLimit, setEditedConcurrencyLimit] = useState("");
   const [setup, setSetup] = useState<ExternalMcpCreateIntegrationResult | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!props.active) return;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [props.active]);
+  const nowMs = useNowMs(props.active);
 
   const integrationsQuery = useQuery({
     queryKey: INTEGRATIONS_QUERY_KEY,
@@ -138,17 +94,16 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
   const capabilities = useMemo(() => {
     const next = [...CORE_CAPABILITIES];
     if (allowProjectRead) next.push("tasks:read-project");
+    if (allowMessages) next.push("tasks:message");
     if (allowLocal) next.push("runtime:local");
     if (allowFullAccess) next.push("runtime:full-access");
     if (allowComputerControl) next.push("computer:control");
     return next;
-  }, [allowComputerControl, allowFullAccess, allowLocal, allowProjectRead]);
+  }, [allowComputerControl, allowFullAccess, allowLocal, allowMessages, allowProjectRead]);
 
   const createMutation = useMutation({
-    mutationFn: () => {
-      const concurrencyLimit = parseConcurrencyLimit(concurrencyLimitDraft);
-      if (concurrencyLimit === undefined) throw new Error("Choose a task limit from 1 to 100.");
-      return ensureNativeApi().server.createExternalMcpIntegration({
+    mutationFn: () =>
+      ensureNativeApi().server.createExternalMcpIntegration({
         name: name.trim(),
         projectScope: allProjects ? "all" : "selected",
         ...(allProjects
@@ -157,46 +112,24 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
               projectIds: [...selectedProjects].map((projectId) => ProjectId.makeUnsafe(projectId)),
             }),
         capabilities,
-        concurrencyLimit,
         expiresInDays: 30,
-      });
-    },
+      }),
     onSuccess: (result) => {
+      setAllowMessages(false);
       setManualOpen(false);
       setSetup(result);
       void queryClient.invalidateQueries({ queryKey: INTEGRATIONS_QUERY_KEY });
       toastManager.add({
         type: "success",
-        title: "Connection ready",
-        description: "Give your agent the setup prompt before the one-time code expires.",
+        title: t("settings:connectionReady"),
+        description: t("settings:giveYourAgentTheSetupPromptBeforeTheOne"),
       });
     },
     onError: (error: unknown) =>
       toastManager.add({
         type: "error",
-        title: "Could not create connection",
-        description: error instanceof Error ? error.message : "External MCP setup failed.",
-      }),
-  });
-
-  const updateMutation = useMutation({
-    mutationFn: (input: ExternalMcpUpdateIntegrationInput) =>
-      ensureNativeApi().server.updateExternalMcpIntegration(input),
-    onSuccess: (result) => {
-      queryClient.setQueryData<ReadonlyArray<ExternalMcpIntegration>>(
-        INTEGRATIONS_QUERY_KEY,
-        (current) =>
-          current?.map((value) => (value.integrationId === result.integrationId ? result : value)),
-      );
-      setEditingIntegrationId((current) => (current === result.integrationId ? null : current));
-      void queryClient.invalidateQueries({ queryKey: INTEGRATIONS_QUERY_KEY });
-      toastManager.add({ type: "success", title: "Task limit saved" });
-    },
-    onError: (error: unknown) =>
-      toastManager.add({
-        type: "error",
-        title: "Could not save task limit",
-        description: error instanceof Error ? error.message : "Connection update failed.",
+        title: t("settings:couldNotCreateConnection"),
+        description: error instanceof Error ? error.message : t("settings:externalMCPSetupFailed"),
       }),
   });
 
@@ -211,15 +144,15 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
       void queryClient.invalidateQueries({ queryKey: INTEGRATIONS_QUERY_KEY });
       toastManager.add({
         type: "success",
-        title: "Connection revoked",
-        description: "Its credential stops working immediately.",
+        title: t("settings:connectionRevoked"),
+        description: t("settings:itsCredentialStopsWorkingImmediately"),
       });
     },
     onError: (error: unknown) =>
       toastManager.add({
         type: "error",
-        title: "Could not revoke connection",
-        description: error instanceof Error ? error.message : "Revocation failed.",
+        title: t("settings:couldNotRevokeConnection"),
+        description: error instanceof Error ? error.message : t("settings:revocationFailed"),
       }),
   });
 
@@ -231,15 +164,15 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
       void queryClient.invalidateQueries({ queryKey: INTEGRATIONS_QUERY_KEY });
       toastManager.add({
         type: "success",
-        title: "New pairing code ready",
-        description: "Copy the refreshed setup prompt. The new one-time code lasts 10 minutes.",
+        title: t("settings:newPairingCodeReady"),
+        description: t("settings:copyTheRefreshedSetupPromptTheNewOneTime"),
       });
     },
     onError: (error: unknown) =>
       toastManager.add({
         type: "error",
-        title: "Could not resume pairing",
-        description: error instanceof Error ? error.message : "Pairing refresh failed.",
+        title: t("settings:couldNotResumePairing"),
+        description: error instanceof Error ? error.message : t("settings:pairingRefreshFailed"),
       }),
   });
 
@@ -270,7 +203,6 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
   const projects = projectsQuery.data?.projects ?? [];
   const canCreate =
     name.trim().length > 0 &&
-    parseConcurrencyLimit(concurrencyLimitDraft) !== undefined &&
     (allProjects || selectedProjects.size > 0) &&
     !createMutation.isPending;
   const paired = setupIntegration?.pairedAt != null;
@@ -288,16 +220,16 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
     pairingExpired,
   });
   const setupStatus = revoked
-    ? "Revoked"
+    ? t("settings:externalStatus_revoked")
     : integrationExpired
-      ? "Expired"
+      ? t("settings:externalStatus_expired")
       : connected
-        ? "Connected"
+        ? t("settings:externalStatus_connected")
         : paired
-          ? "Paired — waiting for first use"
+          ? t("settings:externalStatus_pairedWaiting")
           : pairingExpired
-            ? "Pairing code expired"
-            : "Waiting for pairing";
+            ? t("settings:externalStatus_pairingExpired")
+            : t("settings:externalStatus_waitingPairing");
   const platform = getNavigatorPlatform();
   const setupPrompt = setup
     ? buildExternalMcpSetupPrompt({
@@ -320,10 +252,11 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
   return (
     <div className="space-y-6">
       {!setup ? (
-        <SettingsSection title="Connect a coding agent">
+        <SettingsSection title="settings:connectACodingAgent">
           <SettingsRow
-            title="Name"
-            description="How this connection appears in Synara. Works with Codex, Claude, and any other MCP-capable agent."
+            id="setting-name"
+            title="common:scripts_name"
+            description="settings:howThisConnectionAppearsInSynaraWorksWithCodex"
             control={
               <Input
                 className="w-full sm:w-64"
@@ -335,9 +268,16 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
             }
           />
           <SettingsRow
-            title="Access all of Synara"
-            description="The agent can discover and work in every project, including ones you add later. Turn off to pick specific projects."
-            control={<Switch checked={allProjects} onCheckedChange={setAllProjects} />}
+            id="setting-access-all-of-synara"
+            title="settings:accessAllOfSynara"
+            description="settings:theAgentCanDiscoverAndWorkInEveryProject"
+            control={
+              <Switch
+                checked={allProjects}
+                onCheckedChange={setAllProjects}
+                aria-label={t("settings:accessAllOfSynara")}
+              />
+            }
           >
             <DisclosureRegion open={!allProjects} contentClassName="mt-3">
               <div className="grid gap-2 sm:grid-cols-2">
@@ -348,7 +288,9 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                       key={project.id}
                       className={cn(
                         "flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2 text-ui leading-snug transition-colors",
-                        checked ? "border-foreground/30 bg-muted/70" : "border-border/70",
+                        checked
+                          ? "border-[color:var(--color-border-heavy)] bg-[var(--color-background-button-secondary)]"
+                          : "border-[color:var(--color-border)]",
                       )}
                     >
                       <span className="min-w-0 truncate">{project.title}</span>
@@ -369,27 +311,16 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                 })}
                 {projects.length === 0 ? (
                   <span className="text-ui leading-snug text-muted-foreground">
-                    No projects are available.
+                    {t("settings:noProjectsAreAvailable")}
                   </span>
                 ) : null}
               </div>
             </DisclosureRegion>
           </SettingsRow>
           <SettingsRow
-            title="Concurrent tasks"
-            description="Leave empty for no limit, or choose a maximum from 1 to 100. Per-minute request limits still apply."
-            control={
-              <ConcurrencyLimitInput
-                value={concurrencyLimitDraft}
-                onChange={setConcurrencyLimitDraft}
-                label="Concurrent task limit"
-                disabled={createMutation.isPending}
-              />
-            }
-          />
-          <SettingsRow
-            title="Advanced permissions"
-            description="Optional access for existing tasks, shared checkouts, or execution without approvals. The safe defaults are recommended."
+            id="setting-advanced-permissions"
+            title="settings:advancedPermissions"
+            description="settings:optionalAccessForExistingTasksSharedCheckoutsOrExecution"
             control={
               <Button
                 size="xs"
@@ -397,66 +328,99 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                 aria-expanded={advancedOpen}
                 onClick={() => setAdvancedOpen((current) => !current)}
               >
-                Review
+                {t("chat:review")}
                 <DisclosureChevron open={advancedOpen} className="ml-1 size-3.5" />
               </Button>
             }
           >
             <DisclosureRegion
               open={advancedOpen}
-              contentClassName="mt-3 space-y-4 border-t border-border/70 pt-3"
+              contentClassName="mt-3 space-y-4 border-t border-[color:var(--color-border)] pt-3"
             >
               <div className="flex items-start justify-between gap-4">
                 <div>
-                  <div className="text-ui leading-snug font-medium">Read other project tasks</div>
+                  <div className="text-ui leading-snug font-medium">
+                    {t("settings:readOtherProjectTasks")}
+                  </div>
                   <div className="mt-0.5 text-ui-sm leading-relaxed text-muted-foreground">
-                    Without this permission, the agent can read only tasks it creates.
+                    {t("settings:withoutThisPermissionTheAgentCanReadOnlyTasks")}
                   </div>
                 </div>
-                <Switch checked={allowProjectRead} onCheckedChange={setAllowProjectRead} />
+                <Switch
+                  checked={allowProjectRead}
+                  onCheckedChange={setAllowProjectRead}
+                  aria-label={t("settings:readOtherProjectTasks")}
+                />
               </div>
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <div className="text-ui leading-snug font-medium">
-                    Use the shared local checkout
+                    {t("settings:externalPermission_sendMessages")}
                   </div>
                   <div className="mt-0.5 text-ui-sm leading-relaxed text-muted-foreground">
-                    High impact. Tasks may modify the checkout you are actively using instead of an
-                    isolated worktree.
+                    {t("settings:externalPermission_sendMessagesDescription")}
                   </div>
                 </div>
-                <Switch checked={allowLocal} onCheckedChange={setAllowLocal} />
+                <Switch
+                  checked={allowMessages}
+                  onCheckedChange={setAllowMessages}
+                  aria-label={t("settings:externalPermission_sendMessages")}
+                />
               </div>
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <div className="text-ui leading-snug font-medium">
-                    Run without approval prompts
+                    {t("settings:useTheSharedLocalCheckout")}
                   </div>
                   <div className="mt-0.5 text-ui-sm leading-relaxed text-muted-foreground">
-                    High impact. The external agent may start full-access execution without asking
-                    you to approve tool actions.
+                    {t("settings:highImpactTasksMayModifyTheCheckoutYouAre")}
                   </div>
                 </div>
-                <Switch checked={allowFullAccess} onCheckedChange={setAllowFullAccess} />
+                <Switch
+                  checked={allowLocal}
+                  onCheckedChange={setAllowLocal}
+                  aria-label={t("settings:useTheSharedLocalCheckout")}
+                />
               </div>
               <div className="flex items-start justify-between gap-4">
                 <div>
-                  <div className="text-xs font-medium">Computer control</div>
+                  <div className="text-ui leading-snug font-medium">
+                    {t("settings:runWithoutApprovalPrompts")}
+                  </div>
+                  <div className="mt-0.5 text-ui-sm leading-relaxed text-muted-foreground">
+                    {t("settings:highImpactTheExternalAgentMayStartFullAccess")}
+                  </div>
+                </div>
+                <Switch
+                  checked={allowFullAccess}
+                  onCheckedChange={setAllowFullAccess}
+                  aria-label={t("settings:runWithoutApprovalPrompts")}
+                />
+              </div>
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <div className="text-xs font-medium">{t("settings:computerControl")}</div>
                   <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-                    High impact. Tasks may drive this Mac&apos;s screen — observe, click, type,
-                    menus, clipboard. Every computer action still asks for your approval.
+                    {t("settings:highImpactTasksMayDriveThisMacSScreen")}
                   </div>
                 </div>
-                <Switch checked={allowComputerControl} onCheckedChange={setAllowComputerControl} />
+                <Switch
+                  checked={allowComputerControl}
+                  onCheckedChange={setAllowComputerControl}
+                  aria-label={t("settings:computerControl")}
+                />
               </div>
             </DisclosureRegion>
           </SettingsRow>
           <SettingsRow
-            title="Create connection"
-            description="The connection lasts 30 days and can be revoked at any time. The next screen gives you one prompt to paste into your agent."
+            id="setting-create-connection"
+            title="settings:createConnection"
+            description="settings:theConnectionLasts30DaysAndCanBeRevoked"
             control={
               <Button size="sm" disabled={!canCreate} onClick={() => createMutation.mutate()}>
-                {createMutation.isPending ? "Creating..." : "Create connection"}
+                {createMutation.isPending
+                  ? t("common:kanban_creating")
+                  : t("settings:createConnection")}
               </Button>
             }
           />
@@ -464,7 +428,10 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
       ) : null}
 
       {setup && setupIntegration && setupPrompt && manualConfiguration && examplePrompt ? (
-        <SettingsSection title={`Connect ${setupIntegration.name}`}>
+        <SettingsSection
+          translateTitle={false}
+          title={t("settings:connectorConnectTitle", { name: setupIntegration.name })}
+        >
           <SettingsRow
             title={
               <span className="flex items-center gap-2">
@@ -484,21 +451,25 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
             }
             description={
               revoked
-                ? "This connection has been revoked and can no longer access Synara."
+                ? t("settings:externalConnectionRevoked")
                 : integrationExpired
-                  ? "This connection has expired and can no longer access Synara."
+                  ? t("settings:externalConnectionExpired")
                   : connected
-                    ? "Synara received a request from this agent. Setup is complete."
+                    ? t("settings:externalConnectionReady")
                     : paired
-                      ? "The private credential is stored locally. If the agent has not registered Synara yet, give it the setup prompt below."
+                      ? t("settings:externalCredentialStored")
                       : pairingExpired
-                        ? "The one-time pairing code was not used in time. Resume pairing to issue a fresh code without replacing this connection."
-                        : "Paste the setup prompt into your agent. This page updates automatically when pairing succeeds."
+                        ? t("settings:externalPairingExpired")
+                        : t("settings:externalPairingInstructions")
             }
             status={
               connected
-                ? `Last connected ${formatDate(setupIntegration.lastUsedAt)}.`
-                : `Connection expires ${formatDate(setupIntegration.expiresAt)}.`
+                ? t("settings:externalLastConnected", {
+                    date: formatDate(setupIntegration.lastUsedAt, t, formatLocale),
+                  })
+                : t("settings:externalConnectionExpires", {
+                    date: formatDate(setupIntegration.expiresAt, t, formatLocale),
+                  })
             }
             control={
               setupAction === "revoke" ? (
@@ -508,7 +479,7 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                   disabled={revokeMutation.isPending}
                   onClick={() => revokeMutation.mutate(setupIntegration.integrationId)}
                 >
-                  Revoke and start over
+                  {t("settings:revokeAndStartOver")}
                 </Button>
               ) : setupAction === "resume-pairing" ? (
                 <div className="flex items-center gap-2">
@@ -518,45 +489,51 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                     disabled={refreshPairingMutation.isPending}
                     onClick={() => refreshPairingMutation.mutate(setupIntegration.integrationId)}
                   >
-                    {refreshPairingMutation.isPending ? "Resuming..." : "Resume pairing"}
+                    {refreshPairingMutation.isPending
+                      ? t("settings:resuming")
+                      : t("settings:resumePairing")}
                   </Button>
                   <Button size="xs" variant="ghost" onClick={closeSetup}>
-                    Back
+                    {t("common:app_back")}
                   </Button>
                 </div>
               ) : setupAction === "done" ? (
                 <Button size="xs" variant="ghost" onClick={closeSetup}>
-                  Done
+                  {t("git:detail_done")}
                 </Button>
               ) : null
             }
           />
           <SettingsRow
-            title="1. Give your agent this prompt"
-            description="Copy the prompt and paste it into the agent you want to connect (Codex, Claude Code, or any MCP-capable app). The agent pairs this computer, registers Synara in its own configuration, and verifies the connection by itself."
+            id="setting-1-give-your-agent-this-prompt"
+            title="settings:1GiveYourAgentThisPrompt"
+            description="settings:copyThePromptAndPasteItIntoTheAgent"
             status={
               paired
-                ? "Paired. The prompt now covers only registration and verification."
-                : `Pairing code expires ${formatDate(setup.pairingExpiresAt)}.`
+                ? t("settings:externalPairedPromptStatus")
+                : t("settings:externalPairingExpires", {
+                    date: formatDate(setup.pairingExpiresAt, t, formatLocale),
+                  })
             }
             control={
               <Button
                 size="xs"
                 variant="outline"
                 disabled={setupUnavailable}
-                onClick={() => copyWithToast(setupPrompt, "Setup prompt copied")}
+                onClick={() => copyWithToast(setupPrompt, t("settings:externalSetupPromptCopied"))}
               >
-                Copy setup prompt
+                {t("settings:copySetupPrompt")}
               </Button>
             }
           >
-            <pre className="mt-3 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-muted/30 p-3 text-ui-sm leading-relaxed">
+            <pre className="mt-3 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[color:var(--color-border)] bg-foreground/2 p-3 text-ui-sm leading-relaxed">
               {setupPrompt}
             </pre>
           </SettingsRow>
           <SettingsRow
-            title="Set up by hand instead"
-            description="For apps without a terminal or chat, like Claude Desktop: run the pairing command in Terminal, then add the JSON below to the app's MCP configuration."
+            id="setting-set-up-by-hand-instead"
+            title="settings:setUpByHandInstead"
+            description="settings:forAppsWithoutATerminalOrChatLikeClaude"
             control={
               <Button
                 size="xs"
@@ -564,74 +541,89 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                 aria-expanded={manualOpen}
                 onClick={() => setManualOpen((current) => !current)}
               >
-                Show
+                {t("chat:show")}
                 <DisclosureChevron open={manualOpen} className="ml-1 size-3.5" />
               </Button>
             }
           >
             <DisclosureRegion
               open={manualOpen}
-              contentClassName="mt-3 space-y-3 border-t border-border/70 pt-3"
+              contentClassName="mt-3 space-y-3 border-t border-[color:var(--color-border)] pt-3"
             >
               {!paired ? (
                 <div>
                   <div className="mb-2 flex items-center justify-between gap-3">
                     <span className="text-ui leading-snug font-medium">
-                      Pairing command (run in Terminal)
+                      {t("settings:pairingCommandRunInTerminal")}
                     </span>
                     <Button
                       size="xs"
                       variant="outline"
                       disabled={setupUnavailable}
-                      onClick={() => copyWithToast(setup.setupCommand, "Pairing command copied")}
+                      onClick={() =>
+                        copyWithToast(
+                          setup.setupCommand,
+                          t("settings:externalPairingCommandCopied"),
+                        )
+                      }
                     >
-                      Copy
+                      {t("workspace:share_copy")}
                     </Button>
                   </div>
-                  <pre className="overflow-x-auto rounded-lg border border-border/70 bg-muted/30 p-3 text-ui-sm leading-relaxed">
+                  <pre className="overflow-x-auto rounded-lg border border-[color:var(--color-border)] bg-foreground/2 p-3 text-ui-sm leading-relaxed">
                     {setup.setupCommand}
                   </pre>
                 </div>
               ) : null}
               <div>
                 <div className="mb-2 flex items-center justify-between gap-3">
-                  <span className="text-ui leading-snug font-medium">MCP configuration (JSON)</span>
+                  <span className="text-ui leading-snug font-medium">
+                    {t("settings:mCPConfigurationJSON")}
+                  </span>
                   <Button
                     size="xs"
                     variant="outline"
                     disabled={revoked || integrationExpired}
-                    onClick={() => copyWithToast(manualConfiguration.value, "Configuration copied")}
+                    onClick={() =>
+                      copyWithToast(
+                        manualConfiguration.value,
+                        t("settings:externalConfigurationCopied"),
+                      )
+                    }
                   >
-                    Copy
+                    {t("workspace:share_copy")}
                   </Button>
                 </div>
-                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-muted/30 p-3 text-ui-sm leading-relaxed">
+                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[color:var(--color-border)] bg-foreground/2 p-3 text-ui-sm leading-relaxed">
                   {manualConfiguration.value}
                 </pre>
               </div>
             </DisclosureRegion>
           </SettingsRow>
           <SettingsRow
-            title="2. Try it"
-            description="Open a new chat in the agent you just connected and send this editable example. You never need to copy project IDs, model IDs, or request IDs yourself."
+            id="setting-2-try-it"
+            title="settings:2TryIt"
+            description="settings:openANewChatInTheAgentYouJust"
             status={
               connected
-                ? "Connection verified by Synara."
-                : "Synara will show Connected after the agent makes its first request."
+                ? t("settings:externalConnectionVerified")
+                : t("settings:externalFirstRequestStatus")
             }
             control={
               <Button
                 size="xs"
                 variant="outline"
                 disabled={!paired || revoked || integrationExpired}
-                onClick={() => copyWithToast(examplePrompt, "Example prompt copied")}
+                onClick={() =>
+                  copyWithToast(examplePrompt, t("settings:externalExamplePromptCopied"))
+                }
               >
-                Copy example prompt
+                {t("settings:copyExamplePrompt")}
               </Button>
             }
           >
             {paired ? (
-              <div className="mt-3 rounded-lg border border-border/70 bg-muted/30 p-3 text-ui leading-relaxed text-muted-foreground">
+              <div className="mt-3 rounded-lg border border-[color:var(--color-border)] bg-foreground/2 p-3 text-ui leading-relaxed text-muted-foreground">
                 {examplePrompt}
               </div>
             ) : null}
@@ -639,22 +631,22 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
         </SettingsSection>
       ) : null}
 
-      <SettingsSection title="Connected agents">
+      <SettingsSection title="settings:connectedAgents">
         {integrationsQuery.isLoading ? (
-          <SettingsListRow title="Loading connections..." />
+          <SettingsListRow title={t("settings:loadingConnections")} />
         ) : integrationsQuery.data?.length ? (
           integrationsQuery.data.map((integration) => {
             const active =
               integration.revokedAt === null && dateMillis(integration.expiresAt) > nowMs;
             const status = active
               ? integration.lastUsedAt
-                ? "Connected"
+                ? t("settings:externalStatus_connected")
                 : integration.pairedAt
-                  ? "Paired — not used yet"
-                  : "Waiting for pairing"
+                  ? t("settings:externalStatus_pairedUnused")
+                  : t("settings:externalStatus_waitingPairing")
               : integration.revokedAt
-                ? "Revoked"
-                : "Expired";
+                ? t("settings:externalStatus_revoked")
+                : t("settings:externalStatus_expired");
             return (
               <SettingsListRow
                 key={integration.integrationId}
@@ -663,77 +655,23 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                 description={
                   <div className="space-y-1">
                     <div>{status}</div>
-                    <div>Projects: {describeExternalMcpProjects(integration)}</div>
                     <div>
-                      Permissions: {describeExternalMcpPermissions(integration.capabilities)}
+                      {t("settings:projects")} {describeExternalMcpProjects(integration, t)}
                     </div>
-                    <div>Concurrent tasks: {integration.concurrencyLimit ?? "No limit"}</div>
                     <div>
-                      Created {formatDate(integration.createdAt)} · Last used{" "}
-                      {formatDate(integration.lastUsedAt)} · Expires{" "}
-                      {formatDate(integration.expiresAt)}
+                      {t("settings:permissions")}{" "}
+                      {describeExternalMcpPermissions(integration.capabilities, t)}
                     </div>
-                    {editingIntegrationId === integration.integrationId && active ? (
-                      <div className="space-y-2 pt-3">
-                        <div>Applies to new tasks. Running tasks keep going.</div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <ConcurrencyLimitInput
-                            value={editedConcurrencyLimit}
-                            onChange={setEditedConcurrencyLimit}
-                            label={`${integration.name} concurrent task limit`}
-                            disabled={updateMutation.isPending}
-                          />
-                          <Button
-                            size="xs"
-                            disabled={
-                              updateMutation.isPending ||
-                              parseConcurrencyLimit(editedConcurrencyLimit) === undefined
-                            }
-                            onClick={() => {
-                              const concurrencyLimit =
-                                parseConcurrencyLimit(editedConcurrencyLimit);
-                              if (concurrencyLimit !== undefined) {
-                                updateMutation.mutate({
-                                  integrationId: integration.integrationId,
-                                  concurrencyLimit,
-                                });
-                              }
-                            }}
-                          >
-                            {updateMutation.isPending ? "Saving..." : "Save limit"}
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={updateMutation.isPending}
-                            onClick={() => setEditingIntegrationId(null)}
-                          >
-                            Cancel
-                          </Button>
-                        </div>
-                      </div>
-                    ) : null}
+                    <div>
+                      {t("settings:created")} {formatDate(integration.createdAt, t, formatLocale)}{" "}
+                      {t("settings:lastUsed")} {formatDate(integration.lastUsedAt, t, formatLocale)}{" "}
+                      {t("settings:expires")} {formatDate(integration.expiresAt, t, formatLocale)}
+                    </div>
                   </div>
                 }
                 actions={
                   active ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={updateMutation.isPending}
-                        aria-label={`Edit task limit for ${integration.name}`}
-                        onClick={() => {
-                          setEditingIntegrationId(integration.integrationId);
-                          setEditedConcurrencyLimit(
-                            integration.concurrencyLimit === null
-                              ? ""
-                              : String(integration.concurrencyLimit),
-                          );
-                        }}
-                      >
-                        Task limit
-                      </Button>
+                    <div className="flex items-center gap-2">
                       <Button
                         size="xs"
                         variant="outline"
@@ -743,7 +681,9 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                           else refreshPairingMutation.mutate(integration.integrationId);
                         }}
                       >
-                        {integration.pairedAt ? "Continue setup" : "Resume pairing"}
+                        {integration.pairedAt
+                          ? t("settings:continueSetup")
+                          : t("settings:resumePairing")}
                       </Button>
                       <Button
                         size="xs"
@@ -751,7 +691,7 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                         disabled={revokeMutation.isPending}
                         onClick={() => revokeMutation.mutate(integration.integrationId)}
                       >
-                        Revoke
+                        {t("settings:revoke")}
                       </Button>
                     </div>
                   ) : null
@@ -761,8 +701,8 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
           })
         ) : (
           <SettingsListRow
-            title="No connected agents"
-            description="Connect Codex, Claude, or another local MCP agent to create and follow Synara tasks."
+            title={t("settings:noConnectedAgents")}
+            description={t("settings:connectCodexClaudeOrAnotherLocalMCPAgentTo")}
           />
         )}
       </SettingsSection>

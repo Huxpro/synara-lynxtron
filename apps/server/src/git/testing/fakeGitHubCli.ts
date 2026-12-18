@@ -1,11 +1,5 @@
-// FILE: fakeGitHubCli.ts
-// Purpose: Shared test fake for the GitHubCli service — scripted `gh` responses (PR lists,
-//          views, checkout, repo lookups) plus a call log for command assertions.
-// Layer: Server test utility (imported by *.test.ts only; never by production code)
-// Note: list and inbox responses decode through the live layer's decoders so raw gh-shaped
-//       fixtures ("OPEN", "CONFLICTING", GraphQL nodes, …) normalize exactly like production.
-
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 
 import { Effect, Semaphore } from "effect";
 import type {
@@ -44,6 +38,7 @@ export interface FakeGhScenario {
     baseRefName: string;
     headRefName: string;
     state?: "open" | "closed" | "merged";
+    isDraft?: boolean;
     isCrossRepository?: boolean;
     headRepositoryNameWithOwner?: string | null;
     headRepositoryOwnerLogin?: string | null;
@@ -57,11 +52,8 @@ export interface FakeGhScenario {
   reviewCommentsError?: GitHubCliError;
   createPullRequestError?: GitHubCliError;
   viewerLogin?: string;
-  /** Raw `gh api graphql` inbox JSON, keyed by `owner/repo:state` (see {@link fakeInboxGraphQlJson}). */
   repositoryInboxJson?: Record<string, string>;
-  /** Change-probe answer; defaults to "changed" with a fresh ETag per call. */
   repositoryChangeProbe?: GitHubRepositoryChangeProbe;
-  /** Fails only the involvement search (`listRepositoryInboxInvolvement`). */
   repositoryInvolvementError?: GitHubCliError;
   repositoryInboxItems?: Record<number, GitHubRepositoryInboxLookup>;
   issueDetail?: GitHubIssueDetailData;
@@ -100,9 +92,11 @@ function isGitHubCliError(error: unknown): error is GitHubCliError {
 export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
   service: GitHubCliShape;
   ghCalls: string[];
+  createdPrBodies: string[];
 } {
   const prListQueue = [...(scenario.prListSequence ?? [])];
   const ghCalls: string[] = [];
+  const createdPrBodies: string[] = [];
 
   const execute: GitHubCliShape["execute"] = (input) => {
     const args = [...input.args];
@@ -133,6 +127,11 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
     }
 
     if (args[0] === "pr" && args[1] === "create") {
+      const bodyFileIndex = args.indexOf("--body-file");
+      const bodyFile = bodyFileIndex >= 0 ? args[bodyFileIndex + 1] : undefined;
+      if (bodyFile) {
+        createdPrBodies.push(readFileSync(bodyFile, "utf8"));
+      }
       if (scenario.createPullRequestError) {
         return Effect.fail(scenario.createPullRequestError);
       }
@@ -287,8 +286,6 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
     scenario.repositoryInboxJson?.[`${input.repository}:${input.state}`] ??
     fakeInboxGraphQlJson({ viewer: scenario.viewerLogin ?? "viewer" });
 
-  // Queue only: tests drive rate-limit pauses with their own clocks, which the live gate's
-  // wall-clock pause would outlast.
   const readSlots = Semaphore.makeUnsafe(GITHUB_READ_SLOTS);
 
   return {
@@ -306,7 +303,6 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
         if (scenario.failWith) return Effect.fail(scenario.failWith);
         return decodeRepositoryInboxJson(fakeInboxFixture(input));
       },
-      // The one fixture answers both documents; each decoder reads only its own fields.
       listRepositoryInboxInvolvement: (input) => {
         ghCalls.push(`api graphql inbox-involvement ${input.repository} ${input.state}`);
         const failure = scenario.failWith ?? scenario.repositoryInvolvementError;
@@ -378,6 +374,10 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
         ghCalls.push(`pr diff ${input.number} --repo ${input.repository}`);
         return Effect.succeed(scenario.pullRequestDiff ?? { patch: "", truncated: false });
       },
+      updatePullRequestBranch: (input) => {
+        ghCalls.push(`pr update-branch ${input.number} --repo ${input.repository}`);
+        return scenario.failWith ? Effect.fail(scenario.failWith) : Effect.void;
+      },
       runPullRequestAction: (input) => {
         ghCalls.push(
           `pr action ${input.action} ${input.number} --repo ${input.repository}${input.mergeMethod ? ` --${input.mergeMethod}` : ""}`,
@@ -388,6 +388,10 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
       },
       commentOnPullRequest: (input) => {
         ghCalls.push(`pr comment ${input.number} --repo ${input.repository}`);
+        return scenario.failWith ? Effect.fail(scenario.failWith) : Effect.void;
+      },
+      editPullRequestTitle: (input) => {
+        ghCalls.push(`pr edit-title ${input.number} --repo ${input.repository}`);
         return scenario.failWith ? Effect.fail(scenario.failWith) : Effect.void;
       },
       listOpenPullRequests: (input) =>
@@ -466,12 +470,12 @@ export function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
       },
     },
     ghCalls,
+    createdPrBodies,
   };
 }
 
 type FakeInboxNode = Record<string, unknown>;
 
-/** Raw pull request node in the inbox GraphQL shape. Override any field per test. */
 export function fakeInboxPullRequestNode(
   number: number,
   overrides: FakeInboxNode = {},
@@ -504,7 +508,6 @@ export function fakeInboxPullRequestNode(
   };
 }
 
-/** Raw issue node in the inbox GraphQL shape. Override any field per test. */
 export function fakeInboxIssueNode(number: number, overrides: FakeInboxNode = {}): FakeInboxNode {
   return {
     __typename: "Issue",
@@ -524,15 +527,12 @@ export function fakeInboxIssueNode(number: number, overrides: FakeInboxNode = {}
   };
 }
 
-/** Inbox GraphQL response body, as `gh api graphql` prints it. It carries the fields of both the
- * lists and the involvement documents, so one fixture answers both. */
 export function fakeInboxGraphQlJson(input: {
   viewer?: string;
   pullRequests?: FakeInboxNode[];
   pullRequestTotalCount?: number;
   issues?: FakeInboxNode[];
   issueTotalCount?: number;
-  /** Items matching `involves:@me`; read by the involvement document only. */
   mine?: FakeInboxNode[];
   mineIssueCount?: number;
   reviewRequested?: number[] | null;

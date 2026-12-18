@@ -3,7 +3,7 @@ title: Oh My Pi
 description: Install, authenticate, verify, and run Oh My Pi through Synara.
 ---
 
-Oh My Pi is available in Synara Stable and Beta. Synara connects to Oh My Pi through its `omp` executable and Agent Client Protocol mode. Oh My Pi owns the account, model routing, credentials, thinking levels, and provider service; Synara supplies the task, repository environment, transcript, approvals, review surfaces, and Git workflow around the session.
+Oh My Pi is available in Synara Stable. Synara connects to Oh My Pi through its `omp` executable and Agent Client Protocol mode. Oh My Pi owns the account, model routing, credentials, thinking levels, and provider service; Synara supplies the task, repository environment, transcript, approvals, review surfaces, and Git workflow around the session.
 
 ## Install
 
@@ -97,6 +97,12 @@ Oh My Pi sessions can expose:
 Synara applies Oh My Pi's model and thinking choices through ACP session configuration because command-line model flags are not authoritative in every ACP release.
 
 Synara does not currently classify Oh My Pi as supporting native live-turn steering.
+
+## Approve a plan
+
+Choose **Approve and execute** in the active Oh My Pi approval form to continue in the same turn. The composer returns to Default. **Refine plan** keeps the thread in Plan mode. Typing approval in chat, cancelling or answering an expired request does not authorize implementation.
+
+Source evidence: Synara v2.4.0 `apps/server/src/provider/Layers/OmpAdapter.ts`.
 
 ## Updating
 

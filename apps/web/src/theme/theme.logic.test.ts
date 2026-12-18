@@ -1,8 +1,3 @@
-// FILE: theme.logic.test.ts
-// Purpose: Locks down Codex-style theme parsing, normalization, and CSS token derivation.
-// Layer: Web appearance domain tests
-// Exports: Vitest coverage for theme.logic.
-
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_THEME_STATE,
@@ -16,6 +11,8 @@ import {
   parseThemeShareString,
   parseThemeShareStringForVariant,
   resolveThemePack,
+  resolveProfileThemeAccent,
+  updateChromeTheme,
   resetThemeVariant,
   setThemeCodeThemeId,
   setWindowTranslucency,
@@ -344,7 +341,7 @@ describe("code theme seeds", () => {
 });
 
 describe("buildThemeCssVariables", () => {
-  it.each([{ electron: true, isMac: true }])(
+  it.each([{ windowTranslucency: "native" as const }])(
     "projects distinct Vercel and Codex light colors on %j",
     (platform) => {
       const state = setThemeCodeThemeId(DEFAULT_THEME_STATE, "light", "vercel");
@@ -358,11 +355,9 @@ describe("buildThemeCssVariables", () => {
       expect(codex.variables["--codex-base-accent"]).toBe("#0169cc");
       expect(vercel.variables["--color-text-foreground"]).toBe("#171717");
       expect(codex.variables["--color-text-foreground"]).toBe("#0d0d0d");
-      // These two presets intentionally share a white surface in light mode.
       expect(vercel.variables["--codex-base-surface"]).toBe(
         codex.variables["--codex-base-surface"],
       );
-      // Editing a slot must not change the user's system-mode or other-slot choices.
       expect(state.mode).toBe("system");
       expect(state.chromeThemes.dark).toEqual(DEFAULT_THEME_STATE.chromeThemes.dark);
     },
@@ -403,20 +398,70 @@ describe("buildThemeCssVariables", () => {
   });
 });
 
+function colorChannels(color: string) {
+  const [red = 0, green = 0, blue = 0] = (color.match(/[\d.]+/g) ?? []).map(Number);
+  return { blue, green, red };
+}
+
+describe("gray text tone", () => {
+  const grayTokens = (codeThemeId: string, variant: "dark" | "light", ink?: string) => {
+    const seed = getCodeThemeSeed(codeThemeId, variant);
+    const tokens = buildResolvedThemeTokens(
+      { codeThemeId, theme: ink ? { ...seed, ink } : seed },
+      variant,
+    );
+    return {
+      foreground: tokens.derived.textForeground,
+      grays: [
+        tokens.codexVariables["--color-text-secondary"] ?? "",
+        tokens.derived.textForegroundSecondary,
+        tokens.derived.textForegroundTertiary,
+        tokens.derived.iconSecondary,
+        tokens.derived.iconTertiary,
+      ].map(colorChannels),
+      ink: seed.ink,
+    };
+  };
+
+  it.each(["dark", "light"] as const)(
+    "tints the grays of a neutral %s ink toward blue and leaves the foreground alone",
+    (variant) => {
+      const { foreground, grays, ink } = grayTokens("synara", variant);
+
+      expect(foreground).toBe(ink);
+      for (const gray of grays) {
+        expect(gray.blue).toBeGreaterThan(gray.green);
+        expect(gray.green).toBeGreaterThan(gray.red);
+      }
+    },
+  );
+
+  it("still tints the grays of a pure black ink", () => {
+    for (const gray of grayTokens("vscode-plus", "light", "#000000").grays) {
+      expect(gray.blue - gray.red).toBeGreaterThanOrEqual(6);
+    }
+  });
+
+  it("keeps the hue of an ink that has its own", () => {
+    const { grays, ink } = grayTokens("gruvbox", "dark");
+    const inkChannels = {
+      blue: Number.parseInt(ink.slice(5, 7), 16),
+      green: Number.parseInt(ink.slice(3, 5), 16),
+      red: Number.parseInt(ink.slice(1, 3), 16),
+    };
+
+    for (const gray of grays) {
+      expect(gray).toEqual(inkChannels);
+    }
+  });
+});
+
 describe("window translucency", () => {
-  const macDesktop = { electron: true, isMac: true };
+  const macDesktop = { windowTranslucency: "native" as const };
 
   const sidebarOnly = (opacity: number) => ({
     ...macDesktop,
     translucency: { opacity, blur: 0, sidebarOnly: true },
-  });
-
-  it("defaults both themes to full-window glass with 90% opacity and 64 blur", () => {
-    const state = normalizeThemeState({});
-    expect(state.translucency).toEqual({
-      dark: { opacity: 90, blur: 64, sidebarOnly: false },
-      light: { opacity: 90, blur: 64, sidebarOnly: false },
-    });
   });
 
   it("makes the whole window one translucent coat when not limited to the sidebar", () => {
@@ -426,8 +471,6 @@ describe("window translucency", () => {
     });
     expect(dark.material).toBe("translucent");
     expect(dark.translucencyScope).toBe("window");
-    // The body carries the only fill; every surface above it stays clear so nested route
-    // surfaces never stack it.
     expect(dark.variables["--app-window-background"]).toMatch(/80%, black\) 72%, transparent\)$/);
     expect(dark.variables["--app-content-surface"]).toBe("transparent");
     expect(dark.variables["--app-settings-surface"]).toBe("transparent");
@@ -436,11 +479,9 @@ describe("window translucency", () => {
     expect(dark.variables["--app-sidebar-chip-surface"]).toBe(
       dark.variables["--app-window-background"],
     );
-    // Raised chrome is a denser pane of the elevated tone, tracking the coat's opacity.
     expect(dark.variables["--app-glass-raised-surface"]).toBe(
       "color-mix(in srgb, var(--popover) 46%, transparent)",
     );
-    // Overlays share that tint, and the body already paints the coat behind them.
     expect(dark.variables["--app-overlay-surface"]).toBe(
       dark.variables["--app-glass-raised-surface"],
     );
@@ -456,8 +497,7 @@ describe("window translucency", () => {
 
   it("keeps the content opaque and the shell clear for opaque windows", () => {
     const opaque = buildThemeCssVariables(resolveThemePack(DEFAULT_THEME_STATE, "dark"), "dark", {
-      electron: true,
-      isMac: false,
+      windowTranslucency: null,
     });
     expect(opaque.material).toBe("opaque");
     expect(opaque.translucencyScope).toBe("none");
@@ -467,6 +507,25 @@ describe("window translucency", () => {
     expect(opaque.variables["--app-window-background"]).toBe(
       opaque.variables["--app-shell-background"],
     );
+  });
+
+  it("projects the same glass on a compositor-blurred window as on macOS vibrancy", () => {
+    const pack = resolveThemePack(DEFAULT_THEME_STATE, "dark");
+    const translucency = { opacity: 72, blur: null, sidebarOnly: false };
+    const compositor = buildThemeCssVariables(pack, "dark", {
+      windowTranslucency: "compositor",
+      translucency,
+    });
+    expect(compositor).toEqual(
+      buildThemeCssVariables(pack, "dark", { windowTranslucency: "native", translucency }),
+    );
+    expect(compositor.material).toBe("translucent");
+    expect(
+      buildThemeCssVariables({ ...pack, theme: { ...pack.theme, opaqueWindows: true } }, "dark", {
+        windowTranslucency: "compositor",
+        translucency,
+      }).material,
+    ).toBe("opaque");
   });
 
   it("keeps the long-standing sidebar fills when limited to the sidebar", () => {
@@ -484,7 +543,6 @@ describe("window translucency", () => {
     expect(dark.translucencyScope).toBe("sidebar");
     expect(dark.variables["--app-window-background"]).toBe("transparent");
     expect(dark.variables["--app-glass-raised-surface"]).toBe("");
-    // Off whole-window glass, overlays take the composer's fill and carry the coat themselves.
     expect(dark.variables["--app-overlay-surface"]).toBe(
       "color-mix(in srgb, var(--popover) 55%, transparent)",
     );
@@ -515,7 +573,6 @@ describe("window translucency", () => {
     expect(legacy.translucency).toEqual(DEFAULT_THEME_STATE.translucency);
     expect(legacy.translucency.dark.blur).toBe(64);
 
-    // Missing scope uses the default while preserving explicit opacity and blur.
     expect(
       normalizeThemeState({ translucency: { dark: { opacity: 50, blur: 10 } } }).translucency.dark,
     ).toEqual({ opacity: 50, blur: 10, sidebarOnly: false });
@@ -526,16 +583,37 @@ describe("window translucency", () => {
       sidebarOnly: false,
     });
     expect(edited.translucency.dark).toEqual({ opacity: 100, blur: 1, sidebarOnly: false });
-    // A stored see-through window (no fill, no blur) is repaired to the floors on load.
     expect(
       normalizeThemeState({ translucency: { dark: { opacity: 0, blur: 0, sidebarOnly: false } } })
         .translucency.dark,
     ).toEqual({ opacity: 15, blur: 1, sidebarOnly: false });
-    // Clearing the blur returns to the vibrancy material.
     expect(setWindowTranslucency(edited, "dark", { blur: null }).translucency.dark.blur).toBeNull();
     expect(edited.translucency.light).toEqual(DEFAULT_THEME_STATE.translucency.light);
     expect(resetThemeVariant(edited, "dark").translucency.dark).toEqual(
       DEFAULT_THEME_STATE.translucency.dark,
     );
+  });
+});
+
+describe("resolveProfileThemeAccent", () => {
+  it("resolves selected packs and custom hex accents independently of appearance", () => {
+    const selected = setThemeCodeThemeId(DEFAULT_THEME_STATE, "dark", "linear");
+    const custom = updateChromeTheme(selected, "light", { accent: "#AABBCC" });
+    for (const mode of ["light", "dark", "system"] as const) {
+      expect(resolveProfileThemeAccent({ ...custom, mode })).toEqual({
+        light: "#aabbcc",
+        dark: "#606acc",
+      });
+    }
+  });
+
+  it("uses the same default fallback as the app for invalid stored accents", () => {
+    expect(
+      resolveProfileThemeAccent(
+        normalizeThemeState({
+          chromeThemes: { light: { accent: "red" }, dark: { accent: "#123" } },
+        }),
+      ),
+    ).toEqual({ light: "#339cff", dark: "#339cff" });
   });
 });

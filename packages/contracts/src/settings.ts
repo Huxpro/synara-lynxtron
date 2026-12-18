@@ -1,7 +1,7 @@
 import { Schema } from "effect";
-import { IsoDateTime, TrimmedString } from "./baseSchemas";
+import { IsoDateTime, NonNegativeInt, TrimmedString } from "./baseSchemas";
 import { DEFAULT_GIT_TEXT_GENERATION_MODEL } from "./model";
-import { ModelSelection, ProviderKind, ThreadEnvironmentMode } from "./orchestration";
+import { ModelSelection, ProviderKind, RuntimeMode, ThreadEnvironmentMode } from "./orchestration";
 import { ProviderInstanceConfigMap, ProviderInstanceId } from "./providerInstance";
 
 const StringSetting = TrimmedString.check(Schema.isMaxLength(4096));
@@ -10,9 +10,12 @@ const CustomModels = Schema.Array(Schema.String.check(Schema.isMaxLength(256))).
 );
 export const DEFAULT_CODEX_ACCOUNT_ID = "default";
 
-// How long an idle side chat stays usable before the server expires it.
 export const SidechatExpiry = Schema.Literals(["1h", "24h", "never"]);
 export type SidechatExpiry = typeof SidechatExpiry.Type;
+export const THREAD_TITLE_MAX_WORDS_OPTIONS = [3, 4, 5, 6, 7, 8] as const;
+export const ThreadTitleMaxWords = Schema.Literals(THREAD_TITLE_MAX_WORDS_OPTIONS);
+export type ThreadTitleMaxWords = typeof ThreadTitleMaxWords.Type;
+export const DEFAULT_THREAD_TITLE_MAX_WORDS: ThreadTitleMaxWords = 6;
 
 export const SourceControlWritingStyle = Schema.Literals(["repository", "conventional", "custom"]);
 export type SourceControlWritingStyle = typeof SourceControlWritingStyle.Type;
@@ -60,11 +63,26 @@ export const ClaudeServerProviderSettings = Schema.Struct({
   launchArgs: Schema.String.check(Schema.isMaxLength(4096)).pipe(
     Schema.withDecodingDefault(() => ""),
   ),
-  // Claude Code keeps Artifact publishing (and `/design`, `/slides`) off for
-  // Agent SDK sessions unless the host opts in.
+  // Claude Code keeps Artifact publishing (and `/design`, `/slides`) off for Agent SDK sessions unless the host opts in.
   enableArtifacts: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
+  // Resuming a large session after a long pause re-caches the whole history, costing several percent of a usage window.
+  confirmColdCacheResume: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
 });
 export type ClaudeServerProviderSettings = typeof ClaudeServerProviderSettings.Type;
+
+export const TURN_IDLE_TIMEOUT_CHOICES = [
+  "default",
+  "5",
+  "10",
+  "15",
+  "20",
+  "30",
+  "60",
+  "120",
+  "off",
+] as const;
+export const TurnIdleTimeout = Schema.Literals(TURN_IDLE_TIMEOUT_CHOICES);
+export type TurnIdleTimeout = typeof TurnIdleTimeout.Type;
 
 export const AntigravityServerProviderSettings = Schema.Struct({
   ...ProviderSettingsBase,
@@ -123,36 +141,49 @@ const DisabledSkillNames = Schema.Array(Schema.String.check(Schema.isMaxLength(2
   Schema.withDecodingDefault(() => []),
 );
 
-// User-level skill toggles. Skills are keyed by lowercased name because the
-// unified catalog dedupes provider copies of the same skill by name.
 export const SkillsServerSettings = Schema.Struct({
   disabled: DisabledSkillNames,
 });
 export type SkillsServerSettings = typeof SkillsServerSettings.Type;
 
-// Keep-awake behaviour for macOS `caffeinate`. "agent" keeps the machine awake
-// only while at least one agent turn is running.
 export const KeepAwakeMode = Schema.Literals(["always", "agent", "off"]);
 export type KeepAwakeMode = typeof KeepAwakeMode.Type;
 export const DEFAULT_KEEP_AWAKE_MODE: KeepAwakeMode = "off";
 
+export const NewThreadDefaults = Schema.Struct({
+  modelSelectionByProvider: Schema.Record(ProviderInstanceId, ModelSelection).pipe(
+    Schema.withDecodingDefault(() => ({})),
+  ),
+  activeProvider: Schema.NullOr(ProviderInstanceId).pipe(Schema.withDecodingDefault(() => null)),
+  runtimeMode: Schema.NullOr(RuntimeMode).pipe(Schema.withDecodingDefault(() => null)),
+});
+export type NewThreadDefaults = typeof NewThreadDefaults.Type;
+
 export const ServerSettings = Schema.Struct({
+  autoResumeAfterUsageLimits: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
+  // Server-owned epoch: disabling invalidates pending waits across a rapid re-enable/restart.
+  usageLimitRecoveryEpoch: NonNegativeInt.pipe(Schema.withDecodingDefault(() => 0)),
+  backgroundCompactionEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
   enableAssistantStreaming: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   keepAwakeMode: KeepAwakeMode.pipe(Schema.withDecodingDefault(() => DEFAULT_KEEP_AWAKE_MODE)),
+  turnIdleTimeout: TurnIdleTimeout.pipe(Schema.withDecodingDefault(() => "default" as const)),
   lowerProviderProcessPriority: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   defaultThreadEnvMode: ThreadEnvironmentMode.pipe(Schema.withDecodingDefault(() => "local")),
   addProjectBaseDirectory: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
-  // The GitHub inbox reads one repository per project (the preferred remote). When true it also
-  // reads the project's other GitHub remotes, such as the upstream of a fork.
   githubInboxIncludeUpstreams: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
+  inboxChatRecapsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   sidechatExpiry: SidechatExpiry.pipe(Schema.withDecodingDefault(() => "1h")),
+  threadTitleMaxWords: ThreadTitleMaxWords.pipe(
+    Schema.withDecodingDefault(() => DEFAULT_THREAD_TITLE_MAX_WORDS),
+  ),
   sourceControlWritingStyle: SourceControlWritingStyle.pipe(
     Schema.withDecodingDefault(() => "repository"),
   ),
   sourceControlCustomInstructions: SourceControlCustomInstructions.pipe(
     Schema.withDecodingDefault(() => ""),
   ),
+  gitAttributionEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   textGenerationModelSelection: ModelSelection.pipe(
     Schema.withDecodingDefault(() => ({
       provider: "codex" as const,
@@ -173,16 +204,13 @@ export const ServerSettings = Schema.Struct({
   }).pipe(Schema.withDecodingDefault(() => ({}))),
   providerInstances: ProviderInstanceConfigMap.pipe(Schema.withDecodingDefault(() => ({}))),
   skills: SkillsServerSettings.pipe(Schema.withDecodingDefault(() => ({}))),
-  // When the first-run welcome tour was completed or skipped. Server-backed so a
-  // browser-storage reset does not replay setup on an already configured install.
+  newThreadDefaults: NewThreadDefaults.pipe(Schema.withDecodingDefault(() => ({}))),
   onboardingCompletedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
 export const DEFAULT_SERVER_SETTINGS: ServerSettings = Schema.decodeSync(ServerSettings)({});
 
-// Public settings are structurally separate so the RPC contract can remain an
-// explicitly redacted boundary if server-only settings gain more fields later.
 export const ServerSettingsView = ServerSettings;
 export type ServerSettingsView = typeof ServerSettingsView.Type;
 
@@ -204,16 +232,22 @@ const ProviderSettingsBasePatch = {
 };
 
 export const ServerSettingsPatch = Schema.Struct({
+  autoResumeAfterUsageLimits: Schema.optionalKey(Schema.Boolean),
+  backgroundCompactionEnabled: Schema.optionalKey(Schema.Boolean),
   enableAssistantStreaming: Schema.optionalKey(Schema.Boolean),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
   keepAwakeMode: Schema.optionalKey(KeepAwakeMode),
+  turnIdleTimeout: Schema.optionalKey(TurnIdleTimeout),
   lowerProviderProcessPriority: Schema.optionalKey(Schema.Boolean),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvironmentMode),
   addProjectBaseDirectory: Schema.optionalKey(StringSetting),
   githubInboxIncludeUpstreams: Schema.optionalKey(Schema.Boolean),
+  inboxChatRecapsEnabled: Schema.optionalKey(Schema.Boolean),
   sidechatExpiry: Schema.optionalKey(SidechatExpiry),
+  threadTitleMaxWords: Schema.optionalKey(ThreadTitleMaxWords),
   sourceControlWritingStyle: Schema.optionalKey(SourceControlWritingStyle),
   sourceControlCustomInstructions: Schema.optionalKey(SourceControlCustomInstructions),
+  gitAttributionEnabled: Schema.optionalKey(Schema.Boolean),
   textGenerationModelSelection: Schema.optionalKey(ModelSelectionPatch),
   providers: Schema.optionalKey(
     Schema.Struct({
@@ -231,6 +265,7 @@ export const ServerSettingsPatch = Schema.Struct({
           homePath: Schema.optionalKey(StringSetting),
           launchArgs: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4096))),
           enableArtifacts: Schema.optionalKey(Schema.Boolean),
+          confirmColdCacheResume: Schema.optionalKey(Schema.Boolean),
         }),
       ),
       cursor: Schema.optionalKey(
@@ -271,6 +306,15 @@ export const ServerSettingsPatch = Schema.Struct({
   skills: Schema.optionalKey(
     Schema.Struct({
       disabled: Schema.optionalKey(Schema.Array(Schema.String.check(Schema.isMaxLength(256)))),
+    }),
+  ),
+  newThreadDefaults: Schema.optionalKey(
+    Schema.Struct({
+      modelSelectionByProvider: Schema.optionalKey(
+        Schema.Record(ProviderInstanceId, ModelSelection),
+      ),
+      activeProvider: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
+      runtimeMode: Schema.optionalKey(Schema.NullOr(RuntimeMode)),
     }),
   ),
   onboardingCompletedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),

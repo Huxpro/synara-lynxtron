@@ -1,9 +1,134 @@
-// FILE: diagnosticsRedaction.test.ts
-// Purpose: Table-driven coverage of every diagnostics redaction rule.
-
 import { describe, expect, it } from "vitest";
 
-import { redactDiagnosticText } from "./diagnosticsRedaction";
+import {
+  classifyDesktopUpdateFailure,
+  redactDiagnosticText,
+  sanitizeDesktopUpdateFailureReason,
+} from "./diagnosticsRedaction";
+
+describe("updater failure reasons", () => {
+  it.each([
+    ["Timed out while checking for updates. Try again.", "timeout"],
+    ["Request timed out after 15000ms of inactivity.", "timeout"],
+    ["The update couldn’t be installed automatically.", "timeout"],
+    ["Download stalled after 60 seconds without progress. Try again.", "timeout"],
+    ["net::ERR_CONNECTION_TIMED_OUT", "timeout"],
+    [
+      "Update download stalled and could not resume (idle-timeout; 10/100 bytes after 7 attempts).",
+      "timeout",
+    ],
+    [
+      "Update download stalled and could not resume (request-error: net::ERR_INTERNET_DISCONNECTED; 0/? bytes after 7 attempts).",
+      "network",
+    ],
+    [
+      "Update download stalled and could not resume (request-error: net::ERR_CONNECTION_TIMED_OUT; 10/100 bytes after 7 attempts).",
+      "timeout",
+    ],
+    [
+      "Update download stalled and could not resume (request-error: net::ERR_ABORTED; 0/? bytes after 7 attempts).",
+      "cancelled",
+    ],
+    [
+      "Update download stalled and could not resume (request-abort; 0/? bytes after 7 attempts).",
+      "network",
+    ],
+    [
+      "Update download stalled and could not resume (response-error; 0/? bytes after 7 attempts).",
+      "network",
+    ],
+    [
+      "Update download stalled and could not resume (response-aborted; 10/100 bytes after 7 attempts).",
+      "network",
+    ],
+    [
+      "Update download stalled and could not resume (premature-end; 10/100 bytes after 7 attempts).",
+      "network",
+    ],
+    [
+      "Update download stalled and could not resume (http-429; 0/? bytes after 7 attempts).",
+      "http-client",
+    ],
+    [
+      "Update download stalled and could not resume (http-503; 0/? bytes after 7 attempts).",
+      "http-server",
+    ],
+    ["net::ERR_INTERNET_DISCONNECTED", "network"],
+    ["net::ERR_CERT_AUTHORITY_INVALID", "network"],
+    ['403 Forbidden\n"private request detail"\nHeaders: {}', "http-client"],
+    ["502 Bad Gateway\nHeaders: {}", "http-server"],
+    ['403 Forbidden\n{\n  "message": "synthetic object detail"\n}\nHeaders: {}', "http-client"],
+    [
+      '503 Service Unavailable\n{\n  "message": "synthetic object detail"\n}\nHeaders: {}',
+      "http-server",
+    ],
+    ["Cannot download update: HTTP 403.", "http-client"],
+    [
+      "Cannot find remote-mac.yml in the latest release artifacts (https://private/feed)",
+      "manifest",
+    ],
+    [
+      "Cannot parse update info from remote.yml in the latest release artifacts (private)",
+      "manifest",
+    ],
+    [
+      "Cannot find remote-linux-arm64.yml in the latest release artifacts (https://private/feed)",
+      "manifest",
+    ],
+    [
+      "Cannot parse update info from remote-linux-arm64.yml in the latest release artifacts (private)",
+      "manifest",
+    ],
+    ["No published versions on GitHub", "release-feed"],
+    ["Cannot parse releases feed: private XML", "release-feed"],
+    ["sha512 checksum mismatch (expected private, got private).", "verification"],
+    ["The downloaded update could not be verified: private path", "verification"],
+    ["Update download size mismatch (1024 != 2048 bytes).", "verification"],
+    ["The downloaded update could not be reverified. Download it again.", "verification"],
+    [
+      "The downloaded update changed during install preparation. Download it again.",
+      "verification",
+    ],
+    [
+      "New version 1.0.6-remote.40 is not signed by the application owner: synthetic signature detail",
+      "verification",
+    ],
+    ["cancelled", "cancelled"],
+    ["net::ERR_ABORTED", "cancelled"],
+  ])("classifies known updater message %s without returning its contents", (message, reason) => {
+    expect(classifyDesktopUpdateFailure(message)).toBe(reason);
+    expect(sanitizeDesktopUpdateFailureReason(reason)).toBe(reason);
+  });
+
+  it.each([
+    undefined,
+    null,
+    "",
+    "customer requested a timeout at /private/project",
+    "customer text: net::ERR_INTERNET_DISCONNECTED",
+    "502 customer note without an HTTP error envelope",
+    "net::ERR_CUSTOMER_SECRET",
+    "Update download size mismatch (private != data bytes).",
+    "The downloaded update could not be reverified for customer-secret",
+    "Cannot find remote-linux-private.yml in the latest release artifacts (private)",
+    "Update download stalled and could not resume (http-customer-secret; 0/? bytes after 7 attempts).",
+    "Update download stalled and could not resume (request-abort: customer-secret; 0/? bytes after 7 attempts).",
+    "New version customer-secret is not signed by the application owner: private",
+    "The downloaded update changed during private customer preparation.",
+    "Update download stalled and could not resume (request-error: net::ERR_CUSTOMER_SECRET; 0/? bytes after 7 attempts).",
+    "Update download stalled and could not resume (request-error: customer text net::ERR_INTERNET_DISCONNECTED; 0/? bytes after 7 attempts).",
+    "Update download stalled and could not resume (request-error: net::ERR_INTERNET_DISCONNECTED; private/total bytes after 7 attempts).",
+    "network",
+  ])("keeps unrecognized input %s unknown", (message) => {
+    expect(classifyDesktopUpdateFailure(message)).toBe("unknown");
+  });
+
+  it("rejects arbitrary category text", () => {
+    expect(sanitizeDesktopUpdateFailureReason("customer-secret")).toBeUndefined();
+    expect(sanitizeDesktopUpdateFailureReason({ reason: "timeout" })).toBeUndefined();
+    expect(sanitizeDesktopUpdateFailureReason("unknown")).toBe("unknown");
+  });
+});
 
 const OPTS = { homeDir: "/Users/kartik", maxLength: 16 * 1024 };
 const redact = (text: string) => redactDiagnosticText(text, OPTS);
@@ -211,6 +336,58 @@ describe("redactDiagnosticText", () => {
     expect(redact(redact(input))).toBe(input);
   });
 
+  it("masks new Authorization credentials and preserves text after masked headers", () => {
+    const report = [
+      "Authorization: [redacted] Retry was delayed.",
+      "Authorization: Basic dXNlcjpwYXNz",
+      "Composer lost focus.",
+    ].join("\n");
+    const expected = [
+      "Authorization: [redacted] Retry was delayed.",
+      "Authorization: [redacted]",
+      "Composer lost focus.",
+    ].join("\n");
+
+    expect(redact(report)).toBe(expected);
+    expect(redact(redact(report))).toBe(expected);
+  });
+
+  it.each([
+    "Authorization: [redacted], retry delayed.",
+    "Authorization: [redacted]. Retry delayed.",
+    "Authorization: [redacted]—retry delayed.",
+    "Authorization:\nRetry delayed.",
+  ])("keeps punctuation and report text after an empty or masked header: %s", (report) => {
+    expect(redact(report)).toBe(report);
+  });
+
+  it.each([
+    "synthetic-test",
+    "Basic synthetic-test",
+    "Basic\r\n synthetic-test",
+    'Bearer\n\t"synthetic token"',
+    "Negotiate \r\n\tsynthetic-test",
+    'Digest username="user",\r\n response="synthetic-test"',
+    "Bearer synthetic-test",
+    "Bearer\u00a0synthetic-test",
+    "Bearer",
+  ])("masks Authorization credentials without reading the next line: %s", (value) => {
+    const report = `Authorization: ${value}\nRetry delayed.`;
+    const expected = "Authorization: [redacted]\nRetry delayed.";
+    expect(redact(report)).toBe(expected);
+    expect(redact(redact(report))).toBe(expected);
+  });
+
+  it("masks an Authorization value folded immediately after the colon", () => {
+    const report = "Authorization:\r\n Basic synthetic-test\nRetry delayed.";
+    expect(redact(redact(report))).toBe("Authorization: [redacted]\nRetry delayed.");
+  });
+
+  it("masks a folded Bearer credential outside the Authorization header", () => {
+    const report = "Bearer\r\n synthetic-test\nRetry delayed.";
+    expect(redact(redact(report))).toBe("Bearer [redacted]\nRetry delayed.");
+  });
+
   it("truncates to maxLength", () => {
     const out = redactDiagnosticText("log line ".repeat(500), { maxLength: 100 });
     expect(out.length).toBeLessThanOrEqual(100);
@@ -218,8 +395,6 @@ describe("redactDiagnosticText", () => {
   });
 
   it("redacts a 64 KiB adversarial string in bounded time", () => {
-    // Long alphanumeric runs used to drive the sensitive-key pattern into
-    // quadratic backtracking.
     const input = `password: hunter2 ${"a".repeat(64 * 1024)}`;
     // Warm the regex JIT first: a cold first call on a slow CI runner measures
     // compilation, not the linear-vs-quadratic behavior this test guards.
@@ -227,8 +402,6 @@ describe("redactDiagnosticText", () => {
     const started = performance.now();
     const out = redact(input);
     const elapsed = performance.now() - started;
-    // Quadratic backtracking on 64 KiB takes seconds; the linear path takes a
-    // few milliseconds. The loose bound keeps shared CI runners from flaking.
     expect(elapsed).toBeLessThan(500);
     expect(out).toContain("password: [redacted]");
     expect(out).not.toContain("hunter2");
@@ -246,4 +419,26 @@ describe("redactDiagnosticText", () => {
     const out = redactDiagnosticText("email me at a@b.co", { maxLength: 1024 });
     expect(out).toContain("<email>");
   });
+});
+
+it.each([
+  'Authorization: Bearer "left private"',
+  "Bearer 'left private'",
+  "auth=Token private",
+  "password=left;private",
+  "password=left&private",
+  'password=left,token="right private"',
+  "keyMaterial=private",
+  "--client-secret private",
+  "--refresh-token private",
+])("masks complete credentials in %s", (input) => {
+  const output = redact(input + "\nRetry failed");
+  expect(output).not.toContain("private");
+  expect(output).toContain("Retry failed");
+  expect(redact(output)).toEqual(output);
+});
+
+it("preserves common UI labels in bug reports", () => {
+  const report = "Keyboard: Enter failed\nSidebar: Missing after restart";
+  expect(redact(report)).toBe(report);
 });

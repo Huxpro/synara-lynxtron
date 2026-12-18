@@ -84,6 +84,22 @@ describe("desktop update button state", () => {
     expect(getDesktopUpdateButtonTooltip(state)).toContain("Click to retry");
   });
 
+  it("shows a failed native handoff's required relaunch without offering another install", () => {
+    const state: DesktopUpdateState = {
+      ...baseState,
+      status: "error",
+      downloadedVersion: "1.1.0",
+      availableVersion: "1.1.0",
+      errorContext: "install",
+      canRetry: false,
+      message: "Fully quit and reopen Synara before retrying the update.",
+    };
+    expect(shouldShowDesktopUpdateButton(state)).toBe(true);
+    expect(isDesktopUpdateButtonDisabled(state)).toBe(true);
+    expect(resolveDesktopUpdateButtonAction(state)).toBe("none");
+    expect(getDesktopUpdateButtonTooltip(state)).toBe(state.message);
+  });
+
   it("rebuilds updater state after a failed install restart", () => {
     const state: DesktopUpdateState = {
       ...baseState,
@@ -193,7 +209,6 @@ describe("desktop update button state", () => {
     expect(
       getDesktopUpdateDownloadPercent({ ...baseState, status: "downloading", downloadPercent: -8 }),
     ).toBe(0);
-    // Percentage stays hidden outside the active download (e.g. ready to install).
     expect(
       getDesktopUpdateDownloadPercent({ ...baseState, status: "downloaded", downloadPercent: 100 }),
     ).toBeNull();
@@ -340,8 +355,6 @@ describe("isDesktopUpdateInstallInFlight", () => {
         },
       }),
     ).toBe(false);
-    // Both an immediate handoff failure and the watchdog preserve the artifact
-    // as downloaded so Retry can install it without downloading again.
     const failedState: DesktopUpdateState = {
       ...baseState,
       status: "downloaded",

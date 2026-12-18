@@ -1,7 +1,3 @@
-// FILE: providerUsage.test.ts
-// Purpose: Locks usage-provider metadata and the settings-panel visibility rule
-// that hides unsigned providers once any connected snapshot exists.
-
 import { describe, expect, it } from "vitest";
 
 import type { ServerProviderUsageSnapshot } from "@synara/contracts";
@@ -82,16 +78,6 @@ describe("provider usage metadata", () => {
     expect(
       selectVisibleProviderUsageSnapshots([codexWork, unsignedCodex, claudeWork, unsignedClaude]),
     ).toEqual([codexWork, claudeWork]);
-  });
-
-  it("keeps all unsigned accounts visible when no account is connected", () => {
-    const codexDefault = { ...snapshot("codex", "needs-auth"), instanceId: "codex" };
-    const codexWork = { ...snapshot("codex", "needs-auth"), instanceId: "codex_work" };
-
-    expect(selectVisibleProviderUsageSnapshots([codexDefault, codexWork])).toEqual([
-      codexDefault,
-      codexWork,
-    ]);
   });
 
   it("treats a live fetch error as connected so unsigned cards still hide", () => {

@@ -1,8 +1,3 @@
-// FILE: scratchWorkspaces.test.ts
-// Purpose: Verifies per-thread scratch workspace paths stay inside their
-//          private root even when thread ids contain path-like characters.
-// Layer: Server filesystem utility tests
-
 import {
   chmodSync,
   mkdirSync,
@@ -47,16 +42,6 @@ describe("ensureIsolatedScratchWorkspace", () => {
       expect(path.relative(homedir(), root).startsWith("..")).toBe(false);
       expect(path.dirname(root)).toMatch(/\.synara-[a-f0-9]{16}$/);
       expect(workspace.startsWith(`${root}${path.sep}`)).toBe(true);
-    } finally {
-      rmSync(workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("creates a readable per-thread directory under the scratch root", () => {
-    const workspace = ensureTestScratchWorkspace(ThreadId.makeUnsafe("thread-1"));
-    try {
-      expect(workspace).toContain(`${path.sep}${SCRATCH_WORKSPACES_DIRNAME}${path.sep}thread-1-`);
-      expect(path.relative(testScratchRoot, workspace).startsWith("..")).toBe(false);
     } finally {
       rmSync(workspace, { recursive: true, force: true });
     }

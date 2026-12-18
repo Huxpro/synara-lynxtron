@@ -1,14 +1,3 @@
-/**
- * ProviderServiceLive - Cross-provider orchestration layer.
- *
- * Routes validated transport/API calls to provider adapters through
- * `ProviderAdapterRegistry` and `ProviderSessionDirectory`, and exposes a
- * unified provider event stream for subscribers.
- *
- * It does not implement provider protocol details (adapter concern).
- *
- * @module ProviderServiceLive
- */
 import {
   defaultInstanceIdForDriver,
   EventId,
@@ -33,10 +22,11 @@ import {
   ProviderStartOptions,
   ProviderKind,
   TurnId,
-  type ProviderInstanceId,
+  ProviderInstanceId,
   type ProviderRuntimeEvent,
   type ProviderSession,
 } from "@synara/contracts";
+import { reportReliabilityIssue } from "../../reliability";
 import {
   mergeProviderStartOptions,
   providerStartOptionsFromInstance,
@@ -52,16 +42,19 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   Cause,
+  Clock,
   Deferred,
   Duration,
   Effect,
   Exit,
+  Fiber,
   Layer,
   Option,
   PubSub,
   Schema,
   SchemaIssue,
   Scope,
+  Semaphore,
   Stream,
 } from "effect";
 import { nonEmptyTrimmed } from "@synara/shared/text";
@@ -69,16 +62,23 @@ import { computerApprovalGate } from "../../computer/ComputerApprovalGate.ts";
 
 import {
   type ProviderAdapterError,
+  type ProviderServiceError,
   ProviderAdapterProcessError,
   ProviderUnsupportedError,
   ProviderValidationError,
 } from "../Errors.ts";
 import type {
   ProviderAdapterShape,
+  ProviderInteractiveChat,
   ProviderTurnDispatchOptions,
 } from "../Services/ProviderAdapter.ts";
 import { ProviderAdapterRegistry } from "../Services/ProviderAdapterRegistry.ts";
-import { ProviderService, type ProviderServiceShape } from "../Services/ProviderService.ts";
+import {
+  ProviderService,
+  type ProviderServiceShape,
+  type ProviderRuntimeStopControlReceipt,
+  type ProviderRuntimeSessionStopTarget,
+} from "../Services/ProviderService.ts";
 import {
   ProviderSessionDirectory,
   type ProviderRuntimeBinding,
@@ -123,45 +123,56 @@ import {
   providerContinuationIdentity,
 } from "../continuationIdentity.ts";
 
-const isStaleDevinSessionLoadError = (
+// Devin and Grok report a cursor they cannot reload faithfully (missing native
+// state, or created for other process-start model flags) as resume-state-unavailable.
+const isStaleNativeSessionLoadError = (
   provider: ProviderKind,
   error: ProviderAdapterError,
 ): error is ProviderAdapterProcessError =>
-  provider === "devin" &&
+  (provider === "devin" || provider === "grok") &&
   error instanceof ProviderAdapterProcessError &&
   error.reason === "resume-state-unavailable";
 
 export interface ProviderServiceLiveOptions {
+  readonly codexImportHome?: string;
+  readonly isMateCoordinator?: (threadId: ThreadId) => Effect.Effect<boolean, unknown>;
   readonly canonicalEventLogPath?: string;
   readonly canonicalEventLogger?: EventNdjsonLogger;
   readonly runtimeIdleStopMs?: number;
-  /** Test/embedding override for the lossless runtime-event fan-out budget. */
+  readonly maxIdleRuntimes?: number;
+  readonly runtimeIdleStartupGraceMs?: number;
   readonly runtimeEventBufferCapacity?: number;
-  /** Production journal hook. The event must be durable before this effect returns. */
   readonly persistRuntimeEvent?: (
     event: ProviderRuntimeEvent,
   ) => Effect.Effect<PersistedProviderRuntimeEvent, unknown>;
-  /** Durable fallback for events that can never be accepted by the canonical journal. */
   readonly quarantineRuntimeEvent?: (
     event: ProviderRuntimeEvent,
     cause: string,
   ) => Effect.Effect<void, unknown>;
-  /** Test override for supervised event retry timing. */
   readonly runtimeEventRetryBaseDelayMs?: number;
   readonly runtimeEventRetryMaxDelayMs?: number;
-  /** Server-authoritative start gate. Omit only in isolated tests and embedded callers. */
   readonly providerIsEnabled?: (
     provider: ProviderKind,
   ) => Effect.Effect<boolean, ProviderValidationError>;
 }
 
-const DEFAULT_PROVIDER_RUNTIME_IDLE_STOP_MS = 10 * 60 * 1000;
+const DEFAULT_PROVIDER_RUNTIME_IDLE_STOP_MS = 5 * 60 * 1000;
+const DEFAULT_MAX_IDLE_PROVIDER_RUNTIMES = 2;
+// An idle-ready runtime evicted before its first turn restarts, and a restart racing that turn can kill it.
+const DEFAULT_PROVIDER_RUNTIME_IDLE_STARTUP_GRACE_MS = 30_000;
 export const PROVIDER_RUNTIME_EVENT_BUFFER_CAPACITY = 2_048;
 export const PROVIDER_RUNTIME_QUARANTINE_CAUSE_MAX_BYTES = 16 * 1024;
 const configuredProviderRuntimeIdleStopMs = process.env.SYNARA_PROVIDER_RUNTIME_IDLE_STOP_MS;
 const PROVIDER_RUNTIME_IDLE_STOP_MS = Number.isFinite(Number(configuredProviderRuntimeIdleStopMs))
   ? Math.max(0, Number(configuredProviderRuntimeIdleStopMs))
   : DEFAULT_PROVIDER_RUNTIME_IDLE_STOP_MS;
+const configuredMaxIdleProviderRuntimes = process.env.SYNARA_MAX_IDLE_PROVIDER_RUNTIMES;
+const MAX_IDLE_PROVIDER_RUNTIMES =
+  configuredMaxIdleProviderRuntimes !== undefined &&
+  configuredMaxIdleProviderRuntimes.trim() !== "" &&
+  Number.isFinite(Number(configuredMaxIdleProviderRuntimes))
+    ? Math.max(0, Math.floor(Number(configuredMaxIdleProviderRuntimes)))
+    : DEFAULT_MAX_IDLE_PROVIDER_RUNTIMES;
 const MAX_TARGETED_CHILD_INTERRUPT_TOMBSTONES = 16_384;
 const PROVIDER_OPTIONS_FINGERPRINT_HMAC_SECRET = "provider-options-fingerprint-hmac-key";
 
@@ -213,10 +224,12 @@ const ProviderRollbackConversationInput = Schema.Struct({
 const ClearSessionResumeCursorInput = Schema.Struct({
   threadId: ThreadId,
   preserveActiveRuntime: Schema.optional(Schema.Boolean),
+  priorTranscriptBootstrapPending: Schema.optional(Schema.Boolean),
 });
 
 const CompletePriorTranscriptBootstrapInput = Schema.Struct({
   threadId: ThreadId,
+  expectedLifecycleGeneration: Schema.optional(TrimmedNonEmptyString),
 });
 
 const ImportExternalThreadInput = Schema.Struct({
@@ -228,6 +241,10 @@ const ImportExternalThreadInput = Schema.Struct({
   modelSelection: ModelSelection,
   providerOptions: Schema.optional(ProviderStartOptions),
   runtimeMode: RuntimeMode,
+  sourceProviderInstanceId: Schema.optional(ProviderInstanceId),
+  codexImportSource: Schema.optional(
+    Schema.Struct({ home: Schema.String, rolloutPath: Schema.String }),
+  ),
 });
 
 type StopRuntimeSession = NonNullable<ProviderServiceShape["stopRuntimeSession"]>;
@@ -246,14 +263,10 @@ type InteractionResponse =
   | { readonly kind: "approval"; readonly input: ProviderRespondToRequestInput }
   | { readonly kind: "userInput"; readonly input: ProviderRespondToUserInputInput };
 
-/**
- * Hard deadlines for provider lifecycle calls. Every caller of these paths
- * holds a serialized resource (the per-thread lifecycle lock, an orchestration
- * command slot, or the provider command reactor's delivery lock), so an
- * unbounded adapter call is a process-wide stall, not a local one.
- */
 const PROVIDER_START_SESSION_TIMEOUT = Duration.seconds(60);
 const PROVIDER_STOP_SESSION_TIMEOUT = Duration.seconds(10);
+const PROVIDER_SHUTDOWN_EXIT_DRAIN_TIMEOUT = Duration.seconds(1);
+const PROVIDER_SHUTDOWN_FANOUT_STALL_TIMEOUT = Duration.millis(500);
 const PRIOR_TRANSCRIPT_BOOTSTRAP_PENDING = "priorTranscriptBootstrapPending";
 
 function toValidationError(
@@ -296,20 +309,15 @@ function toRuntimePayloadFromSession(
   extra?: {
     readonly modelSelection?: unknown;
     readonly providerOptions?: unknown;
+    readonly codexImportHome?: string;
     readonly enableComputerControl?: boolean;
     readonly autoApproveSynaraTools?: boolean;
-    /** Extra folders of a multi-folder project, so recovery restarts with the same grant. */
     readonly additionalDirectories?: ReadonlyArray<string>;
     readonly providerInstanceId?: string;
     readonly lastRuntimeEvent?: string;
     readonly lastRuntimeEventAt?: string;
     readonly lifecycleGeneration?: string;
-    /**
-     * Launch paths own the persisted launch options: when they carry no
-     * providerOptions, the previous binding's options must be cleared instead
-     * of surviving the runtime-payload merge, or recovery keeps starting the
-     * thread with a home/credentials override the user already removed.
-     */
+    /** With no providerOptions, clear the previous binding's options, or recovery restarts with a home/credentials override the user removed. */
     readonly launchOptionsAuthoritative?: boolean;
   },
 ): Record<string, unknown> {
@@ -334,6 +342,7 @@ function toRuntimePayloadFromSession(
           Schema.is(ProviderStartOptions)(extra?.providerOptions)
             ? extra.providerOptions
             : undefined,
+          extra?.codexImportHome,
         )
       : undefined;
   return {
@@ -341,9 +350,6 @@ function toRuntimePayloadFromSession(
     model: session.model ?? null,
     providerInstanceId: session.providerInstanceId ?? extra?.providerInstanceId ?? session.provider,
     activeTurnId: nonEmptyTrimmed(session.activeTurnId) ?? null,
-    // `thread.session.set` types both as trimmed-non-empty-or-null, so a blank
-    // provider string has to become an explicit "absent" rather than reaching
-    // the schema as "".
     lastError: nonEmptyTrimmed(session.lastError) ?? null,
     ...(extra?.modelSelection !== undefined ? { modelSelection: extra.modelSelection } : {}),
     ...(persistedProviderOptions !== undefined
@@ -455,9 +461,6 @@ function readPersistedAdditionalDirectories(
     : [];
 }
 
-// Fingerprints the credential inputs that persistence strips (environment,
-// server passwords) so resume decisions can notice account/credential changes
-// without ever persisting the secrets themselves.
 export function credentialsFingerprintForProvider(
   provider: ProviderKind,
   options: ProviderStartOptions | undefined,
@@ -511,6 +514,31 @@ function readPersistedContinuationResetRequested(
   return runtimePayloadRecord(runtimePayload).continuationResetRequested === true;
 }
 
+function continuationOwningProviderOptions(
+  provider: ProviderKind,
+  options: ProviderStartOptions | undefined,
+): unknown {
+  if (provider === "pi" && options?.pi !== undefined) {
+    const { binaryPath: _binaryPath, ...owning } = options.pi;
+    return Object.keys(owning).length > 0 ? owning : undefined;
+  }
+  if (provider !== "claudeAgent" || options?.claudeAgent === undefined) {
+    return options?.[provider];
+  }
+  const {
+    enableArtifacts: _enableArtifacts,
+    maxThinkingTokens: _maxThinkingTokens,
+    permissionMode: _permissionMode,
+    binaryPath,
+    ...rest
+  } = options.claudeAgent;
+  // No executable launches the default `claude`, so naming it is the same launch.
+  // Imports saved before they carried the app-wide options have none.
+  const owning =
+    binaryPath === undefined || binaryPath.trim() === "claude" ? rest : { ...rest, binaryPath };
+  return Object.keys(owning).length > 0 ? owning : undefined;
+}
+
 function providerStartOptionsEqualForProvider(
   provider: ProviderKind,
   credentialsFingerprintKey: Uint8Array,
@@ -527,7 +555,10 @@ function providerStartOptionsEqualForProvider(
     | ProviderStartOptions
     | undefined;
   return (
-    isDeepStrictEqual(persistedOptions?.[provider], currentOptions?.[provider]) &&
+    isDeepStrictEqual(
+      continuationOwningProviderOptions(provider, persistedOptions),
+      continuationOwningProviderOptions(provider, currentOptions),
+    ) &&
     persisted.credentialsFingerprint ===
       credentialsFingerprintForProvider(provider, current, credentialsFingerprintKey)
   );
@@ -598,10 +629,11 @@ function prepareContinuationIdentityForCompatibility(input: {
   readonly providerOptions: ProviderStartOptions | undefined;
   readonly persistedIdentity: string | undefined;
   readonly explicitResume?: boolean;
+  readonly codexImportHome?: string;
 }) {
   return Effect.tryPromise({
     try: () =>
-      input.explicitResume
+      input.explicitResume && !input.codexImportHome
         ? prepareProviderContinuationIdentityForExplicitResume(
             input.provider,
             input.providerOptions,
@@ -610,6 +642,7 @@ function prepareContinuationIdentityForCompatibility(input: {
             input.provider,
             input.providerOptions,
             input.persistedIdentity,
+            input.codexImportHome,
           ),
     catch: (cause) =>
       toValidationError(
@@ -643,11 +676,7 @@ function readPersistedProviderInstanceId(
   return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
 }
 
-// getBinding materializes the driver-default instance id onto legacy rows, and
-// default-instance sessions persist the default id in their payload. Only a
-// NON-default id (or an instance-routed model selection) proves an explicit
-// instance binding; everything else must keep seeding launches with the
-// binding's persisted provider options.
+// getBinding puts the default instance id on legacy rows, so only a non-default id proves an explicit instance binding.
 function bindingHasExplicitProviderInstance(input: {
   readonly binding: ProviderRuntimeBinding;
   readonly persistedPayloadProviderInstanceId: string | undefined;
@@ -764,6 +793,46 @@ function runtimeEventRetiredGatewayTurnAuthority(event: ProviderRuntimeEvent): b
   return runtimePayloadRecord(event.raw?.payload)[AGENT_GATEWAY_TURN_AUTHORITY_RETIRED] === true;
 }
 
+/** The persisted rotation marker rides a terminal event that gates can drop after the bearer is fenced, so also ask the adapter. */
+function adapterReportsRetiredGatewayCredential<TError>(
+  adapter: ProviderAdapterShape<TError>,
+  threadId: ThreadId,
+): Effect.Effect<boolean> {
+  return adapter.agentGatewayCredentialRetired === undefined
+    ? Effect.succeed(false)
+    : adapter
+        .agentGatewayCredentialRetired(threadId)
+        .pipe(Effect.catch(() => Effect.succeed(false)));
+}
+
+function runtimeStopControlReceipt(value: unknown): ProviderRuntimeStopControlReceipt | undefined {
+  const raw = runtimePayloadRecord(runtimePayloadRecord(value).providerStopControlReceipt);
+  if (
+    typeof raw.controlRequestId !== "string" ||
+    raw.controlRequestId.length === 0 ||
+    !(
+      raw.observedLifecycleGeneration === null ||
+      typeof raw.observedLifecycleGeneration === "string"
+    ) ||
+    !(raw.turnId === null || typeof raw.turnId === "string") ||
+    !(raw.providerThreadId === undefined || typeof raw.providerThreadId === "string") ||
+    !(
+      raw.retiredLifecycleGeneration === undefined ||
+      typeof raw.retiredLifecycleGeneration === "string"
+    )
+  )
+    return undefined;
+  return {
+    controlRequestId: raw.controlRequestId,
+    observedLifecycleGeneration: raw.observedLifecycleGeneration,
+    turnId: raw.turnId === null ? null : TurnId.makeUnsafe(raw.turnId),
+    ...(raw.providerThreadId !== undefined ? { providerThreadId: raw.providerThreadId } : {}),
+    ...(raw.retiredLifecycleGeneration !== undefined
+      ? { retiredLifecycleGeneration: raw.retiredLifecycleGeneration }
+      : {}),
+  };
+}
+
 function runtimeActiveTurnId(value: unknown): string | undefined {
   const activeTurnId = runtimePayloadRecord(value).activeTurnId;
   return typeof activeTurnId === "string" ? activeTurnId : undefined;
@@ -773,16 +842,7 @@ function hasResumeCursor(value: unknown): boolean {
   return value !== null && value !== undefined;
 }
 
-/**
- * True for events that settle a turn/session lifecycle (as opposed to stream
- * or item-level events). Terminal events are the only stale-generation events
- * that may still be processed: they are the sole signal that can settle a
- * thread whose runtime died after its lifecycle generation was rotated away.
- *
- * Keep this predicate strictly about lifecycle: it also drives
- * `runtimeStatusForEvent` and resume-cursor decisions, so interaction
- * resolutions must never be folded in here (see `isStaleSettlingRuntimeEvent`).
- */
+/** Terminal events are the only stale-generation events processed; it also drives runtimeStatusForEvent, so keep interaction resolutions out. */
 function isTerminalRuntimeEvent(event: ProviderRuntimeEvent): boolean {
   return (
     event.type === "turn.completed" ||
@@ -792,23 +852,22 @@ function isTerminalRuntimeEvent(event: ProviderRuntimeEvent): boolean {
   );
 }
 
-/**
- * True for events that settle a durable pending interaction (an approval or an
- * AskUserQuestion user-input request). These are not lifecycle events, but
- * like terminal events they are the only signal that can cleanly close a row
- * the projection would otherwise leave `pending` forever.
- */
 function isInteractionResolutionRuntimeEvent(event: ProviderRuntimeEvent): boolean {
   return event.type === "user-input.resolved" || event.type === "request.resolved";
 }
 
-/**
- * Events allowed through the stale-generation gate. Terminal events settle the
- * turn/session; interaction resolutions settle the pending approval/user-input
- * rows that a dying runtime cancels during teardown.
- */
 function isStaleSettlingRuntimeEvent(event: ProviderRuntimeEvent): boolean {
   return isTerminalRuntimeEvent(event) || isInteractionResolutionRuntimeEvent(event);
+}
+
+function isSubagentChildRuntimeEvent(event: ProviderRuntimeEvent): boolean {
+  const providerThreadId = event.providerRefs?.providerThreadId;
+  const providerParentThreadId = event.providerRefs?.providerParentThreadId;
+  return (
+    providerThreadId !== undefined &&
+    providerParentThreadId !== undefined &&
+    providerThreadId !== providerParentThreadId
+  );
 }
 
 function runtimeStatusForEvent(
@@ -855,9 +914,7 @@ function shouldRefreshResumeCursorForEvent(event: ProviderRuntimeEvent): boolean
 }
 
 function runtimeLastErrorForEvent(event: ProviderRuntimeEvent): string | null | undefined {
-  // A blank message must not degrade to `null`: null means "clear the error",
-  // which would erase the very failure being reported. Fall back to an honest
-  // constant instead.
+  // A blank message must not become null, which means "clear the error" and would erase the failure being reported.
   if (event.type === "runtime.error")
     return nonEmptyTrimmed(event.payload.message) ?? "Provider runtime reported an error.";
   if (event.type === "turn.completed")
@@ -946,17 +1003,17 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     type ResolvedProviderSessionStartInput = ProviderSessionStartInput & {
       readonly provider: ProviderKind;
     };
-    const startAdapterWithStaleDevinFallback = (
+    const startAdapterWithStaleSessionFallback = (
       adapter: ProviderAdapterShape<ProviderAdapterError>,
       startInput: ResolvedProviderSessionStartInput,
       startSession = adapter.startSession,
     ) =>
       startSession(startInput).pipe(
-        Effect.map((session) => ({ session, staleDevinFallbackOccurred: false })),
+        Effect.map((session) => ({ session, staleSessionFallbackOccurred: false })),
         Effect.catchIf(
           (error) =>
             hasResumeCursor(startInput.resumeCursor) &&
-            isStaleDevinSessionLoadError(startInput.provider, error),
+            isStaleNativeSessionLoadError(startInput.provider, error),
           (error) =>
             adapter.hasSession(startInput.threadId).pipe(
               Effect.flatMap((hasLiveSession) => {
@@ -966,11 +1023,35 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 const { resumeCursor: _staleResumeCursor, ...freshStartInput } = startInput;
                 return adapter
                   .startSession(freshStartInput)
-                  .pipe(Effect.map((session) => ({ session, staleDevinFallbackOccurred: true })));
+                  .pipe(Effect.map((session) => ({ session, staleSessionFallbackOccurred: true })));
               }),
             ),
         ),
       );
+    // Storage comes from the persisted server binding, never from a resume request.
+    const codexImportHomeForBinding = (binding: ProviderRuntimeBinding | undefined) => {
+      if (binding?.provider !== "codex") return undefined;
+      const identity = parseCodexSharedContinuationIdentity(
+        readPersistedContinuationIdentity(binding.runtimePayload),
+      );
+      return identity?.version === 2 && identity.privateImport
+        ? options?.codexImportHome
+        : undefined;
+    };
+    const isMateCoordinator = (threadId: ThreadId, operation: string) =>
+      options?.isMateCoordinator
+        ? options
+            .isMateCoordinator(threadId)
+            .pipe(
+              Effect.mapError((cause) =>
+                toValidationError(
+                  operation,
+                  "Could not verify Mate conversation ownership.",
+                  cause,
+                ),
+              ),
+            )
+        : Effect.succeed(false);
     const ensureProviderEnabled = (provider: ProviderKind, operation: string) =>
       options?.providerIsEnabled
         ? options.providerIsEnabled(provider).pipe(
@@ -986,10 +1067,32 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             ),
           )
         : Effect.void;
-    const lifecycle = makeProviderLifecycleCoordinator();
+    const textBatchFlushers = new Map<ProviderKind, (threadId?: ThreadId) => Effect.Effect<void>>();
+    const flushRuntimeText = (threadId?: ThreadId) =>
+      Effect.suspend(() =>
+        Effect.forEach(Array.from(textBatchFlushers.values()), (flush) => flush(threadId), {
+          discard: true,
+        }),
+      );
+    const inheritedRuntimeGenerations = new Map<ThreadId, string>();
+    const lifecycleCoordinator = makeProviderLifecycleCoordinator();
+    const lifecycle: typeof lifecycleCoordinator = {
+      ...lifecycleCoordinator,
+      run: (threadId, operation, prepare, onLockTimeout) =>
+        lifecycleCoordinator.run(
+          threadId,
+          operation,
+          Effect.sync(() => inheritedRuntimeGenerations.delete(threadId)).pipe(
+            Effect.andThen(prepare ?? Effect.void),
+            Effect.andThen(flushRuntimeText(threadId)),
+          ),
+          onLockTimeout,
+        ),
+    };
     for (const binding of yield* directory.listBindings()) {
       if (binding.lifecycleGeneration !== undefined) {
         lifecycle.adoptCurrent(binding.threadId, binding.lifecycleGeneration);
+        inheritedRuntimeGenerations.set(binding.threadId, binding.lifecycleGeneration);
       }
     }
     const runtimeEventBufferCapacity = Math.max(
@@ -1003,6 +1106,8 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     const runtimeEventPubSub = yield* PubSub.bounded<PublishedRuntimeEvent>(
       runtimeEventBufferCapacity,
     );
+    let runtimeEventPublicationVersion = 0;
+    let runtimeEventFanoutJournalOnly = false;
     const runtimeEventProducerScope = yield* Scope.make("sequential");
     const runtimeIdleTimers = new Map<ThreadId, ReturnType<typeof setTimeout>>();
     const liveRuntimeTaskIds = new Map<ThreadId, Set<string>>();
@@ -1018,6 +1123,18 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       0,
       options?.runtimeIdleStopMs ?? PROVIDER_RUNTIME_IDLE_STOP_MS,
     );
+    const maxIdleProviderRuntimes = Math.max(
+      0,
+      Math.floor(options?.maxIdleRuntimes ?? MAX_IDLE_PROVIDER_RUNTIMES),
+    );
+    const runtimeIdleStartupGraceMs = Math.max(
+      0,
+      options?.runtimeIdleStartupGraceMs ?? DEFAULT_PROVIDER_RUNTIME_IDLE_STARTUP_GRACE_MS,
+    );
+    const idleReadyRuntimeOrder = new Map<ThreadId, symbol>();
+    const idleStartupArmedAt = new Map<ThreadId, number>();
+    let idleEvictionRecheckTimer: ReturnType<typeof setTimeout> | undefined;
+    let idleEvictionRecheckAt: number | undefined;
     let stopIdleRuntimeSession:
       | ((threadId: ThreadId, generation: symbol, cleanupStarted?: boolean) => void)
       | null = null;
@@ -1025,6 +1142,8 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     const invalidateRuntimeIdleGeneration = (threadId: ThreadId): symbol => {
       const generation = Symbol(String(threadId));
       runtimeIdleCleanupGenerations.delete(threadId);
+      idleReadyRuntimeOrder.delete(threadId);
+      idleStartupArmedAt.delete(threadId);
       runtimeIdleGenerations.set(threadId, generation);
       return generation;
     };
@@ -1036,6 +1155,8 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       if (generation === undefined || isRuntimeIdleGenerationCurrent(threadId, generation)) {
         runtimeIdleGenerations.delete(threadId);
         runtimeIdleCleanupGenerations.delete(threadId);
+        idleReadyRuntimeOrder.delete(threadId);
+        idleStartupArmedAt.delete(threadId);
       }
     };
 
@@ -1049,11 +1170,60 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       runtimeIdleTimers.delete(threadId);
     };
 
-    const scheduleRuntimeIdleStop = (threadId: ThreadId) => {
+    const scheduleIdleEvictionRecheck = (at: number) => {
+      if (idleEvictionRecheckAt !== undefined && idleEvictionRecheckAt <= at) return;
+      if (idleEvictionRecheckTimer) clearTimeout(idleEvictionRecheckTimer);
+      idleEvictionRecheckAt = at;
+      idleEvictionRecheckTimer = setTimeout(
+        () => {
+          idleEvictionRecheckTimer = undefined;
+          idleEvictionRecheckAt = undefined;
+          evictExcessIdleRuntimes();
+        },
+        Math.max(0, at - Date.now()),
+      );
+      idleEvictionRecheckTimer.unref();
+    };
+
+    const evictExcessIdleRuntimes = (excludeThreadId?: ThreadId) => {
+      if (runtimeIdleStopMs <= 0 || idleReadyRuntimeOrder.size <= maxIdleProviderRuntimes) {
+        return;
+      }
+      const now = Date.now();
+      let graceEndsAt: number | undefined;
+      for (const [candidateThreadId, candidateGeneration] of [...idleReadyRuntimeOrder.entries()]) {
+        if (idleReadyRuntimeOrder.size <= maxIdleProviderRuntimes) {
+          break;
+        }
+        if (candidateThreadId === excludeThreadId) {
+          continue;
+        }
+        const startupArmedAt = idleStartupArmedAt.get(candidateThreadId);
+        if (startupArmedAt !== undefined && now - startupArmedAt < runtimeIdleStartupGraceMs) {
+          const endsAt = startupArmedAt + runtimeIdleStartupGraceMs;
+          graceEndsAt = graceEndsAt === undefined ? endsAt : Math.min(graceEndsAt, endsAt);
+          continue;
+        }
+        idleReadyRuntimeOrder.delete(candidateThreadId);
+        idleStartupArmedAt.delete(candidateThreadId);
+        const timer = runtimeIdleTimers.get(candidateThreadId);
+        if (timer) {
+          clearTimeout(timer);
+          runtimeIdleTimers.delete(candidateThreadId);
+        }
+        stopIdleRuntimeSession?.(candidateThreadId, candidateGeneration);
+      }
+      if (graceEndsAt !== undefined && idleReadyRuntimeOrder.size > maxIdleProviderRuntimes) {
+        scheduleIdleEvictionRecheck(graceEndsAt);
+      }
+    };
+
+    const scheduleRuntimeIdleStop = (
+      threadId: ThreadId,
+      options?: { readonly startup?: boolean },
+    ) => {
+      const startupArmedAt = idleStartupArmedAt.get(threadId);
       clearRuntimeIdleTimer(threadId);
-      // A parent turn can finish while provider-native tasks keep running in
-      // the same subprocess. Those tasks own the runtime until the last one
-      // settles, even though the adapter session otherwise looks idle-ready.
       if ((liveRuntimeTaskIds.get(threadId)?.size ?? 0) > 0) {
         return;
       }
@@ -1063,12 +1233,19 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       }
 
       const generation = invalidateRuntimeIdleGeneration(threadId);
+      idleReadyRuntimeOrder.set(threadId, generation);
+      if (options?.startup === true) {
+        idleStartupArmedAt.set(threadId, startupArmedAt ?? Date.now());
+      }
       const timer = setTimeout(() => {
         runtimeIdleTimers.delete(threadId);
+        idleReadyRuntimeOrder.delete(threadId);
+        idleStartupArmedAt.delete(threadId);
         stopIdleRuntimeSession?.(threadId, generation);
       }, runtimeIdleStopMs);
       timer.unref();
       runtimeIdleTimers.set(threadId, timer);
+      evictExcessIdleRuntimes(maxIdleProviderRuntimes > 0 ? threadId : undefined);
     };
 
     const markRuntimeTaskLive = (threadId: ThreadId, taskId: string): void => {
@@ -1107,8 +1284,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               if (current?.size === 0) runtimeTaskSettlementWaiters.delete(threadId);
             }),
           ),
-          // A new task can become visible while the previous last task settles.
-          // Recheck before allowing credential rotation to stop the runtime.
           Effect.andThen(waitForLiveRuntimeTasksToSettle(threadId)),
         );
       });
@@ -1125,6 +1300,20 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
 
     const waitForRuntimeIdleStop = (threadId: ThreadId): Effect.Effect<void> =>
       Effect.promise(() => runtimeIdleStopsInFlight.get(threadId) ?? Promise.resolve());
+
+    const acquireRuntimeIdleStopFence = (threadId: ThreadId): (() => void) => {
+      let release!: () => void;
+      const fence = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      runtimeIdleStopsInFlight.set(threadId, fence);
+      return () => {
+        if (runtimeIdleStopsInFlight.get(threadId) === fence) {
+          runtimeIdleStopsInFlight.delete(threadId);
+        }
+        release();
+      };
+    };
 
     const targetedChildInterruptKey = (
       threadId: ThreadId,
@@ -1202,18 +1391,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       readonly providerInstanceId?: string | undefined;
       readonly modelSelection?: ModelSelection | undefined;
       readonly providerOptions?: ProviderStartOptions | undefined;
-      /**
-       * "instance" (default) lets settings-derived instance options override the
-       * caller's options (browser-supplied options must not beat the server).
-       * "caller" preserves persisted legacy launch options during recovery/fork,
-       * where the session's recorded options are the source of truth.
-       */
       readonly providerOptionsPrecedence?: "instance" | "caller";
-      /**
-       * Disabled instances must not start new sessions, but stop/cleanup paths
-       * still need to resolve them to tear down runtimes and bindings that were
-       * created before the instance was disabled.
-       */
       readonly allowDisabled?: boolean;
     }) =>
       Effect.gen(function* () {
@@ -1260,19 +1438,22 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             `Model selection provider '${input.modelSelection.provider}' does not match provider instance '${instance.instanceId}' driver '${instance.driver}'.`,
           );
         }
+        const configuredOptions = providerStartOptionsFromInstance(instance);
         return {
           instance,
+          compactionOptions:
+            settings.backgroundCompactionEnabled &&
+            (instance.driver === "codex" || instance.driver === "claudeAgent")
+              ? { backgroundCompactionEnabled: true }
+              : {},
           modelSelection: modelSelectionForInstance(input.modelSelection, instance),
+          // Pi loads an SDK in-process. Session input, including old bindings, cannot select it.
           providerOptions:
-            input.providerOptionsPrecedence === "caller"
-              ? mergeProviderStartOptions(
-                  providerStartOptionsFromInstance(instance),
-                  input.providerOptions,
-                )
-              : mergeProviderStartOptions(
-                  input.providerOptions,
-                  providerStartOptionsFromInstance(instance),
-                ),
+            instance.driver === "pi"
+              ? configuredOptions
+              : input.providerOptionsPrecedence === "caller"
+                ? mergeProviderStartOptions(configuredOptions, input.providerOptions)
+                : mergeProviderStartOptions(input.providerOptions, configuredOptions),
         } as const;
       });
 
@@ -1282,6 +1463,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       options?: { readonly scheduleIdleStopOnSuccess?: boolean },
     ): Effect.Effect<A, E | ProviderValidationError, R> =>
       Effect.suspend(() => {
+        inheritedRuntimeGenerations.delete(threadId);
         const waitForInterruptionFence = waitForCurrentInterruptionFence(threadId).pipe(
           Effect.flatMap((interruptionFence) =>
             interruptionFence?.failure
@@ -1296,12 +1478,14 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         );
         const existingIdleStop = runtimeIdleStopsInFlight.get(threadId);
         const displacedIdleStop = existingIdleStop !== undefined || runtimeIdleTimers.has(threadId);
-        const waitForExistingIdleStop =
-          existingIdleStop !== undefined ? Effect.promise(() => existingIdleStop) : Effect.void;
+        const claimIdleWork: Effect.Effect<void> = Effect.suspend(() => {
+          const stop = runtimeIdleStopsInFlight.get(threadId);
+          return stop
+            ? Effect.promise(() => stop).pipe(Effect.andThen(claimIdleWork))
+            : Effect.sync(() => clearRuntimeIdleTimer(threadId));
+        });
         return waitForInterruptionFence.pipe(
-          Effect.andThen(waitForExistingIdleStop),
-          Effect.tap(() => Effect.sync(() => clearRuntimeIdleTimer(threadId))),
-          Effect.flatMap(() => waitForRuntimeIdleStop(threadId)),
+          Effect.andThen(claimIdleWork),
           Effect.flatMap(() => effect),
           Effect.onExit((exit) =>
             Exit.isSuccess(exit)
@@ -1341,6 +1525,8 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           return;
         case "session.started":
         case "thread.started":
+          scheduleRuntimeIdleStop(event.threadId, { startup: true });
+          return;
         case "turn.completed":
         case "turn.aborted":
           scheduleRuntimeIdleStop(event.threadId);
@@ -1359,8 +1545,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           return;
         case "session.exited":
           clearLiveRuntimeTasks(event.threadId);
-          // Adapters may emit this before descendant cleanup is verified.
-          // An owned idle teardown must keep its retry until the barrier passes.
           if (runtimeIdleCleanupGenerations.has(event.threadId)) {
             return;
           }
@@ -1380,6 +1564,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             return Effect.succeed(event);
           }
           if (binding.provider !== event.provider) {
+            if (event.type === "task.completed") {
+              return Effect.succeed(event);
+            }
             return Effect.logWarning("dropping provider event from stale provider binding", {
               threadId: event.threadId,
               eventProvider: event.provider,
@@ -1394,6 +1581,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             bindingInstanceId !== undefined &&
             event.providerInstanceId !== bindingInstanceId
           ) {
+            if (event.type === "task.completed") {
+              return Effect.succeed(event);
+            }
             return Effect.logWarning("dropping provider event from stale provider instance", {
               threadId: event.threadId,
               provider: event.provider,
@@ -1447,7 +1637,19 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       PubSub.publish(runtimeEventPubSub, {
         event,
         ...(persisted === undefined ? {} : { persisted }),
-      }).pipe(Effect.asVoid);
+      }).pipe(
+        Effect.map((published) => {
+          if (published) runtimeEventPublicationVersion += 1;
+        }),
+        Effect.catchCauseIf(
+          (cause) =>
+            persisted !== undefined &&
+            runtimeEventFanoutJournalOnly &&
+            PubSub.isShutdownUnsafe(runtimeEventPubSub) &&
+            Cause.hasInterruptsOnly(cause),
+          () => Effect.void,
+        ),
+      );
 
     const upsertSessionBinding = (
       session: ProviderSession,
@@ -1456,6 +1658,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         readonly lifecycleGeneration?: string;
         readonly modelSelection?: unknown;
         readonly providerOptions?: unknown;
+        readonly codexImportHome?: string;
         readonly enableComputerControl?: boolean;
         readonly autoApproveSynaraTools?: boolean;
         readonly additionalDirectories?: ReadonlyArray<string>;
@@ -1542,14 +1745,77 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
 
     let runtimeCursorWriteVersion = 0;
     let shutdownStartedAt: string | undefined;
+    let acceptingProviderWork = true;
+    let activeProviderWork = 0;
+    const activeProviderFibers = new Set<Fiber.Fiber<unknown, unknown>>();
+    const providerWorkDrained = yield* Deferred.make<void>();
+    const withProviderWork = <A, E, R>(
+      operation: string,
+      work: Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E | ProviderValidationError, R> =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.suspend<A, E | ProviderValidationError, R>(() => {
+          if (!acceptingProviderWork)
+            return Effect.fail(toValidationError(operation, "Provider runtime is closing"));
+          activeProviderWork += 1;
+          return Effect.gen(function* () {
+            const fiber = yield* work.pipe(Effect.interruptible, Effect.forkChild);
+            activeProviderFibers.add(fiber);
+            if (!acceptingProviderWork) yield* Fiber.interrupt(fiber);
+            return yield* restore(Fiber.join(fiber)).pipe(
+              Effect.ensuring(Fiber.interrupt(fiber)),
+              Effect.ensuring(Effect.sync(() => activeProviderFibers.delete(fiber))),
+            );
+          }).pipe(
+            Effect.ensuring(
+              Effect.gen(function* () {
+                activeProviderWork -= 1;
+                if (!acceptingProviderWork && activeProviderWork === 0)
+                  yield* Deferred.succeed(providerWorkDrained, undefined);
+              }),
+            ),
+          );
+        }),
+      );
+    let shutdownRetryDeadline: number | undefined;
+    let shutdownSessionExits:
+      | {
+          readonly pending: Map<
+            ThreadId,
+            {
+              readonly provider: ProviderSession["provider"];
+              readonly generation: string | undefined;
+            }
+          >;
+          readonly drained: Deferred.Deferred<void>;
+        }
+      | undefined;
+    const recordShutdownSessionExit = (event: ProviderRuntimeEvent): Effect.Effect<void> =>
+      Effect.sync(() => {
+        if (
+          event.type !== "session.exited" ||
+          isSubagentChildRuntimeEvent(event) ||
+          !shutdownSessionExits
+        )
+          return;
+        const expected = shutdownSessionExits.pending.get(event.threadId);
+        if (
+          !expected ||
+          expected.provider !== event.provider ||
+          expected.generation !== event.lifecycleGeneration
+        ) {
+          return;
+        }
+        shutdownSessionExits.pending.delete(event.threadId);
+        if (shutdownSessionExits.pending.size === 0) {
+          Deferred.doneUnsafe(shutdownSessionExits.drained, Effect.void);
+        }
+      });
     const latestRuntimeCursorWriteByThread = new Map<
       ThreadId,
       { readonly version: number; readonly resumeCursor: unknown }
     >();
 
-    // Runtime events are where adapters surface provider-native ids. Capture
-    // the live cursor before queueing the durable write so shutdown cannot
-    // delete the adapter session while an earlier event is waiting on SQLite.
     const captureResumeCursorFromActiveSession = (
       event: ProviderRuntimeEvent,
     ): Effect.Effect<unknown | null | undefined> => {
@@ -1582,15 +1848,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       );
     };
 
-    // Turn ids whose terminal runtime event has already been observed, keyed by
-    // thread. sendTurn consults this immediately before its post-dispatch
-    // "running" upsert: a turn that settles before that write lands (e.g. a
-    // pre-start cancellation) must not be re-marked as running afterwards.
-    // A single slot per thread is not enough — sendTurn is not serialized per
-    // thread, so overlapping sends can both settle pre-write and the second
-    // completion would evict the first turn's marker before its send checked
-    // it. Markers are retained only while dispatches are in flight, and each
-    // sendTurn consumes its own marker.
+    // A turn that settles before sendTurn's running upsert must not be re-marked running; sends overlap, so keep a set per thread.
     const recentlyCompletedTurnsByThread = new Map<ThreadId, Set<string>>();
     const recordRecentlyCompletedTurn = (threadId: ThreadId, turnId: string): void => {
       let turns = recentlyCompletedTurnsByThread.get(threadId);
@@ -1613,12 +1871,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       return true;
     };
 
-    // Serializes binding writes for a thread between the runtime-event handler
-    // and sendTurn's post-dispatch write. Without it a terminal event could
-    // land between sendTurn's settled-turn check and its "running" upsert and
-    // still be overwritten. Lifecycle events are low-frequency, so a per-thread
-    // mutex adds no meaningful contention. Queue registration is synchronous,
-    // so concurrent callers cannot mint two locks or overtake an earlier write.
+    // Serializes binding writes so a terminal event cannot land between sendTurn's settled check and its running upsert.
     const bindingWriteLock = makeKeyedLock<ThreadId>();
     const withBindingWriteLock = bindingWriteLock.withLock;
 
@@ -1628,7 +1881,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       readonly providerInstanceId?: ProviderRuntimeBinding["providerInstanceId"];
       readonly turnId: string;
       readonly generation: number;
-      /** Lifecycle generation that owned the dispatch; persisted atomically. */
       readonly lifecycleGeneration?: string;
       readonly resumeCursor?: unknown;
       readonly modelSelection?: unknown;
@@ -1712,9 +1964,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       return withBindingWriteLock(
         input.threadId,
         Effect.gen(function* () {
-          // Older successful results stay retained while newer invocations are
-          // unresolved. If every newer generation fails, settlement promotes
-          // the newest retained result through this same persistence path.
           if (getDispatchState(input.threadId).latestGeneration !== input.generation) {
             return;
           }
@@ -1722,11 +1971,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           const enableComputerControl =
             Option.isSome(existingBinding) &&
             readPersistedComputerControl(existingBinding.value.runtimePayload);
-          // The row must keep the generation that owned this dispatch alongside
-          // the computer-control flag, atomically with the turn intent write.
-          // A retained older dispatch settling after a lifecycle rotation must
-          // never regress the row: only persist a generation that is still
-          // current.
+          // Persist only a generation that is still current, so a delayed older dispatch never regresses the row.
           const dispatchLifecycleGeneration =
             input.lifecycleGeneration !== undefined &&
             lifecycle.currentGeneration(input.threadId) === input.lifecycleGeneration
@@ -1741,10 +1986,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           }
           persistenceAttempted = true;
           if (completedBeforePersistence) {
-            // An existing row may already belong to a newer overlapping turn;
-            // the delayed result must not overwrite any of its metadata. With
-            // no row, preserve the live-fallback behavior by creating an
-            // explicitly stopped binding from the settled dispatch result.
             if (Option.isSome(existingBinding)) {
               markPersistenceSucceeded(false);
               return;
@@ -1775,9 +2016,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             return;
           }
 
-          // Clear again under the binding lock. This orders active-turn writes
-          // against terminal-event scheduling even if dispatch took long
-          // enough for an older terminal event to arrive in the meantime.
           clearRuntimeIdleTimer(input.threadId);
           yield* directory.upsert({
             threadId: input.threadId,
@@ -1854,12 +2092,16 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     const updateSessionBindingFromRuntimeEvent = (
       event: ProviderRuntimeEvent,
     ): Effect.Effect<void> => {
-      // Subagent-scoped events carry the parent thread id with the child
-      // identity in providerRefs. Their turn/session lifecycle belongs to the
-      // child thread and must not touch the parent binding — a stopped
-      // subagent would otherwise clear the parent's active turn and break
-      // main-thread interrupts for the rest of the turn.
+      // A subagent's tasks run in the launching thread's runtime and must count as live work, or idle teardown stops that runtime.
       if (event.providerRefs?.providerParentThreadId !== undefined) {
+        if (
+          event.type === "task.started" ||
+          event.type === "task.progress" ||
+          event.type === "task.updated" ||
+          event.type === "task.completed"
+        ) {
+          reconcileRuntimeIdleTimer(event);
+        }
         return Effect.void;
       }
       switch (event.type) {
@@ -1906,17 +2148,13 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               event.lifecycleGeneration !== undefined &&
               binding.lifecycleGeneration !== event.lifecycleGeneration
             ) {
-              // The pump gate lets a stale terminal event through only when it
-              // can safely settle the thread: no current generation exists, or
-              // the event still names the turn the binding has active. Mirror
-              // that acceptance here, otherwise the accepted event is journaled
-              // and published but the durable binding keeps the dead turn active
-              // forever and the thread stays a reconciliation candidate.
+              // Mirror the pump gate's acceptance here, or the accepted event is published but the binding keeps the dead lifecycle state.
+              const boundActiveTurnId = runtimeActiveTurnId(binding.runtimePayload);
               const staleTerminalSettlesThread =
                 isTerminalRuntimeEvent(event) &&
                 (lifecycle.currentGeneration(event.threadId) === undefined ||
-                  (event.turnId !== undefined &&
-                    runtimeActiveTurnId(binding.runtimePayload) === String(event.turnId)));
+                  binding.lifecycleGeneration === event.lifecycleGeneration ||
+                  (event.turnId !== undefined && boundActiveTurnId === String(event.turnId)));
               if (!staleTerminalSettlesThread) {
                 return;
               }
@@ -1985,9 +2223,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             const lastError = runtimeLastErrorForEvent(event);
             const resumeCursor = liveResumeCursor ?? binding.resumeCursor;
             const eventStatus = runtimeStatusForEvent(event, activeTurnId);
-            // Cursor capture happens before the write lock. An event that began
-            // before shutdown can therefore queue behind the stopped snapshot;
-            // retain its cursor without reviving the durable runtime state.
             const preserveShutdownStop =
               shutdownStartedAt !== undefined && eventStatus === "running";
 
@@ -2022,9 +2257,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             if (event.type === "session.exited") {
               const dispatchState = dispatchStateByThread.get(event.threadId);
               if (dispatchState) {
-                // Invalidate adapter calls that were already in flight when the
-                // session exited, then retain only the generations needed for
-                // their eventual settlement/cleanup.
                 dispatchState.latestGeneration = dispatchState.nextGeneration + 1;
                 dispatchState.nextGeneration = dispatchState.latestGeneration;
                 dispatchState.outstandingTurnIds.clear();
@@ -2073,6 +2305,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                     }).pipe(
                       Effect.andThen(updateSessionBindingFromRuntimeEvent(canonicalEvent)),
                       Effect.andThen(publishRuntimeEvent(canonicalEvent, persisted)),
+                      Effect.andThen(recordShutdownSessionExit(canonicalEvent)),
                       Effect.andThen(scheduleRetiredGatewaySessionRecovery(canonicalEvent)),
                     ),
                   ),
@@ -2085,44 +2318,36 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             lifecycle.currentGeneration(event.threadId) !== event.lifecycleGeneration
           ) {
             const currentGeneration = lifecycle.currentGeneration(event.threadId);
-            // A stale-generation event is normally noise from a superseded
-            // session, but settling events are the exception: they are the
-            // only signal that can close out state whose runtime died after
-            // its generation was rotated or retired (a stop, a recovery, or an
-            // idle retire).
-            //
-            // Terminal events settle the turn/session. Dropping them strands
-            // the thread "working" with a dead runtime until the reconciler or
-            // an app restart intervenes, and silently discards the very error
-            // that explains the death.
-            //
-            // Interaction resolutions (`user-input.resolved`,
-            // `request.resolved`) settle a durable pending approval/user-input
-            // row. A runtime that is torn down mid-turn (a Stop) cancels its
-            // outstanding requests during teardown, and the generation has
-            // already rotated by then — so this event is the only chance to
-            // close the row. Dropping it left `projection_pending_interactions`
-            // 'pending' forever: the sidebar showed "Awaiting Input" on an idle
-            // thread and every answer failed with no session bound. This is
-            // safe because the projection's resolved branch only applies a
-            // resolution when the existing row's lifecycleGeneration matches
-            // the event's, so a stale resolution can never clobber a newer
-            // generation's row.
-            //
-            // A stale settling event is let through when either:
-            //  - no current generation exists (nothing newer can be corrupted
-            //    by settling the old session's state), or
-            //  - the event still names the turn the binding considers active
-            //    (a newer epoch has not started a different turn, so settling
-            //    this turn cannot clobber newer state).
+            // Stale-generation settling events (terminals, interaction resolutions) must pass, or dead runtimes leave threads working and rows pending.
             const staleEventIsSettling =
-              isStaleSettlingRuntimeEvent(event) &&
-              (currentGeneration === undefined || event.turnId !== undefined);
+              (isStaleSettlingRuntimeEvent(event) || event.type === "item.completed") &&
+              (currentGeneration === undefined ||
+                event.turnId !== undefined ||
+                (isTerminalRuntimeEvent(event) && !isSubagentChildRuntimeEvent(event)));
+            if (event.type === "task.completed") {
+              return Effect.logInfo("provider.session.stale_generation_terminal_event_accepted", {
+                threadId: event.threadId,
+                provider: event.provider,
+                eventType: event.type,
+                eventLifecycleGeneration: event.lifecycleGeneration,
+                currentLifecycleGeneration: currentGeneration,
+              }).pipe(Effect.andThen(() => journalAndPublish(canonicalEvent)));
+            }
+            if (
+              currentGeneration !== undefined &&
+              isSubagentChildRuntimeEvent(event) &&
+              staleEventIsSettling
+            ) {
+              return Effect.logInfo("provider.session.stale_generation_terminal_event_accepted", {
+                threadId: event.threadId,
+                provider: event.provider,
+                eventType: event.type,
+                eventLifecycleGeneration: event.lifecycleGeneration,
+                currentLifecycleGeneration: currentGeneration,
+              }).pipe(Effect.andThen(() => journalAndPublish(canonicalEvent)));
+            }
             if (!staleEventIsSettling) {
-              // Warn, not debug: a persistent mismatch silently discards every
-              // runtime event for the thread — the provider runs, the UI shows
-              // nothing, and the runtime reconciler later settles the turn as
-              // interrupted. This log line is the only way to see it happening.
+              // Warn, not debug: a persistent generation mismatch silently drops every runtime event for the thread.
               return Effect.logWarning("provider.session.stale_generation_event_ignored", {
                 threadId: event.threadId,
                 provider: event.provider,
@@ -2132,16 +2357,18 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               });
             }
             if (currentGeneration !== undefined) {
-              // A newer generation exists: only accept the stale settling event
-              // when it still names the turn the binding has active. If the
-              // binding already moved on (or is gone), keep dropping it.
               return directory.getBinding(event.threadId).pipe(
                 Effect.flatMap((maybeBinding) => {
                   const binding = Option.getOrUndefined(maybeBinding);
                   const boundActiveTurnId = binding
                     ? runtimeActiveTurnId(binding.runtimePayload)
                     : undefined;
-                  if (binding === undefined || boundActiveTurnId !== String(event.turnId)) {
+                  const canSettleBinding =
+                    binding !== undefined &&
+                    ((isTerminalRuntimeEvent(event) &&
+                      binding.lifecycleGeneration === event.lifecycleGeneration) ||
+                      (event.turnId !== undefined && boundActiveTurnId === String(event.turnId)));
+                  if (!canSettleBinding) {
                     return Effect.logWarning("provider.session.stale_generation_event_ignored", {
                       threadId: event.threadId,
                       provider: event.provider,
@@ -2163,9 +2390,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 }),
               );
             }
-            // No current generation and the event settles state: fall through
-            // so the stale session's exit/error/resolution settles the binding
-            // and projection.
           }
           return journalAndPublish(canonicalEvent);
         }),
@@ -2174,6 +2398,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     const recoverSessionForThread = (input: {
       readonly binding: ProviderRuntimeBinding;
       readonly operation: string;
+      readonly interactiveChat?: ProviderInteractiveChat;
     }) =>
       Effect.gen(function* () {
         const threadId = input.binding.threadId;
@@ -2193,40 +2418,35 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             ),
           );
 
-        // Keep the retiring runtime's generation current until all of its
-        // background work has settled and authority is renewed or the process
-        // is stopped. Otherwise its terminal task event would be rejected as
-        // stale and this drain
-        // could wait forever.
+        // Keep the retiring runtime's generation current until its background work settles, or its terminal task event is rejected as stale.
         const renewedAdapter = yield* lifecycle.runCurrent(threadId, () =>
           Effect.gen(function* () {
             let binding = yield* getCurrentBinding();
+            let adapter = yield* getAdapterForBinding(binding);
             const requiresCredentialRotation =
               runtimePayloadRecord(binding.runtimePayload)[
                 AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED
-              ] === true;
+              ] === true || (yield* adapterReportsRetiredGatewayCredential(adapter, threadId));
             if (!requiresCredentialRotation) {
               return;
             }
 
-            let adapter = yield* getAdapterForBinding(binding);
             if (!(yield* adapter.hasSession(threadId))) {
               return;
             }
 
             yield* waitForLiveRuntimeTasksToSettle(threadId);
 
-            // The drain may have waited for a while. Re-read all durable
-            // routing state before stopping anything.
             binding = yield* getCurrentBinding();
+            adapter = yield* getAdapterForBinding(binding);
             if (
               runtimePayloadRecord(binding.runtimePayload)[
                 AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED
-              ] !== true
+              ] !== true &&
+              !(yield* adapterReportsRetiredGatewayCredential(adapter, threadId))
             ) {
               return;
             }
-            adapter = yield* getAdapterForBinding(binding);
             if (!(yield* adapter.hasSession(threadId))) {
               return;
             }
@@ -2245,6 +2465,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 }),
               );
             }
+            inheritedRuntimeGenerations.delete(threadId);
             if (
               adapter.renewAgentGatewayCredential &&
               (yield* adapter.renewAgentGatewayCredential(threadId))
@@ -2294,6 +2515,17 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   }
                 : {}),
             });
+            const codexImportHome = codexImportHomeForBinding(binding);
+            if (
+              binding.provider === "codex" &&
+              !codexImportHome &&
+              (yield* isMateCoordinator(threadId, input.operation))
+            ) {
+              return yield* toValidationError(
+                input.operation,
+                "Start the Mate chat before resuming it privately.",
+              );
+            }
             const currentContinuationIdentity =
               hasPersistedResumeCursor && binding.provider === resolved.instance.driver
                 ? yield* prepareContinuationIdentityForCompatibility({
@@ -2301,6 +2533,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                     provider: resolved.instance.driver,
                     providerOptions: resolved.providerOptions,
                     persistedIdentity: readPersistedContinuationIdentity(binding.runtimePayload),
+                    ...(codexImportHome ? { codexImportHome } : {}),
                   })
                 : undefined;
             const canReusePersistedResumeCursor =
@@ -2352,10 +2585,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               (session) => session.threadId === threadId,
             );
 
-            // A concurrent recovery may have won between the drain and restart
-            // phases. Adopt its fresh runtime instead of replacing it again.
             if (
               activeSession &&
+              (yield* providerAdapter.hasSession(threadId)) &&
               !requiresCredentialRotation &&
               sessionMatchesProviderInstance(
                 activeSession,
@@ -2413,8 +2645,12 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             yield* ensureProviderEnabled(resolved.instance.driver, input.operation);
 
             const resumeStartInput = {
+              ...resolved.compactionOptions,
               threadId,
               provider: resolved.instance.driver,
+              ...(resolved.instance.driver === "claudeAgent" && input.interactiveChat
+                ? { interactiveChat: input.interactiveChat }
+                : {}),
               providerInstanceId: resolved.instance.instanceId,
               lifecycleGeneration: lease.generation,
               ...(persistedCwd ? { cwd: persistedCwd } : {}),
@@ -2426,13 +2662,19 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 ? { additionalDirectories: persistedAdditionalDirectories }
                 : {}),
               ...(canReusePersistedResumeCursor ? { resumeCursor: binding.resumeCursor } : {}),
+              ...(codexImportHome ? { codexImportHome } : {}),
               ...(expectedCodexContinuationGeneration
                 ? { expectedCodexContinuationGeneration }
                 : {}),
               runtimeMode: binding.runtimeMode ?? "full-access",
             };
-            // Prompt construction has already happened here. Only explicit startup
-            // may replace lost native history and request a transcript recap.
+            if (shutdownStartedAt !== undefined) {
+              return yield* toValidationError(
+                input.operation,
+                "The provider service is shutting down.",
+              );
+            }
+            inheritedRuntimeGenerations.delete(threadId);
             const resumed = yield* adapter.startSession(resumeStartInput);
             if (resumed.provider !== adapter.provider) {
               return yield* toValidationError(
@@ -2455,6 +2697,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 ...(persistedAutoApproveSynaraTools ? { autoApproveSynaraTools: true } : {}),
                 additionalDirectories: persistedAdditionalDirectories,
                 launchOptionsAuthoritative: true,
+                ...(codexImportHome ? { codexImportHome } : {}),
               }).pipe(
                 Effect.andThen(
                   requiresCredentialRotation
@@ -2490,18 +2733,18 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       }
 
       return Effect.suspend(() => {
-        if (retiredGatewaySessionRecoveries.has(event.threadId)) {
+        if (
+          shutdownStartedAt !== undefined ||
+          retiredGatewaySessionRecoveries.has(event.threadId)
+        ) {
           return Effect.void;
         }
         retiredGatewaySessionRecoveries.add(event.threadId);
 
         return Effect.gen(function* () {
-          // The terminal event is already durable and published. Rotate the
-          // retired bearer now, while the user is reading the response, so the
-          // next turn does not pay for process teardown and thread/resume.
           yield* Effect.yieldNow;
           const binding = Option.getOrUndefined(yield* directory.getBinding(event.threadId));
-          if (!binding) return;
+          if (!binding || shutdownStartedAt !== undefined) return;
           yield* recoverSessionForThread({
             binding,
             operation: "ProviderService.proactiveGatewayCredentialRotation",
@@ -2525,17 +2768,21 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       });
     };
 
-    // Each Adapter has one supervised journal-first pump. Per-event retry holds
-    // the current queue item until durable acceptance succeeds; stream restart
-    // covers unexpected completion/defects without provider-specific fallbacks.
-    // Start the pumps only after proactive recovery is installed so even an
-    // immediately queued terminal event can schedule credential rotation.
+    // Start the pumps only after proactive recovery is installed so a queued terminal event can schedule credential rotation.
     yield* Effect.forEach(adapters, (adapter) =>
       runProviderRuntimeEventPump({
         provider: adapter.provider,
         stream: adapter.streamEvents,
+        batchAssistantText:
+          options?.persistRuntimeEvent !== undefined &&
+          adapter.runtimeEventDelivery === "fresh-ids-once",
+        onTextBatchFlusher: (flush) => {
+          if (flush === undefined) textBatchFlushers.delete(adapter.provider);
+          else textBatchFlushers.set(adapter.provider, flush);
+        },
         processEvent: processRuntimeEvent,
         updateHealth: runtimeEventPumpHealth.update,
+        shutdownRetryDeadline: () => shutdownRetryDeadline,
         isPermanentFailure: (cause) =>
           Option.match(Cause.findErrorOption(cause), {
             onNone: () => false,
@@ -2559,12 +2806,31 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           adapters,
           (adapter) =>
             adapter.listSessions().pipe(
-              Effect.map((sessions) => {
+              Effect.flatMap((sessions) => {
                 const session = sessions.find((candidate) => candidate.threadId === threadId);
-                return session ? { adapter, session } : null;
+                return session
+                  ? adapter
+                      .hasSession(threadId)
+                      .pipe(Effect.map((active) => (active ? { adapter, session } : null)))
+                  : Effect.succeed(null);
               }),
               Effect.orElseSucceed(() => null),
             ),
+          { concurrency: "unbounded" },
+        );
+        return matches.find((match) => match !== null) ?? null;
+      });
+
+    const findRetainedAdapter = (threadId: ThreadId) =>
+      Effect.gen(function* () {
+        const matches = yield* Effect.forEach(
+          adapters,
+          (adapter) =>
+            adapter.hasRetainedSession
+              ? adapter
+                  .hasRetainedSession(threadId)
+                  .pipe(Effect.map((retained) => (retained ? adapter : null)))
+              : Effect.succeed(null),
           { concurrency: "unbounded" },
         );
         return matches.find((match) => match !== null) ?? null;
@@ -2605,6 +2871,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             if (!staleSession) {
               return;
             }
+            inheritedRuntimeGenerations.delete(input.threadId);
             yield* adapter.stopSession(input.threadId).pipe(
               Effect.catchCause((cause) =>
                 Effect.logWarning("provider.session.stop-stale-failed", {
@@ -2642,20 +2909,13 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       readonly threadId: ThreadId;
       readonly operation: string;
       readonly allowRecovery: boolean;
-      /** Stop/cleanup paths must still route sessions of disabled instances. */
+      readonly interactiveChat?: ProviderInteractiveChat;
       readonly allowDisabled?: boolean;
-      /**
-       * Stop/cleanup paths must also tear down runtimes whose provider
-       * instance was deleted from settings; those route by the persisted
-       * binding (or live session) instead of failing instance resolution.
-       */
       readonly allowDeleted?: boolean;
     }) =>
       Effect.gen(function* () {
         const binding = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
         if (!binding) {
-          // Startup extension prompts can fire before startSession has persisted
-          // the provider binding, but the adapter already owns a live session.
           const live = yield* findLiveSession(input.threadId);
           if (live) {
             const liveProviderInstanceId = live.session.providerInstanceId ?? live.session.provider;
@@ -2756,20 +3016,15 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         const requiresCredentialRotation =
           runtimePayloadRecord(binding.runtimePayload)[
             AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED
-          ] === true;
-        // A live adapter session whose persisted generation no longer matches
-        // the thread's current generation is a zombie: its runtime events are
-        // rejected by the stale-generation gate, so a turn routed into it can
-        // produce no visible output and the thread appears wedged. Recovery-
-        // capable callers (turn sends) must replace it instead of fast-pathing
-        // into it. Control-plane callers (interrupts, responses) keep routing
-        // to the live session — stopping a wedged runtime is the user's escape
-        // hatch and must keep working.
+          ] === true ||
+          (yield* adapterReportsRetiredGatewayCredential(providerAdapter, input.threadId));
+        // A live session with a stale generation is a zombie whose events are dropped; turn sends must replace it, control calls keep routing.
         const bindingMatchesCurrentGeneration =
           binding.lifecycleGeneration === undefined ||
           binding.lifecycleGeneration === lifecycle.currentGeneration(input.threadId);
         if (
           activeSession !== undefined &&
+          (yield* providerAdapter.hasSession(input.threadId)) &&
           sessionMatchesProviderInstance(
             activeSession,
             routedProviderInstanceId,
@@ -2803,7 +3058,11 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         }
 
         return {
-          adapter: yield* recoverSessionForThread({ binding, operation: input.operation }),
+          adapter: yield* recoverSessionForThread({
+            binding,
+            operation: input.operation,
+            ...(input.interactiveChat ? { interactiveChat: input.interactiveChat } : {}),
+          }),
           providerInstanceId: routedProviderInstanceId,
           isActive: true,
           lifecycleGeneration: lifecycle.currentGeneration(input.threadId),
@@ -2840,13 +3099,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           threadId,
           provider: resolvedProvider,
         };
-        // Reject disabled providers before waiting on lifecycle work, then
-        // check again immediately before spawning in case settings changed.
         yield* ensureProviderEnabled(resolvedProvider, "ProviderService.startSession");
-        // An explicit start is the recovery authority for a failed retirement,
-        // but it must never interleave with one still in progress. Capture the
-        // exact settled fence so this replacement cannot delete a newer fence
-        // that was published while provider startup was running.
         const replacementFence = yield* waitForCurrentInterruptionFence(threadId);
         clearRuntimeIdleTimer(threadId);
         yield* waitForRuntimeIdleStop(threadId);
@@ -2879,9 +3132,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             });
             return { resolved, persistedProviderInstanceId, persistedProviderOptions } as const;
           });
-        // Resolve the instance up front so the driver's adapter can prepare a
-        // session replacement before the lifecycle lock is taken. The lifecycle
-        // re-resolves against the then-current binding and rejects a driver change.
         const { resolved: initialResolved } = yield* resolveStartInstance(
           Option.getOrUndefined(yield* directory.getBinding(threadId)),
         );
@@ -2925,26 +3175,27 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   `Provider instance '${resolved.instance.instanceId}' changed while its session was starting.`,
                 );
               }
-              const hasExplicitResumeCursor = input.resumeCursor !== undefined;
-              const currentContinuationIdentity =
-                (hasExplicitResumeCursor && resolved.instance.driver === "codex") ||
-                (persistedBinding !== undefined &&
-                  persistedBinding.provider === resolved.instance.driver)
-                  ? yield* prepareContinuationIdentityForCompatibility({
-                      operation: "ProviderService.startSession",
-                      provider: resolved.instance.driver,
-                      providerOptions: resolved.providerOptions,
-                      persistedIdentity: readPersistedContinuationIdentity(
-                        persistedBinding?.runtimePayload,
-                      ),
-                      ...(hasExplicitResumeCursor && resolved.instance.driver === "codex"
-                        ? { explicitResume: true }
-                        : {}),
-                    })
-                  : undefined;
-              const bindingMatchesResolvedInstance =
+              const freshAccountHandoff =
+                outcomeOptions?.startFreshForAccountHandoff === true &&
                 persistedBinding?.provider === resolved.instance.driver &&
-                persistedProviderInstanceId === resolved.instance.instanceId;
+                persistedProviderInstanceId !== resolved.instance.instanceId;
+              const boundPrivateHome =
+                resolved.instance.driver === "codex"
+                  ? codexImportHomeForBinding(persistedBinding)
+                  : undefined;
+              const startPrivateMate =
+                resolved.instance.driver === "codex" &&
+                !boundPrivateHome &&
+                (yield* isMateCoordinator(threadId, "ProviderService.startSession"));
+              const codexImportHome = startPrivateMate
+                ? options?.codexImportHome
+                : boundPrivateHome;
+              if (startPrivateMate && !codexImportHome) {
+                return yield* toValidationError(
+                  "ProviderService.startSession",
+                  "Private Codex storage is unavailable.",
+                );
+              }
               const exactPersistedLaunchMatch =
                 persistedBinding !== undefined &&
                 persistedLaunchMatchesExactly({
@@ -2954,6 +3205,29 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   providerOptions: resolved.providerOptions,
                   credentialsFingerprintKey,
                 });
+              const freshContinuation =
+                freshAccountHandoff || (startPrivateMate && exactPersistedLaunchMatch);
+              const hasExplicitResumeCursor = input.resumeCursor !== undefined;
+              const currentContinuationIdentity =
+                !freshContinuation &&
+                ((hasExplicitResumeCursor && resolved.instance.driver === "codex") ||
+                  persistedBinding?.provider === resolved.instance.driver)
+                  ? yield* prepareContinuationIdentityForCompatibility({
+                      operation: "ProviderService.startSession",
+                      provider: resolved.instance.driver,
+                      providerOptions: resolved.providerOptions,
+                      persistedIdentity: readPersistedContinuationIdentity(
+                        persistedBinding?.runtimePayload,
+                      ),
+                      ...(codexImportHome ? { codexImportHome } : {}),
+                      ...(hasExplicitResumeCursor && resolved.instance.driver === "codex"
+                        ? { explicitResume: true }
+                        : {}),
+                    })
+                  : undefined;
+              const bindingMatchesResolvedInstance =
+                persistedBinding?.provider === resolved.instance.driver &&
+                persistedProviderInstanceId === resolved.instance.instanceId;
               const continuationCompatible =
                 persistedBinding !== undefined &&
                 persistedContinuationMatchesLaunch({
@@ -2971,6 +3245,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               const continuationResetRequested =
                 persistedBinding !== undefined &&
                 readPersistedContinuationResetRequested(persistedBinding.runtimePayload);
+              const abandonsOtherProviderContinuation =
+                outcomeOptions?.abandonOtherProviderContinuation === true &&
+                persistedBinding !== undefined &&
+                persistedBinding.provider !== resolved.instance.driver;
               const canReusePersistedResumeCursor =
                 persistedBinding !== undefined &&
                 hasResumeCursor(persistedBinding.resumeCursor) &&
@@ -2978,6 +3256,8 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               if (
                 persistedBinding !== undefined &&
                 !continuationResetRequested &&
+                !abandonsOtherProviderContinuation &&
+                !freshContinuation &&
                 ((!hasAvailableResumeCursor && !exactPersistedLaunchMatch) ||
                   (hasAvailableResumeCursor && !continuationCompatible)) &&
                 (providerUsesProtectedNativeContinuation(persistedBinding.provider) ||
@@ -2996,11 +3276,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 );
               }
               const effectiveResumeCursor =
-                input.forkSourceResumeCursor !== undefined
+                freshContinuation || input.forkSourceResumeCursor !== undefined
                   ? undefined
                   : (input.resumeCursor ??
-                    // A replacement retired for another account or endpoint must
-                    // not hand its native cursor to the new runtime.
                     (canReusePersistedResumeCursor ? retiredSession?.resumeCursor : undefined) ??
                     (persistedBinding && canReusePersistedResumeCursor
                       ? persistedBinding.resumeCursor
@@ -3052,6 +3330,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 });
                 const resolvedAdapterStartInput = {
                   ...adapterStartInput,
+                  ...resolved.compactionOptions,
+                  ...(resolved.instance.driver === "claudeAgent" && outcomeOptions?.interactiveChat
+                    ? { interactiveChat: outcomeOptions.interactiveChat }
+                    : {}),
                   provider: resolved.instance.driver,
                   providerInstanceId: resolved.instance.instanceId,
                   enableComputerControl: effectiveComputerControl,
@@ -3066,20 +3348,15 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   ...(hasResumeCursor(effectiveResumeCursor)
                     ? { resumeCursor: effectiveResumeCursor }
                     : {}),
+                  ...(codexImportHome ? { codexImportHome } : {}),
                   ...(expectedCodexContinuationGeneration
                     ? { expectedCodexContinuationGeneration }
                     : {}),
                 };
-                // A provider start that never returns holds this thread's
-                // lifecycle lock and the caller's command slot forever. Bound it,
-                // retire whatever the adapter may have half-spawned, and fail
-                // with text the caller can surface as a session error.
                 startupLifecycle.transition("starting");
                 startupLifecycle.transition("handshaking");
-                // The lifecycle is updated inside observeProviderStartup; these taps
-                // only log the already-recorded outcome.
                 const started = yield* observeProviderStartup(
-                  startAdapterWithStaleDevinFallback(
+                  startAdapterWithStaleSessionFallback(
                     adapter,
                     resolvedAdapterStartInput,
                     preparedStart,
@@ -3126,18 +3403,21 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                     )}ms for thread '${threadId}'.`,
                   );
                 }
-                const { session, staleDevinFallbackOccurred } = started.value;
+                const { session, staleSessionFallbackOccurred } = started.value;
                 startupLifecycle.transition("ready");
                 replacementStarted = true;
                 const nativeResumeAttempted = hasResumeCursor(effectiveResumeCursor);
                 const nativeResumeSucceeded =
-                  nativeResumeAttempted && !staleDevinFallbackOccurred
+                  nativeResumeAttempted && !staleSessionFallbackOccurred
                     ? (adapter.didResumeSession?.(resolvedAdapterStartInput, session) ?? true)
                     : false;
                 const priorTranscriptBootstrapPending =
                   persistedPriorTranscriptBootstrapPending ||
-                  staleDevinFallbackOccurred ||
-                  (outcomeOptions?.registerPriorTranscriptBootstrapOnFreshStart === true &&
+                  staleSessionFallbackOccurred ||
+                  abandonsOtherProviderContinuation ||
+                  freshContinuation ||
+                  ((nativeResumeAttempted ||
+                    outcomeOptions?.registerPriorTranscriptBootstrapOnFreshStart === true) &&
                     !nativeResumeSucceeded);
 
                 if (session.provider !== adapter.provider) {
@@ -3149,6 +3429,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 const sessionWithInstance: ProviderSession = {
                   ...session,
                   providerInstanceId: resolved.instance.instanceId,
+                  ...(freshContinuation && session.resumeCursor === undefined
+                    ? { resumeCursor: null }
+                    : {}),
                 };
 
                 yield* withBindingWriteLock(
@@ -3162,6 +3445,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                     additionalDirectories: input.additionalDirectories ?? [],
                     lifecycleGeneration: lease.generation,
                     launchOptionsAuthoritative: true,
+                    ...(codexImportHome ? { codexImportHome } : {}),
                     runtimePayload: {
                       [AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED]: false,
                       ...(effectiveComputerControl ? { enableComputerControl: true } : {}),
@@ -3198,7 +3482,11 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               }
 
               const previousAdapter = yield* getAdapterForBinding(persistedBinding);
-              if (!(yield* previousAdapter.hasSession(threadId))) {
+              const previousSessionLive = yield* previousAdapter.hasSession(threadId);
+              const previousSessionRetained = previousAdapter.hasRetainedSession
+                ? yield* previousAdapter.hasRetainedSession(threadId)
+                : previousSessionLive;
+              if (!previousSessionRetained) {
                 return yield* startAndPersistReplacement;
               }
 
@@ -3206,9 +3494,56 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               const previousModelSelection = readPersistedModelSelection(
                 persistedBinding.runtimePayload,
               );
-              const previousProviderOptions = readPersistedProviderOptions(
+              let previousProviderOptions = readPersistedProviderOptions(
                 persistedBinding.runtimePayload,
               );
+              const previousImportHome = codexImportHomeForBinding(persistedBinding);
+              const previousContinuationIdentity = readPersistedContinuationIdentity(
+                persistedBinding.runtimePayload,
+              );
+              const previousCodexGeneration = codexSharedContinuationGeneration(
+                previousContinuationIdentity,
+              );
+              if (previousSessionLive && previousImportHome) {
+                const operation = "ProviderService.startSession";
+                previousProviderOptions = yield* Effect.gen(function* () {
+                  const previousResolved = yield* resolveLaunchProviderInstance({
+                    operation,
+                    provider: "codex",
+                    providerInstanceId: providerInstanceIdFromBinding(persistedBinding),
+                    modelSelection: previousModelSelection,
+                    providerOptions: previousProviderOptions,
+                  });
+                  if (
+                    !persistedLaunchMatchesExactly({
+                      binding: persistedBinding,
+                      provider: "codex",
+                      providerInstanceId: previousResolved.instance.instanceId,
+                      providerOptions: previousResolved.providerOptions,
+                      credentialsFingerprintKey,
+                    })
+                  ) {
+                    return yield* toValidationError(
+                      operation,
+                      "The imported Codex runtime's account settings changed. Restore the account settings before switching providers.",
+                    );
+                  }
+                  yield* prepareContinuationIdentityForCompatibility({
+                    operation,
+                    provider: "codex",
+                    providerOptions: previousResolved.providerOptions,
+                    persistedIdentity: previousContinuationIdentity,
+                    codexImportHome: previousImportHome,
+                  });
+                  return previousResolved.providerOptions;
+                }).pipe(
+                  Effect.onExit((exit) =>
+                    Exit.isFailure(exit)
+                      ? Effect.sync(() => scheduleRuntimeIdleStop(threadId))
+                      : Effect.void,
+                  ),
+                );
+              }
               const previousProviderCredentialsFingerprint = readPersistedCredentialsFingerprint(
                 persistedBinding.runtimePayload,
               );
@@ -3221,12 +3556,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               const previousAdditionalDirectories = readPersistedAdditionalDirectories(
                 persistedBinding.runtimePayload,
               );
-              // The recycled flag is a (value, generation) pair with the restored
-              // lifecycle generation, not the old bool alone: when the failed
-              // replacement turn carried an explicit computer-control value, that
-              // value is fresher than the pre-switch row (the reactor just
-              // admitted it against live durable intent) and wins. Otherwise the
-              // previous binding's value is recycled with its generation.
               const restoredComputerControl =
                 input.enableComputerControl ?? previousComputerControl;
               const restoredAutoApproveSynaraTools =
@@ -3239,13 +3568,18 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   Exit.isSuccess(exit)
                     ? Effect.void
                     : Effect.gen(function* () {
-                        // A provider switch is stop-first so one thread is never dual-owned.
-                        // If anything after the stop fails, retire a partially started
-                        // replacement before restoring the exact previous generation.
                         if (replacementStarted) {
                           yield* adapter.stopSession(threadId);
                         }
+                        if (!previousSessionLive) return;
                         const restored = yield* previousAdapter.startSession({
+                          ...(retiredSession?.backgroundCompactionEnabled
+                            ? { backgroundCompactionEnabled: true }
+                            : {}),
+                          ...(previousImportHome ? { codexImportHome: previousImportHome } : {}),
+                          ...(previousImportHome && previousCodexGeneration
+                            ? { expectedCodexContinuationGeneration: previousCodexGeneration }
+                            : {}),
                           threadId,
                           provider: persistedBinding.provider,
                           ...(persistedProviderInstanceId
@@ -3289,19 +3623,19 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                             lifecycleGeneration: previousGeneration,
                             modelSelection: previousModelSelection,
                             providerOptions: previousProviderOptions,
+                            ...(previousImportHome ? { codexImportHome: previousImportHome } : {}),
                             enableComputerControl: restoredComputerControl,
                             autoApproveSynaraTools: restoredAutoApproveSynaraTools,
                             additionalDirectories: previousAdditionalDirectories,
                             runtimePayload: {
+                              ...(previousImportHome && previousContinuationIdentity
+                                ? { continuationIdentity: previousContinuationIdentity }
+                                : {}),
                               providerOptionsCredentialsFingerprint:
                                 previousProviderCredentialsFingerprint ?? null,
                             },
                           }),
                         );
-                        // The restored runtime stamps its events with the exact
-                        // generation persisted above, so the coordinator must end
-                        // the run owning that generation and not the abandoned
-                        // replacement's.
                         lease.adopt(previousGeneration);
                       }),
                 ),
@@ -3348,6 +3682,15 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             const binding = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
             if (!binding) {
               return;
+            }
+            if (
+              input.expectedLifecycleGeneration !== undefined &&
+              binding.lifecycleGeneration !== input.expectedLifecycleGeneration
+            ) {
+              return yield* toValidationError(
+                "ProviderService.completePriorTranscriptBootstrap",
+                "Cannot complete transcript recovery from a replaced provider session.",
+              );
             }
             yield* directory.upsert({
               threadId: input.threadId,
@@ -3438,6 +3781,14 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           return null;
         }
         const effectiveProviderOptions = resolvedSource.providerOptions;
+        if (
+          sourceBinding.provider === "codex" &&
+          ((yield* isMateCoordinator(input.sourceThreadId, "ProviderService.forkThread")) ||
+            (yield* isMateCoordinator(input.threadId, "ProviderService.forkThread")))
+        ) {
+          return null;
+        }
+        const codexImportHome = codexImportHomeForBinding(sourceBinding);
         const hasSourceResumeCursor = hasResumeCursor(sourceBinding.resumeCursor);
         const currentContinuationIdentity = hasSourceResumeCursor
           ? yield* prepareContinuationIdentityForCompatibility({
@@ -3445,6 +3796,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               provider: resolvedSource.instance.driver,
               providerOptions: effectiveProviderOptions,
               persistedIdentity: readPersistedContinuationIdentity(sourceBinding.runtimePayload),
+              ...(codexImportHome ? { codexImportHome } : {}),
             })
           : undefined;
         const canReuseSourceResumeCursor =
@@ -3538,6 +3890,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         const forked = yield* adapter
           .forkThread({
             ...input,
+            ...resolvedSource.compactionOptions,
             threadId: input.threadId,
             sourceThreadId: input.sourceThreadId,
             ...(resolvedSource.modelSelection !== undefined
@@ -3549,6 +3902,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             ...(canReuseSourceResumeCursor
               ? { sourceResumeCursor: sourceBinding.resumeCursor }
               : {}),
+            ...(codexImportHome ? { codexImportHome } : {}),
             ...(expectedCodexContinuationGeneration ? { expectedCodexContinuationGeneration } : {}),
             ...(sourceCwd ? { sourceCwd } : {}),
             runtimeMode: input.runtimeMode,
@@ -3569,12 +3923,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         const forkedSession = (yield* adapter.listSessions()).find(
           (session) => session.threadId === input.threadId,
         );
-        // Register the fork under a committed lifecycle generation. Writing the
-        // binding outside the coordinator lands it on the directory's "legacy"
-        // default while the coordinator has no entry for the thread at all, and
-        // any later generation adoption from that row (session recovery, the
-        // startup broadcast) diverges from what the live runtime stamps —
-        // silently discarding the thread's runtime events.
+        // Write the fork binding under the coordinator, or it lands on the "legacy" generation and later adoption diverges from the runtime's.
         yield* lifecycle.run(input.threadId, (lease) =>
           Effect.gen(function* () {
             if (forkedSession) {
@@ -3591,14 +3940,13 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 ...(effectiveProviderOptions !== undefined
                   ? { providerOptions: effectiveProviderOptions }
                   : {}),
-                // The fork writes the thread's first binding row, so the flag
-                // must land here or resumeSession re-leases without it.
                 ...(input.enableComputerControl ? { enableComputerControl: true } : {}),
                 ...(input.autoApproveSynaraTools ? { autoApproveSynaraTools: true } : {}),
                 additionalDirectories: input.additionalDirectories ?? [],
                 lastRuntimeEvent: "provider.thread.forked",
                 lastRuntimeEventAt: new Date().toISOString(),
                 launchOptionsAuthoritative: true,
+                ...(codexImportHome ? { codexImportHome } : {}),
               });
             } else {
               const forkedAt = new Date().toISOString();
@@ -3625,12 +3973,11 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 ...(effectiveProviderOptions !== undefined
                   ? { providerOptions: effectiveProviderOptions }
                   : {}),
-                // The fork writes the thread's first binding row, so the flag
-                // must land here or resumeSession re-leases without it.
                 ...(input.enableComputerControl ? { enableComputerControl: true } : {}),
                 lastRuntimeEvent: "provider.thread.forked",
                 lastRuntimeEventAt: forkedAt,
                 launchOptionsAuthoritative: true,
+                ...(codexImportHome ? { codexImportHome } : {}),
               });
             }
             lease.commit();
@@ -3660,19 +4007,43 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         yield* waitForCurrentInterruptionFence(input.threadId);
         clearRuntimeIdleTimer(input.threadId);
         yield* waitForRuntimeIdleStop(input.threadId);
+        const requestedInstanceId = resolveModelSelectionInstanceId(input.modelSelection);
+        const requestedSourceInstanceId = input.sourceProviderInstanceId ?? requestedInstanceId;
+        if (requestedSourceInstanceId !== requestedInstanceId && input.provider !== "claudeAgent") {
+          return yield* toValidationError(
+            operation,
+            "Only a Claude conversation can be copied from another account's store.",
+          );
+        }
         return yield* lifecycle.run(input.threadId, (lease) =>
           Effect.gen(function* () {
             const binding = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
             if (binding) {
               const payload = runtimePayloadRecord(binding.runtimePayload);
+              const boundInstanceId = providerInstanceIdFromBinding(binding);
+              const recordedSourceInstanceId =
+                typeof payload.importSourceProviderInstanceId === "string"
+                  ? payload.importSourceProviderInstanceId
+                  : boundInstanceId;
               if (
                 binding.provider === input.provider &&
+                boundInstanceId === requestedInstanceId &&
+                recordedSourceInstanceId === requestedSourceInstanceId &&
                 payload.importExternalThreadId === input.externalThreadId &&
                 payload.importSourceCwd === input.sourceCwd &&
                 hasResumeCursor(binding.resumeCursor)
               ) {
                 lease.adopt(binding.lifecycleGeneration ?? "legacy");
-                return { threadId: input.threadId, resumeCursor: binding.resumeCursor };
+                const identity = parseCodexSharedContinuationIdentity(
+                  readPersistedContinuationIdentity(binding.runtimePayload),
+                );
+                return {
+                  threadId: input.threadId,
+                  resumeCursor: binding.resumeCursor,
+                  ...(identity?.version === 2 && identity.privateImport
+                    ? { codexImportGeneration: identity.generation }
+                    : {}),
+                };
               }
               return yield* toValidationError(
                 operation,
@@ -3680,6 +4051,14 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               );
             }
             yield* ensureProviderEnabled(input.provider, operation);
+            const codexImportHome =
+              input.provider === "codex" ? options?.codexImportHome : undefined;
+            if (input.provider === "codex" && (!codexImportHome || !input.codexImportSource)) {
+              return yield* toValidationError(
+                operation,
+                "Synara's Codex import storage or the selected rollout is unavailable.",
+              );
+            }
             const resolved = yield* resolveLaunchProviderInstance({
               operation,
               provider: input.provider,
@@ -3689,10 +4068,22 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 ? { providerOptions: input.providerOptions }
                 : {}),
             });
-            // The account's settings-derived options win over the caller's, so the
-            // native copy is made (and later resumed) inside the selected account.
             const importModelSelection = resolved.modelSelection ?? input.modelSelection;
             const importProviderOptions = resolved.providerOptions;
+            const importSource =
+              requestedSourceInstanceId === resolved.instance.instanceId
+                ? undefined
+                : yield* resolveLaunchProviderInstance({
+                    operation,
+                    provider: input.provider,
+                    providerInstanceId: requestedSourceInstanceId,
+                    allowDisabled: true,
+                  }).pipe(
+                    Effect.map((source) => ({
+                      providerInstanceId: source.instance.instanceId,
+                      providerOptions: source.providerOptions,
+                    })),
+                  );
             const adapter = yield* getAdapterForInstance(resolved.instance);
             if (!adapter.forkThread) {
               return yield* toValidationError(
@@ -3700,15 +4091,14 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 "This provider cannot copy native conversations.",
               );
             }
-            // An earlier interrupted import may still own a subprocess even when
-            // it never managed to persist a directory binding.
             yield* adapter.stopSession(input.threadId);
-            // A first external import may establish the account's shared
-            // continuation generation; persisted resume paths keep the stricter
-            // prepared-source requirement.
             const importContinuationIdentity = yield* Effect.tryPromise({
               try: () =>
-                prepareProviderContinuationIdentityForImport(input.provider, importProviderOptions),
+                prepareProviderContinuationIdentityForImport(
+                  input.provider,
+                  importProviderOptions,
+                  codexImportHome,
+                ),
               catch: (cause) =>
                 toValidationError(
                   operation,
@@ -3729,6 +4119,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             }
             return yield* Effect.gen(function* () {
               const forkedOption = yield* adapter.forkThread!({
+                ...resolved.compactionOptions,
                 threadId: input.threadId,
                 sourceThreadId: ThreadId.makeUnsafe(input.externalThreadId),
                 sourceResumeCursor:
@@ -3747,6 +4138,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 ...(expectedCodexContinuationGeneration
                   ? { expectedCodexContinuationGeneration }
                   : {}),
+                ...(importSource ? { importSource } : {}),
+                ...(codexImportHome ? { codexImportHome } : {}),
+                ...(input.codexImportSource ? { codexImportSource: input.codexImportSource } : {}),
                 requireCompletedSource: true,
               }).pipe(Effect.timeoutOption(PROVIDER_START_SESSION_TIMEOUT));
               if (Option.isNone(forkedOption)) {
@@ -3782,12 +4176,13 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               const runtimePayload = {
                 importExternalThreadId: input.externalThreadId,
                 importSourceCwd: input.sourceCwd,
+                ...(importSource
+                  ? { importSourceProviderInstanceId: importSource.providerInstanceId }
+                  : {}),
                 cwd: input.cwd ?? input.sourceCwd,
                 modelSelection: importModelSelection,
                 model: importModelSelection.model,
                 providerInstanceId: resolved.instance.instanceId,
-                // Same launch identity a normal start persists, so the first real
-                // start can prove the copy belongs to this account and resume it.
                 providerOptions:
                   importProviderOptions !== undefined
                     ? redactProviderOptionsForPersistence(importProviderOptions)
@@ -3804,8 +4199,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 lastRuntimeEvent: "provider.thread.imported",
                 lastRuntimeEventAt: new Date().toISOString(),
               };
-              // Persist the native copy's cursor, even if the runtime is already
-              // stopped (Claude forks transcript files without starting a query).
               yield* withBindingWriteLock(
                 input.threadId,
                 directory.upsert({
@@ -3820,7 +4213,12 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 }),
               );
               lease.commit();
-              return forked;
+              return {
+                ...forked,
+                ...(codexImportHome && expectedCodexContinuationGeneration
+                  ? { codexImportGeneration: expectedCodexContinuationGeneration }
+                  : {}),
+              };
             }).pipe(
               Effect.onExit((exit) =>
                 Exit.isSuccess(exit)
@@ -3864,6 +4262,77 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         }
       });
 
+    // Verify the copy under the old generation. Persist its new cursor before
+    // dispatch so a restart can't replay the prompt on the original session.
+    const usePreparedClaudeCompaction = (
+      adapter: ProviderAdapterShape<ProviderAdapterError>,
+      input: ProviderSendTurnInput,
+      expected: string,
+    ) =>
+      Effect.gen(function* () {
+        const claim = adapter.prepareClaudeCompactionSwap;
+        const { threadId } = input;
+        if (adapter.provider !== "claudeAgent" || !claim) return expected;
+        const enabled = yield* serverSettings.getSettings.pipe(
+          Effect.map((settings) => settings.backgroundCompactionEnabled),
+          Effect.orElseSucceed(() => false),
+        );
+        if (!enabled) return expected;
+
+        let start: Effect.Success<ReturnType<typeof claim>>;
+        const prepare = Effect.gen(function* () {
+          if (
+            expected !== lifecycle.currentGeneration(threadId) ||
+            shutdownStartedAt !== undefined ||
+            providerInterruptionFences.has(threadId)
+          ) {
+            return;
+          }
+          const binding = Option.getOrUndefined(yield* directory.getBinding(threadId));
+          if (
+            !binding ||
+            binding.lifecycleGeneration !== expected ||
+            binding.provider !== "claudeAgent" ||
+            providerInstanceIdFromBinding(binding) !== input.modelSelection?.instanceId ||
+            runtimeActiveTurnId(binding.runtimePayload) ||
+            runtimePayloadRecord(binding.runtimePayload)[PRIOR_TRANSCRIPT_BOOTSTRAP_PENDING] ===
+              true
+          ) {
+            return;
+          }
+          start = yield* claim(input, expected);
+        });
+        return yield* lifecycle
+          .run(
+            threadId,
+            (lease) =>
+              Effect.gen(function* () {
+                if (!start) return expected;
+                const session = yield* start(lease.generation);
+                yield* withBindingWriteLock(
+                  threadId,
+                  directory.upsert({
+                    threadId,
+                    provider: session.provider,
+                    ...(session.providerInstanceId
+                      ? { providerInstanceId: session.providerInstanceId }
+                      : {}),
+                    lifecycleGeneration: lease.generation,
+                    resumeCursor: session.resumeCursor,
+                  }),
+                ).pipe(Effect.onError(() => adapter.stopSession(threadId).pipe(Effect.ignore)));
+                lease.commit();
+                return lease.generation;
+              }),
+            prepare,
+          )
+          .pipe(
+            Effect.onInterrupt(() =>
+              start ? adapter.stopSession(threadId).pipe(Effect.ignore) : Effect.void,
+            ),
+          );
+      });
+
     const sendTurn: ProviderServiceShape["sendTurn"] = (rawInput, options) =>
       Effect.gen(function* () {
         const parsed = yield* decodeInputOrValidationError({
@@ -3893,6 +4362,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               threadId: input.threadId,
               operation: "ProviderService.sendTurn",
               allowRecovery: true,
+              ...(options?.interactiveChat ? { interactiveChat: options.interactiveChat } : {}),
             });
             const routeValidationError = validateModelSelectionMatchesRoute({
               operation: "ProviderService.sendTurn",
@@ -3914,6 +4384,14 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 ? { modelSelection: routedModelSelection }
                 : {}),
             };
+            const lifecycleGeneration =
+              options?.usePreparedClaudeCompaction && routed.lifecycleGeneration
+                ? yield* usePreparedClaudeCompaction(
+                    routed.adapter,
+                    routedInput,
+                    routed.lifecycleGeneration,
+                  )
+                : routed.lifecycleGeneration;
             const turn = yield* options
               ? routed.adapter.sendTurn(routedInput, options)
               : routed.adapter.sendTurn(routedInput);
@@ -3923,9 +4401,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               providerInstanceId: routed.providerInstanceId,
               turnId: String(turn.turnId),
               generation,
-              ...(routed.lifecycleGeneration !== undefined
-                ? { lifecycleGeneration: routed.lifecycleGeneration }
-                : {}),
+              ...(lifecycleGeneration !== undefined ? { lifecycleGeneration } : {}),
               ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
               ...(routedModelSelection !== undefined &&
               !isNativeClaudeCompaction(routed.adapter.provider, input.input)
@@ -3934,15 +4410,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               lastRuntimeEvent: "provider.sendTurn",
             };
             rememberSuccessfulTurnDispatch(persistenceInput);
-            // A turn can settle before this write lands (e.g. a pre-start
-            // cancellation completes inside the adapter fork); re-marking the
-            // thread as running then would strand it with a stale active turn.
-            // Durable metadata (model selection, resume cursor) is still
-            // persisted — status stays untouched (upsert keeps the existing
-            // value when omitted) and runtimePayload merges per key. The
-            // binding-write lock makes the check and the write atomic with the
-            // runtime-event handler, so a terminal event cannot slip between
-            // them and then be overwritten.
+            // A turn can settle before this write lands; re-marking it running would strand a stale active turn, so check under the binding lock.
             yield* persistStartedTurn(persistenceInput);
             return turn;
           }),
@@ -3977,7 +4445,8 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             const routed = yield* resolveRoutableSession({
               threadId: input.threadId,
               operation: "ProviderService.steerTurn",
-              allowRecovery: true,
+              allowRecovery: options?.expectedTurnId === undefined,
+              ...(options?.interactiveChat ? { interactiveChat: options.interactiveChat } : {}),
             });
             if (
               !routed.adapter.steerTurn ||
@@ -4076,6 +4545,82 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         );
       });
 
+    const stopControlForBinding = (input: {
+      readonly binding: ProviderRuntimeBinding;
+      readonly generation: string | null;
+      readonly expectedLifecycleGeneration?: string | null | undefined;
+      readonly controlRequestId?: string | undefined;
+      readonly providerThreadId?: string | undefined;
+      readonly turnId?: string | undefined;
+      readonly operation: "ProviderService.interruptTurn" | "ProviderService.stopRuntimeSession";
+    }) =>
+      Effect.gen(function* () {
+        const previous = runtimeStopControlReceipt(input.binding.runtimePayload);
+        const pinned =
+          input.controlRequestId !== undefined &&
+          previous?.controlRequestId === input.controlRequestId
+            ? previous
+            : undefined;
+        const expected = pinned
+          ? (pinned.retiredLifecycleGeneration ?? pinned.observedLifecycleGeneration)
+          : input.expectedLifecycleGeneration;
+        const active = runtimeActiveTurnId(input.binding.runtimePayload);
+        if (
+          (expected !== undefined && expected !== input.generation) ||
+          (pinned &&
+            (pinned.providerThreadId !== input.providerThreadId ||
+              (input.providerThreadId === undefined &&
+                active !== undefined &&
+                active !== pinned.turnId) ||
+              (input.providerThreadId !== undefined &&
+                input.turnId !== undefined &&
+                input.turnId !== pinned.turnId)))
+        ) {
+          return yield* new ProviderValidationError({
+            operation: input.operation,
+            issue: "The provider runtime or turn changed after Stop was requested.",
+            reason: "stale-interaction",
+          });
+        }
+        if (input.controlRequestId === undefined) return undefined;
+        return (
+          pinned ?? {
+            controlRequestId: input.controlRequestId,
+            observedLifecycleGeneration: input.generation,
+            turnId: input.turnId === undefined ? null : TurnId.makeUnsafe(input.turnId),
+            ...(input.providerThreadId !== undefined
+              ? { providerThreadId: input.providerThreadId }
+              : {}),
+          }
+        );
+      });
+
+    const persistStopControlTarget = (
+      binding: ProviderRuntimeBinding,
+      receipt: ProviderRuntimeStopControlReceipt,
+    ) =>
+      withBindingWriteLock(
+        binding.threadId,
+        directory.upsert({
+          threadId: binding.threadId,
+          provider: binding.provider,
+          providerInstanceId: binding.providerInstanceId,
+          runtimePayload: { providerStopControlReceipt: receipt },
+        }),
+      ).pipe(
+        Effect.mapError((cause) =>
+          runtimeStopControlReceipt(binding.runtimePayload)?.controlRequestId ===
+          receipt.controlRequestId
+            ? cause
+            : new ProviderValidationError({
+                operation: "ProviderService.recordStopTarget",
+                issue: "Stop was not sent because its target could not be saved. Try Stop again.",
+                reason: "runtime-unavailable",
+                cause,
+              }),
+        ),
+      );
+
     const interruptTurn: ProviderServiceShape["interruptTurn"] = (rawInput) =>
       Effect.gen(function* () {
         const input = yield* decodeInputOrValidationError({
@@ -4084,145 +4629,219 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           payload: rawInput,
         });
         let rotationStarted = false;
-        // Urgent: an interrupt is the user's only escape hatch from a wedged
-        // turn, so it must not queue behind a lifecycle mutation that hangs.
-        const runInterrupt =
-          input.providerThreadId === undefined ? lifecycle.runCurrentUrgent : lifecycle.runCurrent;
-        const interruptActiveTurn = runInterrupt(input.threadId, (currentGeneration) =>
-          Effect.gen(function* () {
-            const routed = yield* resolveRoutableSession({
-              threadId: input.threadId,
-              operation: "ProviderService.interruptTurn",
-              allowRecovery: false,
-            });
-            if (!routed.isActive) {
-              return yield* toValidationError(
-                "ProviderService.interruptTurn",
-                `Cannot interrupt thread '${input.threadId}' because its provider runtime is not active.`,
+        const runInterrupt: typeof lifecycle.runCurrentUrgent =
+          input.providerThreadId === undefined ||
+          rawInput.expectedLifecycleGeneration !== undefined ||
+          rawInput.controlRequestId !== undefined
+            ? lifecycle.runCurrentUrgent
+            : lifecycle.runCurrent;
+        const interruptActiveTurn = runInterrupt(
+          input.threadId,
+          (currentGeneration) =>
+            Effect.gen(function* () {
+              const stopBinding = Option.getOrUndefined(
+                yield* directory.getBinding(input.threadId),
               );
-            }
-
-            const binding = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
-            if (!binding) {
-              return yield* toValidationError(
-                "ProviderService.interruptTurn",
-                `Cannot interrupt thread '${input.threadId}' without a persisted provider binding.`,
-              );
-            }
-            const bindingGeneration = binding.lifecycleGeneration ?? currentGeneration;
-            if (
-              currentGeneration !== undefined &&
-              bindingGeneration !== undefined &&
-              bindingGeneration !== currentGeneration
-            ) {
-              return yield* toValidationError(
-                "ProviderService.interruptTurn",
-                `Cannot interrupt stale provider generation '${bindingGeneration}' for thread '${input.threadId}'.`,
-              );
-            }
-
-            const boundActiveTurnId = runtimeActiveTurnId(binding.runtimePayload);
-            const providerTurnId =
-              input.providerThreadId !== undefined ? input.turnId : boundActiveTurnId;
-            if (providerTurnId === undefined) {
-              return yield* toValidationError(
-                "ProviderService.interruptTurn",
-                `Cannot interrupt thread '${input.threadId}' because no exact active provider turn is bound.`,
-              );
-            }
-            if (
-              input.providerThreadId === undefined &&
-              input.turnId !== undefined &&
-              input.turnId !== providerTurnId
-            ) {
-              yield* Effect.logWarning(
-                "provider interrupt received stale projection turn; using authoritative active turn",
-                {
-                  threadId: input.threadId,
-                  requestedTurnId: input.turnId,
-                  activeTurnId: providerTurnId,
-                  provider: routed.adapter.provider,
-                },
-              );
-            }
-
-            const targetedInterruptKey =
-              input.providerThreadId === undefined
-                ? undefined
-                : targetedChildInterruptKey(
-                    input.threadId,
-                    TurnId.makeUnsafe(providerTurnId),
-                    input.providerThreadId,
-                  );
-            if (targetedInterruptKey !== undefined) {
-              const previousTargetedInterrupt =
-                targetedChildInterruptTombstones.get(targetedInterruptKey);
               if (
-                previousTargetedInterrupt?.state === "confirmed" ||
-                (previousTargetedInterrupt?.state === "uncertain" &&
-                  previousTargetedInterrupt.lifecycleGeneration !== bindingGeneration)
+                !stopBinding &&
+                rawInput.expectedLifecycleGeneration !== undefined &&
+                rawInput.expectedLifecycleGeneration !== (currentGeneration ?? null)
               ) {
-                return;
-              }
-            }
-
-            if (input.providerThreadId !== undefined) {
-              // Child and parent share one provider MCP transport. The adapter
-              // revokes that lease while stopping the child; persist the need
-              // to replace the still-running parent runtime before its next
-              // turn receives browser authority.
-              yield* withBindingWriteLock(
-                input.threadId,
-                directory.upsert({
-                  threadId: input.threadId,
-                  provider: binding.provider,
-                  providerInstanceId: binding.providerInstanceId,
-                  runtimePayload: {
-                    [AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED]: true,
-                    lastRuntimeEvent: "provider.subagentInterruptedCredentialRotationRequired",
-                    lastRuntimeEventAt: new Date().toISOString(),
-                  },
-                }),
-              );
-              if (targetedInterruptKey !== undefined) {
-                // The adapter revokes the shared bearer before attempting its
-                // provider-native child stop. Tombstone at the same admission
-                // boundary: even an uncertain native failure must not let a
-                // duplicate stale Stop revoke the replacement runtime's lease.
-                rememberTargetedChildInterrupt(targetedInterruptKey, {
-                  lifecycleGeneration: bindingGeneration,
-                  state: "uncertain",
+                return yield* new ProviderValidationError({
+                  operation: "ProviderService.interruptTurn",
+                  issue: "The provider runtime changed after Stop was requested.",
+                  reason: "stale-interaction",
                 });
               }
-            }
-
-            rotationStarted = input.providerThreadId === undefined;
-            yield* routed.adapter.interruptTurn(
-              input.threadId,
-              TurnId.makeUnsafe(providerTurnId),
-              input.providerThreadId,
-            );
-            if (targetedInterruptKey !== undefined) {
-              rememberTargetedChildInterrupt(targetedInterruptKey, {
-                lifecycleGeneration: bindingGeneration,
-                state: "confirmed",
+              let controlReceipt = stopBinding
+                ? yield* stopControlForBinding({
+                    binding: stopBinding,
+                    generation: currentGeneration ?? null,
+                    expectedLifecycleGeneration: rawInput.expectedLifecycleGeneration,
+                    controlRequestId: rawInput.controlRequestId,
+                    providerThreadId: input.providerThreadId,
+                    turnId:
+                      input.providerThreadId !== undefined
+                        ? input.turnId
+                        : runtimeActiveTurnId(stopBinding.runtimePayload),
+                    operation: "ProviderService.interruptTurn",
+                  })
+                : undefined;
+              if (controlReceipt?.retiredLifecycleGeneration !== undefined) return;
+              const routed = yield* resolveRoutableSession({
+                threadId: input.threadId,
+                operation: "ProviderService.interruptTurn",
+                allowRecovery: false,
               });
-            }
-          }),
+              if (!routed.isActive) {
+                return yield* toValidationError(
+                  "ProviderService.interruptTurn",
+                  `Cannot interrupt thread '${input.threadId}' because its provider runtime is not active.`,
+                );
+              }
+
+              const binding = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
+              if (!binding) {
+                return yield* toValidationError(
+                  "ProviderService.interruptTurn",
+                  `Cannot interrupt thread '${input.threadId}' without a persisted provider binding.`,
+                );
+              }
+              const bindingGeneration = binding.lifecycleGeneration ?? currentGeneration;
+              if (
+                currentGeneration !== undefined &&
+                bindingGeneration !== undefined &&
+                bindingGeneration !== currentGeneration
+              ) {
+                return yield* toValidationError(
+                  "ProviderService.interruptTurn",
+                  `Cannot interrupt stale provider generation '${bindingGeneration}' for thread '${input.threadId}'.`,
+                );
+              }
+
+              const boundActiveTurnId = runtimeActiveTurnId(binding.runtimePayload);
+              if (
+                rawInput.exactTurnId === true &&
+                input.providerThreadId === undefined &&
+                (input.turnId === undefined || input.turnId !== boundActiveTurnId)
+              ) {
+                return yield* new ProviderValidationError({
+                  operation: "ProviderService.interruptTurn",
+                  issue: "The provider turn changed after the exact Stop was requested.",
+                  reason: "stale-interaction",
+                });
+              }
+
+              controlReceipt = yield* stopControlForBinding({
+                binding,
+                generation: currentGeneration ?? null,
+                expectedLifecycleGeneration: rawInput.expectedLifecycleGeneration,
+                controlRequestId: rawInput.controlRequestId,
+                providerThreadId: input.providerThreadId,
+                turnId:
+                  input.providerThreadId !== undefined
+                    ? input.turnId
+                    : runtimeActiveTurnId(binding.runtimePayload),
+                operation: "ProviderService.interruptTurn",
+              });
+              inheritedRuntimeGenerations.delete(input.threadId);
+              const providerTurnId =
+                input.providerThreadId !== undefined ? input.turnId : boundActiveTurnId;
+              if (controlReceipt !== undefined) {
+                yield* persistStopControlTarget(binding, controlReceipt);
+              }
+              if (providerTurnId === undefined) {
+                return yield* new ProviderValidationError({
+                  operation: "ProviderService.interruptTurn",
+                  issue: `Cannot interrupt thread '${input.threadId}' because no exact active provider turn is bound.`,
+                  reason: "active-turn-unavailable",
+                });
+              }
+              if (
+                input.providerThreadId === undefined &&
+                input.turnId !== undefined &&
+                input.turnId !== providerTurnId
+              ) {
+                yield* Effect.logWarning(
+                  "provider interrupt received stale projection turn; using authoritative active turn",
+                  {
+                    threadId: input.threadId,
+                    requestedTurnId: input.turnId,
+                    activeTurnId: providerTurnId,
+                    provider: routed.adapter.provider,
+                  },
+                );
+              }
+
+              const targetedInterruptKey =
+                input.providerThreadId === undefined
+                  ? undefined
+                  : targetedChildInterruptKey(
+                      input.threadId,
+                      TurnId.makeUnsafe(providerTurnId),
+                      input.providerThreadId,
+                    );
+              if (targetedInterruptKey !== undefined) {
+                const previousTargetedInterrupt =
+                  targetedChildInterruptTombstones.get(targetedInterruptKey);
+                if (
+                  previousTargetedInterrupt?.state === "confirmed" ||
+                  (previousTargetedInterrupt?.state === "uncertain" &&
+                    previousTargetedInterrupt.lifecycleGeneration !== bindingGeneration)
+                ) {
+                  return;
+                }
+              }
+
+              if (input.providerThreadId !== undefined && routed.adapter.provider !== "devin") {
+                yield* withBindingWriteLock(
+                  input.threadId,
+                  directory.upsert({
+                    threadId: input.threadId,
+                    provider: binding.provider,
+                    providerInstanceId: binding.providerInstanceId,
+                    runtimePayload: {
+                      [AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED]: true,
+                      lastRuntimeEvent: "provider.subagentInterruptedCredentialRotationRequired",
+                      lastRuntimeEventAt: new Date().toISOString(),
+                    },
+                  }),
+                );
+                if (targetedInterruptKey !== undefined) {
+                  rememberTargetedChildInterrupt(targetedInterruptKey, {
+                    lifecycleGeneration: bindingGeneration,
+                    state: "uncertain",
+                  });
+                }
+              }
+
+              rotationStarted = input.providerThreadId === undefined;
+              yield* routed.adapter.interruptTurn(
+                input.threadId,
+                TurnId.makeUnsafe(providerTurnId),
+                input.providerThreadId,
+              );
+              yield* flushRuntimeText(input.threadId);
+              if (targetedInterruptKey !== undefined) {
+                rememberTargetedChildInterrupt(targetedInterruptKey, {
+                  lifecycleGeneration: bindingGeneration,
+                  state: "confirmed",
+                });
+              }
+            }),
+          rawInput.exactTurnId === true ||
+            rawInput.expectedLifecycleGeneration !== undefined ||
+            rawInput.controlRequestId !== undefined
+            ? Effect.fail(
+                new ProviderValidationError({
+                  operation: "ProviderService.interruptTurn",
+                  issue:
+                    "The provider lifecycle is busy; Stop could not acquire its observed runtime.",
+                  reason: rawInput.exactTurnId === true ? "lifecycle-busy" : "stale-interaction",
+                }),
+              )
+            : undefined,
         );
         return yield* Effect.uninterruptible(
           Effect.gen(function* () {
-            // Publish and settle the fence inside the same masked region. If
-            // this interrupt fiber is itself cancelled while runtime teardown
-            // is blocked, deferred interruption must not skip resolve/delete.
             const fence = yield* acquireProviderInterruptionFence(input.threadId);
             const rotationExit = yield* Effect.exit(
               input.providerThreadId === undefined
                 ? interruptActiveTurn.pipe(
                     Effect.andThen(
-                      stopRuntimeSessionInternal({ threadId: input.threadId }, undefined, {
-                        requireAgentGatewayCredentialRotation: true,
-                      }),
+                      stopRuntimeSessionInternal(
+                        {
+                          threadId: input.threadId,
+                          ...(rawInput.expectedLifecycleGeneration !== undefined
+                            ? { expectedLifecycleGeneration: rawInput.expectedLifecycleGeneration }
+                            : {}),
+                          ...(rawInput.controlRequestId !== undefined
+                            ? { controlRequestId: rawInput.controlRequestId }
+                            : {}),
+                        },
+                        undefined,
+                        { requireAgentGatewayCredentialRotation: true },
+                      ),
                     ),
                   )
                 : interruptActiveTurn,
@@ -4270,6 +4889,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   `Provider '${routed.adapter.provider}' does not support stopping a provider task.`,
                 );
               }
+              inheritedRuntimeGenerations.delete(input.threadId);
               yield* routed.adapter.stopTask(input.threadId, input.taskId);
             }),
           ),
@@ -4302,6 +4922,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   `Provider '${routed.adapter.provider}' does not support backgrounding a provider task.`,
                 );
               }
+              inheritedRuntimeGenerations.delete(input.threadId);
               yield* routed.adapter.backgroundTask(input.threadId, input.toolUseId);
             }),
           ),
@@ -4335,6 +4956,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 );
               }
               const attachments = carryProviderAttachmentPaths(rawInput, input.attachments ?? []);
+              inheritedRuntimeGenerations.delete(input.threadId);
               yield* routed.adapter.steerSubagent(input.threadId, input.providerThreadId, {
                 input: input.input ?? "",
                 ...(attachments.length > 0 ? { attachments } : {}),
@@ -4399,6 +5021,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               reason: "stale-interaction",
             });
           }
+          inheritedRuntimeGenerations.delete(input.threadId);
           if (response.kind === "approval") {
             yield* routed.adapter.respondToRequest(
               input.threadId,
@@ -4439,7 +5062,20 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         });
         yield* waitForRuntimeIdleStop(input.threadId);
         clearRuntimeIdleTimer(input.threadId);
-        return yield* lifecycle.run(input.threadId, (lease) =>
+        let hasRoutableBinding = false;
+        return yield* lifecycle.run(
+          input.threadId,
+          (lease) =>
+            Effect.gen(function* () {
+              clearLiveRuntimeTasks(input.threadId);
+              if (hasRoutableBinding) {
+                yield* waitForRuntimeIdleStop(input.threadId);
+                yield* withBindingWriteLock(input.threadId, directory.remove(input.threadId));
+                providerInterruptionFences.delete(input.threadId);
+              }
+              lease.retire();
+              retireRuntimeIdleGeneration(input.threadId);
+            }),
           Effect.gen(function* () {
             const routed = yield* resolveRoutableSession({
               threadId: input.threadId,
@@ -4454,25 +5090,67 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   : Effect.fail(error),
               ),
             );
-            if (routed === null) {
-              clearLiveRuntimeTasks(input.threadId);
-              lease.retire();
-              retireRuntimeIdleGeneration(input.threadId);
-              return;
-            }
-            // Adapter stop is an idempotent cleanup barrier. Even when the
-            // routable session is inactive, the adapter may retain ownership
-            // from a teardown whose exit proof previously failed.
-            yield* routed.adapter.stopSession(input.threadId);
-            clearLiveRuntimeTasks(input.threadId);
-            yield* waitForRuntimeIdleStop(input.threadId);
-            yield* withBindingWriteLock(input.threadId, directory.remove(input.threadId));
-            providerInterruptionFences.delete(input.threadId);
-            lease.retire();
-            retireRuntimeIdleGeneration(input.threadId);
+            const adapter = routed?.adapter ?? (yield* findRetainedAdapter(input.threadId));
+            if (adapter === null) return;
+            hasRoutableBinding = routed !== null;
+            yield* settleConcurrentTeardowns(
+              [adapter.stopSession(input.threadId), flushRuntimeText(input.threadId)],
+              (teardown) => teardown,
+            );
           }),
         );
       });
+
+    const readRuntimeSessionStopTarget = (
+      input: { readonly threadId: ThreadId },
+      generation: string | undefined,
+    ) =>
+      Effect.gen(function* () {
+        const binding = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
+        const adapter = binding ? yield* getAdapterForBinding(binding) : null;
+        const activeSession =
+          adapter && (yield* adapter.hasSession(input.threadId))
+            ? (yield* adapter.listSessions()).find((session) => session.threadId === input.threadId)
+            : undefined;
+        const target: ProviderRuntimeSessionStopTarget = {
+          session: activeSession
+            ? yield* sessionWithPersistedProviderInstance(activeSession)
+            : null,
+          lifecycleGeneration: generation ?? null,
+          ...(generation !== undefined &&
+          inheritedRuntimeGenerations.get(input.threadId) === generation
+            ? { inheritedLifecycleGeneration: generation }
+            : {}),
+          ...(binding && runtimeStopControlReceipt(binding.runtimePayload)
+            ? { stopControlReceipt: runtimeStopControlReceipt(binding.runtimePayload)! }
+            : {}),
+        };
+        return target;
+      });
+
+    const getRuntimeSessionStopTarget: NonNullable<
+      ProviderServiceShape["getRuntimeSessionStopTarget"]
+    > = (input) =>
+      lifecycle.runCurrent(input.threadId, (generation) =>
+        readRuntimeSessionStopTarget(input, generation),
+      );
+
+    const withRuntimeSessionStopTarget: NonNullable<
+      ProviderServiceShape["withRuntimeSessionStopTarget"]
+    > = <A, E, R>(
+      input: { readonly threadId: ThreadId },
+      use: (target: ProviderRuntimeSessionStopTarget) => Effect.Effect<A, E, R>,
+    ) =>
+      lifecycle.runCurrentUrgent<A, E | ProviderServiceError, R>(
+        input.threadId,
+        (generation) => readRuntimeSessionStopTarget(input, generation).pipe(Effect.flatMap(use)),
+        Effect.fail(
+          toValidationError(
+            "ProviderService.withRuntimeSessionStopTarget",
+            "Runtime ownership is busy; delivery reconciliation was not attempted.",
+          ),
+        ),
+      );
 
     const stopRuntimeSessionInternal = (
       rawInput: StopRuntimeSessionInput,
@@ -4485,86 +5163,281 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           schema: ProviderStopSessionInput,
           payload: rawInput,
         });
+        const changedIdleTurn = () =>
+          new ProviderValidationError({
+            operation: "ProviderService.stopRuntimeSession",
+            issue: "The provider turn changed after the idle recovery Stop was requested.",
+            reason: "stale-interaction",
+          });
+        const requireNoActiveTurn = (binding: ProviderRuntimeBinding | undefined) =>
+          !binding ||
+          runtimeActiveTurnId(binding.runtimePayload) !== undefined ||
+          (dispatchStateByThread.get(input.threadId)?.inFlightGenerations.size ?? 0) > 0
+            ? Effect.fail(changedIdleTurn())
+            : Effect.void;
         const isExpectedIdleStopCurrent = () =>
           expectedIdleGeneration === undefined ||
           isRuntimeIdleGenerationCurrent(input.threadId, expectedIdleGeneration);
         if (expectedIdleGeneration === undefined) {
           yield* waitForRuntimeIdleStop(input.threadId);
-          clearRuntimeIdleTimer(input.threadId);
+          if (
+            rawInput.expectedLifecycleGeneration === undefined &&
+            rawInput.controlRequestId === undefined
+          )
+            clearRuntimeIdleTimer(input.threadId);
         } else if (!isExpectedIdleStopCurrent()) {
           return;
         }
-        return yield* lifecycle.run(input.threadId, (lease) =>
-          Effect.gen(function* () {
-            if (!isExpectedIdleStopCurrent()) {
-              return;
+        let runtimeCursorWriteBaseline = runtimeCursorWriteVersion;
+        let stoppedState:
+          | {
+              readonly binding: ProviderRuntimeBinding;
+              readonly resumeCursor: unknown;
+              readonly controlReceipt?: ProviderRuntimeStopControlReceipt;
             }
-            const binding = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
-            if (!binding || !isExpectedIdleStopCurrent()) {
-              return;
-            }
-            const adapter = yield* getAdapterForBinding(binding);
-            const hasActiveSession = yield* adapter.hasSession(input.threadId);
-            let resumeCursor = binding.resumeCursor;
-            if (!isExpectedIdleStopCurrent()) {
-              return;
-            }
-            if (hasActiveSession) {
-              const activeSessions = yield* adapter.listSessions();
-              const activeSession = activeSessions.find(
-                (session) => session.threadId === input.threadId,
-              );
-              if (activeSession?.resumeCursor !== undefined) {
-                resumeCursor = activeSession.resumeCursor;
-              }
-            }
-            // A non-routable session may still own an unreaped process tree.
-            // Retry the cleanup barrier before recording a stopped binding.
-            if (!isExpectedIdleStopCurrent()) {
-              return;
-            }
-            yield* adapter.stopSession(input.threadId);
-            if (!isExpectedIdleStopCurrent()) {
-              return;
-            }
-            clearLiveRuntimeTasks(input.threadId);
-            yield* withBindingWriteLock(
-              input.threadId,
-              directory.upsert({
-                threadId: input.threadId,
-                provider: binding.provider,
-                providerInstanceId: binding.providerInstanceId,
-                ...(binding.adapterKey !== undefined ? { adapterKey: binding.adapterKey } : {}),
-                ...(binding.runtimeMode !== undefined ? { runtimeMode: binding.runtimeMode } : {}),
-                status: "stopped",
-                lifecycleGeneration: lease.generation,
-                resumeCursor,
-                runtimePayload: {
-                  ...runtimePayloadRecord(binding.runtimePayload),
-                  activeTurnId: null,
-                  lastRuntimeEvent:
-                    options?.requireAgentGatewayCredentialRotation === true
-                      ? "provider.interruptRuntimeFenced"
-                      : "provider.stopRuntimeSession",
-                  lastRuntimeEventAt: new Date().toISOString(),
-                  lifecycleGeneration: lease.generation,
-                  ...(options?.requireAgentGatewayCredentialRotation === true
-                    ? { [AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED]: true }
-                    : {}),
-                },
+          | undefined;
+        let releaseIdleStopFence: (() => void) | undefined;
+        return yield* lifecycle
+          .run(
+            input.threadId,
+            (lease): StopRuntimeSessionEffect =>
+              Effect.gen(function* () {
+                if (!stoppedState) return;
+                const { binding, resumeCursor } = stoppedState;
+                clearLiveRuntimeTasks(input.threadId);
+                yield* withBindingWriteLock(
+                  input.threadId,
+                  Effect.gen(function* () {
+                    const latest = Option.getOrUndefined(
+                      yield* directory.getBinding(input.threadId),
+                    );
+                    const queuedCursorWrite = latestRuntimeCursorWriteByThread.get(input.threadId);
+                    const retiredCursor =
+                      queuedCursorWrite !== undefined &&
+                      queuedCursorWrite.version > runtimeCursorWriteBaseline
+                        ? queuedCursorWrite.resumeCursor
+                        : resumeCursor;
+                    yield* directory.upsert({
+                      threadId: input.threadId,
+                      provider: binding.provider,
+                      providerInstanceId: binding.providerInstanceId,
+                      ...(binding.adapterKey !== undefined
+                        ? { adapterKey: binding.adapterKey }
+                        : {}),
+                      ...(binding.runtimeMode !== undefined
+                        ? { runtimeMode: binding.runtimeMode }
+                        : {}),
+                      status: "stopped",
+                      lifecycleGeneration: lease.generation,
+                      resumeCursor: retiredCursor,
+                      runtimePayload: {
+                        ...runtimePayloadRecord(latest?.runtimePayload ?? binding.runtimePayload),
+                        activeTurnId: null,
+                        lastRuntimeEvent:
+                          options?.requireAgentGatewayCredentialRotation === true
+                            ? "provider.interruptRuntimeFenced"
+                            : "provider.stopRuntimeSession",
+                        lastRuntimeEventAt: new Date().toISOString(),
+                        lifecycleGeneration: lease.generation,
+                        ...(options?.requireAgentGatewayCredentialRotation === true
+                          ? { [AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED]: true }
+                          : {}),
+                        ...(stoppedState?.controlReceipt
+                          ? {
+                              providerStopControlReceipt: {
+                                ...stoppedState.controlReceipt,
+                                retiredLifecycleGeneration: lease.generation,
+                              },
+                            }
+                          : {}),
+                      },
+                    });
+                  }),
+                );
+                lease.commit();
+                retireRuntimeIdleGeneration(input.threadId, expectedIdleGeneration);
               }),
-            );
-            lease.commit();
-            retireRuntimeIdleGeneration(input.threadId, expectedIdleGeneration);
-          }),
-        );
+            Effect.gen(function* () {
+              if (!isExpectedIdleStopCurrent()) return;
+              if (rawInput.onlyIfIdleSince !== undefined || rawInput.onlyIfNoActiveTurn === true) {
+                releaseIdleStopFence = acquireRuntimeIdleStopFence(input.threadId);
+              }
+              const binding = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
+              if (
+                !binding &&
+                rawInput.expectedLifecycleGeneration !== undefined &&
+                rawInput.expectedLifecycleGeneration !==
+                  (lifecycle.currentGeneration(input.threadId) ?? null)
+              ) {
+                return yield* new ProviderValidationError({
+                  operation: "ProviderService.stopRuntimeSession",
+                  issue: "The provider runtime changed after Stop was requested.",
+                  reason: "stale-interaction",
+                });
+              }
+              if (rawInput.onlyIfNoActiveTurn === true) yield* requireNoActiveTurn(binding);
+              if (!binding || !isExpectedIdleStopCurrent()) return;
+              const controlReceipt = yield* stopControlForBinding({
+                binding,
+                generation: lifecycle.currentGeneration(input.threadId) ?? null,
+                expectedLifecycleGeneration: rawInput.expectedLifecycleGeneration,
+                controlRequestId: rawInput.controlRequestId,
+                turnId: runtimeActiveTurnId(binding.runtimePayload),
+                operation: "ProviderService.stopRuntimeSession",
+              });
+              if (
+                rawInput.expectedLifecycleGeneration !== undefined ||
+                rawInput.controlRequestId !== undefined
+              )
+                clearRuntimeIdleTimer(input.threadId);
+              const adapter = yield* getAdapterForBinding(binding);
+              const hasActiveSession = yield* adapter.hasSession(input.threadId);
+              const hasRetainedSession = adapter.hasRetainedSession
+                ? yield* adapter.hasRetainedSession(input.threadId)
+                : hasActiveSession;
+              let resumeCursor = binding.resumeCursor;
+              if (!isExpectedIdleStopCurrent()) return;
+              if (hasRetainedSession) {
+                const activeSessions = yield* adapter.listSessions();
+                const activeSession = activeSessions.find(
+                  (session) => session.threadId === input.threadId,
+                );
+                if (
+                  controlReceipt &&
+                  activeSession?.activeTurnId !== undefined &&
+                  activeSession.activeTurnId !== controlReceipt.turnId
+                ) {
+                  return yield* new ProviderValidationError({
+                    operation: "ProviderService.stopRuntimeSession",
+                    issue: "The provider turn changed after Stop was requested.",
+                    reason: "stale-interaction",
+                  });
+                }
+                if (
+                  rawInput.onlyIfNoActiveTurn === true &&
+                  hasActiveSession &&
+                  (!activeSession ||
+                    activeSession.status === "running" ||
+                    activeSession.status === "connecting" ||
+                    activeSession.activeTurnId !== undefined)
+                ) {
+                  return yield* changedIdleTurn();
+                }
+                if (
+                  hasActiveSession &&
+                  rawInput.onlyIfIdleSince !== undefined &&
+                  (!activeSession ||
+                    activeSession.status === "connecting" ||
+                    activeSession.status === "running" ||
+                    activeSession.activeTurnId !== undefined ||
+                    !Number.isFinite(Date.parse(activeSession.updatedAt)) ||
+                    Date.parse(activeSession.updatedAt) > Date.parse(rawInput.onlyIfIdleSince))
+                )
+                  return;
+                if (activeSession?.resumeCursor !== undefined) {
+                  resumeCursor = activeSession.resumeCursor;
+                  runtimeCursorWriteBaseline = runtimeCursorWriteVersion;
+                }
+              }
+              if (
+                controlReceipt?.retiredLifecycleGeneration !== undefined &&
+                !hasActiveSession &&
+                !hasRetainedSession
+              )
+                return;
+              if (rawInput.onlyIfNoActiveTurn === true) {
+                yield* withBindingWriteLock(
+                  input.threadId,
+                  Effect.gen(function* () {
+                    const current = Option.getOrUndefined(
+                      yield* directory.getBinding(input.threadId),
+                    );
+                    yield* requireNoActiveTurn(current);
+                  }),
+                );
+              }
+              if (controlReceipt !== undefined) {
+                yield* persistStopControlTarget(binding, controlReceipt);
+              }
+              if (rawInput.onlyIfIdleSince !== undefined) {
+                const current = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
+                const cutoff = Date.parse(rawInput.onlyIfIdleSince);
+                const lastSeen = Date.parse(current?.lastSeenAt ?? "");
+                if (
+                  !current ||
+                  !Number.isFinite(cutoff) ||
+                  !Number.isFinite(lastSeen) ||
+                  lastSeen > cutoff ||
+                  runtimeActiveTurnId(current.runtimePayload) !== undefined ||
+                  (dispatchStateByThread.get(input.threadId)?.inFlightGenerations.size ?? 0) > 0 ||
+                  (liveRuntimeTaskIds.get(input.threadId)?.size ?? 0) > 0
+                )
+                  return;
+              }
+              if (!isExpectedIdleStopCurrent()) return;
+              yield* settleConcurrentTeardowns(
+                [adapter.stopSession(input.threadId), flushRuntimeText(input.threadId)],
+                (teardown) => teardown,
+              );
+              stoppedState = {
+                binding,
+                resumeCursor,
+                ...(controlReceipt ? { controlReceipt } : {}),
+              };
+            }),
+            rawInput.expectedLifecycleGeneration !== undefined ||
+              rawInput.controlRequestId !== undefined
+              ? Effect.fail(
+                  new ProviderValidationError({
+                    operation: "ProviderService.stopRuntimeSession",
+                    issue:
+                      "The provider lifecycle is busy; Stop could not acquire its observed runtime.",
+                    reason: "stale-interaction",
+                  }),
+                )
+              : undefined,
+          )
+          .pipe(Effect.ensuring(Effect.sync(() => releaseIdleStopFence?.())));
       });
 
     const stopRuntimeSession: StopRuntimeSession = (rawInput) =>
-      stopRuntimeSessionInternal(rawInput);
+      rawInput.onlyIfIdleSince === undefined
+        ? stopRuntimeSessionInternal(rawInput)
+        : Effect.suspend(() => {
+            if (runtimeIdleStopsInFlight.has(rawInput.threadId)) {
+              return waitForRuntimeIdleStop(rawInput.threadId).pipe(
+                Effect.andThen(stopRuntimeSession(rawInput)),
+              );
+            }
+            const displacedTimer = runtimeIdleTimers.has(rawInput.threadId);
+            clearRuntimeIdleTimer(rawInput.threadId);
+            const generation = runtimeIdleGenerations.get(rawInput.threadId)!;
+            return stopRuntimeSessionInternal(rawInput, generation).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (
+                    displacedTimer &&
+                    isRuntimeIdleGenerationCurrent(rawInput.threadId, generation)
+                  )
+                    scheduleRuntimeIdleStop(rawInput.threadId);
+                  else retireRuntimeIdleGeneration(rawInput.threadId, generation);
+                }),
+              ),
+            );
+          });
 
     const hasLiveRuntimeTasks: NonNullable<ProviderServiceShape["hasLiveRuntimeTasks"]> = (input) =>
       Effect.sync(() => (liveRuntimeTaskIds.get(input.threadId)?.size ?? 0) > 0);
+
+    const getSessionAdditionalDirectories: NonNullable<
+      ProviderServiceShape["getSessionAdditionalDirectories"]
+    > = (threadId) =>
+      directory.getBinding(threadId).pipe(
+        Effect.map((bindingOption) => {
+          const binding = Option.getOrUndefined(bindingOption);
+          return binding ? readPersistedAdditionalDirectories(binding.runtimePayload) : undefined;
+        }),
+      );
 
     stopIdleRuntimeSession = (threadId, generation, cleanupStarted = false) => {
       const stopEffect = Effect.gen(function* () {
@@ -4586,9 +5459,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           retireRuntimeIdleGeneration(threadId, generation);
           return;
         }
-        // Once cleanup starts the adapter can disappear from listSessions
-        // before its descendants exit. The same idle generation still owns
-        // that cleanup; new work invalidates it before acquiring the lease.
         if (cleanupStarted) {
           yield* stopRuntimeSessionInternal({ threadId }, generation);
           return;
@@ -4646,12 +5516,8 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           });
         }),
       );
-      const stopPromise = Effect.runPromise(stopEffect).finally(() => {
-        if (runtimeIdleStopsInFlight.get(threadId) === stopPromise) {
-          runtimeIdleStopsInFlight.delete(threadId);
-        }
-      });
-      runtimeIdleStopsInFlight.set(threadId, stopPromise);
+      const release = acquireRuntimeIdleStopFence(threadId);
+      void Effect.runPromise(stopEffect).finally(release);
     };
 
     const clearSessionResumeCursor: NonNullable<
@@ -4665,8 +5531,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         });
         yield* waitForRuntimeIdleStop(input.threadId);
         clearRuntimeIdleTimer(input.threadId);
-        // Share the runtime-event binding lock so a delayed session.exited
-        // update cannot restore the stale cursor after this explicit clear.
         yield* lifecycle.run(input.threadId, (lease) =>
           withBindingWriteLock(
             input.threadId,
@@ -4678,16 +5542,16 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               const adapter = yield* getAdapterForBinding(binding);
               const hasActiveSession = yield* adapter.hasSession(input.threadId);
               const preserveActive = hasActiveSession && input.preserveActiveRuntime === true;
-              if (hasActiveSession && !preserveActive) {
+              const hasRetainedSession = adapter.hasRetainedSession
+                ? yield* adapter.hasRetainedSession(input.threadId)
+                : hasActiveSession;
+              if (hasRetainedSession && !preserveActive) {
                 yield* adapter.stopSession(input.threadId);
               }
               if (!preserveActive) {
                 clearLiveRuntimeTasks(input.threadId);
               }
-              // A preserved runtime keeps stamping its events with the
-              // generation it was started under, so clearing the cursor must
-              // not re-label the thread with a generation that runtime will
-              // never emit.
+              // A preserved runtime keeps stamping its start generation, so clearing the cursor must not relabel the thread with another one.
               const effectiveGeneration = preserveActive
                 ? (binding.lifecycleGeneration ?? lease.generation)
                 : lease.generation;
@@ -4703,6 +5567,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 runtimePayload: {
                   ...runtimePayloadRecord(binding.runtimePayload),
                   ...(preserveActive ? {} : { activeTurnId: null }),
+                  ...(input.priorTranscriptBootstrapPending === true
+                    ? { [PRIOR_TRANSCRIPT_BOOTSTRAP_PENDING]: true }
+                    : {}),
                   continuationResetRequested: true,
                   lifecycleGeneration: effectiveGeneration,
                 },
@@ -4719,12 +5586,16 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     const listSessions: ProviderServiceShape["listSessions"] = () =>
       Effect.gen(function* () {
         const activeSessions = (yield* Effect.forEach(adapters, (adapter) =>
-          adapter.listSessions(),
+          adapter
+            .listSessions()
+            .pipe(
+              Effect.flatMap((sessions) =>
+                adapter.hasRetainedSession
+                  ? Effect.filter(sessions, (session) => adapter.hasSession(session.threadId))
+                  : Effect.succeed(sessions),
+              ),
+            ),
         )).flatMap((sessions) => sessions);
-        // One `list()` query: `listBindings` already returns every persisted
-        // binding (skipping rows with unknown providers, exactly as the per-thread
-        // `getBinding` fallback did), so enumerating thread ids and re-fetching
-        // each row was N redundant SELECTs per call on the ingestion/reconcile path.
         const persistedBindings = yield* directory
           .listBindings()
           .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ProviderRuntimeBinding>));
@@ -4764,6 +5635,17 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           return Object.assign({}, session, overrides);
         });
       });
+
+    const listRetainedSessions: NonNullable<ProviderServiceShape["listRetainedSessions"]> = () =>
+      Effect.forEach(adapters, (adapter) =>
+        adapter.hasRetainedSession
+          ? Effect.flatMap(adapter.listSessions(), (sessions) =>
+              Effect.filter(sessions, (session) =>
+                adapter.hasSession(session.threadId).pipe(Effect.map((live) => !live)),
+              ),
+            )
+          : Effect.succeed<ReadonlyArray<ProviderSession>>([]),
+      ).pipe(Effect.map((sessions) => sessions.flatMap((entries) => entries)));
 
     const startClaudeCompaction: NonNullable<ProviderServiceShape["startClaudeCompaction"]> = (
       input,
@@ -4822,9 +5704,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           operation: "ProviderService.getClaudeCacheObservation",
           allowRecovery: false,
         });
-        return routed.adapter.getClaudeCacheObservation
-          ? yield* routed.adapter.getClaudeCacheObservation(threadId)
-          : undefined;
+        if (!routed.adapter.getClaudeCacheObservation) return undefined;
+        if (routed.isActive) inheritedRuntimeGenerations.delete(threadId);
+        return yield* routed.adapter.getClaudeCacheObservation(threadId);
       });
 
     const getCapabilities: ProviderServiceShape["getCapabilities"] = (provider) =>
@@ -4846,15 +5728,13 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             const routed = yield* resolveRoutableSession({
               threadId: input.threadId,
               operation: "ProviderService.rollbackConversation",
-              // Restart-based rollback only needs the persisted binding and must
-              // not replay the stale native cursor merely to close it again.
               allowRecovery: false,
             });
             if (routed.adapter.capabilities.conversationRollback === "restart-session") {
-              // Some provider protocols can resume but cannot rewind. Clear their
-              // native cursor so edit-and-resend cannot continue from stale history;
-              // ProviderCommandReactor bootstraps the retained transcript next turn.
-              yield* clearSessionResumeCursor({ threadId: input.threadId });
+              yield* clearSessionResumeCursor({
+                threadId: input.threadId,
+                priorTranscriptBootstrapPending: true,
+              });
             } else {
               const active = routed.isActive
                 ? routed
@@ -4915,10 +5795,159 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         );
       });
 
+    const draftPrewarmGate = yield* Semaphore.make(1);
+    let draftPrewarmHolder:
+      | {
+          readonly threadId: ThreadId;
+          readonly instanceId: ProviderInstanceId;
+          readonly adapter: ProviderAdapterShape<ProviderAdapterError>;
+        }
+      | undefined;
+    const releaseDraftPrewarmHolder = (
+      keep?: Pick<NonNullable<typeof draftPrewarmHolder>, "threadId" | "instanceId">,
+    ) =>
+      Effect.suspend(() => {
+        const holder = draftPrewarmHolder;
+        if (
+          !holder ||
+          (keep !== undefined &&
+            holder.threadId === keep.threadId &&
+            holder.instanceId === keep.instanceId)
+        ) {
+          return Effect.void;
+        }
+        draftPrewarmHolder = undefined;
+        return holder.adapter.releasePrewarmedSession?.(holder.threadId) ?? Effect.void;
+      }).pipe(Effect.uninterruptible);
+    const releaseDraftPrewarm: NonNullable<ProviderServiceShape["releaseDraftPrewarm"]> = (
+      threadId,
+    ) =>
+      draftPrewarmGate.withPermit(
+        Effect.suspend(() =>
+          draftPrewarmHolder?.threadId === threadId ? releaseDraftPrewarmHolder() : Effect.void,
+        ),
+      );
+    const prewarmDraftSession: NonNullable<ProviderServiceShape["prewarmDraftSession"]> = (
+      threadId,
+      rawInput,
+    ) =>
+      Effect.gen(function* () {
+        const operation = "ProviderService.prewarmDraftSession";
+        const parsed = yield* decodeInputOrValidationError({
+          operation,
+          schema: ProviderSessionStartInput,
+          payload: rawInput,
+        });
+        const provider = parsed.provider ?? parsed.modelSelection?.provider;
+        if (
+          provider === undefined ||
+          !Schema.is(ProviderKind)(provider) ||
+          parsed.resumeCursor !== undefined ||
+          Option.isSome(yield* directory.getBinding(threadId)) ||
+          (yield* findLiveSession(threadId)) !== null
+        ) {
+          yield* releaseDraftPrewarm(threadId);
+          return false;
+        }
+        yield* ensureProviderEnabled(provider, operation);
+        const resolved = yield* resolveLaunchProviderInstance({
+          operation,
+          provider: parsed.provider,
+          providerInstanceId:
+            parsed.providerInstanceId ?? parsed.modelSelection?.instanceId ?? provider,
+          ...(parsed.modelSelection ? { modelSelection: parsed.modelSelection } : {}),
+          ...(parsed.providerOptions ? { providerOptions: parsed.providerOptions } : {}),
+        });
+        const adapter = yield* getAdapterForInstance(resolved.instance);
+        const { instanceId, driver } = resolved.instance;
+        return yield* draftPrewarmGate.withPermit(
+          Effect.gen(function* () {
+            yield* releaseDraftPrewarmHolder({ threadId, instanceId });
+            if (!adapter.prewarmSession) return false;
+            yield* ensureProviderEnabled(adapter.provider, operation);
+            yield* validateAutoRuntimeMode(operation, adapter.provider, parsed.runtimeMode);
+            draftPrewarmHolder = { threadId, instanceId, adapter };
+            return yield* adapter.prewarmSession({
+              ...parsed,
+              ...resolved.compactionOptions,
+              ...(driver === "claudeAgent" ? { interactiveChat: {} } : {}),
+              threadId,
+              provider: driver,
+              providerInstanceId: instanceId,
+              enableComputerControl: parsed.enableComputerControl ?? false,
+              autoApproveSynaraTools: parsed.autoApproveSynaraTools ?? false,
+              ...(resolved.modelSelection !== undefined
+                ? { modelSelection: resolved.modelSelection }
+                : {}),
+              ...(resolved.providerOptions !== undefined
+                ? { providerOptions: resolved.providerOptions }
+                : {}),
+            });
+          }),
+        );
+      });
+
+    const prewarmsInFlight = new Set<ThreadId>();
+    const prewarmSession: NonNullable<ProviderServiceShape["prewarmSession"]> = (input) =>
+      Effect.suspend(() => {
+        if (prewarmsInFlight.has(input.threadId)) return Effect.succeed(false);
+        prewarmsInFlight.add(input.threadId);
+        return Effect.gen(function* () {
+          const binding = Option.getOrUndefined(yield* directory.getBinding(input.threadId));
+          if (
+            !binding ||
+            !hasResumeCursor(binding.resumeCursor) ||
+            runtimeActiveTurnId(binding.runtimePayload) !== undefined
+          ) {
+            return false;
+          }
+          return yield* runIdleSensitiveProviderWork(
+            input.threadId,
+            Effect.gen(function* () {
+              if ((yield* findLiveSession(input.threadId)) !== null) return false;
+              yield* resolveRoutableSession({
+                threadId: input.threadId,
+                operation: "ProviderService.prewarmSession",
+                allowRecovery: true,
+                interactiveChat: input.projectRoot ? { projectRoot: input.projectRoot } : {},
+              });
+              return true;
+            }),
+            { scheduleIdleStopOnSuccess: true },
+          );
+        }).pipe(Effect.ensuring(Effect.sync(() => prewarmsInFlight.delete(input.threadId))));
+      }).pipe(
+        (work) => withProviderWork("ProviderService.prewarmSession", work),
+        Effect.forkIn(runtimeEventProducerScope),
+        Effect.flatMap(Fiber.join),
+      );
+
+    const releaseStalledRuntimeEventFanout = Effect.gen(function* () {
+      let lastFullPublicationVersion: number | undefined;
+      while (!PubSub.isShutdownUnsafe(runtimeEventPubSub)) {
+        const full = PubSub.sizeUnsafe(runtimeEventPubSub) === runtimeEventBufferCapacity;
+        const publicationVersion = runtimeEventPublicationVersion;
+        if (full && lastFullPublicationVersion === publicationVersion) {
+          yield* Effect.sync(() => {
+            runtimeEventFanoutJournalOnly = true;
+          }).pipe(
+            Effect.andThen(PubSub.shutdown(runtimeEventPubSub)),
+            Effect.andThen(Effect.logWarning("provider live event fanout stalled during teardown")),
+            Effect.uninterruptible,
+          );
+          return;
+        }
+        lastFullPublicationVersion = full ? publicationVersion : undefined;
+        yield* Effect.sleep(PROVIDER_SHUTDOWN_FANOUT_STALL_TIMEOUT);
+      }
+    }).pipe(Effect.interruptible, Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()));
+
     const runStopAll = () =>
       Effect.gen(function* () {
-        const stoppedAt = new Date().toISOString();
+        const stoppedAt = shutdownStartedAt ?? new Date().toISOString();
         shutdownStartedAt = stoppedAt;
+        shutdownRetryDeadline =
+          performance.now() + Duration.toMillis(PROVIDER_SHUTDOWN_EXIT_DRAIN_TIMEOUT);
         const runtimeCursorWriteBaseline = runtimeCursorWriteVersion;
         const activeSessionByThreadId = new Map(
           (yield* Effect.forEach(adapters, (adapter) =>
@@ -4929,6 +5958,16 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             .flatMap((sessions) => sessions)
             .map(({ adapter, session }) => [session.threadId, { adapter, session }] as const),
         );
+        if (options?.persistRuntimeEvent && activeSessionByThreadId.size > 0) {
+          const pending = new Map(shutdownSessionExits?.pending);
+          for (const { session } of activeSessionByThreadId.values()) {
+            pending.set(session.threadId, {
+              provider: session.provider,
+              generation: lifecycle.currentGeneration(session.threadId),
+            });
+          }
+          shutdownSessionExits = { pending, drained: Deferred.makeUnsafe<void>() };
+        }
         const activeSessionWrites = yield* Effect.forEach(
           activeSessionByThreadId.values(),
           ({ adapter, session }) =>
@@ -4964,11 +6003,12 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             ),
         );
         const persistInactiveSessions = Effect.gen(function* () {
-          const threadIds = yield* directory.listThreadIds();
-          yield* Effect.forEach(
-            threadIds.filter((threadId) => !activeSessionByThreadId.has(threadId)),
-            (threadId) => withBindingWriteLock(threadId, markThreadStopped(threadId, stoppedAt)),
-          );
+          const bindings = yield* directory.listBindings();
+          for (const { threadId, status, runtimePayload } of bindings) {
+            if (activeSessionByThreadId.has(threadId)) continue;
+            if (status === "stopped" && runtimeActiveTurnId(runtimePayload) === undefined) continue;
+            yield* withBindingWriteLock(threadId, markThreadStopped(threadId, stoppedAt));
+          }
         });
         const stopAdapters = Effect.forEach(
           activeSessionWrites,
@@ -4976,15 +6016,34 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           { concurrency: "unbounded", discard: true },
         ).pipe(Effect.andThen(settleConcurrentTeardowns(adapters, (adapter) => adapter.stopAll())));
 
-        // Each active-session write signals after it is queued on its per-thread
-        // lock. Provider teardown can therefore begin without waiting for an
-        // earlier slow write, while terminal events still queue behind the stop
-        // snapshot and become the final writer.
         const shutdownWork: ReadonlyArray<
           Effect.Effect<void, ProviderAdapterError | ProviderSessionDirectoryWriteError, never>
-        > = [persistActiveSessions, persistInactiveSessions, stopAdapters];
+        > = [persistActiveSessions, persistInactiveSessions, stopAdapters, flushRuntimeText()];
         yield* settleConcurrentTeardowns(shutdownWork, (teardown) => teardown);
       });
+
+    const awaitShutdownSessionExits = Effect.suspend(() => {
+      const exits = shutdownSessionExits;
+      if (!exits || exits.pending.size === 0) return Effect.void;
+      return Deferred.await(exits.drained).pipe(
+        Effect.interruptible,
+        Effect.timeoutOption(PROVIDER_SHUTDOWN_EXIT_DRAIN_TIMEOUT),
+        // This is a process shutdown deadline, measured against the desktop
+        // watchdog's real time even when the application clock is controlled.
+        Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+        Effect.flatMap((outcome) =>
+          Option.isNone(outcome)
+            ? Effect.logWarning("provider session exit events did not finish during shutdown", {
+                remaining: exits.pending.size,
+              }).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => reportReliabilityIssue("recovery.shutdown_event_timeout")),
+                ),
+              )
+            : Effect.void,
+        ),
+      );
+    });
 
     const awaitRuntimeEventFanoutDrained: Effect.Effect<void> = Effect.suspend(() =>
       PubSub.isEmpty(runtimeEventPubSub).pipe(
@@ -4996,13 +6055,35 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       ),
     );
 
+    const closeRuntimeEventFanout = Effect.gen(function* () {
+      const producers = yield* Scope.close(runtimeEventProducerScope, Exit.void).pipe(
+        Effect.forkChild,
+      );
+      const drained = yield* Fiber.await(producers).pipe(
+        Effect.andThen(awaitRuntimeEventFanoutDrained),
+        Effect.interruptible,
+        Effect.timeoutOption(PROVIDER_SHUTDOWN_EXIT_DRAIN_TIMEOUT),
+        Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+      );
+      if (Option.isNone(drained)) {
+        yield* Effect.logWarning("provider event fanout did not drain during shutdown");
+      }
+      yield* PubSub.shutdown(runtimeEventPubSub);
+      yield* Fiber.join(producers);
+    });
+
     const closeRuntimeEvents = yield* Effect.cached(
       Effect.uninterruptible(
         Effect.sync(() => {
+          acceptingProviderWork = false;
+          shutdownStartedAt ??= new Date().toISOString();
           for (const timer of runtimeIdleTimers.values()) {
             clearTimeout(timer);
           }
           runtimeIdleTimers.clear();
+          if (idleEvictionRecheckTimer) clearTimeout(idleEvictionRecheckTimer);
+          idleEvictionRecheckTimer = undefined;
+          idleEvictionRecheckAt = undefined;
           for (const threadId of new Set([
             ...liveRuntimeTaskIds.keys(),
             ...runtimeTaskSettlementWaiters.keys(),
@@ -5013,24 +6094,57 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           runtimeIdleCleanupGenerations.clear();
           runtimeIdleStopsInFlight.clear();
           stopIdleRuntimeSession = null;
+          // Adapter stopAll may need a lock held by one of these children.
+          // Request cancellation before teardown, then join them below.
+          for (const fiber of activeProviderFibers) fiber.interruptUnsafe();
         }).pipe(
           Effect.andThen(
-            runStopAll().pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("failed to stop provider sessions", {
-                  cause: Cause.pretty(cause),
-                }),
-              ),
-            ),
+            Effect.gen(function* () {
+              const watchdog =
+                options?.persistRuntimeEvent !== undefined
+                  ? yield* releaseStalledRuntimeEventFanout.pipe(
+                      Effect.forkChild({ startImmediately: true }),
+                    )
+                  : undefined;
+              const teardown = Effect.suspend(() =>
+                activeProviderWork > 0 ? runStopAll() : Effect.void,
+              ).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("failed to stop provider sessions", {
+                    cause: Cause.pretty(cause),
+                  }),
+                ),
+                Effect.andThen(
+                  Effect.gen(function* () {
+                    if (activeProviderWork === 0) return;
+                    yield* Deferred.await(providerWorkDrained).pipe(
+                      Effect.interruptible,
+                      Effect.timeoutOrElse({
+                        duration: PROVIDER_SHUTDOWN_EXIT_DRAIN_TIMEOUT,
+                        onTimeout: () =>
+                          Effect.logWarning("provider work did not settle during shutdown"),
+                      }),
+                      Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+                    );
+                  }),
+                ),
+                Effect.andThen(
+                  runStopAll().pipe(
+                    Effect.catchCause((cause) =>
+                      Effect.logWarning("failed final provider teardown", {
+                        cause: Cause.pretty(cause),
+                      }),
+                    ),
+                  ),
+                ),
+                Effect.andThen(awaitShutdownSessionExits),
+              );
+              yield* watchdog
+                ? teardown.pipe(Effect.ensuring(Fiber.interrupt(watchdog)))
+                : teardown;
+            }),
           ),
-          // Keep subscriptions alive until adapters have emitted terminal
-          // events. Closing waits for an in-flight canonical event because its
-          // persistence and publication section is uninterruptible.
-          Effect.andThen(Scope.close(runtimeEventProducerScope, Exit.void)),
-          // Downstream subscribers transfer every published event into their
-          // own drainable workers before the publication owner is shut down.
-          Effect.andThen(awaitRuntimeEventFanoutDrained),
-          Effect.andThen(PubSub.shutdown(runtimeEventPubSub)),
+          Effect.andThen(closeRuntimeEventFanout),
         ),
       ),
     );
@@ -5038,37 +6152,53 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     yield* Effect.addFinalizer(() => closeRuntimeEvents);
 
     return {
-      startSession,
-      startSessionWithOutcome,
+      startSession: (...args) =>
+        withProviderWork("ProviderService.startSession", startSession(...args)),
+      startSessionWithOutcome: (...args) =>
+        withProviderWork(
+          "ProviderService.startSessionWithOutcome",
+          startSessionWithOutcome(...args),
+        ),
       getPersistedSessionProfile,
       completePriorTranscriptBootstrap,
-      forkThread,
-      importExternalThread,
-      sendTurn,
-      steerTurn,
-      startReview,
+      forkThread: (...args) => withProviderWork("ProviderService.forkThread", forkThread(...args)),
+      importExternalThread: (...args) =>
+        withProviderWork("ProviderService.importExternalThread", importExternalThread(...args)),
+      sendTurn: (...args) => withProviderWork("ProviderService.sendTurn", sendTurn(...args)),
+      steerTurn: (...args) => withProviderWork("ProviderService.steerTurn", steerTurn(...args)),
+      startReview: (...args) =>
+        withProviderWork("ProviderService.startReview", startReview(...args)),
       interruptTurn,
       stopTask,
       backgroundTask,
-      steerSubagent,
+      steerSubagent: (...args) =>
+        withProviderWork("ProviderService.steerSubagent", steerSubagent(...args)),
       respondToRequest,
       respondToUserInput,
       stopSession,
       stopRuntimeSession,
+      getRuntimeSessionStopTarget,
+      withRuntimeSessionStopTarget,
       hasLiveRuntimeTasks,
+      getSessionAdditionalDirectories,
       clearSessionResumeCursor,
       listSessions,
+      listRetainedSessions,
       getCapabilities,
       getClaudeCacheObservation,
-      startClaudeCompaction,
+      startClaudeCompaction: (...args) =>
+        withProviderWork("ProviderService.startClaudeCompaction", startClaudeCompaction(...args)),
       cancelClaudeCompactionDiscovery,
-      rollbackConversation,
-      compactThread,
+      rollbackConversation: (...args) =>
+        withProviderWork("ProviderService.rollbackConversation", rollbackConversation(...args)),
+      compactThread: (...args) =>
+        withProviderWork("ProviderService.compactThread", compactThread(...args)),
+      prewarmSession,
+      prewarmDraftSession: (...args) =>
+        withProviderWork("ProviderService.prewarmDraftSession", prewarmDraftSession(...args)),
+      releaseDraftPrewarm,
       closeRuntimeEvents,
       getRuntimeEventPumpHealth: () => Effect.sync(runtimeEventPumpHealth.snapshot),
-      // Each access creates a fresh PubSub subscription so that multiple
-      // consumers (ProviderRuntimeIngestion, CheckpointReactor, etc.) each
-      // independently receive all runtime events.
       get streamEvents(): ProviderServiceShape["streamEvents"] {
         return Stream.fromPubSub(runtimeEventPubSub).pipe(Stream.map(({ event }) => event));
       },
@@ -5099,7 +6229,6 @@ export function makeProviderServiceLive(options?: ProviderServiceLiveOptions) {
   return Layer.effect(ProviderService, makeProviderService(options));
 }
 
-/** Production provider service: journal each canonical event before live fan-out. */
 export function makeDurableProviderServiceLive(options?: ProviderServiceLiveOptions) {
   return Layer.effect(
     ProviderService,

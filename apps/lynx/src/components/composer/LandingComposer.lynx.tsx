@@ -175,6 +175,8 @@ export function LandingComposer(props: {
   /** "Add providers" in the model picker: Settings → Providers. */
   readonly onOpenProviderSettings?: () => void;
   readonly branch?: string | null;
+  /** The checkout's branch, shown in the tray until `branch` picks another; display only. */
+  readonly currentBranch?: string | null;
   readonly containerKind?: "chat" | "studio";
   readonly envMode?: "local" | "worktree";
   readonly initialModelProvider?: ProviderKind | null;
@@ -475,122 +477,130 @@ export function LandingComposer(props: {
           </Button>
         </view>
       ) : null}
-      <EmptyThreadContextTray
-        branch={props.branch ?? null}
-        className="LandingComposerTray"
-        envMode={envMode}
-        onEnvModeChange={props.onEnvModeChange ?? setInternalEnvMode}
-        onTemporaryChange={
-          props.onTemporaryChange ?? (() => setInternalTemporary((current) => !current))
-        }
-        projectName={readyProject.title}
-        temporary={temporary}
-        onResetProject={
-          selectedProject && props.containerKind !== "studio"
-            ? () => selectProject(null)
-            : undefined
-        }
-        projectControl={
-          <ComposerProjectPickerComposition
-            model={projectPickerModel}
-            open={projectPickerOpen}
-            align="start"
-            side="top"
-            onOpenChange={handleProjectPickerOpenChange}
-            onQueryChange={setProjectQuery}
-            onSelectOption={(option) => {
-              "background only";
-              if (props.containerKind === "studio") {
-                setStudioFolderPath(option.workspaceRoot);
-                setProjectPickerOpen(false);
-                return;
-              }
-              if (option.projectId) {
-                selectProject(option.projectId);
-                setProjectPickerOpen(false);
-                return;
-              }
-              void (async () => {
-                setProjectPickerBusy(true);
-                setProjectPickerError(null);
-                try {
-                  const existing = data.projects.find(
-                    (project) => project.workspaceRoot === option.workspaceRoot,
-                  );
-                  if (existing) {
-                    selectProject(existing.id);
+      <Composer
+        shellStart={
+          <EmptyThreadContextTray
+            branch={props.branch ?? props.currentBranch ?? null}
+            className="LandingComposerTray"
+            envMode={envMode}
+            onEnvModeChange={props.onEnvModeChange ?? setInternalEnvMode}
+            onTemporaryChange={
+              props.onTemporaryChange ?? (() => setInternalTemporary((current) => !current))
+            }
+            projectName={readyProject.title}
+            temporary={temporary}
+            onResetProject={
+              selectedProject && props.containerKind !== "studio"
+                ? () => selectProject(null)
+                : undefined
+            }
+            projectControl={
+              <ComposerProjectPickerComposition
+                model={projectPickerModel}
+                open={projectPickerOpen}
+                align="start"
+                side="top"
+                onOpenChange={handleProjectPickerOpenChange}
+                onQueryChange={setProjectQuery}
+                onSelectOption={(option) => {
+                  "background only";
+                  if (props.containerKind === "studio") {
+                    setStudioFolderPath(option.workspaceRoot);
                     setProjectPickerOpen(false);
                     return;
                   }
-                  const projectId = landingId("project");
-                  await ensureNativeApi().orchestration.dispatchCommand({
-                    type: "project.create",
-                    commandId: landingId("command"),
-                    projectId,
-                    title: option.primaryLabel,
-                    workspaceRoot: option.workspaceRoot,
-                    createWorkspaceRootIfMissing: false,
-                    defaultModelSelection: defaultModelSelectionForProvider(initialModelProvider),
-                    isPinned: false,
-                    spaceId: null,
-                    createdAt: new Date().toISOString(),
-                  });
-                  const refreshed = await loadLandingBootstrap(
-                    initialModelProvider,
-                    props.containerKind ?? "chat",
-                  );
-                  queryClient.setQueryData(
-                    landingBootstrapQueryKey(initialModelProvider, props.containerKind ?? "chat"),
-                    refreshed,
-                  );
-                  selectProject(projectId);
-                  setProjectPickerOpen(false);
-                } catch (selectionError) {
-                  setProjectPickerError(
-                    selectionError instanceof Error
-                      ? selectionError.message
-                      : "Unable to select project.",
-                  );
-                } finally {
-                  setProjectPickerBusy(false);
+                  if (option.projectId) {
+                    selectProject(option.projectId);
+                    setProjectPickerOpen(false);
+                    return;
+                  }
+                  void (async () => {
+                    setProjectPickerBusy(true);
+                    setProjectPickerError(null);
+                    try {
+                      const existing = data.projects.find(
+                        (project) => project.workspaceRoot === option.workspaceRoot,
+                      );
+                      if (existing) {
+                        selectProject(existing.id);
+                        setProjectPickerOpen(false);
+                        return;
+                      }
+                      const projectId = landingId("project");
+                      await ensureNativeApi().orchestration.dispatchCommand({
+                        type: "project.create",
+                        commandId: landingId("command"),
+                        projectId,
+                        title: option.primaryLabel,
+                        workspaceRoot: option.workspaceRoot,
+                        createWorkspaceRootIfMissing: false,
+                        defaultModelSelection:
+                          defaultModelSelectionForProvider(initialModelProvider),
+                        isPinned: false,
+                        spaceId: null,
+                        createdAt: new Date().toISOString(),
+                      });
+                      const refreshed = await loadLandingBootstrap(
+                        initialModelProvider,
+                        props.containerKind ?? "chat",
+                      );
+                      queryClient.setQueryData(
+                        landingBootstrapQueryKey(
+                          initialModelProvider,
+                          props.containerKind ?? "chat",
+                        ),
+                        refreshed,
+                      );
+                      selectProject(projectId);
+                      setProjectPickerOpen(false);
+                    } catch (selectionError) {
+                      setProjectPickerError(
+                        selectionError instanceof Error
+                          ? selectionError.message
+                          : "Unable to select project.",
+                      );
+                    } finally {
+                      setProjectPickerBusy(false);
+                    }
+                  })();
+                }}
+                addActionLabel={
+                  projectPickerBusy
+                    ? props.containerKind === "studio"
+                      ? "Choosing folder..."
+                      : "Adding project..."
+                    : props.containerKind === "studio"
+                      ? "Choose a folder"
+                      : "New project"
                 }
-              })();
-            }}
-            addActionLabel={
-              projectPickerBusy
-                ? props.containerKind === "studio"
-                  ? "Choosing folder..."
-                  : "Adding project..."
-                : props.containerKind === "studio"
-                  ? "Choose a folder"
-                  : "New project"
+                addActionBusy={projectPickerBusy}
+                resetActionLabel={
+                  props.containerKind === "studio"
+                    ? "Don't use a folder"
+                    : "Don't work in a project"
+                }
+                searchPlaceholder={
+                  props.containerKind === "studio" ? "Search folders" : "Search projects"
+                }
+                errorMessage={projectPickerError ?? data.localFoldersError}
+                retryActionLabel={isFetching ? "Retrying…" : "Retry"}
+                retryActionBusy={isFetching}
+                onRetry={data.localFoldersError ? () => void refetch() : undefined}
+                onAddProject={() => void handleAddProject()}
+                onReset={() => {
+                  "background only";
+                  if (props.containerKind === "studio") {
+                    setStudioFolderPath(null);
+                  } else {
+                    selectProject(null);
+                  }
+                  setProjectPickerOpen(false);
+                }}
+                triggerClassName="LandingComposerProjectTrigger"
+              />
             }
-            addActionBusy={projectPickerBusy}
-            resetActionLabel={
-              props.containerKind === "studio" ? "Don't use a folder" : "Don't work in a project"
-            }
-            searchPlaceholder={
-              props.containerKind === "studio" ? "Search folders" : "Search projects"
-            }
-            errorMessage={projectPickerError ?? data.localFoldersError}
-            retryActionLabel={isFetching ? "Retrying…" : "Retry"}
-            retryActionBusy={isFetching}
-            onRetry={data.localFoldersError ? () => void refetch() : undefined}
-            onAddProject={() => void handleAddProject()}
-            onReset={() => {
-              "background only";
-              if (props.containerKind === "studio") {
-                setStudioFolderPath(null);
-              } else {
-                selectProject(null);
-              }
-              setProjectPickerOpen(false);
-            }}
-            triggerClassName="LandingComposerProjectTrigger"
           />
         }
-      />
-      <Composer
         availableWidth={props.availableWidth}
         voiceInputEnabled
         draftId={draftId}

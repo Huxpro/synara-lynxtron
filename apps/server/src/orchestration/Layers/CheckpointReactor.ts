@@ -1,4 +1,5 @@
 import {
+  CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
   CheckpointRef,
   CommandId,
   EventId,
@@ -6,11 +7,14 @@ import {
   type ProjectId,
   ThreadId,
   TurnId,
+  type OrchestrationCheckpointSummary,
   type OrchestrationEvent,
   type OrchestrationProjectShell,
   type OrchestrationThread,
+  type OrchestrationThreadShell,
   type ProviderSession,
   type ProviderRuntimeEvent,
+  type RuntimeTurnState,
 } from "@synara/contracts";
 import {
   Cause,
@@ -55,6 +59,8 @@ import { clearWorkspaceIndexCache } from "../../workspaceEntries.ts";
 import { CheckpointStore } from "../../checkpointing/Services/CheckpointStore.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionThreadMessageRepository } from "../../persistence/Services/ProjectionThreadMessages.ts";
+import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { CheckpointReactor, type CheckpointReactorShape } from "../Services/CheckpointReactor.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
@@ -63,11 +69,7 @@ import { RuntimeReceiptBus } from "../Services/RuntimeReceiptBus.ts";
 import { TurnCheckpointCoordinator } from "../Services/TurnCheckpointCoordinator.ts";
 import { CheckpointInvariantError, type CheckpointStoreError } from "../../checkpointing/Errors.ts";
 import { OrchestrationDispatchError } from "../Errors.ts";
-import {
-  CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
-  checkpointRevertActiveTurnDetail,
-  threadHasInFlightTurn,
-} from "../commandInvariants.ts";
+import { checkpointRevertActiveTurnDetail, threadHasInFlightTurn } from "../commandInvariants.ts";
 import {
   canonicalImportPath,
   findImportGitWorkspace,
@@ -95,10 +97,12 @@ type ReactorInput =
     };
 
 const CHECKPOINT_REACTOR_CAPACITY = 256;
-// Background ACKs coalesce for this window; drain still flushes synchronously.
 const CHECKPOINT_ACK_INTERVAL_MS = 50;
+const CHECKPOINT_IRRELEVANT_SCAN_INTERVAL_MS = 1_000;
 
 const REVERT_LEASE_ACQUIRE_TIMEOUT_MS = 15_000;
+// A live git diff costs a full worktree snapshot plus a diff, so each thread captures at most once per window.
+const LIVE_TURN_DIFF_THROTTLE_WINDOW_MS = 3_000;
 
 function toTurnId(value: string | undefined): TurnId | null {
   return value === undefined ? null : TurnId.makeUnsafe(String(value));
@@ -144,49 +148,31 @@ const REVERT_COMPLETE_MAX_RETRIES = 3;
 const revertRescueCheckpointRef = (threadId: ThreadId): CheckpointRef =>
   checkpointRefForThreadRevertRescue(threadId, crypto.randomUUID());
 
-function resolveExistingAssistantMessageIdForTurn(
-  thread:
-    | {
-        readonly messages: ReadonlyArray<{
-          readonly id: MessageId;
-          readonly role: string;
-          readonly turnId: TurnId | null;
-        }>;
-      }
-    | undefined,
-  turnId: TurnId,
-  assistantMessageId: MessageId | undefined,
-): MessageId | undefined {
-  if (!thread || assistantMessageId === undefined) {
-    return undefined;
-  }
-  return thread.messages.some(
-    (entry) =>
-      entry.id === assistantMessageId && entry.role === "assistant" && entry.turnId === turnId,
-  )
-    ? assistantMessageId
-    : undefined;
+type CheckpointThread = OrchestrationThreadShell | OrchestrationThread;
+
+export interface CheckpointReactorLiveOptions {
+  readonly liveTurnDiffThrottleWindowMs?: number;
+  readonly irrelevantScanIntervalMs?: number;
 }
 
-const make = Effect.gen(function* () {
+const make = Effect.fnUntraced(function* (options?: CheckpointReactorLiveOptions) {
+  const liveTurnDiffThrottleWindowMs =
+    options?.liveTurnDiffThrottleWindowMs ?? LIVE_TURN_DIFF_THROTTLE_WINDOW_MS;
+  const irrelevantScanIntervalMs =
+    options?.irrelevantScanIntervalMs ?? CHECKPOINT_IRRELEVANT_SCAN_INTERVAL_MS;
   const orchestrationEngine = yield* OrchestrationEngineService;
   const providerService = yield* ProviderService;
   const checkpointStore = yield* CheckpointStore;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const projectionTurnRepository = yield* ProjectionTurnRepository;
+  const projectionThreadMessageRepository = yield* ProjectionThreadMessageRepository;
   const receiptBus = yield* RuntimeReceiptBus;
   const turnCheckpointCoordinator = yield* TurnCheckpointCoordinator;
   const sql = yield* SqlClient.SqlClient;
   const pendingMessageStartByThread = new Map<ThreadId, MessageId>();
-  // Turns that started in a workspace that was not yet a git repository. A
-  // scaffolding turn (`git init`, create-next-app, ...) turns the folder into a
-  // repo mid-turn, so the completion capture finds no turn-start baseline. That
-  // is expected for such turns and must not surface as a capture failure.
+  // A scaffolding turn (`git init`, create-next-app) makes the folder a repo mid-turn, so completion finds no baseline; not a failure.
   const turnsStartedWithoutGitWorkspace = new Map<ThreadId, TurnId>();
 
-  // Providers that stream their own unified diff (e.g. Codex) update the live
-  // turn diff through ProviderRuntimeIngestion. For providers without that
-  // capability (e.g. Claude) we derive the live diff from git here instead.
   const supportsLiveTurnDiffPatch = Effect.fnUntraced(function* (
     provider: ProviderRuntimeEvent["provider"],
   ) {
@@ -199,38 +185,60 @@ const make = Effect.gen(function* () {
     return capabilities?.supportsLiveTurnDiffPatch === true;
   });
 
-  // Wait a short time for ProviderRuntimeIngestion to persist the final
-  // assistant message id when turn completion wins the subscriber race.
+  const existingAssistantMessageIdForTurn = Effect.fnUntraced(function* (input: {
+    readonly threadId: ThreadId;
+    readonly turnId: TurnId;
+    readonly assistantMessageId: MessageId | undefined;
+  }) {
+    if (input.assistantMessageId === undefined) {
+      return undefined;
+    }
+    const message = yield* projectionThreadMessageRepository.getByThreadAndMessageId({
+      threadId: input.threadId,
+      messageId: input.assistantMessageId,
+    });
+    return Option.isSome(message) &&
+      message.value.role === "assistant" &&
+      message.value.turnId === input.turnId
+      ? input.assistantMessageId
+      : undefined;
+  });
+
+  const newestAssistantMessageIdForTurn = (threadId: ThreadId, turnId: TurnId) =>
+    projectionThreadMessageRepository
+      .getNewestIdByThreadTurnRole({ threadId, turnId, role: "assistant" })
+      .pipe(Effect.map(Option.getOrUndefined));
+
   const resolveAssistantMessageIdForTurn = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly turnId: TurnId;
     readonly assistantMessageId: MessageId | undefined;
   }) {
-    const currentThreadOption = yield* projectionSnapshotQuery.getThreadDetailById(input.threadId);
-    const currentThread = Option.getOrUndefined(currentThreadOption);
-    const knownInputAssistantMessageId = resolveExistingAssistantMessageIdForTurn(
-      currentThread,
-      input.turnId,
-      input.assistantMessageId,
-    );
-    if (knownInputAssistantMessageId !== undefined) {
-      return knownInputAssistantMessageId;
+    if (input.assistantMessageId !== undefined) {
+      const currentThread = yield* projectionSnapshotQuery.getThreadShellById(input.threadId);
+      const knownInputAssistantMessageId = Option.isSome(currentThread)
+        ? yield* existingAssistantMessageIdForTurn(input)
+        : undefined;
+      if (knownInputAssistantMessageId !== undefined) {
+        return knownInputAssistantMessageId;
+      }
     }
 
     for (let attempt = 0; attempt < ASSISTANT_MESSAGE_ID_RETRY_ATTEMPTS; attempt += 1) {
-      const threadOption = yield* projectionSnapshotQuery.getThreadDetailById(input.threadId);
-      const thread = Option.getOrUndefined(threadOption);
+      const thread = Option.getOrUndefined(
+        yield* projectionSnapshotQuery.getThreadShellById(input.threadId),
+      );
       const candidateAssistantMessageId =
-        resolveExistingAssistantMessageIdForTurn(
-          thread,
-          input.turnId,
-          thread?.latestTurn?.turnId === input.turnId
-            ? (thread.latestTurn.assistantMessageId ?? undefined)
-            : undefined,
-        ) ??
-        thread?.messages
-          .toReversed()
-          .find((entry) => entry.role === "assistant" && entry.turnId === input.turnId)?.id;
+        thread === undefined
+          ? undefined
+          : ((yield* existingAssistantMessageIdForTurn({
+              threadId: input.threadId,
+              turnId: input.turnId,
+              assistantMessageId:
+                thread.latestTurn?.turnId === input.turnId
+                  ? (thread.latestTurn.assistantMessageId ?? undefined)
+                  : undefined,
+            })) ?? (yield* newestAssistantMessageIdForTurn(input.threadId, input.turnId)));
 
       if (candidateAssistantMessageId !== undefined) {
         return candidateAssistantMessageId;
@@ -241,16 +249,11 @@ const make = Effect.gen(function* () {
       }
     }
 
-    // No real assistant MessageId could be resolved for this turn: return
-    // undefined rather than a synthetic fallback. Clients scope the diff
-    // card by turnId, so a null assistantMessageId is safe; a synthetic id
-    // could collide with a real MessageId from another turn.
+    // Return undefined, not a synthetic id, which could collide with a real MessageId of another turn; clients scope by turnId.
     return undefined;
   });
 
-  // Anchors a revert failure on a turn the transcript still renders: clients
-  // drop turn-less activities once a thread has turn-stamped messages, which
-  // made every revert failure invisible.
+  // Anchor on a turn the transcript renders: clients drop turn-less activities once a thread has turn-stamped messages.
   const resolveRevertFailureTurnId = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly turnCount: number;
@@ -275,8 +278,6 @@ const make = Effect.gen(function* () {
     return latestCheckpoint?.turnId ?? thread.latestTurn?.turnId ?? null;
   });
 
-  // A notice is advisory: its failure must never reach failSource and stop
-  // every workspace. Interruption still propagates.
   const catchNoticeFailure = <A, E, R>(notice: Effect.Effect<A, E, R>) =>
     notice.pipe(
       Effect.catchCause((cause) =>
@@ -376,8 +377,6 @@ const make = Effect.gen(function* () {
           thread?.messages.find(
             (message) => message.role === "user" && message.turnId === input.turnId,
           )?.id;
-        // Native children inherit their parent's workspace, without an independent
-        // pre-send owner. Keep actual capture failures and owned skips actionable.
         if (thread?.parentThreadId && messageId === undefined) return;
         if (
           thread?.activities.some(
@@ -438,6 +437,10 @@ const make = Effect.gen(function* () {
       return Option.none();
     }
 
+    const providerThread = yield* resolveProviderSessionThread(
+      projectionSnapshotQuery,
+      thread.value,
+    );
     const sessions = yield* providerService.listSessions();
 
     const findSessionWithCwd = (
@@ -449,10 +452,6 @@ const make = Effect.gen(function* () {
       return Option.some({ threadId: session.threadId, cwd: session.cwd });
     };
 
-    const providerThread = yield* resolveProviderSessionThread(
-      projectionSnapshotQuery,
-      thread.value.id,
-    );
     const sessionThreadId = providerThread?.id ?? thread.value.id;
     const projectedSession = sessions.find((session) => session.threadId === sessionThreadId);
     const fromProjected = findSessionWithCwd(projectedSession);
@@ -463,6 +462,15 @@ const make = Effect.gen(function* () {
     return Option.none();
   });
 
+  const getCommittedThread = (threadId: ThreadId) =>
+    orchestrationEngine
+      .getReadModel()
+      .pipe(
+        Effect.map((committed) =>
+          committed.threads.find((thread) => thread.id === threadId && thread.deletedAt === null),
+        ),
+      );
+
   const getThreadDetail = Effect.fnUntraced(function* (
     threadId: ThreadId,
   ): Effect.fn.Return<OrchestrationThread | undefined> {
@@ -470,10 +478,52 @@ const make = Effect.gen(function* () {
       .getThreadDetailById(threadId)
       .pipe(Effect.orDie);
     if (Option.isSome(projected)) return projected.value;
-    // A committed thread may precede its deferred detail projection. Retain its
-    // native checkpoint work using the engine's committed command model.
-    const committed = yield* orchestrationEngine.getReadModel();
-    return committed.threads.find((thread) => thread.id === threadId && thread.deletedAt === null);
+    return yield* getCommittedThread(threadId);
+  });
+
+  const getThreadShell = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+  ): Effect.fn.Return<CheckpointThread | undefined> {
+    const projected = yield* projectionSnapshotQuery
+      .getThreadShellById(threadId)
+      .pipe(Effect.orDie);
+    if (Option.isSome(projected)) return projected.value;
+    return yield* getCommittedThread(threadId);
+  });
+
+  const getThreadWithCheckpoints = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    includeLiveCheckpoints = false,
+  ): Effect.fn.Return<
+    | {
+        readonly thread: CheckpointThread;
+        readonly checkpoints: ReadonlyArray<OrchestrationCheckpointSummary>;
+        readonly projected: boolean;
+      }
+    | undefined
+  > {
+    const projected = yield* projectionSnapshotQuery
+      .getThreadShellById(threadId)
+      .pipe(Effect.orDie);
+    if (Option.isSome(projected)) {
+      const context = yield* projectionSnapshotQuery
+        .getThreadCheckpointContext(threadId, { includeLiveCheckpoints })
+        .pipe(Effect.orDie);
+      if (Option.isSome(context)) {
+        return { thread: projected.value, checkpoints: context.value.checkpoints, projected: true };
+      }
+      // A projection repair deletes project rows while thread/turn rows stay, so read checkpoints from the detail or turn count 1 gets reused.
+      const detail = yield* projectionSnapshotQuery
+        .getThreadDetailWithoutActivitiesById(threadId)
+        .pipe(Effect.orDie);
+      if (Option.isSome(detail)) {
+        return { thread: projected.value, checkpoints: detail.value.checkpoints, projected: true };
+      }
+    }
+    const committed = yield* getCommittedThread(threadId);
+    return committed === undefined
+      ? undefined
+      : { thread: committed, checkpoints: committed.checkpoints, projected: false };
   });
 
   const getProjectShell = Effect.fnUntraced(function* (
@@ -489,15 +539,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  // Resolves the workspace CWD for checkpoint operations, preferring the
-  // active provider session CWD and falling back to the thread/project config.
-  // Returns undefined when no CWD can be determined or the workspace is not
-  // a git repository.
-  //
-  // Every checkpoint path (baseline, completion, revert) shares this single
-  // policy: a worktree thread whose baseline resolved through the workspace
-  // while its completion snapshot resolved through the session cwd would diff
-  // two different checkouts.
+  // All checkpoint paths share this policy; resolving baseline and completion differently would diff two checkouts.
   const resolveCheckpointWorkspace = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly thread: Pick<OrchestrationThread, "projectId" | "envMode" | "worktreePath">;
@@ -556,27 +598,15 @@ const make = Effect.gen(function* () {
     return workspace?.isGitRepository ? workspace.cwd : undefined;
   });
 
-  // Shared tail for both capture paths: creates the git checkpoint ref, diffs
-  // it against the previous turn, then dispatches the domain events to update
-  // the orchestration read model.
   const captureAndDispatchCheckpoint = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly turnId: TurnId;
-    readonly thread: {
-      readonly messages: ReadonlyArray<{
-        readonly id: MessageId;
-        readonly role: string;
-        readonly turnId: TurnId | null;
-      }>;
-    };
     readonly cwd: string;
     readonly turnCount: number;
-    readonly status: "ready" | "missing" | "error";
+    readonly turnState: RuntimeTurnState;
     readonly assistantMessageId: MessageId | undefined;
     readonly createdAt: string;
     readonly commandId?: CommandId;
-    // The workspace only became a git repository while this turn ran, so no
-    // turn-start baseline could have been captured.
     readonly workspaceInitializedDuringTurn: boolean;
   }) {
     const fromCheckpointRef = checkpointRefForThreadTurnStart(input.threadId, input.turnId);
@@ -620,11 +650,11 @@ const make = Effect.gen(function* () {
       checkpointRef: targetCheckpointRef,
     });
 
-    // Invalidate the workspace entry cache so the @-mention file picker
-    // reflects files created or deleted during this turn.
     clearWorkspaceIndexCache(input.cwd);
 
-    const checkpointStatus = fromCheckpointExists ? input.status : ("missing" as const);
+    const checkpointStatus = fromCheckpointExists
+      ? checkpointStatusFromRuntime(input.turnState)
+      : ("missing" as const);
 
     const files = fromCheckpointExists
       ? yield* checkpointStore
@@ -668,12 +698,25 @@ const make = Effect.gen(function* () {
     const assistantMessageId = yield* resolveAssistantMessageIdForTurn({
       threadId: input.threadId,
       turnId: input.turnId,
-      assistantMessageId:
-        input.assistantMessageId ??
-        input.thread.messages
-          .toReversed()
-          .find((entry) => entry.role === "assistant" && entry.turnId === input.turnId)?.id,
+      assistantMessageId: input.assistantMessageId,
     });
+
+    const liveTurn = yield* projectionTurnRepository
+      .getByTurnId({
+        threadId: input.threadId,
+        turnId: input.turnId,
+      })
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("live turn diff cleanup lookup failed", { detail: error.message }).pipe(
+            Effect.as(Option.none()),
+          ),
+        ),
+      );
+    const liveRevision =
+      Option.isSome(liveTurn) && liveTurn.value.checkpointRef?.startsWith("provider-diff:")
+        ? liveTurn.value.checkpointRef.slice("provider-diff:".length)
+        : undefined;
 
     yield* orchestrationEngine.dispatch({
       type: "thread.turn.diff.complete",
@@ -686,8 +729,25 @@ const make = Effect.gen(function* () {
       files,
       assistantMessageId,
       checkpointTurnCount: input.turnCount,
+      ...(checkpointStatus === "missing" && input.turnState === "completed"
+        ? { providerTurnSucceeded: true as const }
+        : {}),
+      ...(input.turnState === "failed" ? { providerTurnFailed: true as const } : {}),
       createdAt: input.createdAt,
     });
+
+    yield* checkpointStore
+      .deleteCheckpointRefs({
+        cwd: input.cwd,
+        checkpointRefs: [
+          checkpointRefForThreadTurnLive(input.threadId, input.turnId, liveRevision),
+        ],
+      })
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("live turn diff cleanup failed", { detail: error.message }),
+        ),
+      );
     yield* receiptBus.publish({
       type: "checkpoint.diff.finalized",
       threadId: input.threadId,
@@ -732,8 +792,6 @@ const make = Effect.gen(function* () {
     readonly createdAt: string;
     readonly fromCheckpointRef: CheckpointRef;
   }) {
-    // Only turn zero is a baseline. Missing completed checkpoints cannot be
-    // reconstructed from a later working tree or from a later turn's baseline.
     if (input.turnCount !== 0) return;
     const legacyBaselineRef = checkpointRefForThreadTurn(input.threadId, input.turnCount);
     const legacyBaselineExists = yield* checkpointStore.hasCheckpointRef({
@@ -759,9 +817,6 @@ const make = Effect.gen(function* () {
     });
   });
 
-  // Restart may resume with completion or a file-change event, without another
-  // turn.started. Recover only an already captured source ref bound to this
-  // durable turn; a missing baseline never permits a working-tree snapshot.
   const aliasTurnStartBaseline = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly turnId: TurnId;
@@ -790,7 +845,6 @@ const make = Effect.gen(function* () {
     });
   });
 
-  // Captures a real git checkpoint when a turn completes via a runtime event.
   const captureCheckpointFromTurnCompletion = Effect.fnUntraced(function* (
     event: Extract<ProviderRuntimeEvent, { type: "turn.completed" }>,
   ) {
@@ -808,18 +862,19 @@ const make = Effect.gen(function* () {
         AND EXISTS (SELECT 1 FROM orchestration_events AS outcome
           WHERE outcome.command_id = receipt.command_id AND outcome.event_type = 'thread.turn-diff-completed'
             AND json_extract(outcome.payload_json, '$.turnId') = ${turnId})`.pipe(Effect.orDie);
-    // The receipt survives undo deleting the checkpoint projection/ref. A
-    // blocked different workspace can keep this already completed raw row
-    // below the global acknowledgement cursor until the next restart.
     if (completed.length) return;
-    const thread = yield* getThreadDetail(event.threadId);
-    if (!thread) {
+    const loaded = yield* getThreadWithCheckpoints(event.threadId);
+    if (!loaded) {
       yield* Effect.logDebug("turn-completion checkpoint skipped: thread not found", {
         threadId: event.threadId,
         turnId,
       });
       return;
     }
+    const { thread, checkpoints } = loaded;
+    const newestAssistantMessageId = loaded.projected
+      ? yield* newestAssistantMessageIdForTurn(thread.id, turnId)
+      : undefined;
     const project = yield* getProjectShell(thread.projectId);
     if (!project) {
       yield* Effect.logDebug("turn-completion checkpoint skipped: project not found", {
@@ -830,7 +885,6 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // When a primary turn is active, only that turn may produce completion checkpoints.
     if (thread.session?.activeTurnId && !sameId(thread.session.activeTurnId, turnId)) {
       yield* Effect.logDebug("turn-completion checkpoint skipped: turn is not the active turn", {
         threadId: thread.id,
@@ -840,11 +894,9 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // Only skip if a real (non-placeholder) checkpoint already exists for this turn.
-    // ProviderRuntimeIngestion may insert placeholder entries with status "missing"
-    // before this reactor runs; those must not prevent real git capture.
+    // ProviderRuntimeIngestion may insert "missing" placeholders before this runs; only a real checkpoint should skip capture.
     if (
-      thread.checkpoints.some(
+      checkpoints.some(
         (checkpoint) => checkpoint.turnId === turnId && checkpoint.status !== "missing",
       )
     ) {
@@ -868,12 +920,10 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // If a placeholder checkpoint exists for this turn, reuse its turn count
-    // instead of incrementing past it.
-    const existingPlaceholder = thread.checkpoints.find(
+    const existingPlaceholder = checkpoints.find(
       (checkpoint) => checkpoint.turnId === turnId && checkpoint.status === "missing",
     );
-    const currentTurnCount = thread.checkpoints.reduce(
+    const currentTurnCount = checkpoints.reduce(
       (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
       0,
     );
@@ -881,9 +931,6 @@ const make = Effect.gen(function* () {
       ? existingPlaceholder.checkpointTurnCount
       : currentTurnCount + 1;
 
-    // The in-memory marker covers the normal turn.started path. Read the
-    // projection as well so a reactor restart between turn start and completion
-    // retains the provider-independent workspace classification.
     const persistedTurn = yield* projectionTurnRepository.getByTurnId({
       threadId: thread.id,
       turnId,
@@ -901,26 +948,17 @@ const make = Effect.gen(function* () {
     yield* captureAndDispatchCheckpoint({
       threadId: thread.id,
       turnId,
-      thread,
       cwd: checkpointCwd,
       turnCount: nextTurnCount,
-      status: checkpointStatusFromRuntime(event.payload.state),
-      assistantMessageId: undefined,
+      turnState: event.payload.state,
+      assistantMessageId: newestAssistantMessageId,
       createdAt: event.createdAt,
       workspaceInitializedDuringTurn,
       commandId,
     });
   });
 
-  // Derives a live turn diff from git while a turn is still running, for providers
-  // that do not stream their own unified diff (e.g. Claude). Snapshots the working
-  // tree into a throwaway ref (isolated temp index — the real index/worktree are
-  // untouched), diffs it against the turn-start baseline, and dispatches a
-  // provider-diff placeholder so the "files changed" strip shows live +N/-M.
-  //
-  // The terminal git checkpoint from `turn.completed` stays authoritative: it
-  // captures with a real ref and status "ready", which the projector refuses to
-  // let a later "missing" placeholder overwrite.
+  // Live diff from git for providers without a streamed patch; the terminal checkpoint from `turn.completed` stays authoritative.
   const captureLiveTurnDiff = Effect.fnUntraced(function* (
     event: Extract<ProviderRuntimeEvent, { type: "item.completed" }>,
   ) {
@@ -929,23 +967,63 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    const thread = yield* getThreadDetail(event.threadId);
-    if (!thread) {
+    const loaded = yield* getThreadWithCheckpoints(event.threadId, true);
+    if (!loaded) {
       return;
     }
+    const { thread, checkpoints } = loaded;
     const project = yield* getProjectShell(thread.projectId);
     if (!project) {
       return;
     }
 
-    // Only the active primary turn may emit live diffs.
     if (thread.session?.activeTurnId && !sameId(thread.session.activeTurnId, turnId)) {
       return;
     }
+    if (
+      thread.session?.status === "stopped" ||
+      thread.session?.status === "interrupted" ||
+      thread.session?.status === "error"
+    ) {
+      return;
+    }
 
-    // Never override a real (non-placeholder) checkpoint already captured for
-    // this turn by the terminal turn.completed path.
-    const existingForTurn = thread.checkpoints.find((checkpoint) => checkpoint.turnId === turnId);
+    const persistedTurn = yield* projectionTurnRepository.getByTurnId({
+      threadId: thread.id,
+      turnId,
+    });
+    if (
+      Option.isSome(persistedTurn) &&
+      (persistedTurn.value.completedAt !== null ||
+        persistedTurn.value.state === "completed" ||
+        persistedTurn.value.state === "interrupted" ||
+        persistedTurn.value.state === "error")
+    )
+      return;
+    const throttle = liveTurnDiffThrottles.get(thread.id);
+    const previousFence =
+      throttle?.terminalFence?.turnId === turnId ? throttle.terminalFence : undefined;
+    if (previousFence?.settled) return;
+    const throughSequence = yield* runtimeRepository.getHighWaterSequence;
+    if (previousFence === undefined || throughSequence > previousFence.throughSequence) {
+      const terminalEvents = yield* runtimeRepository
+        .readThreadEvents({
+          threadId: thread.id,
+          turnId,
+          throughSequenceInclusive: throughSequence,
+          afterSequenceExclusive: previousFence?.throughSequence ?? 0,
+          eventTypes: ["turn.completed", "turn.aborted"],
+          limit: 1,
+        })
+        .pipe(Effect.orDie);
+      const settled =
+        terminalEvents.length > 0 ||
+        (throttle?.terminalFence?.turnId === turnId && throttle.terminalFence.settled === true);
+      if (throttle) throttle.terminalFence = { turnId, throughSequence, settled };
+      if (settled) return;
+    }
+
+    const existingForTurn = checkpoints.find((checkpoint) => checkpoint.turnId === turnId);
     if (existingForTurn && existingForTurn.status !== "missing") {
       return;
     }
@@ -966,77 +1044,98 @@ const make = Effect.gen(function* () {
       turnId,
     });
     if (!baselineExists) {
-      // No matching captured baseline: skip the live preview and let terminal
-      // capture report the unavailable diff rather than guess.
       return;
     }
     yield* ensureLegacyBaselineCheckpoint({
       threadId: thread.id,
       cwd: checkpointCwd,
-      turnCount: thread.checkpoints
+      turnCount: checkpoints
         .filter((checkpoint) => checkpoint.turnId !== turnId)
         .reduce((max, checkpoint) => Math.max(max, checkpoint.checkpointTurnCount), 0),
       createdAt: event.createdAt,
       fromCheckpointRef,
     });
 
-    const liveCheckpointRef = checkpointRefForThreadTurnLive(thread.id, turnId);
-    yield* checkpointStore.captureCheckpoint({
-      cwd: checkpointCwd,
-      checkpointRef: liveCheckpointRef,
-    });
-    const diff = yield* checkpointStore
-      .diffCheckpoints({
+    const liveCheckpointRef = checkpointRefForThreadTurnLive(thread.id, turnId, event.eventId);
+    const previousLiveRef = existingForTurn?.checkpointRef.startsWith("provider-diff:")
+      ? checkpointRefForThreadTurnLive(
+          thread.id,
+          turnId,
+          existingForTurn.checkpointRef.slice("provider-diff:".length),
+        )
+      : null;
+    let livePublished = false;
+    yield* Effect.gen(function* () {
+      yield* checkpointStore.captureCheckpoint({
+        cwd: checkpointCwd,
+        checkpointRef: liveCheckpointRef,
+        skipIfExists: true,
+      });
+      const diff = yield* checkpointStore.diffCheckpoints({
         cwd: checkpointCwd,
         fromCheckpointRef,
         toCheckpointRef: liveCheckpointRef,
         fallbackFromToHead: false,
         ignoreWhitespace: false,
-      })
-      .pipe(Effect.catch(() => Effect.succeed("")));
-    yield* checkpointStore
-      .deleteCheckpointRefs({ cwd: checkpointCwd, checkpointRefs: [liveCheckpointRef] })
-      .pipe(Effect.catch(() => Effect.void));
+      });
+      const files = yield* parseCheckpointFilesFromUnifiedDiff(diff);
+      if (files.length === 0 && !existingForTurn) {
+        return;
+      }
 
-    const files = yield* parseCheckpointFilesFromUnifiedDiff(diff);
-    if (files.length === 0) {
-      return;
-    }
+      const maxTurnCount = checkpoints.reduce(
+        (max, checkpoint) => Math.max(max, checkpoint.checkpointTurnCount),
+        0,
+      );
+      const checkpointTurnCount = existingForTurn
+        ? existingForTurn.checkpointTurnCount
+        : maxTurnCount + 1;
 
-    // Align the placeholder turn count with the eventual terminal capture so
-    // both resolve to the same checkpoint entry (see captureCheckpointFromTurnCompletion).
-    const maxTurnCount = thread.checkpoints.reduce(
-      (max, checkpoint) => Math.max(max, checkpoint.checkpointTurnCount),
-      0,
+      yield* orchestrationEngine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: serverCommandId("checkpoint-live-turn-diff"),
+        threadId: thread.id,
+        turnId,
+        completedAt: event.createdAt,
+        checkpointRef: CheckpointRef.makeUnsafe(`provider-diff:${event.eventId}`),
+        status: "missing",
+        files,
+        assistantMessageId: undefined,
+        checkpointTurnCount,
+        createdAt: event.createdAt,
+      });
+      livePublished = true;
+      if (previousLiveRef !== null && previousLiveRef !== liveCheckpointRef) {
+        yield* checkpointStore
+          .deleteCheckpointRefs({ cwd: checkpointCwd, checkpointRefs: [previousLiveRef] })
+          .pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("superseded live turn diff cleanup failed", {
+                detail: error.message,
+              }),
+            ),
+          );
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.suspend(() =>
+          livePublished || previousLiveRef === liveCheckpointRef
+            ? Effect.void
+            : checkpointStore
+                .deleteCheckpointRefs({ cwd: checkpointCwd, checkpointRefs: [liveCheckpointRef] })
+                .pipe(
+                  Effect.catch((error) =>
+                    Effect.logWarning("unpublished live turn diff cleanup failed", {
+                      detail: error.message,
+                    }),
+                  ),
+                ),
+        ),
+      ),
     );
-    const checkpointTurnCount = existingForTurn
-      ? existingForTurn.checkpointTurnCount
-      : maxTurnCount + 1;
-
-    yield* orchestrationEngine.dispatch({
-      type: "thread.turn.diff.complete",
-      commandId: serverCommandId("checkpoint-live-turn-diff"),
-      threadId: thread.id,
-      turnId,
-      completedAt: event.createdAt,
-      // A provider-diff ref keeps the projector treating this as a live
-      // placeholder (turn stays "running") instead of an interrupted turn.
-      checkpointRef: CheckpointRef.makeUnsafe(`provider-diff:${event.eventId}`),
-      status: "missing",
-      files,
-      assistantMessageId: undefined,
-      checkpointTurnCount,
-      createdAt: event.createdAt,
-    });
   });
 
-  // Captures a real git checkpoint when a placeholder checkpoint (status "missing")
-  // is detected via a domain event.
-  //
-  // Placeholders from turn.diff.updated remain placeholders. The real filesystem
-  // checkpoint for a turn must only be captured from the terminal turn.completed
-  // event; otherwise an in-progress diff update can freeze an intermediate tree
-  // as the final checkpoint for the turn.
+  // Placeholders stay placeholders: capturing from a diff update would freeze an intermediate tree as the final checkpoint.
   const captureCheckpointFromPlaceholder = Effect.fnUntraced(function* (
     event: Extract<OrchestrationEvent, { type: "thread.turn-diff-completed" }>,
   ) {
@@ -1057,10 +1156,11 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    const thread = yield* getThreadDetail(event.threadId);
-    if (!thread) {
+    const loaded = yield* getThreadWithCheckpoints(event.threadId);
+    if (!loaded) {
       return;
     }
+    const { thread, checkpoints } = loaded;
     const project = yield* getProjectShell(thread.projectId);
     if (!project) {
       return;
@@ -1076,9 +1176,6 @@ const make = Effect.gen(function* () {
       return;
     }
     if (!workspace.isGitRepository) {
-      // Nothing to snapshot yet. Remember the turn so its completion capture
-      // does not report the (necessarily) missing baseline as a failure when
-      // the turn itself initializes the repository.
       turnsStartedWithoutGitWorkspace.set(thread.id, turnId);
       yield* Effect.logDebug(
         "checkpoint turn start baseline skipped: workspace is not a git repository",
@@ -1117,11 +1214,9 @@ const make = Effect.gen(function* () {
       });
     }
     pendingMessageStartByThread.delete(thread.id);
-    // Once turn.started is observable, the provider may already have edited.
-    // Missing refs stay missing; only pre-dispatch owners may snapshot a baseline.
     if (!hasTurnStartBaseline) return;
 
-    const currentTurnCount = thread.checkpoints
+    const currentTurnCount = checkpoints
       .filter((checkpoint) => checkpoint.turnId !== turnId)
       .reduce(
         (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
@@ -1146,7 +1241,7 @@ const make = Effect.gen(function* () {
   const rememberPendingWorkspaceInitialization = Effect.fnUntraced(function* (
     event: Extract<OrchestrationEvent, { type: "thread.turn-start-requested" }>,
   ) {
-    const thread = yield* getThreadDetail(event.payload.threadId);
+    const thread = yield* getThreadShell(event.payload.threadId);
     if (!thread) return;
     const project = yield* getProjectShell(thread.projectId);
     if (!project) return;
@@ -1157,9 +1252,6 @@ const make = Effect.gen(function* () {
     });
     if (!workspace || workspace.isGitRepository) return;
 
-    // The projector commits the request before publishing it. A lagging reactor
-    // may see an already-promoted turn or a newer pending request, so mark only
-    // the row owned by this message without replacing the pending slot.
     yield* projectionTurnRepository.markStartedWithoutGitWorkspace({
       threadId: event.payload.threadId,
       messageId: event.payload.messageId,
@@ -1195,21 +1287,31 @@ const make = Effect.gen(function* () {
       sessionThreadId === event.payload.threadId
         ? [event.payload.threadId]
         : [event.payload.threadId, sessionThreadId];
-    const [commandReadModel, pendingTurnStarts, providerSessions] = yield* Effect.all([
+    const [commandReadModel, pendingTurnStarts, [live, retained]] = yield* Effect.all([
       orchestrationEngine.getReadModel(),
       Effect.forEach(relevantThreadIds, (threadId) =>
         projectionTurnRepository.getPendingTurnStartByThreadId({ threadId }),
       ),
-      providerService.listSessions(),
+      Effect.all([
+        providerService.listSessions(),
+        providerService.listRetainedSessions?.() ??
+          Effect.succeed<ReadonlyArray<ProviderSession>>([]),
+      ]),
     ]);
+    const providerSessions = [...live, ...retained];
+    // A retained context keeps its adapter's status (Pi reports closed), so its turn id alone marks a turn in flight.
+    const sessionHasInFlightTurn = (session: ProviderSession | undefined) =>
+      providerSessionHasInFlightTurn(session) ||
+      (session?.activeTurnId != null && retained.includes(session));
+    const sessionsWithInFlightTurn = (threadId: ThreadId) =>
+      providerSessions.filter(
+        (session) => session.threadId === threadId && sessionHasInFlightTurn(session),
+      );
     const commandThread = commandReadModel.threads.find(
       (entry) => entry.id === event.payload.threadId,
     );
     const sessionCommandThread = commandReadModel.threads.find(
       (entry) => entry.id === sessionThreadId,
-    );
-    const providerSession = providerSessions.find(
-      (session) => session.threadId === sessionThreadId,
     );
     const currentThread = commandThread ?? thread;
     const hasPendingNonTerminalTurnStart = pendingTurnStarts.some(
@@ -1222,7 +1324,7 @@ const make = Effect.gen(function* () {
       threadHasInFlightTurn(currentThread) ||
       (sessionCommandThread !== undefined && threadHasInFlightTurn(sessionCommandThread)) ||
       hasPendingNonTerminalTurnStart ||
-      providerSessionHasInFlightTurn(providerSession)
+      sessionsWithInFlightTurn(sessionThreadId).length > 0
     ) {
       yield* appendRevertFailureActivity({
         threadId: event.payload.threadId,
@@ -1248,10 +1350,7 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // Both scopes resolve the workspace the same way: prefer a live provider
-    // session cwd, fall back to the thread/project workspace. Requiring a live
-    // session here would make revert fail after an idle stop or a restart, even
-    // though the checkpoints and the provider binding both survive that.
+    // Requiring a live session would make revert fail after an idle stop or restart, though checkpoints and the provider binding survive.
     const project = yield* getProjectShell(thread.projectId);
     const checkpointCwd = project
       ? yield* resolveCheckpointCwd({
@@ -1273,32 +1372,42 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // A thread lease protects this conversation, but other threads can still
-    // edit the same checkout. Check them while holding the workspace lease,
-    // before either Undo scope changes files or the provider conversation.
     const checkpointWorkspaceIdentity =
       yield* turnCheckpointCoordinator.resolveWorkspaceIdentity(checkpointCwd);
     for (const peer of commandReadModel.threads) {
       if (relevantThreadIds.includes(peer.id)) continue;
       const providerThread = yield* resolveProviderSessionThread(projectionSnapshotQuery, peer.id);
-      const peerSession = providerSessions.find(
-        (session) => session.threadId === (providerThread?.id ?? peer.id),
-      );
+      const peerThreadId = providerThread?.id ?? peer.id;
+      const busyPeerSessions = sessionsWithInFlightTurn(peerThreadId);
       const pendingStart = yield* projectionTurnRepository.getPendingTurnStartByThreadId({
         threadId: peer.id,
       });
-      if (
-        !threadHasInFlightTurn(peer) &&
-        !providerSessionHasInFlightTurn(peerSession) &&
-        !(Option.isSome(pendingStart) && peer.session?.status !== "error")
-      )
-        continue;
-      const peerCwd =
-        peerSession?.cwd ??
-        resolveThreadWorkspaceCwd({ thread: peer, projects: commandReadModel.projects });
-      if (!peerCwd) continue;
-      const peerIdentity = yield* turnCheckpointCoordinator.resolveWorkspaceIdentity(peerCwd);
-      if (peerIdentity !== checkpointWorkspaceIdentity) continue;
+      const reportedTurn =
+        threadHasInFlightTurn(peer) ||
+        (Option.isSome(pendingStart) && peer.session?.status !== "error");
+      if (!reportedTurn && busyPeerSessions.length === 0) continue;
+      const peerWorkspaceCwd = resolveThreadWorkspaceCwd({
+        thread: peer,
+        projects: commandReadModel.projects,
+      });
+      const reportedSession = reportedTurn
+        ? providerSessions.find((session) => session.threadId === peerThreadId)
+        : undefined;
+      const cwdSessions =
+        reportedSession === undefined || busyPeerSessions.includes(reportedSession)
+          ? busyPeerSessions
+          : [...busyPeerSessions, reportedSession];
+      const reportedTurnStartsInWorkspace =
+        reportedTurn && !live.some((session) => session.threadId === peerThreadId);
+      const peerCwds = [
+        ...cwdSessions.map((session) => session.cwd ?? peerWorkspaceCwd),
+        ...(cwdSessions.length === 0 || reportedTurnStartsInWorkspace ? [peerWorkspaceCwd] : []),
+      ];
+      const peerIdentities = yield* Effect.forEach(
+        peerCwds.filter((peerCwd): peerCwd is string => peerCwd !== undefined),
+        (peerCwd) => turnCheckpointCoordinator.resolveWorkspaceIdentity(peerCwd),
+      );
+      if (!peerIdentities.includes(checkpointWorkspaceIdentity)) continue;
       yield* appendRevertFailureActivity({
         threadId: event.payload.threadId,
         turnCount: event.payload.turnCount,
@@ -1343,8 +1452,6 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      // A later managed completion with no exact baseline can include unknown
-      // overlapping edits. Refuse before reverse-patching or rewriting its refs.
       for (const checkpoint of thread.checkpoints) {
         if (
           checkpoint.checkpointTurnCount <= targetCheckpoint.checkpointTurnCount ||
@@ -1504,9 +1611,6 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // Cheap read before any write: a missing checkpoint refuses the revert
-    // while the worktree and the conversation are both still untouched, so no
-    // rescue snapshot has to be captured only to be rolled straight back.
     const missingTargetCheckpointDetail = yield* checkpointStore
       .hasCheckpointRef({
         cwd: checkpointCwd,
@@ -1534,9 +1638,7 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // A revert mutates two systems that cannot be committed together: the
-    // worktree and the provider's conversation. Snapshot the pre-revert
-    // worktree first so failures can restore it.
+    // Worktree and provider conversation cannot be committed together, so snapshot the worktree first so failures can restore it.
     const rolledBackTurns = Math.max(0, currentTurnCount - event.payload.turnCount);
     const rescueCheckpointRef = revertRescueCheckpointRef(event.payload.threadId);
     const rescueCaptureFailure = yield* checkpointStore
@@ -1572,22 +1674,13 @@ const make = Effect.gen(function* () {
         ),
       );
 
-    // Puts the workspace back where the revert found it. Returns null on
-    // success, otherwise why the pre-revert tree could not be reinstated — at
-    // which point the rescue ref is the only remaining copy of it and must
-    // survive.
     const restoreRescueCheckpoint = (rescueRef: CheckpointRef) =>
       checkpointStore.restoreCheckpoint({ cwd: checkpointCwd, checkpointRef: rescueRef }).pipe(
         Effect.map((restored) => (restored ? null : "the rescue snapshot was no longer available")),
         Effect.catch((error) => Effect.succeed(error.message)),
       );
 
-    // Three outcomes, not two: `restoreCheckpoint` resolves the target commit
-    // with a read-only lookup before it issues a single writing command, so
-    // `false` is proof that the workspace was never touched, while a failure can
-    // land anywhere — including halfway through rewriting the tree. Collapsing
-    // them into one string made the caller discard the rescue snapshot in both
-    // cases, destroying the only copy of a workspace it had just half-rewritten.
+    // restoreCheckpoint looks up the target read-only before writing: `false` proves nothing was touched, a failure may be halfway.
     const restoreOutcome = yield* checkpointStore
       .restoreCheckpoint({
         cwd: checkpointCwd,
@@ -1629,8 +1722,6 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // Invalidate the workspace entry cache so the @-mention file picker
-    // reflects the reverted filesystem state.
     clearWorkspaceIndexCache(checkpointCwd);
 
     if (rolledBackTurns > 0) {
@@ -1665,9 +1756,7 @@ const make = Effect.gen(function* () {
     const completionFailure = yield* orchestrationEngine
       .dispatch({
         type: "thread.revert.complete",
-        // Stable across retries: if persistence committed but the response was
-        // lost, the command receipt makes the retry idempotent instead of
-        // reverting a second time.
+        // Stable across retries so the command receipt makes a retry idempotent.
         commandId: CommandId.makeUnsafe(`server:checkpoint-revert-complete:${event.eventId}`),
         threadId: event.payload.threadId,
         turnCount: event.payload.turnCount,
@@ -1683,9 +1772,7 @@ const make = Effect.gen(function* () {
         Effect.catch((error) => Effect.succeed(error.message)),
       );
     if (completionFailure !== null) {
-      // Both systems already moved, so the snapshot is deliberately kept: it is
-      // the only way back to the pre-revert worktree. Name it in the activity,
-      // otherwise the ref survives with nothing pointing a human at it.
+      // Both systems already moved, so keep the rescue snapshot, the only way back, and name it in the activity.
       yield* appendRevertFailureActivity({
         threadId: event.payload.threadId,
         turnCount: event.payload.turnCount,
@@ -1697,9 +1784,7 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // Domain state is authoritative, so refs are dropped only once the
-    // completion has committed. Deleting them earlier would destroy the
-    // checkpoints a retry needs when the dispatch is the step that fails.
+    // Drop refs only after the completion commits; deleting earlier would destroy checkpoints a retry needs.
     const staleCheckpointRefs = thread.checkpoints
       .filter((checkpoint) => checkpoint.checkpointTurnCount > event.payload.turnCount)
       .map((checkpoint) => checkpoint.checkpointRef);
@@ -1730,11 +1815,7 @@ const make = Effect.gen(function* () {
       );
       const sessionThreadId = providerThread?.id ?? event.payload.threadId;
 
-      // The per-thread lease is shared with checkpoint capture, which can park
-      // on a slow git command or be held by a turn that never settles. Bound
-      // only the acquisition — once the lease is held the revert itself must
-      // run to completion — by parking the lease in a child fiber and racing a
-      // timeout against the handshake.
+      // Bound only lease acquisition (slow git or a turn that never settles can hold it); once held, the revert must complete.
       const leaseAcquired = yield* Deferred.make<void>();
       const leaseReleased = yield* Deferred.make<void>();
       const leaseFiber = yield* Effect.forkChild(
@@ -1803,14 +1884,100 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // Placeholder checkpoints (status "missing") from turn.diff.updated stay
-    // unresolved until the terminal turn.completed runtime event captures the real
-    // git checkpoint; this hook only logs them. Turn settlement itself does not
-    // depend on this reactor — the projector settles latestTurn from the session
-    // status transition.
     if (event.type === "thread.turn-diff-completed") {
       yield* captureCheckpointFromPlaceholder(event);
     }
+  });
+
+  type LiveTurnDiffThrottle = {
+    lastCaptureAt: number;
+    terminalFence?: {
+      readonly turnId: TurnId;
+      readonly throughSequence: number;
+      readonly settled: boolean;
+    };
+    pending:
+      | {
+          readonly event: Extract<ProviderRuntimeEvent, { type: "item.completed" }>;
+          readonly workspace: Option.Option<PinnedCheckpointWorkspace["Service"]>;
+        }
+      | undefined;
+  };
+  const liveTurnDiffThrottles = new Map<ThreadId, LiveTurnDiffThrottle>();
+  const reactorScope = yield* Effect.scope;
+  const cancelLiveTurnDiff = (threadId: ThreadId, turnId: TurnId | null, sequence: number) => {
+    const throttle = liveTurnDiffThrottles.get(threadId);
+    if (!throttle || !turnId) return;
+    const owningTurn = throttle.pending?.event.turnId ?? throttle.terminalFence?.turnId;
+    if (owningTurn !== turnId) return;
+    throttle.pending = undefined;
+    throttle.terminalFence = { turnId, throughSequence: sequence, settled: true };
+  };
+  const captureTrailingLiveTurnDiff = (threadId: ThreadId, throttle: LiveTurnDiffThrottle) =>
+    Effect.suspend(() => {
+      const pending = throttle.pending;
+      if (pending === undefined || liveTurnDiffThrottles.get(threadId) !== throttle || stopping) {
+        return Effect.void;
+      }
+      throttle.pending = undefined;
+      throttle.lastCaptureAt = Date.now();
+      const capture = withPinnedWorkspaceLease(captureLiveTurnDiff(pending.event));
+      return (
+        Option.isSome(pending.workspace)
+          ? capture.pipe(Effect.provideService(PinnedCheckpointWorkspace, pending.workspace.value))
+          : capture
+      ).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause)
+            : Effect.logWarning("checkpoint reactor failed to capture a trailing live diff", {
+                threadId,
+                cause: Cause.pretty(cause),
+              }),
+        ),
+      );
+    });
+  const throttleLiveTurnDiff = Effect.fnUntraced(function* (
+    event: Extract<ProviderRuntimeEvent, { type: "item.completed" }>,
+  ) {
+    const now = Date.now();
+    const cachedThrottle = liveTurnDiffThrottles.get(event.threadId);
+    const throttle =
+      cachedThrottle?.terminalFence && cachedThrottle.terminalFence.turnId !== event.turnId
+        ? undefined
+        : cachedThrottle;
+    if (
+      throttle === undefined ||
+      (throttle.pending === undefined &&
+        now - throttle.lastCaptureAt >= liveTurnDiffThrottleWindowMs)
+    ) {
+      if (throttle === undefined && liveTurnDiffThrottles.size >= CHECKPOINT_REACTOR_CAPACITY) {
+        for (const [threadId, entry] of liveTurnDiffThrottles) {
+          if (entry.pending === undefined) {
+            liveTurnDiffThrottles.delete(threadId);
+            break;
+          }
+        }
+      }
+      const current = throttle ?? { lastCaptureAt: now, pending: undefined };
+      current.lastCaptureAt = now;
+      liveTurnDiffThrottles.set(event.threadId, current);
+      yield* captureLiveTurnDiff(event);
+      return;
+    }
+    const scheduled = throttle.pending !== undefined;
+    throttle.pending = {
+      event,
+      workspace: yield* Effect.serviceOption(PinnedCheckpointWorkspace),
+    };
+    if (scheduled) return;
+    yield* Effect.sleep(
+      Math.max(0, throttle.lastCaptureAt + liveTurnDiffThrottleWindowMs - now),
+    ).pipe(
+      Effect.andThen(captureTrailingLiveTurnDiff(event.threadId, throttle)),
+      Effect.raceFirst(Deferred.await(stopped)),
+      Effect.forkIn(reactorScope),
+    );
   });
 
   const processRuntimeEvent = Effect.fnUntraced(function* (event: ProviderRuntimeEvent) {
@@ -1820,7 +1987,7 @@ const make = Effect.gen(function* () {
     }
 
     if (event.type === "item.completed") {
-      yield* captureLiveTurnDiff(event);
+      yield* throttleLiveTurnDiff(event);
       return;
     }
 
@@ -1874,8 +2041,8 @@ const make = Effect.gen(function* () {
   const legacyDomainConsumer = "checkpoint-reactor.domain-recovery.v1";
   const claimOwner = `checkpoint:${crypto.randomUUID()}`;
   const lanes = new Map<string, WorkspaceLane>();
-  // Payloads stay in their durable journals. These pulses carry no event identity.
   const wake = yield* Queue.sliding<void>(1);
+  const lazyWake = yield* Queue.sliding<void>(1);
   const acknowledge = yield* Queue.sliding<void>(1);
   let runtimeScanned = 0;
   let domainScanned = 0;
@@ -1930,6 +2097,8 @@ const make = Effect.gen(function* () {
       for (const [threadId, workspace] of keys) {
         if (workspace.projectId === event.aggregateId) changedWorkspaceThreads.add(threadId);
       }
+    } else if (event.type === "thread.deleted") {
+      liveTurnDiffThrottles.delete(event.payload.threadId);
     } else if (event.type === "thread.session-set") {
       workspaceConfigurationSequence = event.sequence;
       if (keys.has(event.aggregateId)) changedSessionThreads.add(event.aggregateId);
@@ -1940,10 +2109,7 @@ const make = Effect.gen(function* () {
     selected: WorkspaceSelection,
     expectedConfiguration: number,
   ) => {
-    // A lookup/cut can yield while configuration observers invalidate its cwd.
-    // Keep that newer invalidation intact; the current row retains its selected
-    // identity, but a later input must resolve again. Unrelated configuration
-    // updates conservatively discard a usable cache result too.
+    // Keep a newer cwd invalidation made while a lookup yields; the current row keeps its identity, later input resolves again.
     if (expectedConfiguration !== workspaceConfigurationSequence) return;
     const cached = keys.get(threadId);
     changedWorkspaceThreads.delete(threadId);
@@ -1952,7 +2118,6 @@ const make = Effect.gen(function* () {
       rescanRequested = true;
       Queue.offerUnsafe(wake, undefined);
     }
-    // This lookup cache is bounded independently of workspace admission.
     if (keys.size >= CHECKPOINT_REACTOR_CAPACITY && !keys.has(threadId)) {
       const oldest = keys.keys().next().value!;
       keys.delete(oldest);
@@ -1965,8 +2130,6 @@ const make = Effect.gen(function* () {
     const configuration = workspaceConfigurationSequence;
     const cached = keys.get(threadId);
     let observedCwd: { readonly source: string; readonly physical: string } | undefined;
-    // A turn may initialize Git after its start row. Recheck missing Git until
-    // discovered; each operation then keeps its captured classification/cwd.
     if (
       cached !== undefined &&
       (cached.isGitRepository || Date.now() - cached.classifiedAt < 1_000) &&
@@ -1991,7 +2154,7 @@ const make = Effect.gen(function* () {
         return selected;
       }
     }
-    const thread = yield* getThreadDetail(threadId);
+    const thread = yield* getThreadShell(threadId);
     const project = thread ? yield* getProjectShell(thread.projectId) : undefined;
     const workspace =
       thread && project
@@ -2029,8 +2192,6 @@ const make = Effect.gen(function* () {
     Stream.runCollect(
       eventStore.readFromSequence(from, 32, through, { eventTypes: domainEventTypes }),
     );
-  // A matching accepted receipt/outcome is immutable evidence. Settle an
-  // interrupted delivery by its observed owner/state without replaying work.
   const settleProvenDelivery = (consumerName: string, eventSequence: number, threadId: ThreadId) =>
     Effect.gen(function* () {
       const previous = yield* deliveries
@@ -2054,8 +2215,6 @@ const make = Effect.gen(function* () {
     });
   const processDurableDomain = Effect.fnUntraced(function* (event: OrchestrationEvent) {
     if (event.type !== "thread.checkpoint-revert-requested") {
-      // An unavailable range can be rediscovered by a peer lane after its
-      // bounded settlement. Its durable marker forbids any late capture.
       const unavailable = yield* deliveries
         .getDelivery({ consumerName: domainConsumer, eventSequence: event.sequence })
         .pipe(Effect.orDie);
@@ -2064,8 +2223,6 @@ const make = Effect.gen(function* () {
       return;
     }
     const input = { consumerName: domainConsumer, eventSequence: event.sequence };
-    // The stable completion receipt proves an older undo already committed,
-    // including the crash window between domain commit and delivery completion.
     const receipt = yield* sql`SELECT 1 FROM orchestration_command_receipts AS receipt
       WHERE receipt.command_id = ${`server:checkpoint-revert-complete:${event.eventId}`}
         AND receipt.aggregate_kind = 'thread' AND receipt.aggregate_id = ${event.payload.threadId}
@@ -2105,8 +2262,6 @@ const make = Effect.gen(function* () {
         });
       }
       if (delivery.state === "inflight" && delivery.claimOwner !== claimOwner) {
-        // Undo can mutate files before its domain completion commits. Never
-        // repeat that mutation after an ambiguous crash or cancelled lease.
         const detail =
           "Checkpoint revert was interrupted before its durable outcome was recorded; inspect the workspace before requesting another revert.";
         yield* deliveries
@@ -2161,8 +2316,6 @@ const make = Effect.gen(function* () {
       return;
     }
     yield* processDomainEvent(event);
-    // CP ACK belongs exclusively to the settled minimum of workspace lanes.
-    // The generic delivery adapter may advance its consumer per row.
     const completedAt = new Date().toISOString();
     const completed = yield* sql`UPDATE orchestration_event_deliveries
       SET state = 'succeeded', claim_owner = NULL, claimed_at = NULL,
@@ -2260,11 +2413,7 @@ const make = Effect.gen(function* () {
               .pipe(Effect.orDie)
           : false;
       if (!proven) {
-        // Ingestion acceptance is not proof of a new Git snapshot. It does
-        // prove a pre-upgrade row was handled; non-Git, undone and deliberately
-        // skipped turns must not acquire a fresh error merely because this
-        // consumer is new. Only the immutable upgrade cut qualifies: a row
-        // queued after it and lost to an ordinary restart stays uncertain.
+        // Ingestion acceptance proves a pre-upgrade row was handled, not a new Git snapshot; only the upgrade cut qualifies.
         const interrupted = thread?.checkpoints.some(
           (checkpoint) => checkpoint.turnId === event.turnId && checkpoint.status === "missing",
         );
@@ -2280,9 +2429,6 @@ const make = Effect.gen(function* () {
       }
     }
     let successful = true;
-    // An adopted legacy row may only keep its proven existing snapshot. A
-    // missing projection/ref becomes uncertain above; neither path captures
-    // today's working tree as the outcome of a previously accepted turn.
     yield* (historical ? Effect.void : captureCheckpointFromTurnCompletion(event)).pipe(
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
@@ -2294,8 +2440,6 @@ const make = Effect.gen(function* () {
     );
     if (successful) {
       const completedAt = new Date().toISOString();
-      // Native sequence identities are not domain sequence identities. Complete
-      // the outcome without advancing an orchestration-domain consumer cursor.
       const completed = yield* sql`UPDATE orchestration_event_deliveries
         SET state = 'succeeded', claim_owner = NULL, claimed_at = NULL,
           claim_expires_at = NULL, completed_at = ${completedAt}, updated_at = ${completedAt}
@@ -2365,8 +2509,6 @@ const make = Effect.gen(function* () {
       keys.delete(event.threadId);
   };
 
-  // Failed identity recovery has its own bounded read-only execution budget;
-  // it cannot occupy normal workspace workers or decode 256 pages in parallel.
   const recoverySlots = yield* Semaphore.make(2);
   const claimUnavailableRow = (
     source: "runtime" | "domain",
@@ -2493,12 +2635,8 @@ const make = Effect.gen(function* () {
     });
   const recoverUnavailableWorkspace = (pending: UnavailableWorkspace) =>
     Effect.gen(function* () {
-      // Read-only retries may discover the identity for future inputs. Peers can
-      // already have edited an alias, so none of this pending range may mutate.
       const configuration = workspaceConfigurationSequence;
       let recovered: WorkspaceSelection | undefined;
-      // A transient lookup failure gets a longer, still bounded retry window;
-      // only after it is exhausted does the range settle as uncertain.
       for (let attempt = 0; !stopping && attempt < (pending.replayOnRecovery ? 6 : 3); attempt++) {
         yield* Effect.sleep(50 * (attempt + 1));
         const resolved = yield* workspaceForThread(pending.threadId, false).pipe(
@@ -2514,9 +2652,6 @@ const make = Effect.gen(function* () {
       }
       if (stopping) return;
       if (pending.replayOnRecovery && recovered !== undefined) {
-        // Transient latency is not proof that an operation is lost. Resume its
-        // durable range unless a peer has already touched this physical checkout
-        // while its identity was unknown (or bounded evidence was evicted).
         const unsafeAlias =
           (workspaceWorkClocks.get(recovered.key) ?? 0) > pending.observedWorkspaceClock ||
           evictedWorkspaceClock > pending.observedWorkspaceClock;
@@ -2530,11 +2665,6 @@ const make = Effect.gen(function* () {
         }
       }
       pending.replayOnRecovery = false;
-      // Admission may be behind the journals while lookup waits. Fence both
-      // durable sources once, before exposing the recovered identity, so rows
-      // committed during that wait cannot become fresh work after a peer Undo.
-      // Later admissions can extend the pending range; do not chase high-water
-      // on every settlement page or retain a continuously active thread forever.
       const cuts = yield* sql
         .withTransaction(
           sql<{ runtimeSequence: number; domainSequence: number }>`SELECT
@@ -2604,8 +2734,6 @@ const make = Effect.gen(function* () {
           Effect.timeout("200 millis"),
           Effect.exit,
         );
-        // Resolution yields: another lane may have established a conservative
-        // unavailable range while this attempt was waiting on projection/I/O.
         pending = unavailableWorkspaces.get(threadId);
         if (pending === undefined && selected._tag === "Success") return selected.value;
         if (selected._tag === "Failure" && Cause.hasInterruptsOnly(selected.cause))
@@ -2620,7 +2748,6 @@ const make = Effect.gen(function* () {
         }
         if (stopping) return undefined;
         if (pending === undefined) {
-          // Only cursors are retained. Claim before any peer can pass this row.
           pending = {
             threadId,
             ready: Deferred.makeUnsafe<void, unknown>(),
@@ -2657,8 +2784,6 @@ const make = Effect.gen(function* () {
       if (!created) {
         yield* Deferred.await(pending.ready);
         if (!pending.replayOnRecovery) yield* claimUnavailableRow(source, sequence, threadId);
-        // If the old recovery finished during the claim, keep the new row
-        // pinned and schedule another bounded settlement pass.
         const current = unavailableWorkspaces.get(threadId);
         if (current !== undefined) pending = current;
         else {
@@ -2694,12 +2819,8 @@ const make = Effect.gen(function* () {
         import("../../persistence/Services/ProviderRuntimeEvents.ts").PersistedProviderRuntimeEvent
       > = [];
       let runtimeIndex = 0;
-      // Each workspace owns the complete checkpoint/undo operation, including its
-      // existing session lease. Ready peers receive a permit after 32 source rows.
       while (processed < 32 && !stopping) {
         if (refreshFences) {
-          // Reading runtime first, then domain, observes every commit cut that
-          // preceded the native snapshot. Repeat after a slow Git operation.
           lane.runtimeFence = Math.max(
             lane.runtimeFence,
             yield* runtimeRepository.getHighWaterSequence.pipe(Effect.orDie),
@@ -2758,9 +2879,6 @@ const make = Effect.gen(function* () {
           if (selectedWorkspace?.key === lane.key) {
             let supersededLiveDiff = false;
             if (nextRuntime.event.type === "item.completed") {
-              // A burst keeps only its newest file notification before native
-              // terminal completion. Edits arriving during Git remain trailing
-              // work; no per-event payload queue or per-thread pending map grows.
               const newer = yield* sql`SELECT 1 FROM provider_runtime_events AS later
               WHERE later.thread_id = ${nextRuntime.event.threadId}
                 AND later.sequence > ${nextRuntime.sequence} AND later.sequence <= ${runtimeThrough}
@@ -2777,7 +2895,17 @@ const make = Effect.gen(function* () {
             if (!supersededLiveDiff) {
               const work =
                 nextRuntime.event.type === "turn.completed"
-                  ? processNativeCompletion(nextRuntime.sequence, nextRuntime.event)
+                  ? Effect.sync(() =>
+                      cancelLiveTurnDiff(
+                        nextRuntime.event.threadId,
+                        toTurnId(nextRuntime.event.turnId),
+                        nextRuntime.sequence,
+                      ),
+                    ).pipe(
+                      Effect.andThen(
+                        processNativeCompletion(nextRuntime.sequence, nextRuntime.event),
+                      ),
+                    )
                   : nextRuntime.sequence <= Math.max(runtimeAdoptionFence, startupRuntimeFence)
                     ? Effect.void
                     : deliveries
@@ -2808,8 +2936,6 @@ const make = Effect.gen(function* () {
           lane.runtimeFrom = nextRuntime.sequence;
           runtimeIndex++;
         } else if (nextDomain) {
-          // Every native checkpoint row through the atomic domain commit cut has
-          // settled in this workspace before the domain mutation may run.
           const selectedWorkspace = domainWorkspace;
           if (selectedWorkspace?.key === lane.key) {
             refreshFences = true;
@@ -2831,8 +2957,6 @@ const make = Effect.gen(function* () {
         }
         processed++;
       }
-      // There may be deleted runtime rows below the fence. Empty pages, rather
-      // than arithmetic sequence adjacency, establish their settled range.
       if (
         !stopping &&
         (lane.runtimeFrom < lane.runtimeFence || lane.domainFrom < lane.domainFence)
@@ -2875,16 +2999,12 @@ const make = Effect.gen(function* () {
       );
       return;
     }
-    // Admission belongs to this source reader, never the runtime observer.
-    // At capacity it suspends with only the current bounded page retained.
     while (lanes.size >= CHECKPOINT_REACTOR_CAPACITY && !stopping) yield* Effect.sleep("1 millis");
     if (stopping) return;
     const lane: WorkspaceLane = {
       key,
       runtimeFrom: runtimeScanned,
       domainFrom: domainScanned,
-      // Inspect both durable snapshots before executing either source. A native
-      // event must not pass a domain fence merely because its observer ran first.
       runtimeFence: Math.max(runtimeFence, source === "runtime" ? sequence : 0),
       domainFence: Math.max(domainFence, source === "domain" ? sequence : 0),
       continuation: false,
@@ -2912,8 +3032,6 @@ const make = Effect.gen(function* () {
     if (rescanRequested) {
       rescanRequested = false;
       rescanInProgress = true;
-      // Configuration changes can move pending inputs to another workspace.
-      // Re-read only unacknowledged rows; outcome claims prevent double work.
       runtimeScanned = yield* runtimeRepository
         .getConsumerCursor(CHECKPOINT_RUNTIME_CONSUMER)
         .pipe(Effect.orDie);
@@ -2929,7 +3047,6 @@ const make = Effect.gen(function* () {
       domainFence,
       yield* orchestrationEngine.getEventHighWaterSequence.pipe(Effect.orDie),
     );
-    // Alternate bounded pages so neither durable source monopolizes admission.
     const runtimePage = yield* runtimeRepository
       .readAfter({
         sequenceExclusive: runtimeScanned,
@@ -3019,7 +3136,6 @@ const make = Effect.gen(function* () {
         unavailableWorkspaces.size === 0 &&
         legacyDomainFrom >= adoptionFence
       ) {
-        // Persist the settled prefix before callers dispose this producer scope.
         yield* pumpAcknowledgements;
         const runtimeCursor = yield* runtimeRepository
           .getConsumerCursor(CHECKPOINT_RUNTIME_CONSUMER)
@@ -3030,8 +3146,6 @@ const make = Effect.gen(function* () {
           Option.isSome(state) &&
           state.value.lastAckedSequence >= domainScanned
         ) {
-          // Owned work can append an outcome after the heads sampled above.
-          // Do not report settled until that newly committed prefix is ACKed.
           const finalRuntimeHead = yield* runtimeRepository.getHighWaterSequence.pipe(Effect.orDie);
           const finalDomainHead = yield* orchestrationEngine.getEventHighWaterSequence.pipe(
             Effect.orDie,
@@ -3060,9 +3174,6 @@ const make = Effect.gen(function* () {
             PROVIDER_RUNTIME_INGESTION_CONSUMER,
           );
           startupIngestionFence = ingestionCursor;
-          // These immutable cuts survive restart. A missing cut is legacy or
-          // incomplete protocol evidence even when a domain consumer exists;
-          // adopt high-water conservatively. Neither ACK pump advances the cuts.
           yield* sql`INSERT INTO orchestration_consumer_state (consumer_name, last_acked_sequence, created_at, updated_at)
         VALUES (${runtimeAdoptionConsumer}, ${existingRuntimeConsumer.length ? 0 : Math.max(ingestionCursor, runtimeHighWater)}, ${now}, ${now}) ON CONFLICT (consumer_name) DO NOTHING`;
           yield* sql`INSERT INTO orchestration_consumer_state (consumer_name, last_acked_sequence, created_at, updated_at)
@@ -3101,8 +3212,6 @@ const make = Effect.gen(function* () {
       Effect.forever(
         Queue.take(acknowledge).pipe(
           Effect.andThen(pumpAcknowledgements),
-          // The sliding queue keeps one pending request, so a streaming burst
-          // pays at most one ACK transaction per interval.
           Effect.andThen(Effect.sleep(CHECKPOINT_ACK_INTERVAL_MS)),
         ),
       ).pipe(Effect.catchCause(failSource)),
@@ -3112,6 +3221,14 @@ const make = Effect.gen(function* () {
         Effect.catchCause(failSource),
       ),
     );
+    yield* Effect.forkScoped(
+      Effect.forever(
+        Queue.take(lazyWake).pipe(
+          Effect.andThen(Effect.sleep(irrelevantScanIntervalMs)),
+          Effect.andThen(Effect.sync(() => Queue.offerUnsafe(wake, undefined))),
+        ),
+      ).pipe(Effect.catchCause(failSource)),
+    );
     // Register eager subscriptions before capturing the replay fence.
     const domainEvents = yield* orchestrationEngine.subscribeDomainEvents;
     yield* Effect.forkScoped(
@@ -3119,7 +3236,7 @@ const make = Effect.gen(function* () {
         Effect.sync(() => {
           observeWorkspaceConfiguration(event);
           domainFence = Math.max(domainFence, event.sequence);
-          Queue.offerUnsafe(wake, undefined);
+          Queue.offerUnsafe(domainRelevant(event) ? wake : lazyWake, undefined);
         }),
       ).pipe(Effect.catchCause(failSource)),
     );
@@ -3130,12 +3247,11 @@ const make = Effect.gen(function* () {
           Effect.sync(() => {
             invalidateNonGitCompletion(row.event);
             runtimeFence = Math.max(runtimeFence, row.sequence);
-            Queue.offerUnsafe(wake, undefined);
+            Queue.offerUnsafe(runtimeRelevant(row.event) ? wake : lazyWake, undefined);
           }),
         ).pipe(Effect.catchCause(failSource)),
       );
     } else {
-      // Compatibility services without durable publication use the same journal.
       yield* Effect.forkScoped(
         Stream.runForEach(providerService.streamEvents, (event) =>
           runtimeRelevant(event)
@@ -3158,15 +3274,17 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.andThen(Deferred.succeed(stopped, undefined)), Effect.asVoid),
     );
     Queue.offerUnsafe(wake, undefined);
-    // Recovery proceeds in workspace lanes. Starting the observer never waits
-    // for another workspace's Git operation or its admission reservation.
   });
   return { start, drain } satisfies CheckpointReactorShape;
 });
 
-export const CheckpointReactorLive = Layer.effect(CheckpointReactor, make).pipe(
-  Layer.provide(OrchestrationEventStoreLive),
-  Layer.provide(ProjectionTurnRepositoryLive),
-  Layer.provide(ProviderRuntimeEventRepositoryLive),
-  Layer.provide(OrchestrationEventDeliveryRepositoryLive),
-);
+export const makeCheckpointReactorLive = (options?: CheckpointReactorLiveOptions) =>
+  Layer.effect(CheckpointReactor, make(options)).pipe(
+    Layer.provide(OrchestrationEventStoreLive),
+    Layer.provide(ProjectionTurnRepositoryLive),
+    Layer.provide(ProjectionThreadMessageRepositoryLive),
+    Layer.provide(ProviderRuntimeEventRepositoryLive),
+    Layer.provide(OrchestrationEventDeliveryRepositoryLive),
+  );
+
+export const CheckpointReactorLive = makeCheckpointReactorLive();

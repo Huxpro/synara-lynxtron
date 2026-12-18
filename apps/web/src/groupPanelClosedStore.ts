@@ -1,10 +1,5 @@
-// FILE: groupPanelClosedStore.ts
-// Purpose: Remembers, per group project, that the user dismissed the Groups
-//          panel — so the panel can auto-open on a group's first visit while a
-//          deliberate close stays closed on later visits. Kept separate from
-//          the Environment panel preference on purpose (W1 regression class):
-//          closing Groups must never flip the env default.
-// Layer: Web state
+import { executionStorage } from "./lib/hosts/executionStorage";
+// Kept separate from the Environment panel preference: closing Groups must never flip the env default.
 import type { ProjectId } from "@synara/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
@@ -35,7 +30,7 @@ export const useGroupPanelClosedStore = create<GroupPanelClosedStoreState>()(
     }),
     {
       name: GROUP_PANEL_CLOSED_STORAGE_KEY,
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(() => executionStorage),
       partialize: (state) => ({
         closedProjectIds: normalizePinnedIds(state.closedProjectIds),
       }),

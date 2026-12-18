@@ -1,9 +1,4 @@
-/**
- * Single Zustand store for terminal UI state keyed by threadId.
- *
- * Terminal transition helpers are intentionally private to keep the public
- * API constrained to store actions/selectors.
- */
+import { executionStorage } from "./lib/hosts/executionStorage";
 
 import { randomTerminalId } from "./components/terminal/terminalIds";
 import { type TerminalActivityState, type TerminalCliKind } from "@synara/shared/terminalThreads";
@@ -19,7 +14,6 @@ import {
   type ThreadTerminalWorkspaceTab,
 } from "./types";
 
-import { webStorage } from "~/platform/storage";
 export interface ThreadTerminalState {
   entryPoint: ThreadPrimarySurface;
   terminalOpen: boolean;
@@ -268,14 +262,13 @@ function normalizeThreadTerminalState(state: ThreadTerminalState): ThreadTermina
     : (terminalIds[0] ?? DEFAULT_THREAD_TERMINAL_ID);
   const dockTerminalIdsByPaneId = state.dockTerminalIdsByPaneId;
   const nextTerminalIds = dockTerminalIdsByPaneId ? terminalIds : [activeTerminalId];
-  // Legacy nested sessions retire only after the server acknowledges an idle close.
-  // Dock panes keep their independently owned sessions.
+  const nextTerminalIdSet = new Set(nextTerminalIds);
   const retiredTerminalIds = [
     ...new Set([
       ...(state.retiredTerminalIds ?? []),
-      ...terminalIds.filter((id) => !nextTerminalIds.includes(id)),
+      ...terminalIds.filter((id) => !nextTerminalIdSet.has(id)),
     ]),
-  ].filter((id) => !nextTerminalIds.includes(id));
+  ].filter((id) => !nextTerminalIdSet.has(id));
   const terminalLabelsById = normalizeTerminalLabels(
     (state as Partial<ThreadTerminalState>).terminalLabelsById,
     nextTerminalIds,
@@ -335,8 +328,7 @@ function stripVolatileTerminalRuntimeState(state: ThreadTerminalState): ThreadTe
   ) {
     return normalized;
   }
-  // Runtime activity is replayed by live terminal events after startup; persisting
-  // it would make old attention states look like fresh notifications.
+  // Runtime activity is replayed by live terminal events after startup; persisting it would make old attention states look fresh.
   return {
     ...normalized,
     terminalAttentionStatesById: {},
@@ -349,8 +341,6 @@ export function sanitizePersistedTerminalStateByThreadId(
 ): Record<ThreadId, ThreadTerminalState> {
   const next: Record<ThreadId, ThreadTerminalState> = {};
   for (const [threadId, state] of Object.entries(terminalStateByThreadId ?? {})) {
-    // Dedicated Workspace pages used synthetic `workspace:*` terminal scopes.
-    // Drop those retired entries while hydrating the shared terminal store.
     if (threadId.startsWith("workspace:")) {
       continue;
     }
@@ -494,7 +484,6 @@ function setThreadTerminalWorkspaceLayout(
   };
 }
 
-// Persist terminal identity without renaming tabs on every command; titles stay stable once assigned.
 function setThreadTerminalMetadata(
   state: ThreadTerminalState,
   terminalId: string,
@@ -611,7 +600,6 @@ function setThreadTerminalTitleOverride(
   };
 }
 
-// Opening an already existing panel always reuses its session, even while hidden.
 function newThreadTerminal(state: ThreadTerminalState, terminalId: string): ThreadTerminalState {
   const normalized = normalizeThreadTerminalState(state);
   if (!isValidTerminalId(terminalId)) return normalized;
@@ -694,7 +682,6 @@ function closeThreadTerminal(state: ThreadTerminalState, terminalId: string): Th
     });
   }
 
-  // Late exit/close requests belong to the old PTY, including across reloads.
   const replacementId = randomTerminalId();
   return normalizeThreadTerminalState({
     ...createDefaultThreadTerminalState(),
@@ -869,14 +856,11 @@ interface TerminalStateStoreState {
   removeOrphanedTerminalStates: (activeThreadIds: Set<ThreadId>) => void;
 }
 
-// Defers partialize + JSON.stringify off the hot set() path (terminal layout
-// changes, resizes, activity updates fire rapidly). Serialization now runs once
-// per debounce window at flush time instead of synchronously on every set().
 const terminalPersistStorage = createDeferredPersistStorage<
   TerminalStateStoreState,
   Pick<TerminalStateStoreState, "terminalStateByThreadId">
 >({
-  getStorage: () => webStorage,
+  getStorage: () => executionStorage,
   partialize: (state) => ({
     terminalStateByThreadId: sanitizePersistedTerminalStateByThreadId(
       state.terminalStateByThreadId,
@@ -884,8 +868,6 @@ const terminalPersistStorage = createDeferredPersistStorage<
   }),
 });
 
-// Flush pending terminal-state writes before the page goes away so at most one
-// debounce window of changes can be lost.
 flushStorageBeforePageHide(() => terminalPersistStorage.flush());
 
 export function flushTerminalStatePersistence(): void {
@@ -994,8 +976,6 @@ export const useTerminalStateStore = create<TerminalStateStoreState>()(
     {
       name: TERMINAL_STATE_STORAGE_KEY,
       version: 1,
-      // partialize is owned by the deferred storage (runs at flush time, not
-      // eagerly on every set()).
       storage: terminalPersistStorage,
       merge: (persistedState, currentState) => ({
         ...currentState,

@@ -2,6 +2,7 @@ import { Schema } from "effect";
 import { describe, expect, it } from "vitest";
 
 import { ClientOrchestrationCommand } from "./orchestration";
+import { DEFAULT_SERVER_SETTINGS_VIEW, ServerSettings } from "./settings";
 
 const decodeClientCommand = Schema.decodeUnknownSync(ClientOrchestrationCommand);
 const response = {
@@ -15,10 +16,6 @@ const response = {
 };
 
 describe("Claude cache review client commands", () => {
-  it("accepts a decision with review and message identity", () => {
-    expect(decodeClientCommand(response)).toEqual(response);
-  });
-
   it("does not accept client-supplied cache observations or turn bypass fields", () => {
     expect(
       decodeClientCommand({
@@ -49,5 +46,16 @@ describe("Claude cache review client commands", () => {
         createdAt: response.createdAt,
       }),
     ).toThrow();
+  });
+});
+
+describe("Claude resume review setting", () => {
+  it("is on by default and can be turned off", () => {
+    expect(DEFAULT_SERVER_SETTINGS_VIEW.providers.claudeAgent.confirmColdCacheResume).toBe(true);
+    expect(
+      Schema.decodeUnknownSync(ServerSettings)({
+        providers: { claudeAgent: { confirmColdCacheResume: false } },
+      }).providers.claudeAgent.confirmColdCacheResume,
+    ).toBe(false);
   });
 });

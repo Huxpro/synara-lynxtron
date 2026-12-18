@@ -1,5 +1,5 @@
 import type { ProjectId } from "@synara/contracts";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { readNativeApi } from "~/nativeApi";
 import { useProjectInstructionsStore } from "~/projectInstructionsStore";
@@ -14,7 +14,9 @@ export function useProjectInstructionsSource(projectId: ProjectId | null) {
   const [conflict, setConflict] = useState<string | null>(null);
   const [serverBacked, setServerBacked] = useState(false);
   const projectIdRef = useRef(projectId);
-  projectIdRef.current = projectId;
+  useLayoutEffect(() => {
+    projectIdRef.current = projectId;
+  });
 
   useEffect(() => {
     if (!projectId) {

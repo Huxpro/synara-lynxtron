@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   EVENT_ROUTER_GLOBAL_PORTS,
+  WINDOW_TIMERS_PORT,
   EVENT_ROUTER_OUTPUT,
   EVENT_ROUTER_SOURCE,
   EventRouterGenerationError,
@@ -99,9 +100,12 @@ test("extraction of the upstream file is deterministic and matches the committed
   for (const line of first.imports) {
     assert.doesNotMatch(line, /from "\.{1,2}\//, "no relative import survives the rewrite");
   }
-  // Upstream's engine uses `window` timers; they are the only global it needs ported.
+  // Upstream's engine uses `window` timers and location, page visibility on `document`
+  // and input scheduling on `navigator`; each is bound to the Lynx browser environment.
   assert.deepEqual(first.globalPorts, [
-    'import { lynxWindowTimers as window } from "../platform/windowTimers";',
+    'import { window } from "../platform/browserEnvironment.lynx";',
+    'import { document } from "../platform/browserEnvironment.lynx";',
+    'import { navigator } from "../platform/browserEnvironment.lynx";',
   ]);
 
   const messages = [];
@@ -322,13 +326,13 @@ test("binds a ported browser global to its Lynx module and leaves the body verba
   const result = extractEventRouter({ sourceText: withEventRouterBody(body) });
 
   assert.deepEqual(result.globalPorts, [
-    'import { lynxWindowTimers as window } from "../platform/windowTimers";',
+    'import { window } from "../platform/browserEnvironment.lynx";',
   ]);
   assert.ok(result.text.includes(body));
   // The port line follows upstream's own imports.
   assert.ok(
     result.text.indexOf('from "react";') <
-      result.text.indexOf("import { lynxWindowTimers as window }"),
+      result.text.indexOf('import { window } from "../platform/browserEnvironment.lynx"'),
   );
 
   // Without a use, nothing is bound.
@@ -336,21 +340,22 @@ test("binds a ported browser global to its Lynx module and leaves the body verba
     sourceText: withEventRouterBody("    const timer = setTimeout(() => undefined, 5);"),
   });
   assert.deepEqual(plain.globalPorts, []);
-  assert.ok(!plain.text.includes("windowTimers"));
+  assert.ok(!plain.text.includes("browserEnvironment"));
 });
 
-test("the window port module provides every member the generator lets through", () => {
-  const portSource = fs.readFileSync(
-    path.join(
-      repoRoot,
-      path.dirname(EVENT_ROUTER_OUTPUT),
-      `${EVENT_ROUTER_GLOBAL_PORTS.window.module}.ts`,
-    ),
-    "utf8",
-  );
-  assert.ok(portSource.includes(`export const ${EVENT_ROUTER_GLOBAL_PORTS.window.exportName}`));
-  for (const member of EVENT_ROUTER_GLOBAL_PORTS.window.members) {
-    assert.match(portSource, new RegExp(`\\b${member}: \\(`), member);
+test("each port module provides every member the generator lets through", () => {
+  for (const port of [...Object.values(EVENT_ROUTER_GLOBAL_PORTS), WINDOW_TIMERS_PORT]) {
+    const portSource = fs.readFileSync(
+      path.join(repoRoot, path.dirname(EVENT_ROUTER_OUTPUT), `${port.module}.ts`),
+      "utf8",
+    );
+    const start = portSource.indexOf(`export const ${port.exportName}`);
+    assert.ok(start >= 0, port.exportName);
+    // The export's own object literal, up to its closing brace at column 0.
+    const body = portSource.slice(start, portSource.indexOf("\n};", start));
+    for (const member of port.members) {
+      assert.match(body, new RegExp(`\\b${member}\\b`), `${port.exportName}.${member}`);
+    }
   }
 });
 

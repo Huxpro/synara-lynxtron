@@ -1,20 +1,18 @@
-// FILE: wsTransport.test.ts
-// Purpose: Verifies browser WebSocket construction around the Effect RPC transport.
-// Layer: Web transport tests
-// Depends on: the global WebSocket constructor shim and desktop bridge URL contract.
-
-import { ServerBusyController } from "./serverBusyState";
-import { Cause, Effect, Exit, Stream } from "effect";
+import { Cause, Effect, Exit, Schema, Stream } from "effect";
+import { Rpc, RpcClientError } from "effect/unstable/rpc";
+import { Socket } from "effect/unstable/socket";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CommandId,
   MessageId,
   type ClientOrchestrationCommand,
+  ORCHESTRATION_WS_CHANNELS,
   ORCHESTRATION_WS_METHODS,
   ThreadId,
   WS_CHANNELS,
   WS_METHODS,
   WS_COMPATIBILITY_QUERY,
+  WS_FEATURE_UNCOMPRESSED_QUERY,
   WS_NEGOTIATE_QUERY,
   WS_PROTOCOL_EPOCH,
   WS_PROTOCOL_MAX_REVISION,
@@ -22,8 +20,12 @@ import {
   WS_PROJECT_FILE_WATCH_CAPABILITY,
   WS_TURN_DISPATCH_SETTLEMENT_CAPABILITY,
   WS_GIT_ACTION_RECOVERY_CAPABILITY,
+  WS_SHELL_RESUME_CAPABILITY,
   WS_SERVER_RUNTIME_STATUS_CAPABILITY,
+  WS_MATES_CAPABILITY,
   WsCompatibilityError,
+  WsOrchestrationDispatchCommandRpc,
+  WsRpcError,
   type WsBootstrapNegotiateResult,
 } from "@synara/contracts";
 
@@ -39,8 +41,8 @@ import {
   isTerminalCompatibilityFailure,
   makeFeatureSocketUrl,
   makeNegotiateHttpUrl,
+  shouldDeclineCompressionForLocalBackend,
   getResnapshotRetryDelayMs,
-  getSnapshotFaultRetryDelayMs,
   getUnaryRpcCapacityRetryDelayMs,
   MAX_UNARY_RPC_CAPACITY_RETRY_ATTEMPTS,
   MAX_PROJECT_FILE_WATCH_RETRY_ATTEMPTS,
@@ -57,7 +59,9 @@ import {
   threadStreamInputsEqual,
   projectFileChangeStreamKey,
   WsTransport,
+  RemoteConnectionUnavailableError,
   WsTransportRequestInterruptedError,
+  matesRefusalForHost,
   type WsThreadStreamFailure,
 } from "./wsTransport";
 import {
@@ -66,6 +70,9 @@ import {
   hasThreadDetailResumeCursor,
   resetThreadDetailResumeCursorsForTests,
 } from "./threadDetailResumeCursors";
+import { markRequestNotSent } from "./lib/rpcTransportFailure";
+import { RpcRequestQueue } from "./lib/rpcRequestQueue";
+import { WS_REQUEST_CLASS_LIMITS } from "@synara/shared/wsRequestClass";
 import {
   addWsCompatibilityIssueListener,
   emitWsCompatibilityIssue,
@@ -118,12 +125,14 @@ class MockWebSocket {
     this.emit("open");
   }
 
+  failBeforeOpen() {
+    this.emit("error", { data: new Error("socket open failure") } as never);
+  }
+
   receive(data: string) {
     this.emit("message", { data });
   }
 
-  // Answers Effect RPC frames so unit tests can complete a feature-socket
-  // session: Ping gets a Pong and every request gets a successful void Exit.
   serveVoidRpc() {
     this.onSend = (data) => {
       const frame = JSON.parse(data) as Record<string, unknown>;
@@ -176,6 +185,20 @@ interface WsTransportInternals {
   readonly threadStreamFailureListeners: Set<(failure: WsThreadStreamFailure) => void>;
   disposed: boolean;
   sessionVersion: number;
+  currentFeatureSession: { id: number; failed: boolean } | null;
+  reconnectPromise: Promise<unknown> | null;
+  readonly recovery: {
+    phase: "ready" | "scheduled" | "recovering" | "tripped";
+    episodeRef: string | null;
+    suppressedSessionId: number | null;
+    candidateFailedSessionId: number | null;
+    firstFailureAt: number | null;
+    escalated: boolean;
+    countedDefectSessions: Set<number>;
+    consecutiveDefects: number;
+  };
+  noteProtocolFailure(session: unknown, error: unknown): void;
+  runScheduledRecovery(episodeRef: string): void;
   reconnect(): Promise<unknown>;
   openReconnectSession(): Promise<unknown>;
   getClient(): Promise<unknown>;
@@ -196,6 +219,19 @@ interface WsTransportInternals {
   startProjectAgentEventStream(client: unknown, projectId: string, params: unknown): void;
   stopStream(key: string, options?: { readonly resetCapacityRetry?: boolean }): Promise<void>;
   emitThreadStreamFailure(failure: WsThreadStreamFailure): void;
+}
+
+function makeRecoveryState() {
+  return {
+    phase: "ready" as const,
+    episodeRef: null,
+    suppressedSessionId: null,
+    candidateFailedSessionId: null,
+    firstFailureAt: null,
+    escalated: false,
+    countedDefectSessions: new Set<number>(),
+    consecutiveDefects: 0,
+  };
 }
 
 function makeBareTransport(): {
@@ -224,7 +260,15 @@ function makeBareTransport(): {
     shellStreamFailureListeners: new Set(),
     disposed: false,
     lifetime: new AbortController(),
+    state: "ready",
+    stateListeners: new Set(),
+    compatibility: null,
+    compatibilityResultListeners: new Set(),
     sessionVersion: 1,
+    currentFeatureSession: null,
+    reconnectPromise: null,
+    recovery: makeRecoveryState(),
+    recoveryEscalationTimer: null,
     getClientRuntime: () => ({
       runCallback: (
         effect: Effect.Effect<unknown, Error>,
@@ -237,6 +281,7 @@ function makeBareTransport(): {
         }),
     }),
     reconnect: vi.fn(async () => ({})),
+    unaryRequestQueue: new RpcRequestQueue(WS_REQUEST_CLASS_LIMITS),
   });
   return { transport, internals };
 }
@@ -260,23 +305,56 @@ function jsonResponse(status: number, body: unknown): Response {
   return {
     ok: status >= 200 && status < 300,
     status,
+    headers: new Headers(),
     json: () => Promise.resolve(body),
   } as Response;
 }
 
-async function waitForSockets(count: number): Promise<void> {
-  for (let attempt = 0; attempt < 50 && sockets.length < count; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 0));
+// vi.waitFor polls on a real 50 ms interval even under fake timers; under fake timers advance the clock instead.
+async function waitUntil(
+  assertion: () => void | Promise<void>,
+  { timeout = 1_000 }: { timeout?: number } = {},
+): Promise<void> {
+  if (!vi.isFakeTimers()) {
+    await vi.waitFor(assertion, { timeout });
+    return;
   }
-  expect(sockets.length).toBeGreaterThanOrEqual(count);
+  let lastError: unknown;
+  for (let elapsed = 0; elapsed <= timeout; elapsed += 25) {
+    try {
+      await assertion();
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+    await vi.advanceTimersByTimeAsync(25);
+  }
+  throw lastError;
+}
+
+async function settleWithClock<T>(promise: Promise<T>): Promise<T> {
+  let done = false;
+  const tracked = promise.then(
+    () => void (done = true),
+    () => void (done = true),
+  );
+  for (let tick = 0; tick < 400 && !done; tick += 1) await vi.advanceTimersByTimeAsync(25);
+  await tracked;
+  return promise;
+}
+
+async function waitForSockets(count: number): Promise<void> {
+  await waitUntil(() => expect(sockets.length).toBeGreaterThanOrEqual(count));
+}
+
+function useFakeClock(): void {
+  vi.useFakeTimers();
+  bindWindowTimersToCurrentGlobals();
 }
 
 beforeEach(() => {
   sockets.length = 0;
   vi.stubEnv("VITE_WS_URL", "");
-  // Default to an older server without the HTTP negotiate endpoint so
-  // connection tests exercise the legacy bootstrap fallback unless they
-  // install their own fetch stub.
   vi.stubGlobal(
     "fetch",
     vi.fn(() => Promise.reject(new Error("http negotiate unavailable"))),
@@ -296,11 +374,14 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   globalThis.WebSocket = originalWebSocket;
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+
+const noop = () => undefined;
 
 it("keeps a silent open socket and RPC alive until a late response", async () => {
   vi.stubGlobal(
@@ -317,10 +398,10 @@ it("keeps a silent open socket and RPC alive until a late response", async () =>
   bindWindowTimersToCurrentGlobals();
   const transport = new WsTransport("ws://localhost:3020");
   try {
-    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await waitUntil(() => expect(sockets).toHaveLength(1));
     const socket = sockets[0]!;
     socket.serveVoidRpc();
-    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+    await waitUntil(() => expect(transport.getState()).toBe("open"));
     socket.onSend = null;
     const start = socket.sent.length;
     const pending = transport.request(
@@ -351,9 +432,9 @@ it("keeps a silent open socket and RPC alive until a late response", async () =>
     );
     expect(await verdict).toBeUndefined();
     socket.close(1006, "real connection loss after recovery");
-    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    await waitUntil(() => expect(sockets).toHaveLength(2));
     sockets[1]!.serveVoidRpc();
-    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+    await waitUntil(() => expect(transport.getState()).toBe("open"));
     await vi.advanceTimersByTimeAsync(1000);
     expect(sockets).toHaveLength(2);
   } finally {
@@ -373,13 +454,13 @@ it.each([false, true])(
     );
     const transport = new WsTransport("ws://localhost:3020");
     try {
-      await vi.waitFor(() => expect(sockets).toHaveLength(1));
+      await waitUntil(() => expect(sockets).toHaveLength(1));
       if (recovery) {
         sockets[0]!.serveVoidRpc();
-        await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+        await waitUntil(() => expect(transport.getState()).toBe("open"));
         const recovering = (transport as unknown as WsTransportInternals).reconnect();
         void recovering.catch(() => undefined);
-        await vi.waitFor(() => expect(sockets).toHaveLength(2));
+        await waitUntil(() => expect(sockets).toHaveLength(2));
       }
       const socket = sockets[recovery ? 1 : 0]!;
       socket.open();
@@ -401,7 +482,7 @@ it.each([false, true])(
           exit: { _tag: "Success", value: null },
         }),
       );
-      await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
     } finally {
       await transport.dispose();
       vi.useRealTimers();
@@ -418,12 +499,12 @@ it("allows a slow WebSocket upgrade without a short handshake reconnect loop", a
   );
   const transport = new WsTransport("ws://localhost:3020");
   try {
-    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await waitUntil(() => expect(sockets).toHaveLength(1));
     await vi.advanceTimersByTimeAsync(70_000);
     expect(sockets).toHaveLength(1);
     expect(sockets[0]!.readyState).toBe(MockWebSocket.CONNECTING);
     sockets[0]!.serveVoidRpc();
-    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+    await waitUntil(() => expect(transport.getState()).toBe("open"));
   } finally {
     await transport.dispose();
     vi.useRealTimers();
@@ -439,7 +520,7 @@ it("disposes a silent feature probe and stops its keepalives promptly", async ()
   );
   const transport = new WsTransport("ws://localhost:3020");
   try {
-    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await waitUntil(() => expect(sockets).toHaveLength(1));
     const socket = sockets[0]!;
     socket.open();
     await vi.advanceTimersByTimeAsync(15_000);
@@ -500,14 +581,12 @@ it.each([false, true])(
     const transport = new WsTransport("ws://remote.synara.test:3020");
     const threadId = ThreadId.makeUnsafe("half-open-resume");
     try {
-      await vi.waitFor(() => expect(sockets).toHaveLength(1));
+      await waitUntil(() => expect(sockets).toHaveLength(1));
       const socket = sockets[0]!;
       if (probePending) socket.open();
       else {
         socket.serveVoidRpc();
-        await vi.waitFor(() => expect(transport.getState()).toBe("open"));
-        // Leave a real stream pending on the multiplexed socket. The cursor
-        // represents successfully applied events, not unacknowledged input.
+        await waitUntil(() => expect(transport.getState()).toBe("open"));
         socket.onSend = null;
         await transport.request(ORCHESTRATION_WS_METHODS.subscribeThread, { threadId });
         advanceThreadDetailResumeCursor(threadId, 42);
@@ -515,7 +594,7 @@ it.each([false, true])(
       await vi.advanceTimersByTimeAsync(175_000);
       expect(sockets).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(10_000);
-      await vi.waitFor(() => expect(sockets).toHaveLength(2));
+      await waitUntil(() => expect(sockets).toHaveLength(2));
       expect(socket.readyState).toBe(MockWebSocket.CLOSED);
       const replacement = sockets[1]!;
       replacement.onSend = (data) => {
@@ -534,9 +613,9 @@ it.each([false, true])(
           );
       };
       replacement.open();
-      await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
       if (!probePending) {
-        await vi.waitFor(() =>
+        await waitUntil(() =>
           expect(
             sockets[1]!.sent
               .map((data) => JSON.parse(String(data)))
@@ -568,15 +647,13 @@ it("uses any inbound server frame as liveness evidence even when pongs are absen
   );
   const transport = new WsTransport("ws://remote.synara.test:3020");
   try {
-    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await waitUntil(() => expect(sockets).toHaveLength(1));
     const socket = sockets[0]!;
     socket.serveVoidRpc();
-    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+    await waitUntil(() => expect(transport.getState()).toBe("open"));
     socket.onSend = null;
     for (let interval = 0; interval < 3; interval++) {
       await vi.advanceTimersByTimeAsync(120_000);
-      // A well-formed response from an expired request is still proof that
-      // the server-to-client path works; no pong ordering assumption is needed.
       socket.receive(
         JSON.stringify({
           _tag: "Exit",
@@ -590,7 +667,7 @@ it("uses any inbound server frame as liveness evidence even when pongs are absen
     await vi.advanceTimersByTimeAsync(175_000);
     expect(sockets).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(10_000);
-    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    await waitUntil(() => expect(sockets).toHaveLength(2));
   } finally {
     await transport.dispose();
     vi.useRealTimers();
@@ -662,7 +739,7 @@ it("bounds the feature probe even when server pongs keep arriving without its RP
   );
   const transport = new WsTransport("ws://remote.synara.test:3020");
   try {
-    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await waitUntil(() => expect(sockets).toHaveLength(1));
     const socket = sockets[0]!;
     socket.onSend = (data) => {
       if (JSON.parse(String(data))._tag === "Ping")
@@ -672,10 +749,10 @@ it("bounds the feature probe even when server pongs keep arriving without its RP
     await vi.advanceTimersByTimeAsync(175000);
     expect(sockets).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(10000);
-    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    await waitUntil(() => expect(sockets).toHaveLength(2));
     expect(socket.readyState).toBe(MockWebSocket.CLOSED);
     sockets[1]!.serveVoidRpc();
-    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+    await waitUntil(() => expect(transport.getState()).toBe("open"));
   } finally {
     await transport.dispose();
     vi.useRealTimers();
@@ -713,6 +790,23 @@ it("renews the overflow retry budget only after a stream remains alive for ten s
     await internals.stopStream(key);
     vi.useRealTimers();
   }
+});
+
+const flag = (url: string) => new URL(url).searchParams.get(WS_FEATURE_UNCOMPRESSED_QUERY.name);
+
+const turnStart = (commandId: string) => ({
+  command: {
+    type: "thread.turn.start",
+    commandId: CommandId.makeUnsafe(commandId),
+    threadId: ThreadId.makeUnsafe("thread-queued"),
+    message: {
+      messageId: MessageId.makeUnsafe(`message-${commandId}`),
+      role: "user",
+      text: "hello",
+      attachments: [],
+    },
+    createdAt: "2026-10-15T00:00:00.000Z",
+  },
 });
 
 describe("WsTransport", () => {
@@ -904,7 +998,10 @@ describe("WsTransport", () => {
           send.finally(() => {
             finished = true;
           }),
-        ).rejects.toMatchObject({ code: "WS_REQUEST_ABORTED" });
+        ).rejects.toMatchObject({
+          code: "WS_TURN_SETTLEMENT_UNAVAILABLE",
+          delivery: "unknown",
+        });
         await vi.advanceTimersByTimeAsync(520);
         expect(settle).toHaveBeenCalledTimes(2);
         expect(finished).toBe(false);
@@ -972,7 +1069,6 @@ describe("WsTransport", () => {
         failure = error;
       });
       await vi.advanceTimersByTimeAsync(20);
-      // Observe a terminal result without allowing an unresolved baseline promise to hang the test.
       expect(getWsSettlingThreadIds().size).toBe(0);
       await verdict;
       expect(failure).toMatchObject({ code: "WS_TURN_SETTLEMENT_UNAVAILABLE", retryable: false });
@@ -984,7 +1080,77 @@ describe("WsTransport", () => {
     }
   });
 
+  it("releases uncertain send ownership when the recovery circuit breaker trips", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    const lifetime = new AbortController();
+    let verdict: Promise<void> | undefined;
+    try {
+      const { transport, internals } = makeBareTransport();
+      const getClientAfterTrip = internals.getClient.bind(transport);
+      const dispatch = vi.fn(() => Effect.never);
+      const settle = vi.fn(() => Effect.never);
+      const client = {
+        [ORCHESTRATION_WS_METHODS.dispatchCommand]: dispatch,
+        [ORCHESTRATION_WS_METHODS.settleTurnDispatch]: settle,
+      };
+      Object.assign(internals, {
+        lifetime,
+        compatibility: {
+          ...NEGOTIATION_RESULT,
+          capabilities: [WS_TURN_DISPATCH_SETTLEMENT_CAPABILITY],
+        },
+        getClient: vi
+          .fn()
+          .mockResolvedValueOnce(client)
+          .mockImplementation(async () => {
+            internals.recovery.phase = "tripped";
+            return getClientAfterTrip();
+          }),
+        getClientRuntime: () => ({ runPromise: Effect.runPromise }),
+      });
+      const command = {
+        type: "thread.turn.start",
+        commandId: "tripped-recovery-send",
+        threadId: "tripped-recovery-thread",
+        message: {
+          messageId: "tripped-recovery-message",
+          role: "user",
+          text: "hello",
+          attachments: [],
+        },
+      };
+      let failure: unknown;
+      verdict = transport
+        .request(ORCHESTRATION_WS_METHODS.dispatchCommand, { command }, { timeoutMs: 20 })
+        .then(
+          () => undefined,
+          (error) => {
+            failure = error;
+          },
+        );
+      await vi.advanceTimersByTimeAsync(20);
+      expect(getWsSettlingThreadIds().size).toBe(0);
+      await verdict;
+      expect(failure).toMatchObject({
+        code: "WS_TURN_SETTLEMENT_UNAVAILABLE",
+        retryable: false,
+        delivery: "unknown",
+        message: expect.stringContaining("Connection recovery stopped"),
+      });
+      expect(settle).not.toHaveBeenCalled();
+      expect(dispatch).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(internals.getClient).toHaveBeenCalledTimes(2);
+    } finally {
+      lifetime.abort();
+      await verdict;
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps recovery connecting when the detached feature probe rejects", async () => {
+    useFakeClock();
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => jsonResponse(200, NEGOTIATION_RESULT)),
@@ -1005,15 +1171,15 @@ describe("WsTransport", () => {
     try {
       await waitForSockets(1);
       sockets[0]!.open();
-      await vi.waitFor(() => expect(sockets[0]!.sent.length).toBeGreaterThan(0));
+      await waitUntil(() => expect(sockets[0]!.sent.length).toBeGreaterThan(0));
       sockets[0]!.close(1006, "probe connection died");
-      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await waitUntil(() => expect(close).toHaveBeenCalledOnce());
+      await vi.advanceTimersByTimeAsync(0);
       expect(transport.getState()).toBe("connecting");
       releaseClose();
-      await vi.waitFor(() => expect(sockets.length).toBe(2));
+      await waitUntil(() => expect(sockets.length).toBe(2));
       sockets[1]!.serveVoidRpc();
-      await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
     } finally {
       releaseClose();
       await transport.dispose();
@@ -1051,6 +1217,7 @@ describe("WsTransport", () => {
   it.each(["accepted", "rejected"] as const)(
     "settles a lost send acknowledgement after reconnect (%s) without resending the turn",
     async (status) => {
+      useFakeClock();
       vi.stubGlobal(
         "fetch",
         vi.fn(async () =>
@@ -1104,7 +1271,7 @@ describe("WsTransport", () => {
             : expect(send).rejects.toMatchObject({
                 message: "Message was not accepted. Send again.",
               });
-        await vi.waitFor(() => expect(sockets.length).toBe(2));
+        await waitUntil(() => expect(sockets.length).toBe(2));
         const recovered = sockets[1]!;
         recovered.onSend = (data) => {
           const frame = JSON.parse(data);
@@ -1121,7 +1288,7 @@ describe("WsTransport", () => {
           );
         };
         recovered.open();
-        await verdict;
+        await settleWithClock(verdict);
         const requests = sockets
           .flatMap((socket) => socket.sent.map((data) => JSON.parse(String(data))))
           .filter((frame) => frame._tag === "Request");
@@ -1139,6 +1306,7 @@ describe("WsTransport", () => {
   );
 
   it("replaces a failed feature socket even when no streams are subscribed", async () => {
+    useFakeClock();
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => jsonResponse(200, NEGOTIATION_RESULT)),
@@ -1146,21 +1314,20 @@ describe("WsTransport", () => {
     const transport = new WsTransport();
     transport.onStateChange((state) => {
       if (state === "open" && sockets.length === 2) {
-        // Fail after the probe, while the reconnect promise is still settling.
         sockets[1]!.close(1006, "connection lost again");
       }
     });
     try {
       await waitForSockets(1);
       sockets[0]!.serveVoidRpc();
-      await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
       sockets[0]!.close(1006, "connection lost");
-      await vi.waitFor(() => expect(transport.getState()).toBe("connecting"));
-      await vi.waitFor(() => expect(sockets.length).toBe(2));
+      await waitUntil(() => expect(transport.getState()).toBe("connecting"));
+      await waitUntil(() => expect(sockets.length).toBe(2));
       sockets[1]!.serveVoidRpc();
-      await vi.waitFor(() => expect(sockets.length).toBe(3));
+      await waitUntil(() => expect(sockets.length).toBe(3));
       sockets[2]!.serveVoidRpc();
-      await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
     } finally {
       await transport.dispose();
     }
@@ -1178,7 +1345,7 @@ describe("WsTransport", () => {
     const unsubscribeFirst = transport.subscribeProjectFileChange(input, vi.fn());
     const unsubscribeSecond = transport.subscribeProjectFileChange(input, vi.fn());
 
-    await vi.waitFor(() => expect(internals.startProjectFileChangeStream).toHaveBeenCalledOnce());
+    await waitUntil(() => expect(internals.startProjectFileChangeStream).toHaveBeenCalledOnce());
     expect(internals.projectFileSubscriptions.size).toBe(1);
 
     unsubscribeFirst();
@@ -1392,7 +1559,6 @@ describe("WsTransport", () => {
 
     expect(getResnapshotRetryDelayMs(resnapshot, 0)).toBe(250);
     expect(getResnapshotRetryDelayMs(resnapshot, MAX_RESNAPSHOT_RETRY_ATTEMPTS)).toBeNull();
-    // The server's escalated stall verdict is final; no in-place retry.
     expect(
       getResnapshotRetryDelayMs(
         Cause.fail({ code: "ORCHESTRATION_SNAPSHOT_STALLED", retryable: false }),
@@ -1411,9 +1577,94 @@ describe("WsTransport", () => {
     );
   });
 
+  it.each([
+    ["mates.events", WS_CHANNELS.matesEvent],
+    ["inbox.recaps.events", WS_CHANNELS.inboxRecapsEvent],
+  ] as const)(
+    "reports a temporary access failure only to active %s listeners",
+    async (key, channel) => {
+      vi.useFakeTimers();
+      bindWindowTimersToCurrentGlobals();
+      try {
+        const { transport, internals } = makeBareTransport();
+        Object.assign(internals, {
+          listeners: new Map(),
+          accessErrorListeners: new Map(),
+          startChannelStream: vi.fn(),
+          stopChannelStream: vi.fn(),
+        });
+        const notify = vi.fn();
+        const obsolete = vi.fn();
+        const stop = transport.subscribe(channel, vi.fn(), { onAccessError: notify });
+        transport.subscribe(channel, vi.fn(), { onAccessError: obsolete })();
+        const restart = vi.fn();
+        const error = { code: "BILLING_PENDING", retryable: true };
+        internals.startStream({}, key, Stream.fail(error), () => undefined, restart);
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(notify).toHaveBeenCalledWith(error);
+        expect(obsolete).not.toHaveBeenCalled();
+        expect(internals.reconnect).not.toHaveBeenCalled();
+        expect(restart).not.toHaveBeenCalled();
+        stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    { code: "ORCHESTRATION_STREAM_OVERFLOW", exhausted: false, resume: true },
+    { code: "ORCHESTRATION_STREAM_OVERFLOW", exhausted: true, resume: false },
+    { code: "ORCHESTRATION_RESNAPSHOT_REQUIRED", exhausted: false, resume: false },
+  ])(
+    "shell recovery for $code (exhausted=$exhausted) requests the right fence",
+    async ({ code, exhausted, resume }) => {
+      vi.useFakeTimers();
+      bindWindowTimersToCurrentGlobals();
+      const { transport, internals } = makeBareTransport();
+      const key = "orchestration.shell";
+      const subscribe = vi.fn(() => Stream.never);
+      const client = { [ORCHESTRATION_WS_METHODS.subscribeShell]: subscribe };
+      Object.assign(internals, {
+        compatibility: { capabilities: [WS_SHELL_RESUME_CAPABILITY] },
+        lastShellSequence: 20,
+        shellSubscribed: true,
+        shellSnapshotDelivered: true,
+        getClient: async () => client,
+      });
+      if (exhausted) internals.streamOverflowRetries.set(key, 8);
+      const failure = vi.fn();
+      const unsubscribe = transport.onShellStreamFailure(failure);
+      try {
+        internals.startStream(
+          client,
+          key,
+          Stream.fail({ code, retryable: true }),
+          () => undefined,
+          () => {
+            void transport.request(ORCHESTRATION_WS_METHODS.subscribeShell, {});
+          },
+        );
+        await vi.advanceTimersByTimeAsync(250);
+        if (exhausted) {
+          expect(failure).toHaveBeenCalledOnce();
+          expect(subscribe).not.toHaveBeenCalled();
+          await transport.request(ORCHESTRATION_WS_METHODS.subscribeShell, {});
+        }
+        expect(subscribe).toHaveBeenCalledExactlyOnceWith(
+          resume ? { afterSequence: 20, batchReplay: true } : {},
+        );
+        expect(internals.reconnect).not.toHaveBeenCalled();
+      } finally {
+        unsubscribe();
+        await internals.stopStream(key);
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("clears the thread resume cursor and retries in place on a resnapshot demand", async () => {
-    // The retried subscription must request a fresh full snapshot: resending
-    // the stale cursor would demand the same overflowing gap replay again.
     vi.useFakeTimers();
     bindWindowTimersToCurrentGlobals();
     resetThreadDetailResumeCursorsForTests();
@@ -1561,8 +1812,6 @@ describe("WsTransport", () => {
       expect(failures).toHaveLength(1);
       expect(failures[0]?.code).toBe("ORCHESTRATION_SNAPSHOT_STALLED");
 
-      // A snapshot fault clears only when the server heals; a slow in-place
-      // retry converges then without the user resubscribing.
       await vi.advanceTimersByTimeAsync(1);
       expect(restart).toHaveBeenCalledTimes(1);
       expect(reconnect).not.toHaveBeenCalled();
@@ -1572,8 +1821,6 @@ describe("WsTransport", () => {
   });
 
   it("slow-retries a shell stream killed by a projection-state fault instead of leaving it dead", async () => {
-    // The shell stream has no route-level fallback: without a retry the
-    // sidebar silently freezes until an unrelated explicit resubscribe.
     vi.useFakeTimers();
     bindWindowTimersToCurrentGlobals();
     try {
@@ -1629,36 +1876,7 @@ describe("WsTransport", () => {
     }
   });
 
-  it("classifies snapshot faults for the slow retry and nothing else", () => {
-    expect(
-      getSnapshotFaultRetryDelayMs(
-        Cause.fail({ code: "ORCHESTRATION_SNAPSHOT_STALLED", retryable: false }),
-      ),
-    ).toBe(SNAPSHOT_FAULT_RETRY_MS);
-    expect(
-      getSnapshotFaultRetryDelayMs(
-        Cause.fail({ code: "ORCHESTRATION_PROJECTION_STATE_INCOMPLETE", retryable: false }),
-      ),
-    ).toBe(SNAPSHOT_FAULT_RETRY_MS);
-    // RESNAPSHOT reaches this classifier only after its bounded fast retries
-    // are exhausted (the admission-retry path returns first): an advancing
-    // fence that has not yet closed a large gap must keep slow-retrying
-    // instead of dying while recovery is succeeding.
-    expect(
-      getSnapshotFaultRetryDelayMs(
-        Cause.fail({ code: "ORCHESTRATION_RESNAPSHOT_REQUIRED", retryable: true }),
-      ),
-    ).toBe(SNAPSHOT_FAULT_RETRY_MS);
-    expect(getSnapshotFaultRetryDelayMs(Cause.fail(new Error("transient")))).toBeNull();
-  });
-
   it("keeps slow-retrying an exhausted resnapshot demand instead of leaving the stream dead", async () => {
-    // A projector catching up through a backlog larger than the replay limit
-    // advances the fence on every request without closing the gap: the server
-    // keeps answering RESNAPSHOT_REQUIRED (progress is real, so it never
-    // escalates to STALLED). Once the fast retries are spent, the stream must
-    // fall back to the slow recovery path rather than dying while the server
-    // is actively healing.
     vi.useFakeTimers();
     bindWindowTimersToCurrentGlobals();
     try {
@@ -1707,10 +1925,7 @@ describe("WsTransport", () => {
     expect(isRuntimeInterruptFailure("All fibers interrupted without error")).toBe(false);
   });
 
-  it("rejects an in-flight unary request with a typed retryable error across a reconnect", async () => {
-    // Regression for "sign-in is broken": a transport reconnect used to leak
-    // the raw squashed interrupt (`Error("All fibers interrupted without
-    // error")`) to unary callers, indistinguishable from a server error.
+  it("rejects an in-flight unary request with a typed non-replayable error across a reconnect", async () => {
     const { transport, internals } = makeBareTransport();
     const client = { "some.method": () => Effect.never };
     Object.assign(internals, {
@@ -1724,8 +1939,426 @@ describe("WsTransport", () => {
       _tag: "WsTransportRequestInterruptedError",
       code: "WS_REQUEST_RECONNECTED",
       method: "some.method",
+      retryable: false,
+      delivery: "unknown",
+    });
+  });
+
+  it("normalizes a latched RpcClientError instead of leaking its raw message", async () => {
+    const { transport, internals } = makeBareTransport();
+    internals.recovery.episodeRef = "sock-1234";
+    const rpcError = new RpcClientError.RpcClientError({
+      reason: new Socket.SocketOpenError({
+        kind: "Timeout",
+        cause: new Error('timeout waiting for "open"'),
+      }),
+    });
+    Object.assign(internals, {
+      getClient: vi.fn(async () => ({ "some.method": () => Effect.void })),
+      getClientRuntime: () => ({ runPromise: () => Promise.reject(rpcError) }),
+    });
+
+    await expect(transport.request("some.method", {}, { timeoutMs: null })).rejects.toMatchObject({
+      _tag: "WsTransportRequestInterruptedError",
+      code: "WS_REQUEST_RECONNECTED",
+      method: "some.method",
+      retryable: false,
+      delivery: "unknown",
+      message: "Connection interrupted. Check the operation's status. (ref: sock-1234)",
+    });
+  });
+
+  it("keeps the not_sent proof on a pre-flight rejected request only", async () => {
+    const { transport, internals } = makeBareTransport();
+    const shared = new RpcClientError.RpcClientError({
+      reason: new Socket.SocketOpenError({ kind: "Timeout", cause: new Error("ping timeout") }),
+    });
+    const tagged = markRequestNotSent(new RpcClientError.RpcClientError({ reason: shared.reason }));
+    Object.assign(internals, {
+      getClient: vi.fn(async () => ({ "some.method": () => Effect.void })),
+      getClientRuntime: () => ({ runPromise: () => Promise.reject(tagged) }),
+    });
+
+    await expect(transport.request("some.method", {}, { timeoutMs: null })).rejects.toMatchObject({
+      _tag: "WsTransportRequestInterruptedError",
+      code: "WS_REQUEST_RECONNECTED",
+      delivery: "not_sent",
       retryable: true,
     });
+  });
+
+  it("does not re-issue a transport-failed request", async () => {
+    const { transport, internals } = makeBareTransport();
+    const rpcError = new RpcClientError.RpcClientError({
+      reason: new Socket.SocketCloseError({ code: 1006, closeReason: "" }),
+    });
+    const runPromise = vi.fn().mockRejectedValue(rpcError);
+    Object.assign(internals, {
+      getClient: vi.fn(async () => ({ "some.method": () => Effect.void })),
+      getClientRuntime: () => ({ runPromise }),
+    });
+
+    await expect(transport.request("some.method", {}, { timeoutMs: null })).rejects.toMatchObject({
+      _tag: "WsTransportRequestInterruptedError",
+    });
+    expect(runPromise).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores obsolete protocol failures after a replacement session is active", async () => {
+    const { internals } = makeBareTransport();
+    const reconnect = vi.fn(async () => ({}));
+    internals.reconnect = reconnect;
+    internals.currentFeatureSession = { id: 8, failed: false };
+    const obsolete = { id: 7, failed: false };
+    const failure = new RpcClientError.RpcClientError({
+      reason: new RpcClientError.RpcClientDefect({
+        message: "Error decoding message",
+        cause: new Error("old socket frame"),
+      }),
+    });
+    internals.noteProtocolFailure(obsolete, failure);
+    await Promise.resolve();
+    expect(reconnect).not.toHaveBeenCalled();
+    expect(internals.recovery.phase).toBe("ready");
+    expect(internals.recovery.consecutiveDefects).toBe(0);
+    expect(internals.currentFeatureSession.failed).toBe(false);
+  });
+
+  it("does not let a late success from an old runtime reset the current defect budget", async () => {
+    const { transport, internals } = makeBareTransport();
+    let resolveRequest!: (value: unknown) => void;
+    const completed = new Promise((resolve) => {
+      resolveRequest = resolve;
+    });
+    const oldRuntime = { runPromise: () => completed };
+    Object.assign(internals, {
+      getClient: vi.fn(async () => ({ "some.method": () => Effect.void })),
+      getClientRuntime: () => oldRuntime,
+      runtime: oldRuntime,
+      currentFeatureSession: { id: 7, failed: false },
+    });
+    const pending = transport.request("some.method", {}, { timeoutMs: null });
+    await Promise.resolve();
+    Object.assign(internals, { runtime: {}, currentFeatureSession: { id: 8, failed: false } });
+    internals.recovery.consecutiveDefects = 1;
+    resolveRequest("completed before teardown");
+    await expect(pending).resolves.toBe("completed before teardown");
+    expect(internals.recovery.consecutiveDefects).toBe(1);
+  });
+
+  it.each([false, true])(
+    "resets the defect budget only for a healthy current runtime (failed=%s)",
+    async (failed) => {
+      const { transport, internals } = makeBareTransport();
+      const runtime = { runPromise: async () => "acknowledged" };
+      Object.assign(internals, {
+        getClient: vi.fn(async () => ({ "some.method": () => Effect.void })),
+        getClientRuntime: () => runtime,
+        runtime,
+        currentFeatureSession: { id: 8, failed },
+      });
+      internals.recovery.consecutiveDefects = 1;
+      await expect(transport.request("some.method", {}, { timeoutMs: null })).resolves.toBe(
+        "acknowledged",
+      );
+      expect(internals.recovery.consecutiveDefects).toBe(failed ? 1 : 0);
+    },
+  );
+
+  it("suppresses repeated failure reports for the same feature session", async () => {
+    const { transport, internals } = makeBareTransport();
+    const reconnect = vi.fn(async () => ({}));
+    internals.reconnect = reconnect;
+    const session = { id: 7, failed: false };
+    internals.currentFeatureSession = session;
+    const failure = new RpcClientError.RpcClientError({
+      reason: new Socket.SocketOpenError({ kind: "Unknown", cause: new Error("refused") }),
+    });
+    const noteFailure = (
+      WsTransport.prototype as unknown as {
+        noteProtocolFailure: (session: unknown, error: unknown) => void;
+      }
+    ).noteProtocolFailure.bind(transport);
+
+    noteFailure(session, failure);
+    noteFailure(session, failure);
+    noteFailure(session, failure);
+    await Promise.resolve();
+
+    expect(reconnect).toHaveBeenCalledTimes(1);
+    expect(internals.recovery.suppressedSessionId).toBe(7);
+    expect(internals.recovery.phase).toBe("recovering");
+  });
+
+  it("marks a replacement session that fails before its reconnect settles", () => {
+    const { internals } = makeBareTransport();
+    const session = { id: 8, failed: false };
+    Object.assign(internals, {
+      currentFeatureSession: session,
+      reconnectPromise: new Promise(() => undefined),
+    });
+    internals.recovery.phase = "ready";
+    const failure = new RpcClientError.RpcClientError({
+      reason: new Socket.SocketCloseError({ code: 1006, closeReason: "" }),
+    });
+
+    internals.noteProtocolFailure(session, failure);
+
+    expect(internals.recovery.candidateFailedSessionId).toBe(session.id);
+    expect(internals.recovery.phase).toBe("ready");
+  });
+
+  it("opens the defect circuit breaker after two defective sessions", async () => {
+    const { transport, internals } = makeBareTransport();
+    internals.reconnect = vi.fn(async () => ({}));
+    const tripFailure = new RpcClientError.RpcClientError({
+      reason: new RpcClientError.RpcClientDefect({
+        message: "Error decoding message",
+        cause: new Error("bad frame"),
+      }),
+    });
+    const noteFailure = (
+      WsTransport.prototype as unknown as {
+        noteProtocolFailure: (session: unknown, error: unknown) => void;
+      }
+    ).noteProtocolFailure.bind(transport);
+
+    const firstSession = { id: 1, failed: false };
+    internals.currentFeatureSession = firstSession;
+    noteFailure(firstSession, tripFailure);
+    await Promise.resolve();
+    expect(internals.recovery.phase).toBe("recovering");
+
+    const secondSession = { id: 2, failed: false };
+    internals.currentFeatureSession = secondSession;
+    noteFailure(secondSession, tripFailure);
+    expect(internals.recovery.phase).toBe("tripped");
+    await expect(internals.getClient()).rejects.toMatchObject({
+      _tag: "WsTransportRpcError",
+      message: expect.stringContaining("Connection recovery stopped"),
+    });
+  });
+
+  it("does not poll a subscribed channel after the defect breaker trips", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    const { transport, internals } = makeBareTransport();
+    Object.assign(internals, { listeners: new Map(), latestPushByChannel: new Map() });
+    const session = { id: 2, failed: false };
+    internals.currentFeatureSession = session;
+    internals.recovery.consecutiveDefects = 1;
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    internals.noteProtocolFailure(
+      session,
+      new RpcClientError.RpcClientError({
+        reason: new RpcClientError.RpcClientDefect({
+          message: "bad frame",
+          cause: new Error("malformed RPC frame"),
+        }),
+      }),
+    );
+    expect(transport.getState()).toBe("closed");
+    const getClient = vi.spyOn(internals, "getClient");
+    const unsubscribe = transport.subscribe(WS_CHANNELS.serverConfigUpdated, () => undefined);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const initialAttempts = getClient.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(getClient).toHaveBeenCalledTimes(initialAttempts);
+      expect(transport.getState()).toBe("closed");
+    } finally {
+      unsubscribe();
+      internals.disposed = true;
+      warnings.mockRestore();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("offers the config boot snapshot only while it is recent", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-07-26T10:00:00.000Z"));
+    const { transport, internals } = makeBareTransport();
+    const config = { issues: [], providers: [] };
+    Object.assign(internals, {
+      latestServerConfigSnapshot: config,
+      latestServerConfigSnapshotAtMs: Date.now(),
+    });
+
+    expect(transport.getLatestServerConfigSnapshot()).toBe(config);
+    vi.setSystemTime(new Date("2026-07-26T10:00:11.000Z"));
+    expect(transport.getLatestServerConfigSnapshot()).toBeNull();
+  });
+
+  it("waits for the config snapshot only until the config stream has spoken", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    const { transport, internals } = makeBareTransport();
+    Object.assign(internals, {
+      listeners: new Map([[WS_CHANNELS.serverConfigUpdated, new Set([() => undefined])]]),
+      initialServerConfigWaiters: new Set(),
+      latestServerConfigSnapshot: null,
+      serverConfigStreamSettled: false,
+    });
+
+    const pending = transport.waitForInitialServerConfigSnapshot(1_500);
+    expect(pending).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(1_500);
+    await expect(pending).resolves.toBeNull();
+
+    Object.assign(internals, { serverConfigStreamSettled: true });
+    expect(transport.waitForInitialServerConfigSnapshot(1_500)).toBeNull();
+  });
+
+  it("preserves terminal closed state when an already scheduled stream requests reconnect", async () => {
+    const { transport, internals } = makeBareTransport();
+    const session = { id: 2, failed: false };
+    internals.currentFeatureSession = session;
+    internals.recovery.consecutiveDefects = 1;
+    internals.noteProtocolFailure(
+      session,
+      new RpcClientError.RpcClientError({
+        reason: new RpcClientError.RpcClientDefect({
+          message: "bad frame",
+          cause: new Error("malformed RPC frame"),
+        }),
+      }),
+    );
+    expect(transport.getState()).toBe("closed");
+    internals.reconnect = (WsTransport.prototype as unknown as WsTransportInternals).reconnect.bind(
+      transport,
+    );
+    await expect(internals.reconnect()).rejects.toThrow("Connection recovery stopped");
+    expect(transport.getState()).toBe("closed");
+  });
+
+  it("logs one recovery diagnostic after twenty seconds while reconnect is still pending", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    const { internals } = makeBareTransport();
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const reconnect = vi.fn(() => new Promise(() => undefined));
+    internals.reconnect = reconnect;
+    const session = { id: 1, failed: false };
+    internals.currentFeatureSession = session;
+    const escalationCalls = () =>
+      warnings.mock.calls.filter(
+        ([message]) => message === "[ws-transport] connection recovery is still running",
+      );
+    try {
+      internals.noteProtocolFailure(
+        session,
+        new RpcClientError.RpcClientError({
+          reason: new Socket.SocketOpenError({
+            kind: "Timeout",
+            cause: new Error("open timed out"),
+          }),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(reconnect).toHaveBeenCalledTimes(1);
+      expect(escalationCalls()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(escalationCalls()).toEqual([
+        [
+          "[ws-transport] connection recovery is still running",
+          { ref: internals.recovery.episodeRef, durationMs: 20_000 },
+        ],
+      ]);
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(escalationCalls()).toHaveLength(1);
+      expect(reconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      internals.disposed = true;
+      warnings.mockRestore();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["adoption", "trip", "dispose"] as const)(
+    "cancels the pending recovery diagnostic on %s",
+    async (ending) => {
+      vi.useFakeTimers();
+      bindWindowTimersToCurrentGlobals();
+      const { transport, internals } = makeBareTransport();
+      const warnings = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      internals.reconnect = vi.fn(() => new Promise(() => undefined));
+      Object.assign(internals, { clientPromise: Promise.resolve({}) });
+      const session = { id: 1, failed: false };
+      internals.currentFeatureSession = session;
+      try {
+        internals.noteProtocolFailure(
+          session,
+          new RpcClientError.RpcClientError({
+            reason: new Socket.SocketOpenError({
+              kind: "Timeout",
+              cause: new Error("open timed out"),
+            }),
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(10_000);
+        if (ending === "adoption") {
+          (
+            transport as unknown as { noteFeatureSessionAdopted(): void }
+          ).noteFeatureSessionAdopted();
+        } else if (ending === "trip") {
+          const nextSession = { id: 2, failed: false };
+          internals.currentFeatureSession = nextSession;
+          internals.recovery.consecutiveDefects = 1;
+          internals.noteProtocolFailure(
+            nextSession,
+            new RpcClientError.RpcClientError({
+              reason: new RpcClientError.RpcClientDefect({
+                message: "bad frame",
+                cause: new Error("malformed frame"),
+              }),
+            }),
+          );
+        } else {
+          await transport.dispose();
+        }
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(
+          warnings.mock.calls.filter(
+            ([message]) => message === "[ws-transport] connection recovery is still running",
+          ),
+        ).toHaveLength(0);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        internals.disposed = true;
+        warnings.mockRestore();
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("keeps a tripped recovery breaker tripped when a session is adopted late", () => {
+    const { transport, internals } = makeBareTransport();
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const session = { id: 1, failed: false };
+    internals.currentFeatureSession = session;
+    internals.recovery.consecutiveDefects = 1;
+    try {
+      internals.noteProtocolFailure(
+        session,
+        new RpcClientError.RpcClientError({
+          reason: new RpcClientError.RpcClientDefect({
+            message: "bad frame",
+            cause: new Error("malformed frame"),
+          }),
+        }),
+      );
+      expect(internals.recovery.phase).toBe("tripped");
+
+      (transport as unknown as { noteFeatureSessionAdopted(): void }).noteFeatureSessionAdopted();
+
+      expect(internals.recovery.phase).toBe("tripped");
+    } finally {
+      internals.disposed = true;
+      warnings.mockRestore();
+    }
   });
 
   it("retries capacity-rejected streams in place with the server-provided delay", () => {
@@ -1754,6 +2387,208 @@ describe("WsTransport", () => {
         Cause.fail({ code: "WS_PROTOCOL_INCOMPATIBLE", retryable: false }),
       ),
     ).toBeNull();
+  });
+
+  it("queues unary requests beyond their class budget instead of sending them", async () => {
+    const { transport, internals } = makeBareTransport();
+    const pendingResults: Array<(value: unknown) => void> = [];
+    const runPromise = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          pendingResults.push(resolve);
+        }),
+    );
+    Object.assign(internals, {
+      getClient: vi.fn(async () => ({
+        "projects.readFile": () => Effect.succeed({ contents: "ok" }),
+      })),
+      getClientRuntime: () => ({ runPromise }),
+    });
+
+    const reads = [0, 1, 2].map(() =>
+      transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null }),
+    );
+    await waitUntil(() => expect(runPromise).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(runPromise).toHaveBeenCalledTimes(2);
+
+    pendingResults[0]!({ contents: "first" });
+    await waitUntil(() => expect(runPromise).toHaveBeenCalledTimes(3));
+    pendingResults[1]!({ contents: "second" });
+    pendingResults[2]!({ contents: "third" });
+    await expect(Promise.all(reads)).resolves.toEqual([
+      { contents: "first" },
+      { contents: "second" },
+      { contents: "third" },
+    ]);
+  });
+
+  it("fails a request that waited out the capacity budget without ever sending it", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    try {
+      const { transport, internals } = makeBareTransport();
+      const runPromise = vi.fn(() => new Promise(() => undefined));
+      Object.assign(internals, {
+        state: "open",
+        openedAtMs: Number.NEGATIVE_INFINITY,
+        getClient: vi.fn(async () => ({
+          "projects.readFile": () => Effect.succeed({ contents: "ok" }),
+        })),
+        getClientRuntime: () => ({ runPromise }),
+      });
+
+      void transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null });
+      void transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null });
+      const queued = transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null });
+      const rejected = expect(queued).rejects.toMatchObject({
+        code: "RPC_EXPENSIVE_READ_CAPACITY_EXCEEDED",
+        retryable: true,
+      });
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(runPromise).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await rejected;
+      expect(runPromise).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not spend the queue budget while the transport is still connecting", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    try {
+      const { transport, internals } = makeBareTransport();
+      let connect!: (client: unknown) => void;
+      const connected = new Promise((resolve) => {
+        connect = resolve;
+      });
+      const runPromise = vi.fn(async () => ({ contents: "ok" }));
+      Object.assign(internals, {
+        state: "connecting",
+        getClient: vi.fn(() => connected),
+        getClientRuntime: () => ({ runPromise }),
+      });
+
+      const reads = [0, 1, 2, 3].map(() =>
+        transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null }),
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(runPromise).not.toHaveBeenCalled();
+
+      Object.assign(internals, { state: "open", openedAtMs: Date.now() });
+      connect({ "projects.readFile": () => Effect.succeed({ contents: "ok" }) });
+      await expect(Promise.all(reads)).resolves.toHaveLength(4);
+      expect(runPromise).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a deadline spent in the queue as capacity, not as an uncertain turn", async () => {
+    const { transport, internals } = makeBareTransport();
+    const runPromise = vi.fn(() => new Promise(() => undefined));
+    const settleTurnDispatch = vi.fn();
+    Object.assign(internals, {
+      compatibility: {
+        ...NEGOTIATION_RESULT,
+        capabilities: [WS_TURN_DISPATCH_SETTLEMENT_CAPABILITY],
+      },
+      unaryRequestQueue: new RpcRequestQueue({ ...WS_REQUEST_CLASS_LIMITS, control: 1 }),
+      getClient: vi.fn(async () => ({
+        [ORCHESTRATION_WS_METHODS.dispatchCommand]: () => Effect.succeed({ sequence: 1 }),
+      })),
+      getClientRuntime: () => ({ runPromise }),
+      settleTurnDispatch,
+    });
+
+    void transport.request(ORCHESTRATION_WS_METHODS.dispatchCommand, turnStart("held"), {
+      timeoutMs: null,
+    });
+    await waitUntil(() => expect(runPromise).toHaveBeenCalledTimes(1));
+    await expect(
+      transport.request(ORCHESTRATION_WS_METHODS.dispatchCommand, turnStart("queued"), {
+        timeoutMs: 20,
+      }),
+    ).rejects.toMatchObject({ code: "RPC_REQUEST_CAPACITY_EXCEEDED", retryable: true });
+    expect(runPromise).toHaveBeenCalledTimes(1);
+    expect(settleTurnDispatch).not.toHaveBeenCalled();
+  });
+
+  it("drops a cancelled queued request and hands its place to the next caller", async () => {
+    const { transport, internals } = makeBareTransport();
+    const pendingResults: Array<(value: unknown) => void> = [];
+    const runPromise = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          pendingResults.push(resolve);
+        }),
+    );
+    Object.assign(internals, {
+      getClient: vi.fn(async () => ({
+        "projects.readFile": () => Effect.succeed({ contents: "ok" }),
+      })),
+      getClientRuntime: () => ({ runPromise }),
+    });
+
+    void transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null });
+    void transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null });
+    const controller = new AbortController();
+    const cancelled = transport.request(
+      WS_METHODS.projectsReadFile,
+      {},
+      { timeoutMs: null, signal: controller.signal },
+    );
+    const next = transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null });
+    await waitUntil(() => expect(runPromise).toHaveBeenCalledTimes(2));
+    controller.abort();
+    await expect(cancelled).rejects.toMatchObject({ code: "WS_REQUEST_ABORTED" });
+
+    pendingResults[0]!({ contents: "first" });
+    await waitUntil(() => expect(runPromise).toHaveBeenCalledTimes(3));
+    pendingResults[2]!({ contents: "next" });
+    await expect(next).resolves.toEqual({ contents: "next" });
+  });
+
+  it("rejects queued requests when the transport is disposed", async () => {
+    const { transport, internals } = makeBareTransport();
+    const runPromise = vi.fn(() => new Promise(() => undefined));
+    Object.assign(internals, {
+      clientPromise: Promise.resolve(),
+      takeCurrentRuntime: () => null,
+      getClient: vi.fn(async () => ({
+        "projects.readFile": () => Effect.succeed({ contents: "ok" }),
+      })),
+      getClientRuntime: () => ({ runPromise }),
+    });
+    void transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null });
+    void transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null });
+    const queued = transport.request(WS_METHODS.projectsReadFile, {}, { timeoutMs: null });
+    await waitUntil(() => expect(runPromise).toHaveBeenCalledTimes(2));
+
+    await transport.dispose();
+    await expect(queued).rejects.toThrow("Transport disposed");
+    expect(runPromise).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not queue stream-backed actions behind unary traffic", async () => {
+    const { transport, internals } = makeBareTransport();
+    const runRecoverableGitAction = vi.fn(async () => ({ status: "ok" }));
+    Object.assign(internals, {
+      unaryRequestQueue: new RpcRequestQueue({ ...WS_REQUEST_CLASS_LIMITS, standard: 1 }),
+      getClient: vi.fn(async () => ({
+        [WS_METHODS.gitListBranches]: () => Effect.succeed({ branches: [] }),
+      })),
+      getClientRuntime: () => ({ runPromise: vi.fn(() => new Promise(() => undefined)) }),
+      runRecoverableGitAction,
+    });
+    void transport.request(WS_METHODS.gitListBranches, {}, { timeoutMs: null });
+
+    await expect(
+      transport.request(WS_METHODS.gitRunStackedAction, {}, { timeoutMs: null }),
+    ).resolves.toEqual({ status: "ok" });
+    expect(runRecoverableGitAction).toHaveBeenCalledTimes(1);
   });
 
   it("retries capacity-rejected unary requests in place with the server-provided delay", async () => {
@@ -2039,6 +2874,9 @@ describe("WsTransport", () => {
     });
 
     expect(getThreadSnapshotBootstrapRetryDelayMs(projectionLag, 0)).toBe(100);
+    expect(getThreadSnapshotBootstrapRetryDelayMs(projectionLag, 1)).toBe(200);
+    expect(getThreadSnapshotBootstrapRetryDelayMs(projectionLag, 4)).toBe(1600);
+    expect(getThreadSnapshotBootstrapRetryDelayMs(projectionLag, 6)).toBe(2000);
     expect(resolveStreamAdmissionRetry(projectionLag, 0, 0, 0)).toEqual({
       kind: "thread-bootstrap",
       attempt: 1,
@@ -2100,7 +2938,7 @@ describe("WsTransport", () => {
     const { transport, internals } = makeBareTransport();
     const threadId = "thread-release-order";
     const key = `orchestration.thread:${threadId}`;
-    let settleStream: () => void = () => undefined;
+    let settleStream: () => void = noop;
     const settled = new Promise<void>((resolve) => {
       settleStream = resolve;
     });
@@ -2273,7 +3111,7 @@ describe("WsTransport", () => {
     const params = { projectId };
     const subscribe = transport.request(WS_METHODS.subscribeProjectAgentEvents, params);
 
-    await vi.waitFor(() => expect(internals.projectAgentSubscriptions.get(projectId)).toBe(params));
+    await waitUntil(() => expect(internals.projectAgentSubscriptions.get(projectId)).toBe(params));
     await transport.unsubscribeProjectAgentEvents(projectId);
 
     for (const resolve of clientResolvers) resolve(client);
@@ -2302,9 +3140,9 @@ describe("WsTransport", () => {
     const first = { projectId };
     const second = { projectId };
     const firstSubscribe = transport.request(WS_METHODS.subscribeProjectAgentEvents, first);
-    await vi.waitFor(() => expect(internals.projectAgentSubscriptions.get(projectId)).toBe(first));
+    await waitUntil(() => expect(internals.projectAgentSubscriptions.get(projectId)).toBe(first));
     const secondSubscribe = transport.request(WS_METHODS.subscribeProjectAgentEvents, second);
-    await vi.waitFor(() => expect(internals.projectAgentSubscriptions.get(projectId)).toBe(second));
+    await waitUntil(() => expect(internals.projectAgentSubscriptions.get(projectId)).toBe(second));
 
     for (const resolve of clientResolvers) resolve(client);
     await firstSubscribe;
@@ -2332,8 +3170,6 @@ describe("WsTransport", () => {
     });
 
     const subscription = transport.request(ORCHESTRATION_WS_METHODS.subscribeShell, {});
-    // Recovery restored the desired stream and delivered its snapshot before
-    // the original request resumed.
     Object.assign(internals, { shellSnapshotDelivered: true });
     resolveClient(client);
     await subscription;
@@ -2341,11 +3177,275 @@ describe("WsTransport", () => {
     expect(startShellStream).toHaveBeenCalledWith(client, false);
   });
 
+  function makePrefetchTransport() {
+    bindWindowTimersToCurrentGlobals();
+    const { transport, internals } = makeBareTransport();
+    const streamListeners = new Map<string, (event: unknown) => void>();
+    const startStream = vi.fn(
+      (_client: unknown, key: string, _stream: unknown, listener: (event: unknown) => void) => {
+        streamListeners.set(key, listener);
+        internals.streamCleanups.set(key, () => undefined);
+      },
+    );
+    const client = {
+      [ORCHESTRATION_WS_METHODS.subscribeShell]: vi.fn(() => ({})),
+      [ORCHESTRATION_WS_METHODS.subscribeThread]: vi.fn(() => ({})),
+    };
+    Object.assign(internals, {
+      shellSubscribed: false,
+      shellSnapshotDelivered: false,
+      shellPrefetch: null,
+      threadPrefetch: null,
+      prefetchDeliveryTimer: null,
+      prefetchCoalesceTimer: null,
+      listeners: new Map(),
+      latestPushByChannel: new Map(),
+      productTurns: { observe: () => undefined },
+      sequence: 0,
+      analyticsMode: "local",
+      getClient: vi.fn(async () => client),
+      startStream,
+      startChannelStream: vi.fn(),
+      stopChannelStream: vi.fn(),
+      stopStream: vi.fn(async (key: string) => {
+        internals.streamCleanups.delete(key);
+      }),
+    });
+    const shellItems: unknown[] = [];
+    const threadItems: unknown[] = [];
+    const delivered: string[] = [];
+    transport.subscribe(ORCHESTRATION_WS_CHANNELS.shellEvent, (message) => {
+      shellItems.push(message.data);
+      delivered.push("shell");
+    });
+    transport.subscribe(ORCHESTRATION_WS_CHANNELS.threadEvent, (message) => {
+      threadItems.push(message.data);
+      delivered.push("thread");
+    });
+    return {
+      transport,
+      internals,
+      startStream,
+      streamListeners,
+      shellItems,
+      threadItems,
+      delivered,
+    };
+  }
+
+  it("holds prefetched startup streams until the app subscribes, then delivers them together", async () => {
+    const {
+      transport,
+      internals,
+      startStream,
+      streamListeners,
+      shellItems,
+      threadItems,
+      delivered,
+    } = makePrefetchTransport();
+    const threadId = "thread-startup";
+
+    transport.prefetchStartupStreams(threadId);
+    await waitUntil(() => expect(startStream).toHaveBeenCalledTimes(2));
+    const shellSnapshot = { kind: "snapshot", snapshot: { snapshotSequence: 3 } };
+    const threadSnapshot = { kind: "snapshot", snapshot: { snapshotSequence: 3 } };
+    streamListeners.get("orchestration.shell")!({ kind: "event", stale: true });
+    streamListeners.get("orchestration.shell")!(shellSnapshot);
+    streamListeners.get(`orchestration.thread:${threadId}`)!(threadSnapshot);
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(delivered).toEqual([]);
+
+    await transport.request(ORCHESTRATION_WS_METHODS.subscribeShell, {});
+    await transport.request(ORCHESTRATION_WS_METHODS.subscribeThread, { threadId });
+    expect(delivered).toEqual([]);
+
+    await waitUntil(() => expect(delivered).toEqual(["shell", "thread"]));
+    expect(shellItems).toEqual([shellSnapshot]);
+    expect(threadItems).toEqual([threadSnapshot]);
+    expect(startStream).toHaveBeenCalledTimes(2);
+    expect(
+      (internals as unknown as { shellSnapshotDelivered: boolean }).shellSnapshotDelivered,
+    ).toBe(true);
+
+    const live = { kind: "event", sequence: 4 };
+    streamListeners.get("orchestration.shell")!(live);
+    expect(shellItems).toEqual([shellSnapshot, live]);
+  });
+
+  it("coalesces prefetched shell and thread snapshots when claimed before arrival", async () => {
+    const { transport, startStream, streamListeners, shellItems, threadItems, delivered } =
+      makePrefetchTransport();
+    const threadId = "thread-startup-coalesce";
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    try {
+      transport.prefetchStartupStreams(threadId);
+      await vi.waitFor(() => expect(startStream).toHaveBeenCalledTimes(2));
+
+      await transport.request(ORCHESTRATION_WS_METHODS.subscribeShell, {});
+      await transport.request(ORCHESTRATION_WS_METHODS.subscribeThread, { threadId });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(delivered).toEqual([]);
+
+      const shellSnapshot = { kind: "snapshot", snapshot: { snapshotSequence: 5 } };
+      const threadSnapshot = { kind: "snapshot", snapshot: { snapshotSequence: 5 } };
+      streamListeners.get("orchestration.shell")!(shellSnapshot);
+      expect(delivered).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(5);
+      expect(delivered).toEqual([]);
+
+      streamListeners.get(`orchestration.thread:${threadId}`)!(threadSnapshot);
+      expect(delivered).toEqual(["shell", "thread"]);
+      expect(shellItems).toEqual([shellSnapshot]);
+      expect(threadItems).toEqual([threadSnapshot]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("flushes a claimed shell snapshot after the coalesce window if the thread snapshot lags", async () => {
+    const { transport, startStream, streamListeners, shellItems, threadItems, delivered } =
+      makePrefetchTransport();
+    const threadId = "thread-startup-slow";
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    try {
+      transport.prefetchStartupStreams(threadId);
+      await vi.waitFor(() => expect(startStream).toHaveBeenCalledTimes(2));
+
+      await transport.request(ORCHESTRATION_WS_METHODS.subscribeShell, {});
+      await transport.request(ORCHESTRATION_WS_METHODS.subscribeThread, { threadId });
+      await vi.advanceTimersByTimeAsync(1);
+
+      const shellSnapshot = { kind: "snapshot", snapshot: { snapshotSequence: 6 } };
+      streamListeners.get("orchestration.shell")!(shellSnapshot);
+      expect(delivered).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(60);
+      expect(delivered).toEqual(["shell"]);
+      expect(shellItems).toEqual([shellSnapshot]);
+
+      const threadSnapshot = { kind: "snapshot", snapshot: { snapshotSequence: 6 } };
+      streamListeners.get(`orchestration.thread:${threadId}`)!(threadSnapshot);
+      expect(delivered).toEqual(["shell", "thread"]);
+      expect(threadItems).toEqual([threadSnapshot]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["shell", "thread", "local draft"] as const)(
+    "delivers a ready %s when its startup partner is no longer needed",
+    async (ready) => {
+      vi.useFakeTimers();
+      try {
+        const { transport, startStream, streamListeners, delivered } = makePrefetchTransport();
+        const threadId = "leave-during-prefetch";
+        transport.prefetchStartupStreams(threadId);
+        await vi.waitFor(() => expect(startStream).toHaveBeenCalledTimes(2));
+        await transport.request(ORCHESTRATION_WS_METHODS.subscribeShell, {});
+        await transport.request(ORCHESTRATION_WS_METHODS.subscribeThread, { threadId });
+        await vi.advanceTimersByTimeAsync(1);
+        if (ready === "thread") {
+          streamListeners.get(`orchestration.thread:${threadId}`)!({
+            kind: "snapshot",
+            snapshot: { snapshotSequence: 1 },
+          });
+          expect(delivered).toEqual([]);
+          await transport.request(ORCHESTRATION_WS_METHODS.unsubscribeShell, {});
+        } else {
+          streamListeners.get("orchestration.shell")!({
+            kind: "snapshot",
+            snapshot: { snapshotSequence: 1, threads: ready === "shell" ? [{ id: threadId }] : [] },
+          });
+          if (ready === "shell") {
+            expect(delivered).toEqual([]);
+            await transport.request(ORCHESTRATION_WS_METHODS.unsubscribeThread, { threadId });
+          }
+        }
+        await vi.advanceTimersByTimeAsync(1);
+        expect(delivered).toEqual([ready === "thread" ? "thread" : "shell"]);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(delivered).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["shell", "thread"] as const)(
+    "releases an overflowing unclaimed %s until a subscriber asks for a snapshot",
+    async (stream) => {
+      const { transport, internals, startStream, streamListeners, delivered } =
+        makePrefetchTransport();
+      const threadId = "overflow";
+      const shell = stream === "shell";
+      transport.prefetchStartupStreams(shell ? null : threadId);
+      await waitUntil(() => expect(startStream).toHaveBeenCalledTimes(shell ? 1 : 2));
+      const key = shell ? "orchestration.shell" : `orchestration.thread:${threadId}`;
+      const receive = streamListeners.get(key)!;
+      receive({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+      for (let sequence = 2; sequence <= 501; sequence++) {
+        receive({ kind: "event", event: { sequence } });
+      }
+      expect(delivered).toEqual([]);
+      expect(internals.streamCleanups.has(key)).toBe(false);
+      if (shell) {
+        expect(internals.shellSubscribed).toBe(false);
+        await transport.request(ORCHESTRATION_WS_METHODS.subscribeShell, {});
+      } else {
+        expect(internals.threadSubscriptions.has(threadId)).toBe(false);
+        await transport.request(ORCHESTRATION_WS_METHODS.subscribeThread, { threadId });
+      }
+      expect(startStream).toHaveBeenCalledTimes(shell ? 2 : 3);
+      streamListeners.get(key)!({ kind: "snapshot", snapshot: { snapshotSequence: 502 } });
+      expect(delivered).toEqual([stream]);
+    },
+  );
+
+  it.each([false, true])(
+    "only restores claimed startup subscriptions after reset (claimed %s)",
+    async (claimed) => {
+      const { transport, internals, startStream } = makePrefetchTransport();
+      const threadId = "reset";
+      transport.prefetchStartupStreams(threadId);
+      await waitUntil(() => expect(startStream).toHaveBeenCalledTimes(2));
+      if (claimed) {
+        await transport.request(ORCHESTRATION_WS_METHODS.subscribeShell, {});
+        await transport.request(ORCHESTRATION_WS_METHODS.subscribeThread, { threadId });
+      }
+      (transport as unknown as { resetStartupPrefetch(): void }).resetStartupPrefetch();
+      expect(internals.shellSubscribed).toBe(claimed);
+      expect(internals.threadSubscriptions.has(threadId)).toBe(claimed);
+    },
+  );
+
+  it("stops a prefetched thread stream that the app never subscribes to", async () => {
+    const { transport, internals, startStream } = makePrefetchTransport();
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    try {
+      transport.prefetchStartupStreams("thread-never-opened");
+      await vi.waitFor(() => expect(startStream).toHaveBeenCalledTimes(2));
+      expect(internals.threadSubscriptions.has("thread-never-opened")).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(internals.threadSubscriptions.has("thread-never-opened")).toBe(false);
+      expect(internals.streamCleanups.has("orchestration.thread:thread-never-opened")).toBe(false);
+      expect(internals.streamCleanups.has("orchestration.shell")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("uses bounded exponential reconnect backoff", () => {
-    expect(getReconnectRetryDelayMs(0)).toBe(500);
-    expect(getReconnectRetryDelayMs(1)).toBe(1_000);
-    expect(getReconnectRetryDelayMs(3)).toBe(4_000);
-    expect(getReconnectRetryDelayMs(4)).toBe(5_000);
+    expect(getReconnectRetryDelayMs(0)).toBe(100);
+    expect(getReconnectRetryDelayMs(1)).toBe(200);
+    expect(getReconnectRetryDelayMs(3)).toBe(800);
+    expect(getReconnectRetryDelayMs(6)).toBe(5_000);
     expect(getReconnectRetryDelayMs(100)).toBe(5_000);
   });
 
@@ -2356,6 +3456,7 @@ describe("WsTransport", () => {
     Object.assign(internals, {
       reconnectPromise: Promise.resolve(recoveredClient),
       clientPromise: Promise.resolve({ generation: "stale" }),
+      recovery: makeRecoveryState(),
     });
 
     await expect(internals.getClient()).resolves.toBe(recoveredClient);
@@ -2374,11 +3475,16 @@ describe("WsTransport", () => {
         .fn()
         .mockImplementationOnce(() => ({
           clientPromise: Promise.reject(new Error("starting-1")),
+          featureSession: { id: 1, failed: false },
         }))
         .mockImplementationOnce(() => ({
           clientPromise: Promise.reject(new Error("starting-2")),
+          featureSession: { id: 2, failed: false },
         }))
-        .mockImplementationOnce(() => ({ clientPromise: Promise.resolve(client) }));
+        .mockImplementationOnce(() => ({
+          clientPromise: Promise.resolve(client),
+          featureSession: { id: 3, failed: false },
+        }));
       const startChannelStream = vi.fn();
       const startShellStream = vi.fn(async () => undefined);
       const startThreadStream = vi.fn(async () => undefined);
@@ -2409,6 +3515,7 @@ describe("WsTransport", () => {
         startShellStream,
         refreshThreadSubscriptionInput: () => input,
         startThreadStream,
+        recovery: makeRecoveryState(),
       });
 
       const recovery = internals.openReconnectSession();
@@ -2450,6 +3557,7 @@ describe("WsTransport", () => {
         reconnectFailures: 0,
         lifetime,
         createSession,
+        recovery: makeRecoveryState(),
       });
 
       const recovery = internals.openReconnectSession();
@@ -2515,6 +3623,46 @@ describe("WsTransport", () => {
     }
   });
 
+  it("holds a request deadline until its start settles", async () => {
+    vi.useFakeTimers();
+    try {
+      let start: () => void = noop;
+      const held = makeRequestAbortScope(
+        { timeoutMs: 25 },
+        new Promise<void>((resolve) => {
+          start = resolve;
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(held.signal?.aborted).toBe(false);
+
+      start();
+      await vi.advanceTimersByTimeAsync(24);
+      expect(held.signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(held.didTimeout()).toBe(true);
+      held.cleanup();
+
+      const external = new AbortController();
+      const cancelled = makeRequestAbortScope(
+        { timeoutMs: 25, signal: external.signal },
+        new Promise<void>(() => {}),
+      );
+      external.abort(new Error("cancelled by caller"));
+      expect(cancelled.signal?.aborted).toBe(true);
+      expect(cancelled.didTimeout()).toBe(false);
+      cancelled.cleanup();
+
+      const released = makeRequestAbortScope({ timeoutMs: 25 }, Promise.resolve());
+      released.cleanup();
+      await vi.advanceTimersByTimeAsync(25);
+      expect(released.signal?.aborted).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the shared lifecycle stream while either lifecycle channel is active", () => {
     expect(shouldKeepServerLifecycleStream(new Set([WS_CHANNELS.serverWelcome]))).toBe(true);
     expect(shouldKeepServerLifecycleStream(new Set([WS_CHANNELS.serverMaintenanceUpdated]))).toBe(
@@ -2528,21 +3676,8 @@ describe("WsTransport", () => {
     expect(shouldKeepServerLifecycleStream(new Set([WS_CHANNELS.serverConfigUpdated]))).toBe(false);
   });
 
-  it("falls back to the legacy bootstrap socket when HTTP negotiation is unavailable", async () => {
-    const transport = new WsTransport("ws://localhost:3020");
-
-    expect(transport.getState()).toBe("connecting");
-    await waitForSockets(1);
-    expect(sockets[0]?.url).toBe("ws://localhost:3020/ws/bootstrap");
-
-    await transport.dispose();
-  });
-
   it("detects a server identity change across a failed reconnect", () => {
-    // The negotiated compatibility is cleared on every failed reconnect, so
-    // the comparison must use the last identity actually reached — otherwise a
-    // restore whose downtime outlasts the first retry keeps stale cursors,
-    // which is the case this guard exists for.
+    // Compare against the last reached identity: negotiated compatibility is cleared on every failed reconnect, hiding a restore.
     expect(serverIdentityChanged(null, "instance-a")).toBe(false);
     expect(serverIdentityChanged("instance-a", "instance-a")).toBe(false);
     expect(serverIdentityChanged("instance-a", "instance-b")).toBe(true);
@@ -2559,7 +3694,7 @@ describe("WsTransport", () => {
 
     expect(transport.getState()).toBe("connecting");
     sockets[0]!.serveVoidRpc();
-    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+    await waitUntil(() => expect(transport.getState()).toBe("open"));
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const negotiateUrl = new URL(String(fetchMock.mock.calls[0]?.[0]));
@@ -2577,6 +3712,26 @@ describe("WsTransport", () => {
 
     await transport.dispose();
   });
+
+  it("starts one recovery when an unsubscribed feature socket fails before opening", async () => {
+    useFakeClock();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(jsonResponse(200, NEGOTIATION_RESULT))),
+    );
+
+    const transport = new WsTransport("ws://localhost:3020");
+    await waitForSockets(1);
+    expect(transport.getState()).toBe("connecting");
+
+    sockets[0]!.failBeforeOpen();
+    await waitUntil(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+    sockets[1]!.serveVoidRpc();
+    await waitUntil(() => expect(transport.getState()).toBe("open"), { timeout: 5_000 });
+
+    expect(sockets).toHaveLength(2);
+    await transport.dispose();
+  }, 15_000);
 
   it("surfaces a 426 HTTP negotiation refusal as a terminal compatibility error", async () => {
     const refusal = new WsCompatibilityError({
@@ -2597,13 +3752,6 @@ describe("WsTransport", () => {
     await expect(negotiateOverHttp("ws://localhost:3020")).rejects.toSatisfy((error) =>
       isTerminalCompatibilityFailure(error),
     );
-    // A non-426 failure (older server, transient outage) must fall back to the
-    // legacy bootstrap socket instead of failing the connect.
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() => Promise.resolve(jsonResponse(404, null))),
-    );
-    await expect(negotiateOverHttp("ws://localhost:3020")).resolves.toBeNull();
   });
 
   it.each([404, 503])(
@@ -2636,9 +3784,7 @@ describe("WsTransport", () => {
   );
 
   it("falls back to bootstrap when the negotiate request never settles", async () => {
-    // A connection that accepts and then stalls (WAN/tunnel black hole) must
-    // not wedge the transport: browsers apply no default fetch timeout, so
-    // without an abort signal the bootstrap fallback would never run.
+    // A connection that accepts then stalls must not wedge the transport: browsers apply no default fetch timeout.
     vi.stubGlobal(
       "fetch",
       vi.fn(
@@ -2651,8 +3797,14 @@ describe("WsTransport", () => {
       ),
     );
 
-    await expect(negotiateOverHttp("ws://localhost:3020")).resolves.toBeNull();
-  }, 10_000);
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    const negotiation = negotiateOverHttp("ws://localhost:3020");
+    expect(timeout).toHaveBeenCalledWith(5_000);
+    deadline.abort();
+
+    await expect(negotiation).resolves.toBeNull();
+  });
 
   it("aborts a stalled negotiate when the caller's lifetime signal fires", async () => {
     const controller = new AbortController();
@@ -2670,14 +3822,34 @@ describe("WsTransport", () => {
 
     const negotiation = negotiateOverHttp("ws://localhost:3020", controller.signal);
     controller.abort();
-    // Resolves well before the 5s deadline because disposal, not the timeout,
-    // ended the request.
     await expect(negotiation).resolves.toBeNull();
   });
 
+  it("rejects a deadline-free request when disposed while waiting for desktop readiness", async () => {
+    const whenBackendReady = vi.fn(() => new Promise<void>(() => {}));
+    Object.assign(window, {
+      desktopBridge: { whenBackendReady, getWsUrl: () => "ws://127.0.0.1:53036" },
+    });
+    const transport = new WsTransport();
+    const pending = transport.request(
+      ORCHESTRATION_WS_METHODS.subscribeShell,
+      {},
+      {
+        timeoutMs: null,
+      },
+    );
+    const rejected = vi.fn();
+    void pending.catch(rejected);
+
+    await transport.dispose();
+
+    await waitUntil(() => expect(rejected).toHaveBeenCalledWith(new Error("Transport disposed")));
+    expect(whenBackendReady).toHaveBeenCalledOnce();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(sockets).toHaveLength(0);
+  });
+
   it("does not create a bootstrap socket when disposed during negotiation", async () => {
-    // dispose() captures a null runtime and returns while the HTTP request is
-    // still pending; the transport must not build one afterwards.
     let abortNegotiation: (() => void) | null = null;
     vi.stubGlobal(
       "fetch",
@@ -2692,8 +3864,6 @@ describe("WsTransport", () => {
     );
 
     const transport = new WsTransport();
-    // subscribeShell reaches getClient(), so the request genuinely drives the
-    // connect path rather than relying on the constructor's eager session.
     const connecting = transport
       .request(ORCHESTRATION_WS_METHODS.subscribeShell, {})
       .catch(() => null);
@@ -2706,6 +3876,36 @@ describe("WsTransport", () => {
 
     expect(sockets.length).toBe(socketsBefore);
   }, 10_000);
+
+  it("declines compression on the desktop's own feature socket and nowhere else", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(jsonResponse(200, NEGOTIATION_RESULT))),
+    );
+    const desktopUrl = "ws://127.0.0.1:53036/?token=old";
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        location: { protocol: "http:", hostname: "localhost", port: "3020" },
+        desktopBridge: { getWsUrl: () => desktopUrl },
+        setTimeout: globalThis.setTimeout.bind(globalThis),
+        clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      },
+    });
+    const flag = (index: number) =>
+      new URL(sockets[index]!.url).searchParams.get(WS_FEATURE_UNCOMPRESSED_QUERY.name);
+
+    const local = new WsTransport();
+    await waitForSockets(1);
+    expect(flag(0)).toBe(WS_FEATURE_UNCOMPRESSED_QUERY.value);
+
+    const explicit = new WsTransport(desktopUrl);
+    await waitForSockets(2);
+    expect(flag(1)).toBeNull();
+
+    await local.dispose();
+    await explicit.dispose();
+  });
 
   it("uses the desktop bridge URL before falling back to the browser location", async () => {
     const getWsUrl = vi.fn().mockReturnValue("ws://127.0.0.1:53036/?token=old");
@@ -2747,7 +3947,7 @@ describe("WsTransport", () => {
     };
     await waitForSockets(1);
     sockets[0]!.serveVoidRpc();
-    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+    await waitUntil(() => expect(transport.getState()).toBe("open"));
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(internals.compatibility).toEqual(NEGOTIATION_RESULT);
 
@@ -2755,8 +3955,6 @@ describe("WsTransport", () => {
     internals.probeFeatureConnection = probe;
     await internals.createSession().clientPromise;
 
-    // Reconnect on the same server generation opens exactly one new socket and
-    // performs no renegotiation round trip — only the liveness probe.
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(probe).toHaveBeenCalledTimes(1);
     expect(sockets).toHaveLength(2);
@@ -2782,12 +3980,10 @@ describe("WsTransport", () => {
     };
     await waitForSockets(1);
     sockets[0]!.serveVoidRpc();
-    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+    await waitUntil(() => expect(transport.getState()).toBe("open"));
     internals.latestPushByChannel.set("server.welcome", { stale: true });
     internals.sequence = 7;
 
-    // A failed session clears the cache (probe or socket failure), so the next
-    // reconnect renegotiates and lands on the restarted server generation.
     internals.compatibility = null;
     const restarted = { ...NEGOTIATION_RESULT, serverInstanceId: "server-instance-2" };
     fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(200, restarted)));
@@ -2844,6 +4040,66 @@ describe("WsTransport", () => {
     );
   });
 
+  it("adds the compression opt-out only when asked and never for a remote attachment", () => {
+    const compatibility = {
+      protocolEpoch: WS_PROTOCOL_EPOCH,
+      negotiatedRevision: WS_PROTOCOL_MAX_REVISION,
+      serverBuild: "0.5.2",
+      serverInstanceId: "server-instance",
+      capabilities: [],
+    };
+    const local = "ws://127.0.0.1:53036/?token=old";
+
+    expect(flag(makeFeatureSocketUrl(local, compatibility))).toBeNull();
+    expect(flag(makeFeatureSocketUrl(local, compatibility, { declineCompression: true }))).toBe(
+      WS_FEATURE_UNCOMPRESSED_QUERY.value,
+    );
+    expect(
+      flag(
+        makeFeatureSocketUrl(
+          local,
+          { ...compatibility, remoteAttachmentId: "attachment-1" },
+          { declineCompression: true },
+        ),
+      ),
+    ).toBeNull();
+  });
+
+  it("declines compression only for the desktop on the backend it spawned", () => {
+    const desktop = "ws://127.0.0.1:53036/?token=abc";
+    const decide = (
+      overrides: Partial<Parameters<typeof shouldDeclineCompressionForLocalBackend>[0]>,
+    ) =>
+      shouldDeclineCompressionForLocalBackend({
+        constructedWithUrl: false,
+        socketUrl: desktop,
+        inWorkspaceFrame: false,
+        desktopWsUrl: desktop,
+        browserOverride: false,
+        ...overrides,
+      });
+
+    expect(decide({})).toBe(true);
+    expect(decide({ constructedWithUrl: true })).toBe(false);
+    expect(decide({ socketUrl: "ws://127.0.0.1:53036/ws/remote/mini/ws" })).toBe(false);
+    expect(decide({ inWorkspaceFrame: true })).toBe(false);
+    expect(
+      decide({ socketUrl: "ws://192.168.1.4:3773/", desktopWsUrl: "ws://192.168.1.4:3773/" }),
+    ).toBe(false);
+    expect(
+      decide({ socketUrl: "wss://localhost:3773/", desktopWsUrl: "wss://localhost:3773/" }),
+    ).toBe(false);
+    expect(decide({ socketUrl: "ws://127.0.0.1:9999/" })).toBe(false);
+    expect(decide({ desktopWsUrl: null, socketUrl: "ws://localhost:3773" })).toBe(false);
+    expect(decide({ desktopWsUrl: "", socketUrl: "ws://localhost:3773" })).toBe(false);
+    expect(
+      decide({ desktopWsUrl: null, socketUrl: "ws://localhost:3773", browserOverride: true }),
+    ).toBe(true);
+    expect(
+      decide({ desktopWsUrl: null, socketUrl: "ws://tailnet.example:3773", browserOverride: true }),
+    ).toBe(false);
+  });
+
   it("notifies state listeners and replays the current state on demand", async () => {
     const transport = new WsTransport();
     const listener = vi.fn();
@@ -2865,116 +4121,608 @@ describe("WsTransport", () => {
   });
 });
 
-it("tracks the real unary wait while keeping the heartbeat out of pending counts", async () => {
+it("starts a request deadline only once the desktop backend is ready", async () => {
   vi.useFakeTimers();
   bindWindowTimersToCurrentGlobals();
-  const { transport, internals } = makeBareTransport();
-  const serverBusy = new ServerBusyController();
-  const client = {
-    [WS_METHODS.serverGetRuntimeStatus]: () =>
-      Effect.succeed({
-        available: false,
-        sampleWindowMs: 0,
-        sampleCount: 0,
-        delayP50Ms: 0,
-        delayP99Ms: 0,
-        delayMaxMs: 0,
-        utilization: 0,
-        stallWindowCount: 0,
-        maxStallMs: 0,
-        lastStall: null,
-      }),
-    [WS_METHODS.gitStatus]: () => Effect.never,
-  };
-  Object.assign(internals, {
-    serverBusy,
-    state: "connecting",
-    stateListeners: new Set(),
-    compatibility: { ...NEGOTIATION_RESULT, capabilities: [WS_SERVER_RUNTIME_STATUS_CAPABILITY] },
-    getClient: async () => client,
+  let markReady: () => void = noop;
+  const ready = new Promise<void>((resolve) => {
+    markReady = resolve;
+  });
+  Object.assign(window, {
+    desktopBridge: { whenBackendReady: () => ready, getWsUrl: () => "ws://127.0.0.1:53036" },
+  });
+  const transport = new WsTransport();
+  Object.assign(transport as unknown as WsTransportInternals, {
+    getClient: async () => {
+      await ready;
+      return { [WS_METHODS.serverGetEnvironment]: () => Effect.never };
+    },
     getClientRuntime: () => ({ runPromise: Effect.runPromise }),
   });
-  (transport as unknown as { setState(state: string): void }).setState("open");
-  const verdict = transport.request(WS_METHODS.gitStatus).catch((error) => error);
-  await vi.advanceTimersByTimeAsync(15000);
-  expect(serverBusy.getSnapshot()).toMatchObject({
-    reason: null,
-    pendingRequests: 1,
-    slowRequests: 1,
-  });
-  await vi.advanceTimersByTimeAsync(45000);
-  expect(await verdict).toMatchObject({
-    message: expect.stringContaining("Try again when the server responds"),
-  });
-  expect(serverBusy.getSnapshot()).toMatchObject({
-    reason: null,
-    pendingRequests: 0,
-    slowRequests: 0,
-  });
-  serverBusy.dispose();
-  vi.useRealTimers();
-});
-
-it("uses the caller's long-operation budget for providerCompactThread", async () => {
-  vi.useFakeTimers();
-  bindWindowTimersToCurrentGlobals();
-  const { transport, internals } = makeBareTransport();
-  const serverBusy = new ServerBusyController();
-  const caller = new AbortController();
-  Object.assign(internals, {
-    serverBusy,
-    getClient: async () => ({ [WS_METHODS.providerCompactThread]: () => Effect.never }),
-    getClientRuntime: () => ({ runPromise: Effect.runPromise }),
-  });
-  const pending = transport
-    .request(
-      WS_METHODS.providerCompactThread,
-      {},
-      {
-        timeoutMs: null,
-        signal: caller.signal,
-      },
-    )
-    .catch((error) => error);
   try {
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(serverBusy.getSnapshot()).toMatchObject({ pendingRequests: 1, slowRequests: 0 });
-    await vi.advanceTimersByTimeAsync(105_000);
-    expect(serverBusy.getSnapshot().slowRequests).toBe(1);
-    caller.abort();
-    expect(await pending).toMatchObject({ code: "WS_REQUEST_ABORTED" });
-    expect(serverBusy.getSnapshot().pendingRequests).toBe(0);
+    const settled = vi.fn();
+    const verdict = transport.request(WS_METHODS.serverGetEnvironment).catch((error) => error);
+    void verdict.then(settled);
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(settled).not.toHaveBeenCalled();
+
+    markReady();
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await verdict).toMatchObject({ code: "WS_REQUEST_TIMEOUT" });
+
+    const later = transport.request(WS_METHODS.serverGetEnvironment).catch((error) => error);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await later).toMatchObject({ code: "WS_REQUEST_TIMEOUT" });
   } finally {
-    caller.abort();
-    serverBusy.dispose();
+    await transport.dispose();
     vi.useRealTimers();
   }
 });
 
-it.each([true, false])(
-  "uses busy liveness only when the optional capability is present (%s)",
-  async (supported) => {
+it("times out a stuck unary request with the default deadline and retry guidance", async () => {
+  vi.useFakeTimers();
+  bindWindowTimersToCurrentGlobals();
+  const { transport, internals } = makeBareTransport();
+  Object.assign(internals, {
+    getClient: async () => ({ [WS_METHODS.gitStatus]: () => Effect.never }),
+    getClientRuntime: () => ({ runPromise: Effect.runPromise }),
+  });
+  try {
+    const verdict = transport.request(WS_METHODS.gitStatus).catch((error) => error);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await verdict).toMatchObject({
+      code: "WS_REQUEST_TIMEOUT",
+      message: expect.stringContaining("Try again when the server responds"),
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("lets providerCompactThread outlive the default deadline until its caller cancels", async () => {
+  vi.useFakeTimers();
+  bindWindowTimersToCurrentGlobals();
+  const { transport, internals } = makeBareTransport();
+  const caller = new AbortController();
+  Object.assign(internals, {
+    getClient: async () => ({ [WS_METHODS.providerCompactThread]: () => Effect.never }),
+    getClientRuntime: () => ({ runPromise: Effect.runPromise }),
+  });
+  let settled = false;
+  const pending = transport
+    .request(WS_METHODS.providerCompactThread, {}, { timeoutMs: null, signal: caller.signal })
+    .catch((error) => error)
+    .finally(() => {
+      settled = true;
+    });
+  try {
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(settled).toBe(false);
+    caller.abort();
+    expect(await pending).toMatchObject({ code: "WS_REQUEST_ABORTED" });
+  } finally {
+    caller.abort();
+    vi.useRealTimers();
+  }
+});
+
+it("does not poll server runtime status on an open socket that advertises it", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() =>
+      Promise.resolve(
+        jsonResponse(200, {
+          ...NEGOTIATION_RESULT,
+          capabilities: [...NEGOTIATION_RESULT.capabilities, WS_SERVER_RUNTIME_STATUS_CAPABILITY],
+        }),
+      ),
+    ),
+  );
+  vi.useFakeTimers();
+  bindWindowTimersToCurrentGlobals();
+  const transport = new WsTransport("ws://localhost:3020");
+  try {
+    await waitUntil(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0]!;
+    socket.serveVoidRpc();
+    await waitUntil(() => expect(transport.getState()).toBe("open"));
+    await vi.advanceTimersByTimeAsync(30_000);
+    const requestedTags = socket.sent
+      .map((data) => JSON.parse(String(data)) as { _tag?: string; tag?: string })
+      .filter((frame) => frame._tag === "Request")
+      .map((frame) => frame.tag);
+    expect(requestedTags).not.toContain(WS_METHODS.serverGetRuntimeStatus);
+  } finally {
+    await transport.dispose();
+    vi.useRealTimers();
+  }
+});
+
+describe("terminal remote recovery", () => {
+  const remoteUrl = "ws://localhost:3020/ws/remote/host/ws";
+  const unavailable = (state: "revoked" | "needs-sign-in" | "incompatible" | "stopped") =>
+    jsonResponse(409, { code: "REMOTE_CONNECTION_REQUIRES_ATTENTION", state });
+  const ready = () =>
+    jsonResponse(200, { ...NEGOTIATION_RESULT, remoteAttachmentId: "fresh-attachment" });
+
+  it("counts remote success only after the live RPC probe responds", async () => {
+    const track = vi.fn();
+    Object.assign(window, { desktopBridge: { productAnalytics: { track } } });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(ready()));
+    const transport = new WsTransport(remoteUrl);
+    try {
+      await waitUntil(() => expect(sockets).toHaveLength(1));
+      expect(track).not.toHaveBeenCalledWith(expect.objectContaining({ outcome: "succeeded" }));
+      sockets[0]!.serveVoidRpc();
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
+      expect(track).toHaveBeenCalledWith({
+        event: "remote.connection-succeeded",
+        outcome: "succeeded",
+      });
+    } finally {
+      await transport.dispose();
+    }
+  });
+
+  it.each(["revoked", "needs-sign-in", "incompatible", "stopped"] as const)(
+    "pauses %s without replaying failed work when the controller resumes the same transport",
+    async (state) => {
+      vi.useFakeTimers();
+      bindWindowTimersToCurrentGlobals();
+      const fetch = vi.fn().mockResolvedValue(unavailable(state));
+      const track = vi.fn();
+      Object.assign(window, { desktopBridge: { productAnalytics: { track } } });
+      vi.stubGlobal("fetch", fetch);
+      const transport = new WsTransport(remoteUrl);
+      try {
+        await waitUntil(() => expect(transport.getState()).toBe("closed"));
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(track).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: "connection.connect",
+            outcome: "failed",
+            reason:
+              state === "incompatible"
+                ? "incompatible"
+                : state === "stopped"
+                  ? "not_accepting"
+                  : "pairing_required",
+          }),
+        );
+        expect(sockets).toHaveLength(0);
+        const failure = await transport
+          .request(WS_METHODS.terminalClose, { threadId: "expired", terminalId: "terminal-1" })
+          .catch((error) => error);
+        expect(failure).toBeInstanceOf(RemoteConnectionUnavailableError);
+        expect(failure).toMatchObject({ state });
+        const recovery = transport.waitForRemoteConnectionRecovery(failure);
+        fetch.mockResolvedValue(ready());
+        transport.resumeRemoteConnection();
+        await expect(recovery).resolves.toBe(true);
+        await waitUntil(() => expect(sockets).toHaveLength(1));
+        sockets[0]!.serveVoidRpc();
+        await waitUntil(() => expect(transport.getState()).toBe("open"));
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(
+          sockets[0]!.sent.some((frame) => String(frame).includes(WS_METHODS.terminalClose)),
+        ).toBe(false);
+      } finally {
+        await transport.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("requires manual recovery for a renderer protocol refusal even when the controller remains healthy", async () => {
     vi.useFakeTimers();
     bindWindowTimersToCurrentGlobals();
-    const { transport, internals } = makeBareTransport();
-    const serverBusy = new ServerBusyController();
-    Object.assign(internals, {
-      serverBusy,
-      state: "connecting",
-      stateListeners: new Set(),
-      compatibility: {
-        ...NEGOTIATION_RESULT,
-        capabilities: supported ? [WS_SERVER_RUNTIME_STATUS_CAPABILITY] : [],
-      },
-      getClient: async () => ({ [WS_METHODS.serverGetRuntimeStatus]: () => Effect.never }),
-      getClientRuntime: () => ({ runPromise: Effect.runPromise }),
+    const refusal = new WsCompatibilityError({
+      message: "Update this client.",
+      code: "WS_PROTOCOL_INCOMPATIBLE",
+      retryable: false,
+      action: "update-client",
+      serverBuild: "fixture",
+      protocolEpoch: WS_PROTOCOL_EPOCH,
+      minRevision: WS_PROTOCOL_MIN_REVISION,
+      maxRevision: WS_PROTOCOL_MAX_REVISION,
     });
-    (transport as unknown as { setState(state: string): void }).setState("open");
-    await vi.advanceTimersByTimeAsync(3000);
-    expect(serverBusy.getSnapshot().reason).toBe(supported ? "unresponsive" : null);
-    (transport as unknown as { setState(state: string): void }).setState("connecting");
-    expect(serverBusy.getSnapshot().reason).toBe(null);
-    serverBusy.dispose();
-    vi.useRealTimers();
+    const fetch = vi.fn().mockResolvedValue(jsonResponse(426, JSON.parse(JSON.stringify(refusal))));
+    vi.stubGlobal("fetch", fetch);
+    const transport = new WsTransport(remoteUrl);
+    try {
+      await waitUntil(() => expect(transport.getState()).toBe("incompatible"));
+      for (let poll = 0; poll < 12; poll++) {
+        transport.resumeRemoteConnection({ automatic: true });
+        await vi.advanceTimersByTimeAsync(5_000);
+      }
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(transport.getState()).toBe("incompatible");
+      fetch.mockResolvedValue(ready());
+      transport.resumeRemoteConnection();
+      await waitUntil(() => expect(sockets).toHaveLength(1));
+      sockets[0]!.serveVoidRpc();
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      await transport.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a parked bootstrap reader on disposal and cannot revive the removed owner", async () => {
+    const fetch = vi.fn().mockResolvedValue(unavailable("revoked"));
+    vi.stubGlobal("fetch", fetch);
+    const transport = new WsTransport(remoteUrl);
+    await waitUntil(() => expect(transport.getState()).toBe("closed"));
+    const failure = await transport
+      .request(WS_METHODS.serverGetEnvironment)
+      .catch((error) => error);
+    const recovery = transport.waitForRemoteConnectionRecovery(failure);
+    const verdict = expect(recovery).rejects.toThrow("Transport disposed");
+    await transport.dispose();
+    await verdict;
+    transport.resumeRemoteConnection();
+    expect(transport.getState()).toBe("disposed");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts a fresh recovery after a terminal reconnect is still settling", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    const fetch = vi.fn().mockResolvedValue(ready());
+    vi.stubGlobal("fetch", fetch);
+    const transport = new WsTransport(remoteUrl);
+    try {
+      await waitUntil(() => expect(sockets).toHaveLength(1));
+      sockets[0]!.serveVoidRpc();
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
+      let resumed = false;
+      transport.onStateChange((state) => {
+        if (state !== "closed" || resumed) return;
+        resumed = true;
+        fetch.mockResolvedValue(ready());
+        transport.resumeRemoteConnection();
+      });
+      fetch.mockResolvedValue(unavailable("needs-sign-in"));
+      sockets[0]!.close(1006, "lost connection");
+      await waitUntil(() => expect(sockets).toHaveLength(2), { timeout: 5_000 });
+      sockets[1]!.serveVoidRpc();
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
+      expect(resumed).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(3);
+    } finally {
+      await transport.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([409, 503])(
+    "ignores a stale %s after the controller verified recovery",
+    async (status) => {
+      useFakeClock();
+      let refuse!: (response: Response) => void;
+      const fetch = vi
+        .fn()
+        .mockImplementationOnce(() => new Promise<Response>((resolve) => (refuse = resolve)))
+        .mockResolvedValue(ready());
+      vi.stubGlobal("fetch", fetch);
+      const transport = new WsTransport(remoteUrl);
+      try {
+        transport.resumeRemoteConnection();
+        refuse(
+          status === 409
+            ? unavailable("revoked")
+            : new Response(null, { status: 503, headers: { "Retry-After": "30" } }),
+        );
+        await waitUntil(() => expect(sockets).toHaveLength(1), { timeout: 5_000 });
+        sockets[0]!.serveVoidRpc();
+        await waitUntil(() => expect(transport.getState()).toBe("open"));
+        expect(fetch).toHaveBeenCalledTimes(2);
+      } finally {
+        await transport.dispose();
+      }
+    },
+  );
+
+  it("preserves the normal environment-read deadline on a connected but silent host", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    const track = vi.fn();
+    Object.assign(window, { desktopBridge: { productAnalytics: { track } } });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(ready()));
+    const transport = new WsTransport(remoteUrl);
+    try {
+      await waitUntil(() => expect(sockets).toHaveLength(1));
+      sockets[0]!.serveVoidRpc();
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
+      sockets[0]!.onSend = null;
+      let settled = false;
+      const pending = transport.request(WS_METHODS.serverGetEnvironment).catch((error) => {
+        settled = true;
+        return error;
+      });
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const failure = await pending;
+      expect(failure).toMatchObject({ code: "WS_REQUEST_TIMEOUT" });
+      expect(track).toHaveBeenCalledWith({
+        event: "remote.connection-timeout",
+        outcome: "failed",
+      });
+      await expect(transport.waitForRemoteConnectionRecovery(failure)).resolves.toBe(false);
+      expect(transport.getState()).toBe("open");
+    } finally {
+      await transport.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("releases an invalid terminal body and keeps it retryable", async () => {
+    const cancel = vi.fn(async () => undefined);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ...jsonResponse(409, {
+          code: "REMOTE_CONNECTION_REQUIRES_ATTENTION",
+          state: "arbitrary-server-message",
+          message: "private text must not become guidance",
+        }),
+        body: { cancel },
+      }),
+    );
+    await expect(negotiateOverHttp(remoteUrl)).resolves.toBeNull();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("retains unknown turn delivery when terminal admission prevents acknowledgement settlement", async () => {
+    useFakeClock();
+    const fetch = vi.fn().mockResolvedValue(
+      jsonResponse(200, {
+        ...NEGOTIATION_RESULT,
+        capabilities: [...NEGOTIATION_RESULT.capabilities, WS_TURN_DISPATCH_SETTLEMENT_CAPABILITY],
+        remoteAttachmentId: "first-attachment",
+      }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const transport = new WsTransport(remoteUrl);
+    const command = {
+      type: "thread.turn.start",
+      commandId: CommandId.makeUnsafe("terminal-lost-ack-command"),
+      threadId: ThreadId.makeUnsafe("terminal-lost-ack-thread"),
+      message: {
+        messageId: MessageId.makeUnsafe("terminal-lost-ack-message"),
+        role: "user",
+        text: "hello",
+        attachments: [],
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdAt: "2026-10-04T12:00:00.000Z",
+    } satisfies ClientOrchestrationCommand;
+    try {
+      await waitForSockets(1);
+      const socket = sockets[0]!;
+      socket.onSend = (data) => {
+        const frame = JSON.parse(data);
+        if (frame._tag === "Ping") socket.receive(JSON.stringify({ _tag: "Pong" }));
+        if (frame._tag !== "Request") return;
+        if (frame.tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
+          fetch.mockResolvedValue(unavailable("revoked"));
+          queueMicrotask(() => socket.close(1006, "lost acknowledgement"));
+        } else {
+          socket.receive(
+            JSON.stringify({
+              _tag: "Exit",
+              requestId: frame.id,
+              exit: { _tag: "Success", value: null },
+            }),
+          );
+        }
+      };
+      socket.open();
+      const send = transport.request(ORCHESTRATION_WS_METHODS.dispatchCommand, { command });
+      await expect(settleWithClock(send)).rejects.toMatchObject({
+        _tag: "WsTransportRequestInterruptedError",
+        code: "WS_TURN_SETTLEMENT_UNAVAILABLE",
+        delivery: "unknown",
+      });
+      expect(sockets).toHaveLength(1);
+      expect(
+        socket.sent.filter((frame) =>
+          String(frame).includes(ORCHESTRATION_WS_METHODS.dispatchCommand),
+        ),
+      ).toHaveLength(1);
+    } finally {
+      await transport.dispose();
+    }
+  });
+
+  it("backs off during generic outages on older controllers and recovers when the host returns", async () => {
+    useFakeClock();
+    const fetch = vi.fn().mockResolvedValue(jsonResponse(503, null));
+    vi.stubGlobal("fetch", fetch);
+    const transport = new WsTransport(remoteUrl);
+    try {
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(fetch.mock.calls.length).toBeLessThanOrEqual(12);
+      expect(sockets).toHaveLength(0);
+
+      fetch.mockResolvedValue(ready());
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sockets).toHaveLength(1);
+      sockets[0]!.serveVoidRpc();
+      await waitUntil(() => expect(transport.getState()).toBe("open"));
+    } finally {
+      await transport.dispose();
+    }
+  });
+
+  it.each(["deadline", "manual retry"])(
+    "waits for the remote controller's retry deadline until the %s",
+    async (recovery) => {
+      useFakeClock();
+      const network = new EventTarget();
+      Object.assign(window, {
+        addEventListener: network.addEventListener.bind(network),
+        removeEventListener: network.removeEventListener.bind(network),
+      });
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(null, { status: 503, headers: { "Retry-After": "30" } }),
+        )
+        .mockResolvedValue(ready());
+      vi.stubGlobal("fetch", fetch);
+      const transport = new WsTransport(remoteUrl);
+      try {
+        await vi.advanceTimersByTimeAsync(1_000);
+        network.dispatchEvent(new Event("online"));
+        transport.resumeRemoteConnection({ automatic: true });
+        await vi.advanceTimersByTimeAsync(recovery === "deadline" ? 28_999 : 100);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(sockets).toHaveLength(0);
+
+        if (recovery === "manual retry") transport.resumeRemoteConnection();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(sockets).toHaveLength(1);
+        sockets[0]!.serveVoidRpc();
+        await waitUntil(() => expect(transport.getState()).toBe("open"));
+        expect(fetch).toHaveBeenCalledTimes(2);
+      } finally {
+        await transport.dispose();
+      }
+    },
+  );
+});
+
+it.each(["accepted", "rejected", "typed-error"] as const)(
+  "handles %s turn delivery when the shared RPC socket receives an error",
+  async (outcome) => {
+    useFakeClock();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          ...NEGOTIATION_RESULT,
+          capabilities: [
+            ...NEGOTIATION_RESULT.capabilities,
+            WS_TURN_DISPATCH_SETTLEMENT_CAPABILITY,
+          ],
+        }),
+      ),
+    );
+    const transport = new WsTransport();
+    const command = {
+      type: "thread.turn.start",
+      commandId: CommandId.makeUnsafe("first-turn-before-peer-defect"),
+      threadId: ThreadId.makeUnsafe("first-turn-thread"),
+      message: {
+        messageId: MessageId.makeUnsafe("first-turn-message"),
+        role: "user",
+        text: "fixture",
+        attachments: [],
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdAt: "2026-11-11T12:00:00.000Z",
+    } satisfies ClientOrchestrationCommand;
+    const operations: string[] = [];
+    const settledInputs: unknown[] = [];
+    const serve = (socket: MockWebSocket) => {
+      socket.onSend = (data) => {
+        const frame = JSON.parse(data);
+        if (frame._tag === "Ping") socket.receive(JSON.stringify({ _tag: "Pong" }));
+        if (frame._tag !== "Request") return;
+        operations.push(frame.tag);
+        if (frame.tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
+          if (outcome === "typed-error") {
+            const exit = Schema.encodeSync(
+              Schema.toCodecJson(Rpc.exitSchema(WsOrchestrationDispatchCommandRpc)),
+            )(Exit.fail(new WsRpcError({ message: "Turn rejected", code: "PROVIDER_DISABLED" })));
+            socket.receive(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit }));
+          }
+          return;
+        }
+        if (frame.tag === WS_METHODS.accountStatus) {
+          const defect = Schema.encodeSync(Schema.toCodecJson(Schema.Defect))(
+            new Error("Account status failed"),
+          );
+          queueMicrotask(() => socket.receive(JSON.stringify({ _tag: "Defect", defect })));
+          return;
+        }
+        const settling = frame.tag === ORCHESTRATION_WS_METHODS.settleTurnDispatch;
+        if (settling) settledInputs.push(frame.payload);
+        const value = settling
+          ? outcome === "accepted"
+            ? { status: "accepted", sequence: 17 }
+            : { status: "rejected", message: "Original turn was not accepted" }
+          : null;
+        socket.receive(
+          JSON.stringify({
+            _tag: "Exit",
+            requestId: frame.id,
+            exit: { _tag: "Success", value },
+          }),
+        );
+      };
+      socket.open();
+    };
+    const socketsTimer = setInterval(() => {
+      for (const socket of sockets) {
+        if (socket.readyState === MockWebSocket.CONNECTING) serve(socket);
+      }
+    }, 5);
+    try {
+      const send = transport.request(ORCHESTRATION_WS_METHODS.dispatchCommand, { command }).then(
+        (value) => ({ value }),
+        (error) => ({ error }),
+      );
+      await waitUntil(() => expect(operations).toContain(ORCHESTRATION_WS_METHODS.dispatchCommand));
+      if (outcome !== "typed-error")
+        await settleWithClock(transport.request(WS_METHODS.accountStatus).catch(() => undefined));
+
+      if (outcome === "accepted") {
+        expect(await settleWithClock(send)).toEqual({ value: { sequence: 17 } });
+      } else if (outcome === "rejected") {
+        expect(await settleWithClock(send)).toMatchObject({
+          error: { message: "Original turn was not accepted" },
+        });
+      } else {
+        expect(await settleWithClock(send)).toMatchObject({
+          error: { _tag: "WsRpcError", message: "Turn rejected", code: "PROVIDER_DISABLED" },
+        });
+      }
+      expect(settledInputs).toEqual(outcome === "typed-error" ? [] : [{ command }]);
+      expect(
+        operations.filter((operation) => operation === ORCHESTRATION_WS_METHODS.dispatchCommand),
+      ).toHaveLength(1);
+    } finally {
+      clearInterval(socketsTimer);
+      await transport.dispose();
+    }
   },
 );
+
+describe("matesRefusalForHost", () => {
+  it("refuses mates.* locally on a host that does not advertise SynMate", () => {
+    const refusal = matesRefusalForHost("mates.list", ["rpc.typed-errors"]);
+    expect(refusal).toMatchObject({
+      _tag: "WsRpcError",
+      code: "FEATURE_UNAVAILABLE",
+      retryable: false,
+      message: "Mates aren't available on this host.",
+    });
+    expect(matesRefusalForHost("mates.subscribe", undefined)?.code).toBe("FEATURE_UNAVAILABLE");
+  });
+
+  it("lets mates.* through to a host with SynMate and never touches other methods", () => {
+    expect(matesRefusalForHost("mates.list", [WS_MATES_CAPABILITY])).toBeNull();
+    expect(matesRefusalForHost(WS_METHODS.serverGetConfig, [])).toBeNull();
+    expect(matesRefusalForHost("matesLike.list", undefined)).toBeNull();
+  });
+});

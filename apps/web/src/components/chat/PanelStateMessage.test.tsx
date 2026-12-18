@@ -22,7 +22,7 @@ describe("PanelStateMessage", () => {
     );
 
     expect(markup).toContain("flex-1");
-    expect(markup).toContain("px-5 text-ui leading-snug text-muted-foreground/70");
+    expect(markup).toContain("px-5 text-ui leading-snug text-muted-foreground");
     expect(markup).toContain("items-start");
   });
 

@@ -1,10 +1,3 @@
-// FILE: coordinatorAppearance.ts
-// Purpose: Fixed icon and color sets for the group coordinator identity, plus the
-//          resolver that maps stored config keys to a renderable icon + classes.
-//          Unknown or cleared keys fall back to today's bot glyph and inherited
-//          text color so old/partial configs always render.
-// Layer: Web logic
-
 import {
   BookIcon,
   BotIcon,
@@ -16,6 +9,7 @@ import {
   GiftIcon,
   GlobeIcon,
   GoalIcon,
+  HubIcon,
   LightbulbIcon,
   PluginIcon,
   SkillCubeIcon,
@@ -34,13 +28,12 @@ export interface CoordinatorIconOption {
 export interface CoordinatorColorOption {
   readonly key: string;
   readonly label: string;
-  // Text color applied to the coordinator glyph; "" keeps the inherited row color.
   readonly iconClassName: string;
-  // Fill used for the settings-dialog swatch button.
   readonly swatchClassName: string;
 }
 
 export const COORDINATOR_ICON_OPTIONS: ReadonlyArray<CoordinatorIconOption> = [
+  { key: "hub", label: "Hub", Icon: HubIcon },
   { key: "bot", label: "Bot", Icon: BotIcon },
   { key: "brain", label: "Brain", Icon: BrainIcon },
   { key: "lightbulb", label: "Lightbulb", Icon: LightbulbIcon },
@@ -59,8 +52,6 @@ export const COORDINATOR_ICON_OPTIONS: ReadonlyArray<CoordinatorIconOption> = [
   { key: "flag", label: "Flag", Icon: FlagIcon },
 ];
 
-// Mid-tone palette colors read against both light and dark surfaces without
-// per-theme variants; "default" intentionally carries no color class.
 export const COORDINATOR_COLOR_OPTIONS: ReadonlyArray<CoordinatorColorOption> = [
   {
     key: "default",
@@ -97,7 +88,7 @@ export const COORDINATOR_COLOR_OPTIONS: ReadonlyArray<CoordinatorColorOption> = 
   },
 ];
 
-export const DEFAULT_COORDINATOR_ICON_KEY = "bot";
+export const DEFAULT_COORDINATOR_ICON_KEY = "hub";
 export const DEFAULT_COORDINATOR_COLOR_KEY = "default";
 
 export interface CoordinatorAppearance {
@@ -118,7 +109,7 @@ export function resolveCoordinatorAppearance(input: {
     (option) => option.key === input.coordinatorColor,
   );
   return {
-    Icon: iconOption?.Icon ?? BotIcon,
+    Icon: iconOption?.Icon ?? HubIcon,
     iconClassName: colorOption?.iconClassName ?? "",
     iconKey: iconOption?.key ?? DEFAULT_COORDINATOR_ICON_KEY,
     colorKey: colorOption?.key ?? DEFAULT_COORDINATOR_COLOR_KEY,

@@ -1,11 +1,3 @@
-// FILE: useKanbanCardContextMenu.tsx
-// Purpose: Right-click context menu for kanban cards, mirroring the sidebar thread
-//          menu (rename / pin / copy path / copy id / archive / delete). Reuses the
-//          same shared primitives the sidebar uses (native contextMenu, clipboard,
-//          worktree cleanup, rename flow) instead of duplicating its action logic.
-// Layer: Kanban UI hook
-// Exports: useKanbanCardContextMenu
-
 import { THREAD_GOAL_MAX_CHARS, type ThreadId } from "@synara/contracts";
 import { resolveThreadWorkspaceCwd } from "@synara/shared/threadEnvironment";
 import { KANBAN_COLUMN_V2_LABELS } from "@synara/shared/kanban";
@@ -20,6 +12,7 @@ import {
 } from "~/appSettings";
 import { RenameThreadDialog } from "~/components/RenameThreadDialog";
 import { useCopyPathToClipboard, useCopyThreadIdToClipboard } from "~/hooks/useCopyToClipboard";
+import { useNewChatDefault } from "~/hooks/useNewChatDefault";
 import { deleteActiveThreadFromClient } from "~/lib/activeThreadDelete";
 import {
   dispatchKanbanDraftCardAsGoal,
@@ -48,6 +41,7 @@ import {
   type KanbanCard,
   type KanbanColumnKey,
 } from "./kanban.logic";
+import { useTranslation } from "~/i18n";
 
 interface RenameTarget {
   threadId: ThreadId;
@@ -55,14 +49,11 @@ interface RenameTarget {
 }
 
 export interface KanbanCardContextMenuController {
-  /** Attach to each card's `onContextMenu`. */
   onCardContextMenu: (
     card: KanbanCard,
     event: MouseEvent,
-    /** Valid destinations and their actions, owned by the project board's drop path. */
     moves?: readonly { column: KanbanColumnKey; onMove: () => void }[],
   ) => void;
-  /** Render once near the board root. */
   renameDialog: React.ReactNode;
 }
 
@@ -87,13 +78,10 @@ async function archiveCardThread(
   if (!api) return;
   const thread = getThreadFromState(useStore.getState(), threadId);
   if (!thread) return;
-  // Archived threads leave the board's thread feed, so a live optimistic
-  // dispatch entry could never reconcile — drop it with the card.
   useKanbanUiStore.getState().clearOptimisticDispatch(threadId);
   const archiveSequence = await archiveThreadFromClient(api.orchestration, threadId);
   if (!worktreeRelease.enabled) return;
-  // Kanban has no Undo toast. Give the asynchronous archive cleanup time to
-  // stop the provider before asking the server to validate and remove anything.
+  // Kanban has no Undo toast; give async archive cleanup time to stop the provider before the server validates and removes anything.
   globalThis.setTimeout(() => {
     void releaseOrphanedWorktreeAfterArchive({
       threadId,
@@ -117,7 +105,10 @@ async function setThreadPinned(threadId: ThreadId, isPinned: boolean) {
 }
 
 export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
+  const { t, formatLocale } = useTranslation();
+
   const { settings } = useAppSettings();
+  const newChatDefault = useNewChatDefault(settings);
   const queryClient = useQueryClient();
   const removeWorktreeMutation = useMutation(gitRemoveWorktreeMutationOptions({ queryClient }));
   const clearComposerContent = useComposerDraftStore((store) => store.clearComposerContent);
@@ -132,15 +123,11 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
   const copyThreadIdToClipboard = useCopyThreadIdToClipboard();
 
   const deleteCardThread = async (card: KanbanCard) => {
-    // A deleted thread can never reconcile its optimistic dispatch — drop the
-    // entry first so no phantom In Progress card survives the deletion.
     useKanbanUiStore.getState().clearOptimisticDispatch(card.threadId);
-    // Local-only draft (never promoted): just drop it from the draft store.
     if (card.thread === null) {
       clearDraftThread(card.threadId);
       return;
     }
-    // A settled thread can have a separate draft card for its unsent composer prompt.
     if (isKanbanDraftOnlyCard(card)) {
       clearComposerContent(card.threadId);
       return;
@@ -172,9 +159,6 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
     const deletesOnlyDraft = !isThreadBacked || isDraftOnlyCard;
     const isThreadActionCard = isThreadBacked && !isDraftOnlyCard;
     const isDispatchableDraft = resolveDraftDropAction(card) === "dispatch";
-    // Live/done cards already have a thread: the goal can be written onto it
-    // directly (no new turn). Draft-column cards keep the dispatch-path
-    // "Send as goal" item instead, which starts the turn with the goal.
     const isSettableGoalCard = card.thread !== null && card.column !== "draft";
     const workspacePath = resolveCardWorkspacePath(card);
 
@@ -183,7 +167,11 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
         [
           ...(isThreadActionCard
             ? [
-                { id: "rename", label: "Rename thread", icon: THREAD_CONTEXT_MENU_ICONS.rename },
+                {
+                  id: "rename",
+                  label: t("workspace:contextMenu_renameThread"),
+                  icon: THREAD_CONTEXT_MENU_ICONS.rename,
+                },
                 {
                   id: "toggle-pin",
                   label: pinActionLabel("thread", card.thread?.isPinned ?? false),
@@ -192,17 +180,17 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
               ]
             : []),
           ...contextMenuGroup(
-            { id: "move-to", label: "Move to…" },
+            { id: "move-to", label: t("common:moveTo") },
             moves.map(({ column }) => ({
               id: `move-to-${column}`,
               label: KANBAN_COLUMN_V2_LABELS[column],
-              standaloneLabel: `Move to ${KANBAN_COLUMN_V2_LABELS[column]}`,
+              standaloneLabel: t("workspace:moveTo", { value0: KANBAN_COLUMN_V2_LABELS[column] }),
             })),
           ),
           ...contextMenuGroup(
             {
               id: "copy",
-              label: "Copy",
+              label: t("workspace:share_copy"),
               icon: THREAD_CONTEXT_MENU_ICONS.copy,
               separatorBefore: true,
             },
@@ -211,8 +199,8 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
                 ? [
                     {
                       id: "copy-path",
-                      label: "Path",
-                      standaloneLabel: "Copy Path",
+                      label: t("workspace:path"),
+                      standaloneLabel: t("workspace:copyPath"),
                       icon: THREAD_CONTEXT_MENU_ICONS.copy,
                     },
                   ]
@@ -221,8 +209,8 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
                 ? [
                     {
                       id: "copy-thread-id",
-                      label: "Thread ID",
-                      standaloneLabel: "Copy Thread ID",
+                      label: t("workspace:searchPalette_threadId"),
+                      standaloneLabel: t("workspace:copyThreadID"),
                       icon: THREAD_CONTEXT_MENU_ICONS.copy,
                     },
                   ]
@@ -233,19 +221,19 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
             ? [
                 {
                   id: "archive",
-                  label: "Archive",
+                  label: t("workspace:detail_archive"),
                   icon: THREAD_CONTEXT_MENU_ICONS.archive,
                   separatorBefore: true,
                 },
               ]
             : []),
           ...(isDispatchableDraft
-            ? [{ id: "send-as-goal", label: "Send as goal", separatorBefore: true }]
+            ? [{ id: "send-as-goal", label: t("common:sendAsGoal"), separatorBefore: true }]
             : []),
-          ...(isSettableGoalCard ? [{ id: "set-as-goal", label: "Set as goal" }] : []),
+          ...(isSettableGoalCard ? [{ id: "set-as-goal", label: t("common:setAsGoal") }] : []),
           {
             id: "delete",
-            label: deletesOnlyDraft ? "Delete draft" : "Delete",
+            label: deletesOnlyDraft ? t("common:deleteDraft") : t("computer:detail_delete"),
             icon: THREAD_CONTEXT_MENU_ICONS.delete,
             destructive: true,
             separatorBefore: !isThreadActionCard && !isDispatchableDraft,
@@ -268,7 +256,9 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
         void setThreadPinned(card.threadId, next).catch(() => {
           toastManager.add({
             type: "error",
-            title: next ? "Unable to pin thread" : "Unable to unpin thread",
+            title: next
+              ? t("common:toast_unableToPinThread")
+              : t("common:toast_unableToUnpinThread"),
           });
         });
         return;
@@ -306,12 +296,12 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
           threadId: card.threadId,
           projectId: card.projectId,
           thread: card.thread,
-          defaultProvider: settings.defaultProvider,
+          newChatDefault,
           providerInstances,
         });
         const result = await dispatchKanbanDraftCardAsGoal({
           card,
-          defaultProvider: settings.defaultProvider,
+          newChatDefault,
           assistantDeliveryMode: resolveAssistantDeliveryMode(settings),
           providerOptions: getProviderStartOptions(settings, target.instanceId),
           providerInstances,
@@ -320,19 +310,19 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
           if (result.deferred) {
             toastManager.add({
               type: "info",
-              title: "Chat send in progress",
-              description: "The board stood down; the running chat send owns this turn.",
+              title: t("workspace:chatSendInProgress"),
+              description: t("workspace:theBoardStoodDownTheRunningChatSendOwns"),
             });
           } else if (result.warning) {
             toastManager.add({
               type: "warning",
-              title: "Task started",
+              title: t("common:taskStarted"),
               description: result.warning,
             });
           } else {
             toastManager.add({
               type: "success",
-              title: "Goal set",
+              title: t("common:goalSet"),
               description: card.title,
             });
           }
@@ -347,47 +337,43 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
       }
       if (clicked === "set-as-goal") {
         if (!isSettableGoalCard) return;
-        // Prefer the live composer prompt (what Send-as-goal would send) over
-        // the card title, which can be a fallback like "New thread".
         const livePrompt =
           useComposerDraftStore.getState().draftsByThreadId[card.threadId]?.prompt.trim() ?? "";
         const goal = (livePrompt.length > 0 ? livePrompt : card.title).trim();
         if (goal.length === 0) {
           toastManager.add({
             type: "error",
-            title: "Could not set goal",
-            description: "The thread has no prompt or title to save as its goal.",
+            title: t("common:couldNotSetGoal"),
+            description: t("common:theThreadHasNoPromptOrTitleToSave"),
           });
           return;
         }
-        // Same bound the other goal paths enforce — beyond the wire cap the
-        // goal is rejected, never silently sliced.
         if (goal.length > THREAD_GOAL_MAX_CHARS) {
           toastManager.add({
             type: "error",
-            title: "Could not set goal",
-            description: `The goal is ${goal.length.toLocaleString()} characters; keep it within ${THREAD_GOAL_MAX_CHARS.toLocaleString()}.`,
+            title: t("common:couldNotSetGoal"),
+            description: t("common:theGoalIsCharactersKeepItWithin", {
+              value0: goal.length.toLocaleString(formatLocale),
+              value1: THREAD_GOAL_MAX_CHARS.toLocaleString(formatLocale),
+            }),
           });
           return;
         }
         try {
-          // Mirrors the AsGoal dispatch's metadata write (goal + defer), but
-          // starts no turn — the existing thread picks the goal up next run.
-          // Oversized goals materialize server-side into a file reference.
           await dispatchThreadGoal(card.threadId, goal, {
             startBehavior: "defer",
           });
         } catch (error) {
           toastManager.add({
             type: "error",
-            title: "Could not set goal",
-            description: error instanceof Error ? error.message : "Unknown error.",
+            title: t("common:couldNotSetGoal"),
+            description: error instanceof Error ? error.message : t("common:unknownError"),
           });
           return;
         }
         toastManager.add({
           type: "success",
-          title: "Goal set",
+          title: t("common:goalSet"),
           description: card.title,
         });
         return;
@@ -396,7 +382,7 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
       if (settings.confirmThreadDelete) {
         const confirmed = await api.dialogs.confirm(
           deletesOnlyDraft
-            ? `Delete this draft? This removes its unsent prompt.`
+            ? t("common:deleteThisDraftThisRemovesItsUnsentPrompt")
             : [
                 `Delete thread "${card.title}"?`,
                 "This permanently clears conversation history for this thread.",
@@ -425,8 +411,8 @@ export function useKanbanCardContextMenu(): KanbanCardContextMenuController {
         if (outcome === "unavailable") {
           toastManager.add({
             type: "error",
-            title: "Not connected",
-            description: "Reconnect to the server before renaming.",
+            title: t("common:toast_notConnected"),
+            description: t("common:reconnectToTheServerBeforeRenaming"),
           });
           return;
         }

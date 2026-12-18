@@ -35,10 +35,31 @@ describe("ComposerClaudeCacheReviewPanel", () => {
     );
     try {
       await expect
-        .element(page.getByRole("button", { name: /^Compact, then send/ }))
+        .element(page.getByRole("button", { name: /^Resume from summary/ }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("button", { name: /^Don't ask me again/ }))
         .not.toBeInTheDocument();
       await page.getByRole("button", { name: /^Compact this conversation/ }).click();
       expect(onRespond).toHaveBeenCalledExactlyOnceWith(review, "continue");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("offers Claude Code's Don't ask me again choice", async () => {
+    const review = makeReview();
+    const onRespond = vi.fn(async () => undefined);
+    const screen = await render(
+      <ComposerClaudeCacheReviewPanel
+        review={review}
+        compactDisabledReason={null}
+        onRespond={onRespond}
+      />,
+    );
+    try {
+      await page.getByRole("button", { name: /^Don't ask me again/ }).click();
+      expect(onRespond).toHaveBeenCalledExactlyOnceWith(review, "never");
     } finally {
       await screen.unmount();
     }
@@ -55,13 +76,13 @@ describe("ComposerClaudeCacheReviewPanel", () => {
       />,
     );
     try {
-      await page.getByRole("button", { name: /^Continue with full context/ }).click();
+      await page.getByRole("button", { name: /^Resume full session as-is/ }).click();
       expect(onRespond).toHaveBeenCalledExactlyOnceWith(review, "continue");
       await expect
-        .element(page.getByRole("button", { name: /^Continue with full context/ }))
+        .element(page.getByRole("button", { name: /^Resume full session as-is/ }))
         .toBeDisabled();
       await expect
-        .element(page.getByRole("button", { name: /^Compact, then send/ }))
+        .element(page.getByRole("button", { name: /^Resume from summary/ }))
         .toBeDisabled();
       await expect.element(page.getByRole("button", { name: /^Cancel this send/ })).toBeDisabled();
     } finally {
@@ -83,10 +104,12 @@ describe("ComposerClaudeCacheReviewPanel", () => {
       />,
     );
     try {
-      await page.getByRole("button", { name: /^Compact, then send/ }).click();
+      await page.getByRole("button", { name: /^Resume from summary/ }).click();
       await expect.element(page.getByRole("alert")).toHaveTextContent("Connection unavailable");
-      await expect.element(page.getByRole("button", { name: /^Compact, then send/ })).toBeEnabled();
-      await page.getByRole("button", { name: /^Compact, then send/ }).click();
+      await expect
+        .element(page.getByRole("button", { name: /^Resume from summary/ }))
+        .toBeEnabled();
+      await page.getByRole("button", { name: /^Resume from summary/ }).click();
       expect(onRespond).toHaveBeenNthCalledWith(1, review, "compact");
       expect(onRespond).toHaveBeenNthCalledWith(2, review, "compact");
     } finally {
@@ -136,8 +159,8 @@ describe("ComposerClaudeCacheReviewPanel", () => {
     );
     try {
       for (const label of [
-        /^Continue with full context/,
-        /^Compact, then send/,
+        /^Resume full session as-is/,
+        /^Resume from summary/,
         /^Cancel this send/,
       ]) {
         await expect.element(page.getByRole("button", { name: label })).toBeDisabled();
@@ -181,7 +204,7 @@ describe("ComposerClaudeCacheReviewPanel", () => {
     );
     try {
       await expect.poll(() => reportIssue.mock.calls.length).toBe(1);
-      await page.getByRole("button", { name: /^Continue with full context/ }).click();
+      await page.getByRole("button", { name: /^Resume full session as-is/ }).click();
       await expect.element(page.getByRole("alert")).toHaveTextContent("Choice request failed");
       await expect
         .element(page.getByRole("button", { name: "Copy diagnostic ID", exact: true }))
@@ -214,7 +237,7 @@ describe("ComposerClaudeCacheReviewPanel", () => {
     );
     try {
       await expect
-        .element(page.getByRole("button", { name: /^Compact, then send/ }))
+        .element(page.getByRole("button", { name: /^Resume from summary/ }))
         .toBeDisabled();
       await expect
         .element(page.getByRole("alert"))

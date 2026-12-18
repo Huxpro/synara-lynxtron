@@ -1,6 +1,3 @@
-// FILE: dispatchCommandNormalization.test.ts
-// Purpose: Verifies client command normalization for managed workspaces and uploads.
-
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +14,7 @@ import type { FileSystem, Path } from "effect";
 import { describe, expect, it } from "vitest";
 
 import {
+  withoutRemoteResumeComputerGrant,
   makeDispatchCommandNormalizer,
   type DispatchCommandNormalizerResult,
 } from "./dispatchCommandNormalization";
@@ -37,8 +35,6 @@ function projectCreateCommand(
   };
 }
 
-// Runs the normalized command's deferred `prepareWorkspaceRoot` effect (if any), mirroring
-// what the wsRpc dispatchCommand handler does after a successful `orchestrationEngine.dispatch`.
 async function runPrepareWorkspaceRoot<E>(result: DispatchCommandNormalizerResult<E>) {
   if (result.prepareWorkspaceRoot) {
     await Effect.runPromise(result.prepareWorkspaceRoot);
@@ -62,13 +58,11 @@ describe("makeDispatchCommandNormalizer", () => {
 
     const result = await Effect.runPromise(normalizer({ command: projectCreateCommand() }));
 
-    // Normalization alone must not have scaffolded anything yet.
     expect(preparedRoots).toEqual([]);
     expect(result.prepareWorkspaceRoot).not.toBeNull();
 
     await runPrepareWorkspaceRoot(result);
 
-    // Only after the caller explicitly runs the deferred effect does scaffolding happen.
     expect(preparedRoots).toEqual(["/Users/tester/Documents/Synara/2026-06-11/chat"]);
   });
 
@@ -431,5 +425,27 @@ describe("makeDispatchCommandNormalizer", () => {
     } finally {
       fs.rmSync(attachmentsDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("withoutRemoteResumeComputerGrant", () => {
+  const resume: ClientOrchestrationCommand = {
+    type: "thread.turn.resume",
+    commandId: CommandId.makeUnsafe("cmd-resume"),
+    threadId: ThreadId.makeUnsafe("thread-resume"),
+    computerControlGeneration: 3,
+    createdAt: "2026-11-16T00:00:00.000Z",
+  };
+
+  it("keeps a remote device's Resume but drops its computer grant", () => {
+    const { computerControlGeneration: _grant, ...withoutGrant } = resume as Extract<
+      ClientOrchestrationCommand,
+      { type: "thread.turn.resume" }
+    >;
+    expect(withoutRemoteResumeComputerGrant(resume, "remote-device:phone")).toEqual(withoutGrant);
+  });
+
+  it("keeps the local owner's grant", () => {
+    expect(withoutRemoteResumeComputerGrant(resume, "local-loopback:local-loopback")).toBe(resume);
   });
 });

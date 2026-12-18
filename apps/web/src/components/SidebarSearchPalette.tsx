@@ -1,9 +1,3 @@
-/**
- * SidebarSearchPalette - Command-style palette for sidebar actions, threads, and projects.
- *
- * Keeps the sidebar search UX aligned with the shared command primitives so
- * keyboard navigation and shortcut labels behave like the rest of the app.
- */
 import {
   BugReportIcon,
   CheckIcon,
@@ -19,7 +13,6 @@ import {
   SunIcon,
   UsageGaugeIcon,
   FolderIcon,
-  FolderOpenIcon,
 } from "~/lib/icons";
 import {
   type FilesystemBrowseResult,
@@ -28,6 +21,7 @@ import {
   type ProjectImportProvider,
   PROVIDER_DISPLAY_NAMES,
   type ProviderInstanceId,
+  type ThreadId,
 } from "@synara/contracts";
 import { isGenericChatThreadTitle } from "@synara/shared/chatThreads";
 import { Autocomplete as AutocompletePrimitive } from "@base-ui/react/autocomplete";
@@ -55,6 +49,7 @@ import {
 
 import {
   type SidebarSearchAction,
+  type SidebarSearchHost,
   type SidebarSearchProject,
   type SidebarSearchTheme,
   type SidebarSearchThread,
@@ -64,6 +59,7 @@ import {
   matchSidebarSearchThemes,
   matchSidebarSearchThreads,
 } from "./SidebarSearchPalette.logic";
+import { useKeepAwakeState } from "../hooks/useKeepAwakeState";
 import { useTheme } from "../hooks/useTheme";
 import { getAvailableCodeThemes, getCodeThemeSeed } from "../theme/theme.logic";
 import {
@@ -79,28 +75,27 @@ import {
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import type { ThreadImportTarget } from "~/lib/threadImport";
+import { ImportChatPanel } from "~/projectImport/ImportChatPanel";
 import type { SettingsSectionId } from "~/settingsNavigation";
 import {
   rankSettingsSearchEntries,
+  settingsSearchEntryDescription,
   settingsSearchEntryTarget,
+  settingsSearchEntryTitle,
   settingsSectionLabel,
 } from "~/settingsSearchIndex";
+import { t, useTranslation } from "~/i18n";
+import {
+  PALETTE_GROUP_LABEL_CLASS,
+  PALETTE_ICON_CLASS,
+  PALETTE_INPUT_CLASS,
+  PALETTE_ITEM_CLASS,
+  PALETTE_KBD_CLASS,
+  PALETTE_META_CLASS,
+  PALETTE_STATUS_CLASS,
+  PALETTE_TEXT_CLASS,
+} from "./sidebarSearchPaletteStyles";
 
-// Palette skin — shared with the ⌘P workspace palette so both surfaces read as one
-// menu: 44px bare input, settings-scale type, 30px squircle rows, single keycap pills.
-const PALETTE_INPUT_CLASS =
-  "font-system-ui h-11 w-full min-w-0 bg-transparent px-3.5 text-ui-lg text-foreground outline-none placeholder:text-muted-foreground/70";
-const PALETTE_GROUP_LABEL_CLASS =
-  "flex items-center justify-between px-2.5 pt-2 pb-1 font-normal text-ui-xs text-muted-foreground/70";
-const PALETTE_ITEM_CLASS =
-  "palette-row squircle min-h-[30px] cursor-pointer items-center gap-3 rounded-[20px] px-2.5 py-0 text-foreground data-highlighted:bg-zinc-500/8 data-highlighted:text-foreground sm:min-h-[30px] dark:data-highlighted:bg-zinc-400/10";
-const PALETTE_ICON_CLASS = "size-3.5 shrink-0 text-muted-foreground";
-const PALETTE_TEXT_CLASS = "min-w-0 flex-1 truncate text-ui";
-const PALETTE_META_CLASS = "max-w-[45%] shrink-0 truncate text-ui-meta text-muted-foreground/70";
-const PALETTE_KBD_CLASS = "h-[17px] min-w-0 text-ui-xs";
-const PALETTE_STATUS_CLASS = "px-4 pt-1 pb-3 text-ui text-muted-foreground/79";
-
-// Actions that live under the "Settings" heading when the palette is idle.
 const SETTINGS_ACTION_IDS: ReadonlySet<string> = new Set([
   "settings",
   "usage-settings",
@@ -124,22 +119,22 @@ interface SidebarSearchPaletteProps {
   onOpenSettings: (section?: SettingsSectionId, options?: { target?: string }) => void;
   onOpenFeedback: () => void;
   onOpenUsageSettings: () => void;
-  onOpenProject: (projectId: string) => void;
-  onOpenThread: (threadId: string) => void;
+  onOpenProject: (projectId: string, host?: SidebarSearchHost) => void;
+  onOpenThread: (threadId: string, host?: SidebarSearchHost) => void;
   importTargets: readonly ThreadImportTarget[];
   onImportThread: (target: ThreadImportTarget, externalId: string) => Promise<void>;
   onImportProjects: (providers: readonly ProjectImportProvider[]) => void;
+  onOpenImportedThread: (threadId: ThreadId) => void;
 }
 
-// Second page of the "Import projects" command: pick which local tool to import from.
 const IMPORT_PROJECTS_SOURCES: readonly {
   id: string;
-  label: string;
+  labelKey: string;
   providers: readonly ProjectImportProvider[];
 }[] = [
-  { id: "claude-code", label: "From Claude Code", providers: ["claudeAgent"] },
-  { id: "codex", label: "From Codex", providers: ["codex"] },
-  { id: "all", label: "From Claude Code and Codex", providers: ["claudeAgent", "codex"] },
+  { id: "claude-code", labelKey: "workspace:fromClaudeCode", providers: ["claudeAgent"] },
+  { id: "codex", labelKey: "workspace:fromCodex", providers: ["codex"] },
+  { id: "all", labelKey: "workspace:fromClaudeCodeAndCodex", providers: ["claudeAgent", "codex"] },
 ];
 
 function actionHandler(
@@ -220,8 +215,8 @@ function createThemeCommandItem(
   if (mode === "system") {
     return {
       id: "theme-command:system",
-      label: "Switch to system theme",
-      description: "Match your OS appearance setting.",
+      label: t("workspace:searchPalette_themeSwitchToSystem"),
+      description: t("workspace:matchYourOSAppearanceSetting"),
       mode,
       isActive: activeMode === mode,
     };
@@ -229,21 +224,20 @@ function createThemeCommandItem(
 
   return {
     id: `theme-command:${mode}`,
-    label: `Switch to ${mode} theme`,
-    description: mode === "light" ? "Always use the light theme." : "Always use the dark theme.",
+    label: t("workspace:switchToTheme", { value0: mode }),
+    description:
+      mode === "light"
+        ? t("workspace:themeOptions_lightDescription")
+        : t("workspace:themeOptions_darkDescription"),
     mode,
     isActive: activeMode === mode,
   };
 }
 
-// Treat any token of length >= 2 that is a prefix of `keyword` as a match,
-// so typing `th` / `the` already starts surfacing theme actions.
 function hasTokenPrefixOf(query: string, keyword: string): boolean {
   return queryTokens(query).some((token) => token.length >= 2 && keyword.startsWith(token));
 }
 
-// Keep the palette quiet by default, then expose focused appearance actions
-// once the user is clearly asking about theme modes.
 function buildThemeCommandItems(input: {
   query: string;
   resolvedTheme: "light" | "dark";
@@ -292,6 +286,8 @@ function buildThemeCommandItems(input: {
 }
 
 function CodeThemeBadge(props: { accent: string; background: string; foreground: string }) {
+  const { t } = useTranslation();
+
   return (
     <span
       aria-hidden="true"
@@ -302,7 +298,7 @@ function CodeThemeBadge(props: { accent: string; background: string; foreground:
         color: props.accent,
       }}
     >
-      Aa
+      {t("workspace:aa")}
     </span>
   );
 }
@@ -314,14 +310,19 @@ const THEME_MODE_ICONS: Record<"system" | "light" | "dark", IconComponent> = {
 };
 
 function threadMatchLabel(input: {
-  matchKind: "message" | "project" | "title";
+  matchKind: "message" | "project" | "title" | "host";
   messageMatchCount: number;
 }): string | null {
   if (input.matchKind === "message") {
-    return input.messageMatchCount > 1 ? `${input.messageMatchCount} chat hits` : "Chat match";
+    return input.messageMatchCount > 1
+      ? t("workspace:chatHits", { value0: input.messageMatchCount })
+      : t("workspace:chatMatch");
   }
   if (input.matchKind === "project") {
-    return "Project match";
+    return t("workspace:projectMatch");
+  }
+  if (input.matchKind === "host") {
+    return "Computer match";
   }
   return null;
 }
@@ -379,24 +380,32 @@ function HighlightedText(props: { text: string; query: string; className?: strin
 }
 
 export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
+  const { t } = useTranslation();
+  const keepAwakeAvailable = useKeepAwakeState()?.available === true;
+
   const { activeTheme, resolvedTheme, setCodeThemeId, setTheme, theme } = useTheme();
   const [query, setQuery] = useState("");
   const [highlightedItemValue, setHighlightedItemValue] = useState<string | null>(null);
+  const legacyImportTargets = useMemo(
+    () =>
+      props.importTargets.filter(
+        (target) => target.provider !== "codex" && target.provider !== "claudeAgent",
+      ),
+    [props.importTargets],
+  );
+  const [importOtherAgents, setImportOtherAgents] = useState(false);
   const [importTargetId, setImportTargetId] = useState<ProviderInstanceId | null>(
-    props.importTargets[0]?.instanceId ?? null,
+    legacyImportTargets[0]?.instanceId ?? null,
   );
   const [importId, setImportId] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
-  // Derived fallback (no syncing effect): an unavailable provider renders as
-  // the first available one, and the user's pick resurfaces if it comes back.
+  // Derived fallback, no syncing effect: an unavailable provider renders as the first available one and the pick resurfaces if it returns.
   const importTarget =
-    props.importTargets.find((target) => target.instanceId === importTargetId) ??
-    props.importTargets[0] ??
+    legacyImportTargets.find((target) => target.instanceId === importTargetId) ??
+    legacyImportTargets[0] ??
     null;
-  const importProvider = importTarget?.provider ?? "codex";
-  // Error keyed to the query it was produced for: editing the query derives
-  // straight back to null with no state-clearing effect.
+  const importProvider = importTarget?.provider ?? "cursor";
   const [addProjectErrorState, setAddProjectErrorState] = useState<{
     query: string;
     message: string;
@@ -413,22 +422,24 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
     if (props.open) {
       return;
     }
-    // Timeout-0 keeps the reset writes asynchronous (the palette is already
-    // hidden), which keeps this component eligible for React Compiler.
+    // Timeout-0 keeps the reset writes asynchronous, which keeps this component eligible for React Compiler.
     const timeoutId = window.setTimeout(() => {
       setQuery("");
       setHighlightedItemValue(null);
-      setImportTargetId(props.importTargets[0]?.instanceId ?? null);
+      setImportTargetId(legacyImportTargets[0]?.instanceId ?? null);
+      setImportOtherAgents(false);
       setImportId("");
       setImportError(null);
       setIsImporting(false);
-      setAddProjectError(null);
+      setAddProjectErrorState(null);
       setIsAddingProject(false);
     }, 0);
     return () => window.clearTimeout(timeoutId);
-  }, [props.importTargets, props.open]);
+  }, [legacyImportTargets, props.open]);
 
   const platform = getNavigatorPlatform();
+  // Read before the query helpers: the compiler treats platform as mutated by each call, widening trimmedQuery's mutable range.
+  const isMac = isMacPlatform(platform);
   const trimmedQuery = query.trim();
   const unsupportedWindowsPath = isUnsupportedWindowsProjectPath(trimmedQuery, platform);
   const isBrowsing = trimmedQuery.length > 0 && isFilesystemBrowseQuery(trimmedQuery, platform);
@@ -469,8 +480,6 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
   const canBrowseUp = canBrowse && canNavigateUp(query);
 
   const matchedActions = isBrowsing ? [] : matchSidebarSearchActions(props.actions, query);
-  // Idle: "Quick actions" then "Settings", like the ⌘P menu. Searching: one flat
-  // "Actions" group so a query never has to guess which heading a hit sits under.
   const quickActions = query
     ? matchedActions
     : matchedActions.filter((action) => !SETTINGS_ACTION_IDS.has(action.id));
@@ -487,7 +496,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
       id: `theme-code:${resolvedTheme}:${option.id}`,
       type: "code-theme",
       label: option.label,
-      description: `Apply to the current ${resolvedTheme} theme slot.`,
+      description: t("workspace:applyToTheCurrentThemeSlot", { value0: resolvedTheme }),
       keywords: ["appearance", "theme", resolvedTheme, option.id],
       codeThemeId: option.id,
       variant: resolvedTheme,
@@ -503,8 +512,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
     query.trim().length > 0 &&
     (themeCommandItems.length > 0 || matchedCurrentThemes.length > 0);
   const matchedProjects = isBrowsing ? [] : matchSidebarSearchProjects(props.projects, query);
-  // Message bodies are only loaded for recently opened threads, so message
-  // matches for the rest come from the server's persisted history.
+  // Message bodies are only loaded for recently opened threads, so message matches for the rest come from the server's persisted history.
   const [debouncedThreadQuery] = useDebouncedValue(trimmedQuery, {
     wait: THREAD_SEARCH_DEBOUNCE_MS,
   });
@@ -533,10 +541,10 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
         : undefined,
     [serverThreadSearch, trimmedQuery],
   );
-  const matchedSettings = isBrowsing ? [] : rankSettingsSearchEntries(query, 12);
-  // Scoring normalizes and scans every message of every thread; keep it keyed
-  // on the thread set and query so highlight/keyboard/state re-renders and
-  // unrelated store flushes do not rescore the whole workspace.
+  const matchedSettings = isBrowsing
+    ? []
+    : rankSettingsSearchEntries(query, 12, { keepAwakeAvailable });
+  // Scoring scans every message of every thread; key it on the thread set and query so unrelated re-renders do not rescore the workspace.
   const matchedThreads = useMemo(
     () =>
       isBrowsing
@@ -551,17 +559,15 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
     matchedSettings.length > 0 ||
     matchedProjects.length > 0 ||
     matchedThreads.length > 0;
-  const importFieldLabel = importProvider === "codex" ? "Thread ID" : "Session ID";
+  const importFieldLabel = t("workspace:searchPalette_sessionId");
   const importPlaceholder =
-    importProvider === "claudeAgent"
-      ? "Paste a Claude session id"
-      : importProvider === "cursor"
-        ? "Paste a Cursor session id"
-        : importProvider === "droid"
-          ? "Paste a Droid session id"
-          : importProvider === "opencode"
-            ? "Paste an OpenCode session id"
-            : "Paste a Codex thread id";
+    importProvider === "cursor"
+      ? t("workspace:pasteACursorSessionId")
+      : importProvider === "droid"
+        ? t("workspace:pasteADroidSessionId")
+        : importProvider === "opencode"
+          ? t("workspace:pasteAnOpenCodeSessionId")
+          : t("workspace:pasteACodexThreadId");
 
   const hasHighlightedFolderItem =
     highlightedItemValue !== null && highlightedItemValue.startsWith("folder:");
@@ -580,7 +586,9 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
     exactBrowseEntry === null &&
     !isBrowseFetching;
 
-  const browseSubmitLabel = willCreateMissingFolder ? "Create & Add" : "Add";
+  const browseSubmitLabel = willCreateMissingFolder
+    ? t("workspace:createAdd")
+    : t("workspace:models_add");
 
   const resolveBrowseSubmitPath = (): string => {
     if (highlightedFolderPath) {
@@ -595,23 +603,19 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
   const submitBrowsePath = async () => {
     if (isAddingProject) return;
     if (trimmedQuery.length === 0 && !highlightedFolderPath) {
-      setAddProjectError("Enter a folder path.");
+      setAddProjectError(t("workspace:searchPalette_enterFolderPath"));
       return;
     }
     if (unsupportedWindowsPath) {
-      setAddProjectError("Windows paths are not supported on this platform.");
+      setAddProjectError(t("workspace:windowsPathsAreNotSupportedOnThisPlatform"));
       return;
     }
     if (!highlightedFolderPath && isExplicitRelativeProjectPath(trimmedQuery)) {
-      setAddProjectError(
-        "Relative paths are not supported. Use an absolute path or start with ~/.",
-      );
+      setAddProjectError(t("workspace:relativePathsAreNotSupportedUseAnAbsolutePath"));
       return;
     }
     setIsAddingProject(true);
     setAddProjectError(null);
-    // Promise chain instead of async/try-finally: React Compiler does not yet
-    // support try/finally, and it would skip optimizing this whole component.
     void Promise.resolve(
       props.onAddProjectPath(resolveBrowseSubmitPath(), {
         createIfMissing: willCreateMissingFolder,
@@ -621,14 +625,15 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
         props.onOpenChange(false);
       })
       .catch((cause: unknown) => {
-        setAddProjectError(cause instanceof Error ? cause.message : "Failed to add project.");
+        setAddProjectError(
+          cause instanceof Error ? cause.message : t("workspace:searchPalette_failedToAddProject"),
+        );
       })
       .finally(() => {
         setIsAddingProject(false);
       });
   };
 
-  const isMac = isMacPlatform(platform);
   const submitModifierLabel = isMac ? "⌘" : "Ctrl";
 
   const handleBrowseInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
@@ -666,7 +671,11 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
         props.onOpenChange(false);
       })
       .catch((error: unknown) => {
-        setImportError(error instanceof Error ? error.message : "Failed to import thread.");
+        setImportError(
+          error instanceof Error
+            ? error.message
+            : t("workspace:searchPalette_failedToImportThread"),
+        );
       })
       .finally(() => {
         setIsImporting(false);
@@ -688,7 +697,8 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
           if (action.id === "import-thread") {
             setImportError(null);
             setImportId("");
-            setImportTargetId(props.importTargets[0]?.instanceId ?? null);
+            setImportTargetId(legacyImportTargets[0]?.instanceId ?? null);
+            setImportOtherAgents(false);
             props.onModeChange("import");
             return;
           }
@@ -721,52 +731,83 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
 
   const normalizedSourceQuery = query.trim().toLowerCase();
   const importProjectsSources = IMPORT_PROJECTS_SOURCES.filter((source) =>
-    source.label.toLowerCase().includes(normalizedSourceQuery),
+    t(source.labelKey).toLowerCase().includes(normalizedSourceQuery),
   );
 
   return (
     <CommandDialog open={props.open} onOpenChange={props.onOpenChange}>
       <CommandDialogPopup className="max-w-lg rounded-3xl border-transparent before:rounded-[calc(var(--radius-3xl)-1px)] before:shadow-none dark:before:shadow-none">
-        {props.mode === "import" ? (
+        {props.mode === "import" && !importOtherAgents ? (
+          <ImportChatPanel
+            onBack={() => props.onModeChange("search")}
+            onClose={() => props.onOpenChange(false)}
+            onOpenThread={props.onOpenImportedThread}
+            onImportProjects={() => props.onImportProjects(["claudeAgent", "codex"])}
+            otherAgents={
+              legacyImportTargets.length > 0
+                ? {
+                    names: [
+                      ...new Set(
+                        legacyImportTargets.map(
+                          (target) => PROVIDER_DISPLAY_NAMES[target.provider],
+                        ),
+                      ),
+                    ].join(", "),
+                    open: () => {
+                      setImportError(null);
+                      setImportId("");
+                      setImportOtherAgents(true);
+                    },
+                  }
+                : null
+            }
+          />
+        ) : props.mode === "import" ? (
           <div className="flex flex-col overflow-hidden">
-            <div className="border-b border-border/70 px-4 py-3">
+            <div className="border-b border-border px-4 py-3">
               <div className="flex items-start gap-3">
                 <Button
                   size="icon"
                   variant="ghost"
                   className="-ml-1 mt-[-2px] size-8 shrink-0"
+                  aria-label={t("common:app_back")}
                   onClick={() => {
                     setImportError(null);
-                    props.onModeChange("search");
+                    setImportOtherAgents(false);
                   }}
                 >
                   <LuArrowLeft className="size-4" />
                 </Button>
                 <div>
                   <p className="text-ui-lg leading-snug font-medium text-foreground">
-                    Import thread from provider
+                    {t("workspace:searchPalette_importTitle")}
                   </p>
                   <p className="mt-1 text-ui leading-snug text-muted-foreground">
-                    Create a local app thread and resume it from an existing provider id.
+                    {t("workspace:searchPalette_importDescription")}
                   </p>
                 </div>
               </div>
             </div>
             <div className="space-y-4 px-4 py-4">
               <div className="space-y-2">
-                <p className="text-ui leading-snug font-medium text-muted-foreground">Provider</p>
+                <p className="text-ui leading-snug font-medium text-muted-foreground">
+                  {t("workspace:models_customModelProvider")}
+                </p>
                 <div
                   role="radiogroup"
-                  aria-label="Provider account"
+                  aria-label={t("workspace:providerAccount")}
                   className="grid max-h-44 grid-cols-1 gap-2 overflow-y-auto overscroll-contain pe-1 sm:grid-cols-2"
                   data-testid="import-target-options"
                 >
-                  {props.importTargets.map((target) => (
+                  {legacyImportTargets.map((target) => (
                     <Button
                       key={target.instanceId}
                       role="radio"
                       aria-checked={importTarget?.instanceId === target.instanceId}
-                      aria-label={`${target.label}, ${PROVIDER_DISPLAY_NAMES[target.provider]}`}
+                      aria-label={t("workspace:symbol2", {
+                        value0: target.label,
+                        value1: PROVIDER_DISPLAY_NAMES[target.provider],
+                      })}
                       className="h-auto min-h-11 w-full min-w-0 justify-start gap-2 rounded-lg px-3 py-2 text-left aria-checked:bg-muted aria-checked:hover:bg-muted/80 sm:h-auto sm:w-full"
                       variant="outline"
                       onClick={() => setImportTargetId(target.instanceId)}
@@ -781,9 +822,9 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                     </Button>
                   ))}
                 </div>
-                {props.importTargets.length === 0 ? (
+                {legacyImportTargets.length === 0 ? (
                   <p className="text-ui leading-snug text-muted-foreground">
-                    No connected providers expose chat import in this build.
+                    {t("workspace:noConnectedProvidersExposeChatImportInThisBuild")}
                   </p>
                 ) : null}
               </div>
@@ -796,7 +837,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                   nativeInput
                   placeholder={importPlaceholder}
                   value={importId}
-                  disabled={props.importTargets.length === 0}
+                  disabled={legacyImportTargets.length === 0}
                   onChange={(event) => setImportId(event.currentTarget.value)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter") {
@@ -806,17 +847,13 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                   }}
                 />
                 <p className="text-ui leading-snug text-muted-foreground">
-                  {importProvider === "claudeAgent"
-                    ? "Claude resumes a persisted session by session id."
-                    : importProvider === "cursor"
-                      ? "Cursor resumes a persisted session by session id."
-                      : importProvider === "droid"
-                        ? "Droid resumes a persisted session by session id."
-                        : importProvider === "opencode"
-                          ? "OpenCode resumes a persisted session by session id."
-                          : importProvider === "omp"
-                            ? "Oh My Pi resumes a persisted session by session id."
-                            : "Codex resumes a persisted thread by thread id."}
+                  {importProvider === "cursor"
+                    ? t("workspace:cursorResumesAPersistedSessionBySessionId")
+                    : importProvider === "droid"
+                      ? t("workspace:droidResumesAPersistedSessionBySessionId")
+                      : importProvider === "opencode"
+                        ? t("workspace:openCodeResumesAPersistedSessionBySessionId")
+                        : t("workspace:ohMyPiResumesAPersistedSessionBySession")}
                 </p>
               </div>
               {importError ? (
@@ -832,15 +869,17 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                     props.onOpenChange(false);
                   }}
                 >
-                  Cancel
+                  {t("common:form_cancel")}
                 </Button>
                 <Button
                   disabled={
-                    props.importTargets.length === 0 || importId.trim().length === 0 || isImporting
+                    legacyImportTargets.length === 0 || importId.trim().length === 0 || isImporting
                   }
                   onClick={submitImport}
                 >
-                  {isImporting ? "Importing..." : "Import"}
+                  {isImporting
+                    ? t("workspace:searchPalette_importing")
+                    : t("workspace:theme_import")}
                 </Button>
               </div>
             </div>
@@ -851,7 +890,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
               <Button
                 size="icon"
                 variant="ghost"
-                aria-label="Back to commands"
+                aria-label={t("workspace:backToCommands")}
                 className="size-7 shrink-0"
                 onClick={() => {
                   setQuery("");
@@ -863,7 +902,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
               <AutocompletePrimitive.Input
                 autoFocus
                 className={cn(PALETTE_INPUT_CLASS, "ps-2")}
-                placeholder="Import projects from…"
+                placeholder={t("workspace:importProjectsFrom")}
                 value={query}
                 onChange={(event) => setQuery(event.currentTarget.value)}
                 onKeyDown={(event) => {
@@ -878,7 +917,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
               {importProjectsSources.length > 0 ? (
                 <CommandGroup>
                   <CommandGroupLabel className={PALETTE_GROUP_LABEL_CLASS}>
-                    <span>Import projects</span>
+                    <span>{t("workspace:importProjects")}</span>
                   </CommandGroupLabel>
                   {importProjectsSources.map((source) => (
                     <CommandItem
@@ -902,7 +941,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                           />
                         ))}
                       </span>
-                      <span className={PALETTE_TEXT_CLASS}>{source.label}</span>
+                      <span className={PALETTE_TEXT_CLASS}>{t(source.labelKey)}</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -910,7 +949,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
             </CommandList>
             <CommandStatus className="p-0">
               {importProjectsSources.length === 0 ? (
-                <div className={PALETTE_STATUS_CLASS}>No matching import source.</div>
+                <div className={PALETTE_STATUS_CLASS}>{t("workspace:noMatchingImportSource")}</div>
               ) : null}
             </CommandStatus>
           </Command>
@@ -923,7 +962,6 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                 setHighlightedItemValue(typeof value === "string" ? value : null);
               }}
             >
-              {/* Bare input, no hairline: the header row IS the input, like ⌘P. */}
               <div className="relative">
                 <AutocompletePrimitive.Input
                   autoFocus
@@ -933,8 +971,8 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                   )}
                   placeholder={
                     isBrowsing
-                      ? "Enter project path (e.g. ~/projects/my-app)"
-                      : "Search chats or run a command"
+                      ? t("workspace:enterProjectPathEGProjectsMyApp")
+                      : t("workspace:searchChatsOrRunACommand")
                   }
                   value={query}
                   onChange={(event) => setQuery(event.currentTarget.value)}
@@ -958,8 +996,11 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                     onClick={() => void submitBrowsePath()}
                     title={
                       hasHighlightedFolderItem
-                        ? `${browseSubmitLabel} highlighted folder (${submitModifierLabel} Enter)`
-                        : `${browseSubmitLabel} (Enter)`
+                        ? t("workspace:highlightedFolderEnter", {
+                            value0: browseSubmitLabel,
+                            value1: submitModifierLabel,
+                          })
+                        : t("workspace:enter", { value0: browseSubmitLabel })
                     }
                   >
                     <span>{browseSubmitLabel}</span>
@@ -1008,46 +1049,49 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                   </CommandGroup>
                 ) : null}
 
-                {/* Recent threads lead when idle (mirrors the Ctrl+Tab switcher order);
-                    with a query the group turns into the thread matches. */}
                 {!isBrowsing && matchedThreads.length > 0 ? (
                   <CommandGroup>
                     <CommandGroupLabel className={PALETTE_GROUP_LABEL_CLASS}>
-                      <span>{query ? "Threads" : "Recent chats"}</span>
+                      <span>{query ? t("chat:views_threads") : t("workspace:recentChats")}</span>
                     </CommandGroupLabel>
                     {matchedThreads.map(({ id, matchKind, messageMatchCount, snippet, thread }) => {
                       const matchLabel = threadMatchLabel({ matchKind, messageMatchCount });
                       const normalizedQuery = trimmedQuery.replaceAll(/\s+/g, " ").toLowerCase();
                       const matchContext =
                         snippet ??
-                        (matchKind === "project"
-                          ? [
-                              ...new Set([
-                                thread.projectName,
-                                thread.projectRemoteName,
-                                thread.spaceName,
-                              ]),
-                            ]
-                              .filter((name) =>
-                                name
-                                  .trim()
-                                  .replaceAll(/\s+/g, " ")
-                                  .toLowerCase()
-                                  .includes(normalizedQuery),
-                              )
-                              .join(" · ")
-                          : null);
+                        (matchKind === "host"
+                          ? thread.host?.name
+                          : matchKind === "project"
+                            ? [
+                                ...new Set([
+                                  thread.projectName,
+                                  thread.projectRemoteName,
+                                  thread.spaceName,
+                                ]),
+                              ]
+                                .filter((name) =>
+                                  name
+                                    .trim()
+                                    .replaceAll(/\s+/g, " ")
+                                    .toLowerCase()
+                                    .includes(normalizedQuery),
+                                )
+                                .join(" · ")
+                            : null);
                       return (
                         <CommandItem
                           key={id}
                           value={id}
+                          disabled={thread.host?.unavailable}
                           className={cn(PALETTE_ITEM_CLASS, matchContext ? "py-1" : undefined)}
                           onMouseDown={(event) => {
                             event.preventDefault();
                           }}
                           onClick={() => {
+                            if (thread.host?.unavailable) return;
                             props.onOpenChange(false);
-                            props.onOpenThread(thread.id);
+                            if (thread.host) props.onOpenThread(thread.id, thread.host);
+                            else props.onOpenThread(thread.id);
                           }}
                         >
                           <span className="flex size-3.5 shrink-0 items-center justify-center">
@@ -1066,16 +1110,23 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                                   query={query}
                                 />
                               </div>
-                              {/* Keep the idle row compact; metadata search context appears below. */}
-                              <span className={PALETTE_META_CLASS}>{thread.projectName}</span>
+                              <span className={cn(PALETTE_META_CLASS, "flex min-w-0 gap-2")}>
+                                <span className="min-w-0 truncate">{thread.projectName}</span>
+                                {thread.host ? (
+                                  <span className="min-w-0 truncate" title={thread.host.name}>
+                                    <HighlightedText text={thread.host.name} query={query} />
+                                    {thread.host.unavailable ? " · Unavailable" : null}
+                                  </span>
+                                ) : null}
+                              </span>
                             </div>
                             {matchContext ? (
                               <div className="flex items-start gap-3">
-                                <div className="min-w-0 flex-1 line-clamp-1 text-ui-meta leading-4 text-muted-foreground/78">
+                                <div className="min-w-0 flex-1 line-clamp-1 text-ui-meta leading-4 text-[var(--color-text-foreground-tertiary)]">
                                   <HighlightedText text={matchContext} query={query} />
                                 </div>
                                 {matchLabel ? (
-                                  <span className="shrink-0 text-ui-meta leading-4 text-muted-foreground/58">
+                                  <span className="shrink-0 text-ui-meta leading-4 text-[var(--color-text-foreground-tertiary)]">
                                     {matchLabel}
                                   </span>
                                 ) : null}
@@ -1091,7 +1142,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                 {!isBrowsing && quickActions.length > 0 ? (
                   <CommandGroup>
                     <CommandGroupLabel className={PALETTE_GROUP_LABEL_CLASS}>
-                      <span>{query ? "Actions" : "Quick actions"}</span>
+                      <span>{query ? t("workspace:actions") : t("workspace:quickActions")}</span>
                     </CommandGroupLabel>
                     {quickActions.map(renderActionItem)}
                   </CommandGroup>
@@ -1100,7 +1151,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                 {!isBrowsing && settingsActions.length > 0 ? (
                   <CommandGroup>
                     <CommandGroupLabel className={PALETTE_GROUP_LABEL_CLASS}>
-                      <span>Settings</span>
+                      <span>{t("workspace:toast_settings")}</span>
                     </CommandGroupLabel>
                     {settingsActions.map(renderActionItem)}
                   </CommandGroup>
@@ -1109,13 +1160,13 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                 {matchedSettings.length > 0 ? (
                   <CommandGroup>
                     <CommandGroupLabel className={PALETTE_GROUP_LABEL_CLASS}>
-                      <span>Settings</span>
+                      <span>{t("workspace:toast_settings")}</span>
                     </CommandGroupLabel>
                     {matchedSettings.map((entry) =>
                       renderActionItem({
                         id: `setting:${entry.id}`,
-                        label: entry.title,
-                        description: entry.keywords,
+                        label: settingsSearchEntryTitle(entry),
+                        description: settingsSearchEntryDescription(entry),
                         metaLabel: settingsSectionLabel(entry.section),
                         icon: SettingsIcon,
                         run: () => {
@@ -1130,42 +1181,50 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                 {!isBrowsing && matchedProjects.length > 0 ? (
                   <CommandGroup>
                     <CommandGroupLabel className={PALETTE_GROUP_LABEL_CLASS}>
-                      <span>Projects</span>
+                      <span>{t("workspace:sections_projects")}</span>
                     </CommandGroupLabel>
                     {matchedProjects.map(({ id, project }) => (
                       <CommandItem
                         key={id}
                         value={id}
+                        disabled={project.host?.unavailable}
                         className={PALETTE_ITEM_CLASS}
                         onMouseDown={(event) => {
                           event.preventDefault();
                         }}
                         onClick={() => {
+                          if (project.host?.unavailable) return;
                           props.onOpenChange(false);
-                          props.onOpenProject(project.id);
+                          if (project.host) props.onOpenProject(project.id, project.host);
+                          else props.onOpenProject(project.id);
                         }}
                       >
-                        {project.appearance ? (
-                          <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
-                            <ProjectSidebarIcon
-                              cwd={project.cwd}
-                              expanded
-                              appearance={project.appearance}
-                              glyphClassName="size-3.5"
-                            />
-                          </span>
-                        ) : (
-                          <FolderOpenIcon className={PALETTE_ICON_CLASS} />
-                        )}
-                        <span className={PALETTE_TEXT_CLASS}>
-                          {project.name || "Untitled project"}
+                        <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
+                          <ProjectSidebarIcon
+                            cwd={project.cwd}
+                            expanded
+                            appearance={project.appearance}
+                            glyphClassName="size-3.5"
+                          />
                         </span>
-                        {/* Opening a project from here can switch Space, so the destination
-                            is worth naming; the path is what identifies the project. */}
-                        <span className={PALETTE_META_CLASS}>
-                          {project.spaceName
-                            ? `${project.spaceName} · ${project.cwd}`
-                            : project.cwd}
+                        <span className={PALETTE_TEXT_CLASS}>
+                          {project.name || t("workspace:searchPalette_untitledProject")}
+                        </span>
+                        <span className={cn(PALETTE_META_CLASS, "flex min-w-0 gap-2")}>
+                          {project.host ? (
+                            <span className="min-w-0 truncate" title={project.host.name}>
+                              <HighlightedText text={project.host.name} query={query} />
+                              {project.host.unavailable ? " · Unavailable" : null}
+                            </span>
+                          ) : null}
+                          <span className="min-w-0 truncate">
+                            {project.spaceName
+                              ? t("common:symbol9", {
+                                  value0: project.spaceName,
+                                  value1: project.cwd,
+                                })
+                              : project.cwd}
+                          </span>
                         </span>
                       </CommandItem>
                     ))}
@@ -1177,7 +1236,7 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                     {themeCommandItems.length > 0 ? (
                       <CommandGroup>
                         <CommandGroupLabel className={PALETTE_GROUP_LABEL_CLASS}>
-                          <span>Configure</span>
+                          <span>{t("workspace:searchPalette_sectionConfigure")}</span>
                         </CommandGroupLabel>
                         {themeCommandItems.map((themeCommandItem) => {
                           const ThemeIcon = THEME_MODE_ICONS[themeCommandItem.mode];
@@ -1213,7 +1272,11 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                     {matchedCurrentThemes.length > 0 ? (
                       <CommandGroup>
                         <CommandGroupLabel className={PALETTE_GROUP_LABEL_CLASS}>
-                          <span>{resolvedTheme === "dark" ? "Dark themes" : "Light themes"}</span>
+                          <span>
+                            {resolvedTheme === "dark"
+                              ? t("workspace:searchPalette_darkThemes")
+                              : t("workspace:searchPalette_lightThemes")}
+                          </span>
                         </CommandGroupLabel>
                         {matchedCurrentThemes.map((themeItem) => {
                           const seed =
@@ -1244,8 +1307,8 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                               <span className={PALETTE_TEXT_CLASS}>{themeItem.label}</span>
                               <span className={PALETTE_META_CLASS}>
                                 {resolvedTheme === "dark"
-                                  ? "Dark color theme"
-                                  : "Light color theme"}
+                                  ? t("workspace:searchPalette_darkColorTheme")
+                                  : t("workspace:searchPalette_lightColorTheme")}
                               </span>
                               <span
                                 className="flex size-3.5 shrink-0 items-center justify-center"
@@ -1263,25 +1326,25 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                   </>
                 ) : null}
               </CommandList>
-              {/* Status copy and banners live outside the listbox: assistive
-                  tech treats listbox children as options, so anything that is
-                  not selectable goes in this polite live region instead. */}
+              {/* Status copy goes in a polite live region because assistive tech treats listbox children as selectable options. */}
               <CommandStatus className="p-0">
                 {isBrowsing ? (
                   unsupportedWindowsPath ? (
                     <div className={PALETTE_STATUS_CLASS}>
-                      Windows paths are not supported on this platform.
+                      {t("workspace:windowsPathsAreNotSupportedOnThisPlatform")}
                     </div>
                   ) : (
                     <>
                       {!canBrowseUp && filteredBrowseEntries.length === 0 && !isBrowseFetching ? (
-                        <div className={PALETTE_STATUS_CLASS}>No matching folders.</div>
+                        <div className={PALETTE_STATUS_CLASS}>
+                          {t("workspace:searchPalette_noMatchingFolders")}
+                        </div>
                       ) : null}
                       {willCreateMissingFolder ? (
                         <div className="palette-row squircle mx-3 mb-2 rounded-lg border border-dashed border-[color:var(--color-border)] px-3 py-2 text-ui text-muted-foreground">
-                          Press Enter to create{" "}
-                          <span className="text-foreground">{trimmedQuery}</span> and add it as a
-                          project.
+                          {t("workspace:pressEnterToCreate")}{" "}
+                          <span className="text-foreground">{trimmedQuery}</span>{" "}
+                          {t("workspace:andAddItAsAProject")}
                         </div>
                       ) : null}
                       {addProjectError ? (
@@ -1292,21 +1355,23 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                       <div className={cn(PALETTE_STATUS_CLASS, "flex justify-between gap-3")}>
                         <span>
                           {isAddingProject
-                            ? "Adding project..."
-                            : "Type a path, ↑↓ to navigate folders."}
+                            ? t("workspace:projectPicker_addingProject")
+                            : t("workspace:typeAPathToNavigateFolders")}
                         </span>
                         <span>
                           {hasHighlightedFolderItem
-                            ? `Enter to open · ${submitModifierLabel}+Enter to add`
+                            ? t("workspace:enterToOpenEnterToAdd", {
+                                value0: submitModifierLabel,
+                              })
                             : hasHighlightedBrowseItem
-                              ? "Enter to go up"
-                              : "Enter to add project"}
+                              ? t("workspace:searchPalette_enterToGoUp")
+                              : t("workspace:searchPalette_enterToAddProject")}
                         </span>
                       </div>
                     </>
                   )
                 ) : !hasSearchResults ? (
-                  <div className={PALETTE_STATUS_CLASS}>No results.</div>
+                  <div className={PALETTE_STATUS_CLASS}>{t("workspace:noResults")}</div>
                 ) : null}
               </CommandStatus>
             </Command>

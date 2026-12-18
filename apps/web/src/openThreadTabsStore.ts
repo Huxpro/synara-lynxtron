@@ -1,9 +1,4 @@
-// FILE: openThreadTabsStore.ts
-// Purpose: Persist which threads are open as tabs, in tab order. The single source of
-//          truth for "open threads": the chat header strip and the editor rail both read
-//          it; the active tab is never stored (it is always the thread on screen).
-// Layer: UI state store
-// Exports: useOpenThreadTabsStore
+import { executionStorage } from "./lib/hosts/executionStorage";
 
 import type { ThreadId } from "@synara/contracts";
 import { create } from "zustand";
@@ -27,20 +22,18 @@ interface OpenThreadTabsStoreState {
 }
 
 const OPEN_THREAD_TABS_STORAGE_KEY = "synara:open-thread-tabs:v1";
-// The editor rail's own per-project chat tabs, which this store replaced. Not migrated
-// (the rail's tabs were a subset of the threads on screen); dropped on the first write.
 const LEGACY_EDITOR_RAIL_CHAT_TABS_STORAGE_KEY = "synara.editor.railChatTabsByProjectId";
 
 function createOpenThreadTabsStorage(): StateStorage {
   return {
-    getItem: (name) => localStorage.getItem(name),
+    getItem: (name) => executionStorage.getItem(name),
     setItem: (name, value) => {
-      localStorage.setItem(name, value);
-      localStorage.removeItem(LEGACY_EDITOR_RAIL_CHAT_TABS_STORAGE_KEY);
+      executionStorage.setItem(name, value);
+      executionStorage.removeItem(LEGACY_EDITOR_RAIL_CHAT_TABS_STORAGE_KEY);
     },
     removeItem: (name) => {
-      localStorage.removeItem(name);
-      localStorage.removeItem(LEGACY_EDITOR_RAIL_CHAT_TABS_STORAGE_KEY);
+      executionStorage.removeItem(name);
+      executionStorage.removeItem(LEGACY_EDITOR_RAIL_CHAT_TABS_STORAGE_KEY);
     },
   };
 }

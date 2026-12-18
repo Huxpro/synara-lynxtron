@@ -286,14 +286,16 @@ export async function fetchThreadCompletionAssistantSummary(
   threadId: string,
 ): Promise<string | null> {
   "background only";
-  const [{ summarizeTaskCompletionAssistantMessage }, { readThreadDetailOnce }] = await Promise.all(
-    [
-      import(/* webpackMode: "eager" */ "@synara-web/notifications/taskCompletion.logic"),
-      import(/* webpackMode: "eager" */ "./threadDetailRead.lynx"),
-    ],
-  );
+  const [{ readTurnReply }, { readThreadDetailOnce }] = await Promise.all([
+    import(/* webpackMode: "eager" */ "@synara-web/notifications/taskCompletion.logic"),
+    import(/* webpackMode: "eager" */ "./threadDetailRead.lynx"),
+  ]);
   const read = await readThreadDetailOnce(threadId);
-  return read ? summarizeTaskCompletionAssistantMessage(read.thread) : null;
+  const turnId = read?.thread.latestTurn?.turnId;
+  if (!read || !turnId) return null;
+  // Upstream's reader for a settled turn's reply (v2.1.0): its summary once the text is here.
+  const reply = readTurnReply(read.thread, turnId);
+  return reply.kind === "arrived" ? reply.assistantSummary : null;
 }
 
 export async function fetchThreadRecapSummary(

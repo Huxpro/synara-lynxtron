@@ -1,9 +1,3 @@
-// FILE: providerModelDiscoveryCache.test.ts
-// Purpose: Locks the shared model discovery cache semantics: fresh hits,
-//          stale-while-revalidate, single-flight, project isolation, failure
-//          replay, the timeout ceiling, and detachment from caller interrupts.
-// Layer: Server provider tests
-
 import type { ProviderListModelsResult } from "@synara/contracts";
 import { Deferred, Effect, Exit, Fiber } from "effect";
 import { describe, expect, it } from "vitest";
@@ -85,20 +79,25 @@ describe("makeProviderModelDiscoveryCache", () => {
       source: "opencode-cli",
       cached: false,
     };
+    const refreshGate = Deferred.makeUnsafe<void>();
     let calls = 0;
-    const discover = Effect.sync(() => {
+    const discover = Effect.gen(function* () {
       calls += 1;
-      return calls === 1 ? CATALOG : refreshed;
+      if (calls === 1) return CATALOG;
+      yield* Deferred.await(refreshGate);
+      return refreshed;
     });
 
     await Effect.runPromise(cache.lookup(KEY, discover));
     clock.advance(5_000);
     const stale = await Effect.runPromise(cache.lookup(KEY, discover));
-    await flush();
-    const afterRefresh = await Effect.runPromise(cache.lookup(KEY, discover));
 
     expect(stale.models).toEqual(CATALOG.models);
     expect(stale.cached).toBe(true);
+    await expect.poll(() => calls).toBe(2);
+    Deferred.doneUnsafe(refreshGate, Effect.void);
+    await Effect.runPromise(cache.lookup(KEY, discover, "if-stale"));
+    const afterRefresh = await Effect.runPromise(cache.lookup(KEY, discover));
     expect(afterRefresh.models).toEqual(refreshed.models);
     expect(calls).toBe(2);
   });
@@ -157,7 +156,6 @@ describe("makeProviderModelDiscoveryCache", () => {
         concurrency: "unbounded",
       }),
     );
-    // Detached discovery may start after the next timer tick on a busy runner.
     await expect.poll(() => calls).toBe(1);
     expect((await Effect.runPromise(cache.lookup(KEY, discover))).models).toEqual(CATALOG.models);
     Deferred.doneUnsafe(gate, Effect.void);
@@ -243,6 +241,30 @@ describe("makeProviderModelDiscoveryCache", () => {
     expect(calls).toBe(2);
   });
 
+  it("does not reuse a catalog after the provider config file changes", async () => {
+    const cache = makeProviderModelDiscoveryCache<ProviderAdapterRequestError>();
+    const renamed = { ...CATALOG, models: [{ slug: "renamed-model", name: "Renamed model" }] };
+    let calls = 0;
+    const discover = Effect.sync(() => {
+      calls += 1;
+      return calls === 1 ? CATALOG : renamed;
+    });
+
+    await Effect.runPromise(cache.lookup({ ...KEY, configFingerprint: "config-v1" }, discover));
+    const cachedRead = await Effect.runPromise(
+      cache.lookup({ ...KEY, configFingerprint: "config-v1" }, discover),
+    );
+    expect(cachedRead.cached).toBe(true);
+    expect(calls).toBe(1);
+
+    const refreshed = await Effect.runPromise(
+      cache.lookup({ ...KEY, configFingerprint: "config-v2" }, discover),
+    );
+    expect(refreshed.models).toEqual(renamed.models);
+    expect(refreshed.cached).toBe(false);
+    expect(calls).toBe(2);
+  });
+
   it("replays a failure briefly instead of re-spawning discovery", async () => {
     const clock = makeClock();
     const cache = makeProviderModelDiscoveryCache<ProviderAdapterRequestError>({
@@ -294,6 +316,65 @@ describe("makeProviderModelDiscoveryCache", () => {
     expect(recovered.models).toEqual(CATALOG.models);
     expect(cache.size()).toBe(1);
   });
+
+  it("retries a fallback catalog after the failure window without persisting it", async () => {
+    const clock = makeClock();
+    const snapshots: Array<ReadonlyArray<PersistedModelCatalogEntryInput>> = [];
+    const cache = makeProviderModelDiscoveryCache<ProviderAdapterRequestError>({
+      now: clock.now,
+      failureTtlMs: 1_000,
+      onCatalogsChanged: (entries) => snapshots.push(entries),
+    });
+    const fallback = {
+      ...CATALOG,
+      models: [{ slug: "fallback", name: "Fallback" }],
+      degraded: true,
+    };
+    let calls = 0;
+    const discover = Effect.sync(() => (++calls === 1 ? fallback : CATALOG));
+
+    expect(await Effect.runPromise(cache.lookup(KEY, discover))).toEqual(fallback);
+    expect(await Effect.runPromise(cache.lookup(KEY, discover))).toEqual(fallback);
+    expect(snapshots).toEqual([]);
+    expect(cache.size()).toBe(0);
+    clock.advance(1_001);
+    expect(await Effect.runPromise(cache.lookup(KEY, discover))).toEqual(CATALOG);
+    expect(calls).toBe(2);
+    expect(snapshots.at(-1)?.[0]?.result).toEqual(CATALOG);
+  });
+
+  it.each(["if-stale", "now"] as const)(
+    "keeps the last good catalog through degraded %s refreshes and cooldown",
+    async (refresh) => {
+      const clock = makeClock();
+      const snapshots: Array<ReadonlyArray<PersistedModelCatalogEntryInput>> = [];
+      const cache = makeProviderModelDiscoveryCache<ProviderAdapterRequestError>({
+        now: clock.now,
+        freshTtlMs: 1_000,
+        failureTtlMs: 10_000,
+        onCatalogsChanged: (entries) => snapshots.push(entries),
+      });
+      await Effect.runPromise(cache.lookup(KEY, Effect.succeed(CATALOG)));
+      clock.advance(61_000);
+      let calls = 0;
+      const discover = Effect.sync(() => {
+        calls += 1;
+        return { ...CATALOG, models: [], degraded: true };
+      });
+
+      const expected = { ...CATALOG, cached: true };
+      expect(await Effect.runPromise(cache.lookup(KEY, discover, refresh))).toEqual(expected);
+      expect(await Effect.runPromise(cache.lookup(KEY, discover, refresh))).toEqual(expected);
+      expect(await Effect.runPromise(cache.lookup(KEY, discover))).toEqual(expected);
+      expect(calls).toBe(1);
+      expect(snapshots).toHaveLength(1);
+      expect(cache.size()).toBe(1);
+      clock.advance(10_001);
+      expect(await Effect.runPromise(cache.lookup(KEY, Effect.succeed(CATALOG), refresh))).toEqual(
+        CATALOG,
+      );
+    },
+  );
 
   it.each(["rejected", "degraded"])(
     "honors cooldown after a %s refresh with a stale catalog",
@@ -351,7 +432,6 @@ describe("makeProviderModelDiscoveryCache", () => {
     await Effect.runPromise(cache.lookup(KEY, discover));
     clock.advance(5_000);
     await Effect.runPromise(cache.lookup(KEY, discover));
-    // A timer turn does not prove detached revalidation has finished.
     await expect.poll(() => cache.size()).toBe(0);
     const results = await Effect.runPromise(
       Effect.all([cache.lookup(KEY, discover), cache.lookup(KEY, discover)], {
@@ -457,7 +537,6 @@ describe("makeProviderModelDiscoveryCache", () => {
       onCatalogsChanged: (entries) => snapshots.push(entries),
     });
 
-    // Dead entries are dropped at hydration and the file is rewritten empty.
     expect(snapshots).toEqual([[]]);
     let calls = 0;
     const discover = Effect.sync(() => {
@@ -493,7 +572,6 @@ describe("makeProviderModelDiscoveryCache", () => {
       },
     ]);
 
-    // An authoritative empty result removes the stored catalog and emits.
     clock.advance(60 * 60_000);
     const empty = Effect.succeed({ ...CATALOG, models: [] });
     await Effect.runPromise(cache.lookup(KEY, empty));
@@ -502,8 +580,6 @@ describe("makeProviderModelDiscoveryCache", () => {
     expect(cache.size()).toBe(0);
     expect(snapshots.at(-1)).toEqual([]);
 
-    // The empty result replays as a short-lived failure entry; wait it out,
-    // re-store, then clear() emits the emptied snapshot.
     clock.advance(31_000);
     await Effect.runPromise(cache.lookup(KEY, discover));
     await flush();

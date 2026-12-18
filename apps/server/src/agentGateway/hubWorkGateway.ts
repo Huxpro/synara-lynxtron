@@ -1,5 +1,8 @@
 import type { ProjectId } from "@synara/contracts";
-import type { AgentGatewayOperationRepositoryShape } from "./Services/AgentGatewayOperationRepository";
+import {
+  isTerminalAgentGatewayOperationStatus,
+  type AgentGatewayOperationRepositoryShape,
+} from "./Services/AgentGatewayOperationRepository";
 import type { ProjectionThreadMessageRepositoryShape } from "../persistence/Services/ProjectionThreadMessages";
 import type { ProjectionTurnRepositoryShape } from "../persistence/Services/ProjectionTurns";
 import {
@@ -17,17 +20,31 @@ import type { GitCoreShape } from "../git/Services/GitCore";
 import type { QueuedTurnPromotionRepositoryShape } from "../persistence/Services/QueuedTurnPromotions";
 import type { ServerConfigShape } from "../config";
 import { LOCAL_LOOPBACK_ATTACHMENT_PRINCIPAL } from "../managedAttachmentPrincipal";
+import {
+  checkServerAltoDecision,
+  altoRefusal,
+  isServerMatesEnabled,
+  MATES_SUBSCRIPTION_REQUIRED_MESSAGE,
+  MATES_UNAVAILABLE_MESSAGE,
+  requiresServerAlto,
+} from "../mates/matesGate";
+import { currentProEntitlement } from "../proEntitlementRegistry";
 import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery";
 import type { HubWorkRepositoryShape } from "../persistence/Services/HubWorkRepository";
 import type { ManagedAttachmentRepositoryShape } from "../persistence/Services/ManagedAttachments";
 import type { ProjectAgentRepositoryShape } from "../persistence/Services/ProjectAgentRepository";
-import { isServerGroupsEnabled } from "../projectAgent/groupsBetaGate";
+import { ProjectAgentServiceError } from "../projectAgent/Errors";
+import { GROUPS_BETA_ONLY_MESSAGE, isServerGroupsEnabled } from "../projectAgent/groupsBetaGate";
 import { makeHubWorkService } from "../projectAgent/hubWorkService";
 import type { ProjectAgentServiceShape } from "../projectAgent/Services/ProjectAgentService";
 import type { makeCreateThreadsHandler } from "./creationCoordinator";
 import { stableGatewayDigest } from "./creationUtils";
 import { cloneDelegatedAttachments } from "./delegatedAttachments";
-import { renderHubWorkPrompt, resolveHubWorkSource } from "./hubWorkSource";
+import {
+  renderHubWorkPrompt,
+  resolveHubWorkSource,
+  type HubWorkDelegatedSources,
+} from "./hubWorkSource";
 import { mcpToolResultError, mcpToolResultJson } from "./protocol";
 import { errorText, readStringArg, ToolInputError } from "./toolInput";
 import {
@@ -54,13 +71,50 @@ export function makeHubWorkGateway(dependencies: {
   readonly attachments: ManagedAttachmentRepositoryShape;
   readonly serverConfig: ServerConfigShape;
   readonly createThreads: CreateThreads;
+  readonly delegatedSources?: HubWorkDelegatedSources;
+  readonly isMateProject?: (projectId: ProjectId) => Effect.Effect<boolean>;
+  readonly ownerNote?: (input: {
+    readonly callerThreadId: ThreadId;
+    readonly projectIds: readonly ProjectId[];
+  }) => Effect.Effect<string | null>;
+  readonly selfStartRefusal?: (input: {
+    readonly callerThreadId: ThreadId;
+    readonly callerTurnId: string | null;
+    readonly sourceMessageIds: readonly string[];
+  }) => Effect.Effect<string | null>;
 }) {
   const { repository, projectAgentRepository, projectAgentService, snapshotQuery } = dependencies;
+  const isMateProject = (projectId: ProjectId) =>
+    dependencies.isMateProject?.(projectId) ?? Effect.succeed(false);
+
+  const requireMateWorkAccess = (mateHub: boolean) =>
+    Effect.gen(function* () {
+      if (!mateHub) return;
+      if (!isServerMatesEnabled()) {
+        return yield* Effect.fail(
+          new ProjectAgentServiceError({ message: MATES_UNAVAILABLE_MESSAGE, code: "forbidden" }),
+        );
+      }
+      const decision = requiresServerAlto()
+        ? yield* Effect.promise(checkServerAltoDecision)
+        : "pro";
+      if (decision !== "pro") {
+        return yield* Effect.fail(
+          new ProjectAgentServiceError({
+            message: altoRefusal(MATES_SUBSCRIPTION_REQUIRED_MESSAGE, decision).message,
+            code: "forbidden",
+          }),
+        );
+      }
+    });
+
   const service = makeHubWorkService({
     repository,
     projectAgentRepository,
     projectAgentService,
     snapshotQuery,
+    assertMayAdmitFollowup: (projectId) =>
+      isMateProject(projectId).pipe(Effect.flatMap(requireMateWorkAccess)),
     ...(dependencies.messages ? { messages: dependencies.messages } : {}),
     ...(dependencies.commandReceipts ? { commandReceipts: dependencies.commandReceipts } : {}),
     ...(dependencies.queuedTurnPromotions
@@ -70,11 +124,14 @@ export function makeHubWorkGateway(dependencies: {
   const principalFor = (context: ToolContext) =>
     projectAgentService.resolvePrincipalForThread(ThreadId.makeUnsafe(context.callerThreadId));
 
+  const canStartMateWork = () =>
+    isServerMatesEnabled() && (!requiresServerAlto() || currentProEntitlement().pro);
+
   const assertWorkAuthority = (record: HubWorkRecord) =>
     Effect.gen(function* () {
       if (!isServerGroupsEnabled())
         return yield* Effect.fail(
-          new GatewayToolError("capability_denied", "Hubs are available in Synara Beta."),
+          new GatewayToolError("capability_denied", GROUPS_BETA_ONLY_MESSAGE),
         );
       const config = yield* projectAgentRepository.getConfig(record.projectId);
       const current = yield* repository.get(record.id);
@@ -110,17 +167,14 @@ export function makeHubWorkGateway(dependencies: {
         callerTurnId: `hub-work:${record.id}`,
         operationKind: "create_threads",
       });
-      return (
-        operation !== null && operation.status !== "failed" && operation.status !== "completed"
-      );
+      return operation !== null && !isTerminalAgentGatewayOperationStatus(operation.status);
     });
 
-  const start = (record: HubWorkRecord) =>
+  const start = (record: HubWorkRecord, mateHub: boolean) =>
     Effect.gen(function* () {
-      // A started worker may still exist while its link transaction is rolled back.
-      // Keep its reservation until the creation ledger confirms cleanup; replaying a
-      // nonterminal saga here would also block the scanner waiting for that saga.
+      // A started worker may outlive a rolled-back link; keep its reservation until cleanup is confirmed, or the scanner blocks.
       if (yield* hasUnfinishedCreation(record)) return;
+      if (mateHub && !canStartMateWork()) return;
       const spec = record.creationSpec;
       const result = yield* dependencies.createThreads(
         {
@@ -141,6 +195,7 @@ export function makeHubWorkGateway(dependencies: {
         {
           kind: "hub-work",
           inheritedRuntimeMode: spec.inheritedRuntimeMode,
+          allowWorktreeEscalation: mateHub,
           workItemId: record.id,
           batchId: `hub-work-batch:${stableGatewayDigest({ projectId: record.projectId, scopeKey: record.scopeKey }, 40)}`,
           callerThreadId: record.sourceThreadId,
@@ -186,18 +241,34 @@ export function makeHubWorkGateway(dependencies: {
       )
         return;
       const records = yield* repository.list(projectId);
-      for (const record of records.filter(
+      const pendingStarts = records.filter(
         (item) => item.state === "starting" && item.workerThreadId === null,
-      ))
-        yield* start(record);
-      let claimed = yield* service.claimNext(projectId);
-      while (claimed) {
-        yield* start(claimed);
-        claimed = yield* service.claimNext(projectId);
+      );
+      if (!pendingStarts.length && !records.some((item) => item.state === "queued")) return;
+      const mateHub = yield* isMateProject(projectId);
+      const canStart = () => !mateHub || canStartMateWork();
+      if (!canStart()) return;
+      if (pendingStarts.length > 0) {
+        yield* Effect.forEach(pendingStarts, (record) => start(record, mateHub), {
+          concurrency: Math.min(pendingStarts.length, 4),
+          discard: true,
+        });
+      }
+      while (canStart()) {
+        const wave: HubWorkRecord[] = [];
+        while (canStart()) {
+          const claimed = yield* service.claimNext(projectId);
+          if (!claimed) break;
+          wave.push(claimed);
+        }
+        if (wave.length === 0) break;
+        yield* Effect.forEach(wave, (record) => start(record, mateHub), {
+          concurrency: Math.min(wave.length, 4),
+          discard: true,
+        });
       }
     });
 
-  // SQL owns capacity. A damaged Hub must not stop every other Hub's queue.
   const tick = Effect.gen(function* () {
     if (!isServerGroupsEnabled()) return;
     const configs = yield* projectAgentRepository.listConfigs();
@@ -215,6 +286,13 @@ export function makeHubWorkGateway(dependencies: {
       if (!isServerGroupsEnabled()) return null;
       const principal = yield* principalFor(context);
       if (principal.kind !== "coordinator") return null;
+      if (input.resumeCreatorOnComplete) {
+        return yield* Effect.fail(
+          new ToolInputError("Hub coordinators receive results through Hub work reports."),
+        );
+      }
+      const mateHub = yield* isMateProject(principal.projectId);
+      yield* requireMateWorkAccess(mateHub);
       yield* context.assertCallerTurnActive();
       const sourcesByTask = yield* Effect.forEach(input.threads, (spec) =>
         resolveHubWorkSource({
@@ -227,11 +305,22 @@ export function makeHubWorkGateway(dependencies: {
           ...(spec.contextMessageIds !== undefined
             ? { contextMessageIds: spec.contextMessageIds }
             : {}),
+          ...(dependencies.delegatedSources
+            ? { delegatedSources: dependencies.delegatedSources }
+            : {}),
         }),
       );
       const sourceMessages = [
         ...new Map(sourcesByTask.flat().map((message) => [message.messageId, message])).values(),
       ];
+      if (mateHub && dependencies.selfStartRefusal) {
+        const refusal = yield* dependencies.selfStartRefusal({
+          callerThreadId: ThreadId.makeUnsafe(context.callerThreadId),
+          callerTurnId: context.callerTurnId,
+          sourceMessageIds: sourceMessages.map((message) => message.messageId),
+        });
+        if (refusal) return yield* Effect.fail(new ToolInputError(refusal));
+      }
       const caller = yield* snapshotQuery.getThreadShellById(
         ThreadId.makeUnsafe(context.callerThreadId),
       );
@@ -245,34 +334,63 @@ export function makeHubWorkGateway(dependencies: {
         );
         if (Option.isNone(project))
           return yield* Effect.fail(new ToolInputError("Target project was not found."));
-        // Repository workers default to isolated worktrees; a Hub's general workspace stays local.
         const repositoryContext =
-          spec.environment === undefined && project.value.kind === "project"
+          spec.environment === "worktree" ||
+          (spec.environment === undefined && project.value.kind === "project")
             ? yield* dependencies.git.readBranchContext(project.value.workspaceRoot)
             : null;
+        if (spec.environment === "worktree" && !repositoryContext?.isRepo)
+          return yield* Effect.fail(
+            new ToolInputError(
+              "Worktree workers require a Git repository. Pass its projectId or use environment: local.",
+            ),
+          );
         const environment = spec.environment ?? (repositoryContext?.isRepo ? "worktree" : "local");
+        const mateTaskRuntimeMode =
+          mateHub && environment === "worktree" && spec.runtimeMode === undefined
+            ? ("full-access" as const)
+            : undefined;
         tasks.push({
           spec: {
             ...spec,
             environment,
-            ...(spec.runtimeMode === undefined ? { inheritedRuntimeMode } : {}),
+            ...(mateTaskRuntimeMode ? { runtimeMode: mateTaskRuntimeMode } : {}),
+            ...(spec.runtimeMode === undefined && !mateTaskRuntimeMode
+              ? { inheritedRuntimeMode }
+              : {}),
             contextMessageIds: sourcesByTask[taskIndex]!.map((message) => message.messageId),
           },
         });
       }
+      const delegatedSourceMessageIds = new Set(
+        mateHub
+          ? sourceMessages
+              .filter((message) => message.threadId !== context.callerThreadId)
+              .map((message) => message.messageId as string)
+          : [],
+      );
       const result = yield* service.submit({
+        ...(delegatedSourceMessageIds.size > 0 ? { delegatedSourceMessageIds } : {}),
         callerThreadId: ThreadId.makeUnsafe(context.callerThreadId),
         ...(context.callerTurnId ? { callerTurnId: TurnId.makeUnsafe(context.callerTurnId) } : {}),
         requestId: input.requestId,
         sourceMessages,
         tasks,
       });
+      const ownerNote =
+        mateHub && dependencies.ownerNote && !result.replayed
+          ? yield* dependencies.ownerNote({
+              callerThreadId: ThreadId.makeUnsafe(context.callerThreadId),
+              projectIds: [...new Set(result.items.map((item) => item.targetProjectId))],
+            })
+          : null;
       return mcpToolResultJson({
         requestId: input.requestId,
         replayed: result.replayed,
         acceptedCount: result.items.length,
         status: "accepted",
         workItems: result.items.map(hubWorkItem),
+        ...(ownerNote ? { note: ownerNote } : {}),
       });
     }).pipe(Effect.catch((error) => Effect.succeed(mcpToolResultError(errorText(error)))));
 

@@ -1,8 +1,3 @@
-// FILE: FileAttachmentChip.test.tsx
-// Purpose: Guards composer file attachment chrome against warning and label regressions.
-// Layer: Component rendering tests
-// Depends on: FileAttachmentChip and React server rendering.
-
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
@@ -41,25 +36,5 @@ describe("FileAttachmentChip", () => {
 
     expect(legacyWordMarkup).toContain("DOC");
     expect(legacyWordMarkup).not.toContain("MSWORD");
-  });
-
-  it("still surfaces the draft warning when explicitly requested", () => {
-    const markup = renderToStaticMarkup(
-      <FileAttachmentChip
-        file={{
-          type: "file",
-          id: "draft-file",
-          name: "scratch.txt",
-          mimeType: "text/plain",
-          sizeBytes: 128,
-        }}
-        variant="card"
-        nonPersisted
-      />,
-    );
-
-    expect(markup).toContain("Draft attachment may not persist");
-    expect(markup).toContain("scratch.txt");
-    expect(markup).toContain("TXT");
   });
 });

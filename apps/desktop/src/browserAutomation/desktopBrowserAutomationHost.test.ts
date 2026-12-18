@@ -1,12 +1,16 @@
 import { ThreadId } from "@synara/contracts";
 import type { WebContents } from "electron";
 import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import type { BrowserAutomationVisibleRuntime, DesktopBrowserManager } from "../browserManager";
 import { DesktopBrowserAutomationHost } from "./desktopBrowserAutomationHost";
 import { BrowserAutomationHostError } from "./hostErrors";
 import { runBetterwright } from "./betterwrightRuntime";
+import { BrowserVault } from "./browserVault";
 
 vi.mock("./betterwrightRuntime", () => ({ runBetterwright: vi.fn() }));
 
@@ -93,6 +97,8 @@ const createWebContents = () => {
     removeListener: webContentsEvents.removeListener.bind(webContentsEvents),
     isDestroyed: () => false,
     id: 101,
+    getZoomFactor: vi.fn(() => 1),
+    setZoomFactor: vi.fn(),
     getURL: () => url,
     loadURL: vi.fn(async (nextUrl: string) => {
       url = nextUrl;
@@ -128,7 +134,7 @@ const createManager = () => {
     threadId: THREAD_ID,
     version: 1,
     open: true,
-    activeTabId: TAB_ID,
+    activeTabId: TAB_ID as string | null,
     tabs: [
       {
         id: TAB_ID,
@@ -182,6 +188,53 @@ const createManager = () => {
 };
 
 describe("DesktopBrowserAutomationHost", () => {
+  it("preserves native screenshot bytes while redacting metadata and untrusted image-shaped data", async () => {
+    const home = await mkdtemp(join(tmpdir(), "synara-screenshot-redaction-"));
+    const vault = new BrowserVault(home);
+    const { manager, webContents } = createManager();
+    const host = new DesktopBrowserAutomationHost(manager, { vault });
+    const data =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1eQAAAAASUVORK5CYII=";
+    const png = Buffer.from(data, "base64");
+    Object.assign(webContents, {
+      getURL: () => "https://example.test/AAA",
+      capturePage: vi.fn(async () => ({
+        toPNG: () => png,
+        getSize: () => ({ width: 1, height: 1 }),
+      })),
+    });
+    try {
+      await vault.snapshot();
+      vault.trackSecret("AAA");
+      const screenshot = (await host.executeTool({
+        sessionId: "screenshot-redaction",
+        provider: "claudeAgent",
+        threadId: THREAD_ID,
+        name: "browser_screenshot",
+        arguments: {},
+      })) as { image: { data: string }; structuredContent: { url: string } };
+      expect(screenshot.image.data).toBe(data);
+      expect(Buffer.from(screenshot.image.data, "base64")).toEqual(png);
+      expect(screenshot.structuredContent.url).toBe("https://example.test/[REDACTED_PASSWORD]");
+
+      const untrusted = { type: "image", data };
+      vi.mocked(runBetterwright).mockReset().mockResolvedValueOnce(untrusted);
+      const run = (await host.executeTool({
+        sessionId: "screenshot-redaction",
+        provider: "claudeAgent",
+        threadId: THREAD_ID,
+        name: "browser_run",
+        arguments: { code: "return image" },
+      })) as { value: { data: string } };
+      expect(run.value.data).toContain("[REDACTED_PASSWORD]");
+      expect(untrusted.data).toBe(data);
+    } finally {
+      await host.dispose();
+      await vault.dispose();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   it.each([45000, 60000])(
     "rejects invalid timeout before running the browser (%s)",
     async (timeoutMs) => {
@@ -272,8 +325,20 @@ describe("DesktopBrowserAutomationHost", () => {
       name: "browser_run" as const,
       arguments: { code: "return null" },
     };
+    const withheld = await host.executeTool(request).catch((error: unknown) => error);
+    expect(withheld).toMatchObject({
+      browserError: {
+        code: "BrowserEvaluationFailed",
+        cause: { message: expect.stringContaining("failed outside the script") },
+      },
+    });
+    expect(JSON.stringify(withheld)).not.toContain("private-password");
+    vi.mocked(runBetterwright).mockRejectedValueOnce(new Error("Browser target is unavailable."));
     await expect(host.executeTool(request)).rejects.toMatchObject({
-      browserError: { code: "BrowserEvaluationFailed" },
+      browserError: {
+        code: "BrowserEvaluationFailed",
+        cause: { message: "Browser target is unavailable." },
+      },
     });
     vi.mocked(runBetterwright).mockResolvedValueOnce("x".repeat(262_145));
     await expect(
@@ -475,6 +540,37 @@ describe("DesktopBrowserAutomationHost", () => {
         arguments: {},
       }),
     ).resolves.toMatchObject({ assignedTabId: TAB_ID, authorization: "not-required" });
+  });
+
+  it("resets restored page zoom and leaves the device scale native on each resize", async () => {
+    const { manager, webContents } = createManager();
+    const host = new DesktopBrowserAutomationHost(manager);
+    const capturePage = vi.fn(async () => ({
+      getSize: () => ({ width: 1, height: 1 }),
+      toPNG: () =>
+        Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1eQAAAAASUVORK5CYII=",
+          "base64",
+        ),
+    }));
+    Object.assign(webContents, { capturePage });
+    for (const [index, zoom] of [1, Math.sqrt(1.2), Math.sqrt(1.2)].entries()) {
+      vi.mocked(webContents.getZoomFactor).mockReturnValue(zoom);
+      await host.executeTool({
+        sessionId: "session-scale",
+        provider: "codex",
+        threadId: THREAD_ID,
+        name: "browser_resize",
+        arguments: { idempotencyKey: `resize-scale-${index}`, width: 1440, height: 900 },
+      });
+      expect(webContents.setZoomFactor).toHaveBeenCalledTimes(index);
+      expect(capturePage).toHaveBeenCalledTimes(index);
+      expect(webContents.debugger.sendCommand).toHaveBeenCalledWith(
+        "Emulation.setDeviceMetricsOverride",
+        expect.objectContaining({ width: 1440, height: 900, deviceScaleFactor: 0 }),
+      );
+    }
+    expect(webContents.setZoomFactor).toHaveBeenLastCalledWith(1);
   });
 
   it("treats timeout budget as transport metadata when deduplicating an intention", async () => {
@@ -853,6 +949,31 @@ describe("DesktopBrowserAutomationHost", () => {
     expect(preparedDuringNavigation).toBe(0);
     expect(activeDuringNavigation).toBe(TAB_ID);
     expect(state.activeTabId).toBe(OPENED_TAB_ID);
+  });
+
+  it("rejects a hidden open without an existing tab as a usage error, not an unavailable host", async () => {
+    const { manager, raw } = createManager();
+    const emptyState = { ...raw.getState(), activeTabId: null, tabs: [] };
+    raw.getState.mockReturnValue(emptyState);
+    const host = new DesktopBrowserAutomationHost(manager);
+
+    await expect(
+      host.executeTool({
+        sessionId: "session-hidden-first-open",
+        provider: "claudeAgent",
+        threadId: THREAD_ID,
+        name: "browser_open",
+        arguments: { url: "http://localhost:5899/", show: false },
+      }),
+    ).rejects.toMatchObject({
+      browserError: {
+        code: "BrowserHiddenOpenWithoutTab",
+        retryable: false,
+        effectMayHaveCommitted: false,
+      },
+    });
+    expect(raw.prepareAutomationTab).not.toHaveBeenCalled();
+    expect(raw.getAutomationRuntime).not.toHaveBeenCalled();
   });
 
   it("reports an unavailable hidden runtime without creating a new tab", async () => {

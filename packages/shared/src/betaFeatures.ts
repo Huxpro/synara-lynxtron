@@ -1,45 +1,64 @@
-// FILE: betaFeatures.ts
-// Purpose: The single list of features that ship in Beta but not in Stable.
-// Layer: Shared contracts (consumed by desktop main, server, and web UI)
-
 import {
-  SYNARA_BETA_BUNDLE_ID,
   SYNARA_CANARY_BUNDLE_ID,
   SYNARA_CUA_BUNDLE_ID,
   SYNARA_DEVELOPMENT_BUNDLE_ID,
   SYNARA_PRODUCTION_BUNDLE_ID,
+  SYNARA_REMOTE_BUNDLE_ID,
   type SynaraDesktopFlavor,
-} from "./desktopIdentity";
+} from "@synara/shared/desktopIdentity";
 
-/**
- * Features that ship only in non-Stable builds. Keep a feature out of Stable
- * by adding its key here; promote it by deleting the entry. A provider's key
- * is its ProviderKind. "groups" is Groups (below).
- */
 export type BetaOnlyFeature = string;
 
-/** Groups: the coordinator, its threads, the Group panel and the Library. */
 export const GROUPS_BETA_FEATURE = "groups";
 
-/** Inbox (Stable and Beta): the Inbox page and its `stats.getRecap` RPC. */
 export const INBOX_BETA_FEATURE = "inbox";
 
-/**
- * Audio trail (Stable and Beta): the chat message trail moves with the Mac's
- * audio output and/or the microphone, read by the AppSnap helper's `--audio-level` mode.
- */
+export const ACCOUNT_INBOX_BETA_FEATURE = "accountInbox";
+
 export const AUDIO_TRAIL_BETA_FEATURE = "audio-trail";
 
-/** Auto-fix CI (Stable and Beta): the PR menu checkbox, RPCs, and check watcher. */
 export const PULL_REQUEST_AUTO_FIX_BETA_FEATURE = "pull-request-auto-fix";
 
-export const BETA_ONLY_FEATURES: readonly BetaOnlyFeature[] = [GROUPS_BETA_FEATURE];
+export const INLINE_VISUALS_BETA_FEATURE = "inline-visuals";
+
+export const MCP_CONNECTORS_BETA_FEATURE = "mcp-connectors";
+
+export const NATIVE_EDITOR_BETA_FEATURE = "native-editor";
+
+/** Not Beta-only: the server's own gate requires Synara Alto on every host but the Beta, Canary and Dev flavors. */
+export const MATES_BETA_FEATURE = "mates";
 
 /**
- * Whether a Beta-only feature is on for this host. Only the Stable
- * (production) desktop build turns them off: Beta, Cua, Canary, development
- * and non-desktop hosts (flavor "unknown") keep them.
+ * Notch island (all builds, macOS): agent status at the MacBook notch (or a
+ * top-center pill on other displays), drawn by the AppSnap helper's
+ * `--island` mode. Desktop main is the gate; the island itself needs Synara Alto.
  */
+export const NOTCH_ISLAND_BETA_FEATURE = "notch-island";
+
+/**
+ * Canvas (Stable and Beta): the design canvas destination, its chat cards and side pane, the
+ * `canvas.*` RPCs, the `synara_*canvas*` agent tools and the per-turn canvas context. Not a
+ * flavor gate: the server unlocks it per signed-in account with Synara Pro (see
+ * `apps/server/src/designCanvasAccess.ts`).
+ */
+export const DESIGN_CANVAS_BETA_FEATURE = "design-canvas";
+
+export const SSH_HOSTS_BETA_FEATURE = "ssh-hosts";
+
+/** Not Beta-only: the server requires Synara Alto on every host but the Beta, Canary and Dev flavors. */
+export const CHAT_RECAPS_BETA_FEATURE = "chat-recaps";
+
+/**
+ * Quick chat (Stable and pre-release, macOS): the floating prompt window the
+ * `quickChat.toggle` global shortcut opens from any app, and the mini chat window it
+ * turns into. Not listed below and tied to no plan. The desktop main process is the
+ * gate: it is the only place a global shortcut can be registered or either window
+ * created (see `@synara/shared/quickChat`).
+ */
+export const QUICK_CHAT_BETA_FEATURE = "quick-chat";
+
+export const BETA_ONLY_FEATURES: readonly BetaOnlyFeature[] = [];
+
 export function isBetaFeatureEnabled(
   feature: BetaOnlyFeature,
   flavor: SynaraDesktopFlavor | "unknown",
@@ -47,7 +66,6 @@ export function isBetaFeatureEnabled(
   return !BETA_ONLY_FEATURES.includes(feature) || flavor !== "production";
 }
 
-/** Maps a desktop bundle id to its flavor; blank or unrecognized -> "unknown". */
 export function desktopFlavorFromBundleId(
   bundleId: string | undefined,
 ): SynaraDesktopFlavor | "unknown" {
@@ -60,26 +78,20 @@ export function desktopFlavorFromBundleId(
       return "canary";
     case SYNARA_CUA_BUNDLE_ID:
       return "cua";
-    case SYNARA_BETA_BUNDLE_ID:
-      return "beta";
+    case SYNARA_REMOTE_BUNDLE_ID:
+      return "remote";
     default:
       return "unknown";
   }
 }
 
-/**
- * Maps the web app's own URL scheme to the hosting desktop's flavor. A Stable
- * build serves `synara:` pages; a development build serves the same scheme, so
- * the caller passes whether this is a dev build. Anything else (http, missing
- * window) is "unknown".
- */
 export function desktopFlavorFromProtocol(
   protocol: string | undefined,
   isDevBuild: boolean,
 ): SynaraDesktopFlavor | "unknown" {
   switch (protocol) {
-    case "synara-beta:":
-      return "beta";
+    case "synara-remote:":
+      return "remote";
     case "synara-canary:":
       return "canary";
     case "synara-cua:":
@@ -90,3 +102,5 @@ export function desktopFlavorFromProtocol(
       return "unknown";
   }
 }
+
+export const HOST_SECRETS_SYNC_ENABLED = false;

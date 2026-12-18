@@ -8,6 +8,14 @@ import { nativeTargetMatches, sendWithReadRetry } from "./comparison-workflow.mj
 import { WORKFLOWS } from "./comparison-workflows.mjs";
 
 const repositoryRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** The English message behind one of upstream's UI message keys. */
+function englishMessage(namespace, key) {
+  const messages = JSON.parse(
+    readFileSync(join(repositoryRoot, `packages/shared/src/locales/en/${namespace}.json`), "utf8"),
+  );
+  return messages[key];
+}
 const source = (path) => readFileSync(join(repositoryRoot, path), "utf8");
 
 const node = {
@@ -29,6 +37,13 @@ describe("comparison workflow targets", () => {
     expect(nativeTargetMatches(node, { attribute: ["data-thread-id", "thread-1"] })).toBe(true);
     expect(nativeTargetMatches(node, { attribute: ["data-thread-id", "thread-2"] })).toBe(false);
     expect(nativeTargetMatches(node, { className: ".ComposerCommandRowLynx--active" })).toBe(true);
+    // The same label on two surfaces: the class says which one is meant.
+    expect(
+      nativeTargetMatches(node, { label: "math.ts", className: "ComposerCommandRowLynx" }),
+    ).toBe(true);
+    expect(nativeTargetMatches(node, { label: "math.ts", className: "ExplorerDockEntry" })).toBe(
+      false,
+    );
     expect(nativeTargetMatches({ attributes: [] }, { label: "math.ts" })).toBe(false);
     const text = {
       nodeName: "TEXT",
@@ -57,11 +72,27 @@ describe("Native DevTool requests", () => {
     expect(await sendWithReadRetry(request.sendOnce, "DOM.getBoxModel", { delayMs: 0 })).toEqual({
       calls: 3,
     });
-    const exhausted = failing(3);
+    const exhausted = failing(5);
     await expect(
       sendWithReadRetry(exhausted.sendOnce, "DOM.getDocument", { delayMs: 0 }),
     ).rejects.toThrow("No response found");
-    expect(exhausted.calls()).toBe(3);
+    expect(exhausted.calls()).toBe(5);
+  });
+
+  it("treats a connection another DevTool client took over as a lost reply", async () => {
+    const takenOver = () =>
+      new Error(
+        "Transport DaemonTransport ended cleanly (EOF) while waiting for a response to method DOM.getDocument on clientId: desktop:localhost:8901.",
+      );
+    const request = failing(1, takenOver);
+    expect(await sendWithReadRetry(request.sendOnce, "DOM.getDocument", { delayMs: 0 })).toEqual({
+      calls: 2,
+    });
+    const input = failing(1, takenOver);
+    await expect(
+      sendWithReadRetry(input.sendOnce, "Input.insertText", { delayMs: 0 }),
+    ).rejects.toThrow("ended cleanly");
+    expect(input.calls()).toBe(1);
   });
 
   it("never resends input or evaluation, and never hides another error", async () => {
@@ -100,7 +131,9 @@ describe("J2 selection targets", () => {
   it("uses attributes both renderers' selection surfaces still carry", () => {
     const action = source("apps/web/src/components/chat/TranscriptSelectionAction.tsx");
     expect(action).toContain('data-transcript-selection-action="true"');
-    expect(action).toContain('label="Add to Chat"');
+    // Upstream labels it by message key (since v1.1.0); the workflow finds the English message.
+    expect(action).toContain('label={t("chat:addToChat")}');
+    expect(englishMessage("chat", "addToChat")).toBe("Add to Chat");
     expect(action).toContain("aria-label={label}");
     expect(source("apps/web/src/components/chat/AssistantSelectionsSummaryChip.tsx")).toContain(
       'removeLabel="Remove selections"',
@@ -157,7 +190,8 @@ describe("J7 handoff targets", () => {
     expect(header).toContain('ariaLabel="Hand off thread"');
     const divider = source("apps/lynx/src/app/ProviderHandoffDivider.lynx.tsx");
     expect(divider).toContain('<view className="ProviderHandoffDivider">');
-    expect(divider).toContain('"Context handoff"');
+    expect(divider).toContain('t("chat:contextHandoff")');
+    expect(englishMessage("chat", "contextHandoff")).toBe("Context handoff");
     expect(source("apps/lynx/src/components/composer/ComposerModelPicker.lynx.tsx")).toContain(
       "ComposerModelPickerRowLynx--selected",
     );

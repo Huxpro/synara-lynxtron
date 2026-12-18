@@ -1,4 +1,3 @@
-// Verify the actual tooltip keeps the applied mode separate from runtime usage.
 import { EventId, type OrchestrationThreadActivity } from "@synara/contracts";
 import { expect, it } from "vitest";
 import { page } from "vitest/browser";
@@ -10,7 +9,7 @@ import {
 } from "~/lib/contextWindow";
 import { ContextWindowMeter } from "./ContextWindowMeter";
 
-it("shows Auto as applied with the 967k runtime threshold and no pending Auto", async () => {
+it("shows Auto as the 1M it resolved to, with the 967k threshold once and no pending Auto", async () => {
   const activities: OrchestrationThreadActivity[] = [
     {
       id: EventId.makeUnsafe("config"),
@@ -46,7 +45,10 @@ it("shows Auto as applied with the 967k runtime threshold and no pending Auto", 
     />,
   );
   await page.getByRole("button", { name: "Context window 52% used" }).click();
-  await expect.element(page.getByText("Auto-compact target: Auto")).toBeVisible();
-  await expect.element(page.getByText("Active context limit: 967k tokens")).toBeVisible();
+  await expect.element(page.getByText("Auto-compact target: 1M")).toBeVisible();
+  await expect.element(page.getByText("500k/967k", { exact: false })).toBeVisible();
+  await expect
+    .element(page.getByText("Active context limit:", { exact: false }))
+    .not.toBeInTheDocument();
   await expect.element(page.getByText("Next turn:", { exact: false })).not.toBeInTheDocument();
 });

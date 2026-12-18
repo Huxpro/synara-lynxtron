@@ -1,11 +1,3 @@
-// FILE: SidechatDockPane.tsx
-// Purpose: The right-dock side chat pane, shared by every dock host: the chat thread's dock
-//          (forked sidechats) and the GitHub inbox's dock (standalone sidechats about an item).
-//          Renders the embedded chat, and prunes panes whose thread disappeared once the
-//          creation-sync grace window has passed.
-// Layer: Chat right-dock UI
-// Exports: SidechatDockPane, useSidechatDockPanePruning
-
 import type { ThreadId } from "@synara/contracts";
 import { useEffect, useSyncExternalStore } from "react";
 
@@ -23,40 +15,37 @@ import {
   type RightDockPane,
   type RightDockThreadState,
 } from "~/rightDockStore.logic";
-import type { SplitViewPanePanelState } from "~/splitViewStore";
-import { DeferredChatView, noopChatSurfaceAction } from "./ChatThreadSurfacePrimitives";
+import {
+  DeferredChatView,
+  EMBEDDED_CHAT_PANEL_STATE,
+  noopChatSurfaceAction,
+} from "./ChatThreadSurfacePrimitives";
 import { PanelStateMessage } from "./PanelStateMessage";
 import { getRightDockPaneMeta } from "./rightDockPaneMeta";
-
-// Embedded dock chats (side chats) manage their own panels through the dock, so the
-// nested ChatView always renders with a closed, inert panel state.
-const DOCK_EMBEDDED_PANEL_STATE: SplitViewPanePanelState = {
-  panel: null,
-  diffTurnId: null,
-  diffFilePath: null,
-  hasOpenedPanel: false,
-  lastOpenPanel: "browser",
-};
+import { useTranslation } from "~/i18n";
 
 export function SidechatDockPane({
   pane,
   runtimeMode,
   threadExists,
+  isFocusedPane = false,
 }: {
   pane: RightDockPane;
   runtimeMode: DockPaneRuntimeMode;
-  /** Whether the embedded thread has reached the shell projection yet. */
   threadExists: boolean;
+  isFocusedPane?: boolean;
 }) {
+  const { t } = useTranslation();
+
   if (!pane.threadId) {
     return (
       <PanelStateMessage>
-        {getRightDockPaneMeta("sidechat").label} panel is coming soon.
+        {getRightDockPaneMeta("sidechat", t).label} {t("chat:panelIsComingSoon")}
       </PanelStateMessage>
     );
   }
   if (!threadExists) {
-    return <PanelStateMessage>Loading side chat...</PanelStateMessage>;
+    return <PanelStateMessage>{t("chat:loadingSideChat")}</PanelStateMessage>;
   }
   if (runtimeMode === "preview") {
     return null;
@@ -68,8 +57,8 @@ export function SidechatDockPane({
       paneScopeId={dockSidechatPaneScopeId(pane.id)}
       deferMount={false}
       surfaceMode="split"
-      isFocusedPane={false}
-      panelState={DOCK_EMBEDDED_PANEL_STATE}
+      isFocusedPane={isFocusedPane}
+      panelState={EMBEDDED_CHAT_PANEL_STATE}
       onToggleDiff={noopChatSurfaceAction}
       onToggleBrowser={noopChatSurfaceAction}
       onOpenBrowserUrl={noopChatSurfaceAction}
@@ -78,19 +67,14 @@ export function SidechatDockPane({
   );
 }
 
-/**
- * Closes side chat panes whose thread no longer exists (deleted, or never synced). A pane
- * created moments ago stays while its creation is still syncing, and a restored pane gets one
- * bounded grace window before it is removed.
- */
 export function useSidechatDockPanePruning(input: {
   hostId: RightDockHostId;
   dockState: RightDockThreadState;
   existingThreadIds: ReadonlySet<ThreadId>;
   threadsHydrated: boolean;
-  closePane: (hostId: RightDockHostId, paneId: string) => void;
+  removePane: (hostId: RightDockHostId, paneId: string) => void;
 }) {
-  const { hostId, dockState, existingThreadIds, threadsHydrated, closePane } = input;
+  const { hostId, dockState, existingThreadIds, threadsHydrated, removePane } = input;
   const sidechatPaneRetentionVersion = useSyncExternalStore(
     subscribeSidechatPaneRetention,
     getSidechatPaneRetentionVersion,
@@ -110,9 +94,13 @@ export function useSidechatDockPanePruning(input: {
       return;
     }
 
+    const panesById = new Map<string, (typeof dockState.panes)[number]>();
+    for (const candidate of dockState.panes) {
+      if (!panesById.has(candidate.id)) panesById.set(candidate.id, candidate);
+    }
     const timerIds: number[] = [];
     for (const paneId of missingPaneIds) {
-      const pane = dockState.panes.find((candidate) => candidate.id === paneId);
+      const pane = panesById.get(paneId);
       const remainingGraceMs = pane?.threadId ? sidechatPaneRetentionRemainingMs(pane.threadId) : 0;
       if (remainingGraceMs === null) {
         continue;
@@ -121,7 +109,7 @@ export function useSidechatDockPanePruning(input: {
         if (pane?.threadId) {
           clearSidechatPaneRetention(pane.threadId);
         }
-        closePane(hostId, paneId);
+        removePane(hostId, paneId);
         continue;
       }
       timerIds.push(
@@ -129,7 +117,7 @@ export function useSidechatDockPanePruning(input: {
           if (pane?.threadId) {
             clearSidechatPaneRetention(pane.threadId);
           }
-          closePane(hostId, paneId);
+          removePane(hostId, paneId);
         }, remainingGraceMs),
       );
     }
@@ -139,7 +127,7 @@ export function useSidechatDockPanePruning(input: {
       }
     };
   }, [
-    closePane,
+    removePane,
     dockState,
     existingThreadIds,
     hostId,

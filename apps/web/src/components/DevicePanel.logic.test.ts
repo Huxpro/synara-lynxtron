@@ -23,7 +23,12 @@ import {
   stepDeviceFrameGate,
   stepDeviceRecording,
   type DeviceFrameGateState,
+  type DeviceFrameGateStep,
 } from "./DevicePanel.logic";
+import {
+  recordedDeviceStreamShape,
+  type RecordedDeviceFrameShape,
+} from "./device/deviceStreamTestFixtures";
 
 const UDID = "AAAA-BBBB" as DeviceUdid;
 const OTHER_UDID = "CCCC-DDDD" as DeviceUdid;
@@ -200,6 +205,64 @@ describe("device frame gate", () => {
   });
 });
 
+describe("device frame gate on the recorded helper cadence", () => {
+  function runGate(frames: readonly RecordedDeviceFrameShape[]) {
+    let state = createDeviceFrameGateState();
+    let synced = false;
+    return frames.map((frame) => {
+      const step: DeviceFrameGateStep = stepDeviceFrameGate(state, header(frame), UDID);
+      state = step.state;
+      const afterSync = synced;
+      if (step.action.kind === "decode" && step.action.keyframe) synced = true;
+      return { frame, step, afterSync };
+    });
+  }
+
+  it("asks for no keyframes once synced to an in-order stream", () => {
+    const run = runGate(recordedDeviceStreamShape());
+
+    expect(run.some(({ afterSync }) => afterSync)).toBe(true);
+    expect(
+      run.filter(({ step }) => step.action.kind === "drop").map(({ frame }) => frame.sequence),
+    ).toEqual([]);
+    expect(
+      run
+        .filter(({ afterSync, step }) => afterSync && step.requestKeyframe)
+        .map(({ frame }) => frame.sequence),
+    ).toEqual([]);
+  });
+
+  it("still asks for a keyframe when deltas are lost mid-GOP", () => {
+    const lost = new Set([300, 301, 302, 303, 304]);
+    const run = runGate(recordedDeviceStreamShape().filter((frame) => !lost.has(frame.sequence)));
+    const stepAt = (sequence: number) => run.find(({ frame }) => frame.sequence === sequence)!.step;
+
+    expect(stepAt(305).action).toEqual({ kind: "drop", reason: "sequence-gap" });
+    expect(stepAt(305).requestKeyframe).toBe(true);
+    expect(stepAt(366).action).toEqual({ kind: "drop", reason: "awaiting-keyframe" });
+    expect(stepAt(368).action).toEqual({ kind: "decode", keyframe: true });
+    expect(stepAt(369).action).toEqual({ kind: "decode", keyframe: false });
+  });
+
+  it("still asks for a keyframe when the server re-sends its cached config after dropping a backlog", () => {
+    const frames = recordedDeviceStreamShape();
+    const run = runGate([
+      ...frames.filter((frame) => frame.sequence <= 300),
+      { sequence: 246, keyframe: false, codecConfig: true },
+      ...frames.filter((frame) => frame.sequence >= 367),
+    ]);
+    const resent = run[300]!;
+
+    expect(resent.frame).toEqual({ sequence: 246, keyframe: false, codecConfig: true });
+    expect(resent.step.action).toEqual({ kind: "configure" });
+    expect(resent.step.requestKeyframe).toBe(true);
+    expect(run.find(({ frame }) => frame.sequence === 368)!.step.action).toEqual({
+      kind: "decode",
+      keyframe: true,
+    });
+  });
+});
+
 describe("coordinate mapping", () => {
   const geometry = {
     frameWidth: 400,
@@ -209,13 +272,11 @@ describe("coordinate mapping", () => {
   };
 
   it("accounts for letterboxing when the aspect ratios differ", () => {
-    // A tall 400x800 frame in a 800x800 box leaves 200px bars left and right.
     const letterboxed = { ...geometry, displayWidth: 800, displayHeight: 800 };
     const rect = deviceContainRect(letterboxed);
     expect(rect).toEqual({ offsetX: 200, offsetY: 0, width: 400, height: 800 });
 
     expect(canvasPointToDevicePoint(letterboxed, 400, 400)).toEqual({ x: 200, y: 400 });
-    // Inside the left bar: no device coordinate at all.
     expect(canvasPointToDevicePoint(letterboxed, 100, 400)).toBeNull();
     expect(canvasPointToDevicePoint(letterboxed, 700, 400)).toBeNull();
   });
@@ -241,12 +302,7 @@ describe("coordinate mapping", () => {
 });
 
 describe("device point size", () => {
-  // Regression: the pane shipped sending frame *pixels* as tap coordinates. On a
-  // 3x phone that put every tap ~3x off the right edge of the screen, where the
-  // backend clamps silently — clicks appeared to do nothing at all.
   it("prefers the contract geometry over everything else", () => {
-    // The helper's own attachment geometry is what the backend validates input
-    // against, so a coordinate derived from it can never be rejected.
     expect(
       resolveDevicePointSize({
         framePixelWidth: 1206,
@@ -258,8 +314,6 @@ describe("device point size", () => {
   });
 
   it("falls back to the measured size when the descriptor has no geometry", () => {
-    // A server that predates the geometry field, or a device nothing has
-    // attached to yet, still has to produce landable taps.
     expect(
       resolveDevicePointSize({
         framePixelWidth: 1206,
@@ -300,15 +354,13 @@ describe("device point size", () => {
       816 * 0.365,
     );
     expect(point?.x).toBeCloseTo(340, 0);
-    // Short of 0.365 * 874: the 1206x2622 frame letterboxes 8px top and bottom
-    // in the 368x816 box, and the mapping accounts for the bars.
     expect(point?.y).toBeCloseTo(317, 0);
   });
 
   it("identifies each Apple scale factor from the frame width", () => {
-    expect(inferDeviceScaleFactor(1206)).toBe(3); // iPhone 17 Pro
-    expect(inferDeviceScaleFactor(1170)).toBe(3); // iPhone 13 Pro
-    expect(inferDeviceScaleFactor(1640)).toBe(2); // iPad Air
+    expect(inferDeviceScaleFactor(1206)).toBe(3);
+    expect(inferDeviceScaleFactor(1170)).toBe(3);
+    expect(inferDeviceScaleFactor(1640)).toBe(2);
   });
 
   it("ignores a degenerate or missing measurement", () => {
@@ -372,8 +424,6 @@ describe("hardware button shortcuts", () => {
   });
 
   it("leaves Simulator.app's rotate chord unclaimed, since the backend cannot honour it", () => {
-    // Rotation is a window command with no HID usage and no simctl equivalent.
-    // Claiming ⌘→ would swallow the keystroke and then surface an error.
     expect(resolveDeviceHardwareButtonShortcut({ ...base, key: "ArrowRight" })).toBeNull();
   });
 
@@ -381,7 +431,6 @@ describe("hardware button shortcuts", () => {
     expect(resolveDeviceHardwareButtonShortcut({ ...base, key: "w" })).toBeNull();
     expect(resolveDeviceHardwareButtonShortcut({ ...base, metaKey: false, key: "l" })).toBeNull();
     expect(resolveDeviceHardwareButtonShortcut({ ...base, ctrlKey: true, key: "l" })).toBeNull();
-    // Cmd+Shift only maps Home; other Cmd+Shift chords stay with Synara.
     expect(
       resolveDeviceHardwareButtonShortcut({ ...base, shiftKey: true, key: "ArrowUp" }),
     ).toBeNull();
@@ -476,9 +525,6 @@ describe("device picker", () => {
 
 describe("availability", () => {
   it("shows the picker when only the helper build is left", () => {
-    // The deadlock this prevents: the helper is built on first attach, so
-    // blocking the picker on it means the user is shown a checklist whose one
-    // remaining step is the thing the checklist itself makes impossible.
     const view = resolveDeviceAvailabilityView({
       kind: "setup-required",
       steps: [
@@ -491,8 +537,6 @@ describe("availability", () => {
   });
 
   it("still blocks when a step the user must perform is outstanding", () => {
-    // Only the helper is self-healing; anything the user has to install keeps
-    // the checklist up.
     const view = resolveDeviceAvailabilityView({
       kind: "setup-required",
       steps: [
@@ -539,7 +583,6 @@ describe("availability", () => {
       toolchain: { xcodeVersion: "26.3" },
     });
 
-    // Blocking here would cost streaming and input over a broken tree read.
     expect(view.kind).toBe("degraded");
     if (view.kind !== "degraded") return;
     expect(view.brokenCapabilities).toEqual(["accessibility"]);
@@ -591,24 +634,22 @@ describe("stream subscription policy", () => {
   });
 });
 
-describe("optimistic device selection", () => {
-  const threadState = (overrides: Record<string, unknown> = {}) =>
-    ({
-      threadId: "t",
-      version: 1,
-      attachedDeviceUdid: null,
-      devices: [],
-      agentActive: false,
-      availability: { kind: "available" },
-      lastError: null,
-      ...overrides,
-    }) as never;
+const threadState = (overrides: Record<string, unknown> = {}) =>
+  ({
+    threadId: "t",
+    version: 1,
+    attachedDeviceUdid: null,
+    devices: [],
+    agentActive: false,
+    availability: { kind: "available" },
+    lastError: null,
+    ...overrides,
+  }) as never;
 
+describe("optimistic device selection", () => {
   it("shows the device the user just picked before the server confirms it", () => {
     const picked = device({ udid: OTHER_UDID, name: "iPad Pro 13-inch", state: "shutdown" });
 
-    // A cold boot takes most of a minute; until this, the picker read "Choose a
-    // simulator" and the screen stayed blank for the whole of it.
     expect(
       resolveDisplayedDevice({
         threadState: threadState(),
@@ -621,9 +662,6 @@ describe("optimistic device selection", () => {
     const picked = device({ udid: OTHER_UDID, name: "iPhone SE" });
     const old = device({ name: "iPad Air 13-inch" });
 
-    // The thread still names the device being switched away from, so nothing
-    // has happened yet. Preferring it here is what made a switch show the old
-    // simulator's name and chassis for the length of the new one's boot.
     expect(
       resolveDisplayedDevice({
         threadState: threadState({ attachedDeviceUdid: UDID, devices: [old] }),
@@ -644,8 +682,6 @@ describe("optimistic device selection", () => {
       pending: { device: picked, supersedes: null },
     });
 
-    // The server's copy carries the live runtime state and the helper's
-    // measured geometry, both fresher than the listing the pick came from.
     expect(shown?.state).toBe("booted");
     expect(shown?.geometry).toEqual({ pointWidth: 402, pointHeight: 874, scale: 3 });
   });
@@ -654,8 +690,6 @@ describe("optimistic device selection", () => {
     const picked = device({ udid: OTHER_UDID, name: "iPad Pro 13-inch" });
     const attached = device({ name: "iPhone 16 Pro" });
 
-    // An agent claimed the thread while the pick was in flight: the server has
-    // spoken, so its answer wins over the optimistic one.
     expect(
       resolveDisplayedDevice({
         threadState: threadState({ attachedDeviceUdid: UDID, devices: [attached] }),
@@ -696,8 +730,6 @@ describe("device recording state machine", () => {
 
     state = stepDeviceRecording(state, { kind: "start-requested" });
     expect(state.kind).toBe("starting");
-    // Mid-transition a second click must send nothing: the backend refuses a
-    // concurrent start, so the UI has to swallow it rather than surface an error.
     expect(deviceRecordingClickIntent(state)).toBeNull();
 
     state = stepDeviceRecording(state, {
@@ -711,8 +743,6 @@ describe("device recording state machine", () => {
 
     state = stepDeviceRecording(state, { kind: "stop-requested" });
     expect(state).toEqual({ kind: "stopping", path: "/tmp/sim.mp4" });
-    // Still "active" while stopping: the button must not flip back to an idle
-    // record affordance before the file has actually been finalised.
     expect(isDeviceRecordingActive(state)).toBe(true);
     expect(deviceRecordingClickIntent(state)).toBeNull();
 
@@ -738,7 +768,6 @@ describe("device recording state machine", () => {
 
     expect(stepDeviceRecording(recording, { kind: "failed" })).toEqual({ kind: "idle" });
     expect(stepDeviceRecording(recording, { kind: "device-lost" })).toEqual({ kind: "idle" });
-    // A start that never resolved must clear too, or the toolbar stays stuck.
     const starting = stepDeviceRecording(createDeviceRecordingState(), {
       kind: "start-requested",
     });

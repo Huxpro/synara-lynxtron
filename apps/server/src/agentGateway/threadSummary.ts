@@ -1,19 +1,13 @@
-/**
- * Pure summarization helpers for agent gateway thread tools.
- *
- * Converts full orchestration read-model shapes into compact, token-friendly
- * summaries: a derived one-word thread status, shell summaries for
- * `synara_list_threads`, and truncated/paginated message views for
- * `synara_read_thread`. Kept pure so the shaping rules are unit-testable.
- *
- * @module agentGateway/threadSummary
- */
 import type {
   OrchestrationMessage,
   OrchestrationThread,
   OrchestrationThreadShell,
 } from "@synara/contracts";
 import { splitsSurrogatePair, unicodeSafeEndOffset } from "@synara/shared/text";
+import {
+  resolveCurrentPullRequestLink,
+  visiblePullRequestLinks,
+} from "@synara/shared/threadPullRequestLinks";
 
 export type AgentThreadStatus =
   | "working"
@@ -23,11 +17,6 @@ export type AgentThreadStatus =
   | "interrupted"
   | "error";
 
-/**
- * Collapse session/turn/pending projections into one status an agent can act
- * on. Pending gates win over turn state: a thread blocked on approval is not
- * "working" even though its turn is still running.
- */
 export function deriveAgentThreadStatus(thread: {
   readonly session: OrchestrationThreadShell["session"];
   readonly latestTurn: OrchestrationThreadShell["latestTurn"];
@@ -117,7 +106,6 @@ export interface AgentThreadMessagePage {
   readonly totalMessages: number;
   readonly effectiveMessageLimit: number;
   readonly effectiveMaxMessageChars: number;
-  /** Pass back as `cursor` to fetch the next (older) page; absent when done. */
   readonly nextCursor?: string;
   readonly messagePage?: AgentThreadSingleMessagePage;
 }
@@ -306,12 +294,6 @@ export function summarizeWaitThreadText(text: string | null | undefined): {
   };
 }
 
-/**
- * Page a thread's messages newest-first. `cursor` is the opaque value returned
- * by the previous page; the first call omits it and gets the tail of the
- * transcript. Message indexes identify positions in the current bounded
- * transcript; single-message reads bind them to message identity and version.
- */
 export function paginateThreadMessages(input: {
   readonly messages: ReadonlyArray<OrchestrationMessage>;
   readonly cursor?: string | undefined;
@@ -350,8 +332,6 @@ export function paginateThreadMessages(input: {
       maxChars,
     });
   }
-  // endExclusive is the transcript index right after the newest message of
-  // this page; the cursor carries the start of the previous (newer) page.
   let endExclusive = total;
   if (input.cursor !== undefined) {
     const parsed = Number.parseInt(input.cursor, 10);
@@ -389,6 +369,7 @@ export interface AgentThreadDetail {
   readonly branch: string | null;
   readonly worktreePath: string | null;
   readonly archived: boolean;
+  readonly pullRequests: ReadonlyArray<AgentThreadPullRequestSummary>;
   readonly lastError: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -398,6 +379,35 @@ export interface AgentThreadDetail {
   readonly effectiveMaxMessageChars: number;
   readonly nextCursor?: string;
   readonly messagePage?: AgentThreadSingleMessagePage;
+}
+
+export interface AgentThreadPullRequestSummary {
+  readonly url: string;
+  readonly number: number;
+  readonly title: string;
+  readonly state: "open" | "closed" | "merged";
+  readonly isDraft: boolean;
+  readonly headBranch: string;
+  readonly baseBranch: string;
+  readonly source: string;
+}
+
+function summarizeThreadPullRequests(
+  thread: OrchestrationThread,
+): ReadonlyArray<AgentThreadPullRequestSummary> {
+  const current = resolveCurrentPullRequestLink(thread.pullRequests);
+  return visiblePullRequestLinks(thread.pullRequests)
+    .toSorted((left, right) => (left === current ? -1 : right === current ? 1 : 0))
+    .map((link) => ({
+      url: link.pullRequest.url,
+      number: link.pullRequest.number,
+      title: link.pullRequest.title,
+      state: link.pullRequest.state,
+      isDraft: link.pullRequest.isDraft ?? false,
+      headBranch: link.pullRequest.headBranch,
+      baseBranch: link.pullRequest.baseBranch,
+      source: link.source,
+    }));
 }
 
 export function summarizeThreadDetail(input: {
@@ -437,6 +447,7 @@ export function summarizeThreadDetail(input: {
     branch: thread.branch,
     worktreePath: thread.worktreePath,
     archived: (thread.archivedAt ?? null) !== null,
+    pullRequests: summarizeThreadPullRequests(thread),
     lastError: thread.session?.lastError ?? null,
     createdAt: thread.createdAt,
     updatedAt: thread.updatedAt,

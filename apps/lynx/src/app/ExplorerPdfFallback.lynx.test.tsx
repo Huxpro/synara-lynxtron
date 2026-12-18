@@ -51,7 +51,7 @@ describe("Lynx PDF fallback", () => {
 
   it("keeps page navigation and zoom controls available together", () => {
     renderPdf();
-    fireEvent.tap(elementTree.root?.querySelector(".ExplorerDockPdfNext")!);
+    fireEvent.tap(elementTree.root!.querySelector(".ExplorerDockPdfNext")!);
     expect(elementTree.root?.querySelector(".ExplorerDockPdfPageInputValue")?.textContent).toBe(
       "2",
     );

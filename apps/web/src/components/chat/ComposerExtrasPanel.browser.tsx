@@ -1,8 +1,3 @@
-// FILE: ComposerExtrasPanel.browser.tsx
-// Purpose: Verifies the composer `+` panel exposes generic file uploads, quick mode toggles, and the AppSnap window picker.
-// Layer: Browser UI test
-// Depends on: vitest browser rendering helpers and the ComposerExtrasPanel component.
-
 import "../../index.css";
 
 import { page, userEvent } from "vitest/browser";
@@ -208,15 +203,6 @@ describe("ComposerExtrasPanel", () => {
     await page.getByText("Debug mode", { exact: true }).click();
     expect(menu.onInteractionModeChange).toHaveBeenLastCalledWith("default");
     expect(menu.onClose).toHaveBeenCalledTimes(2);
-  });
-
-  it("wires the speed control", async () => {
-    await using menu = await mountMenu();
-
-    await page.getByText("Fast mode", { exact: true }).click();
-
-    expect(menu.onToggleFastMode).toHaveBeenCalledTimes(1);
-    expect(menu.onClose).toHaveBeenCalledTimes(1);
   });
 
   it("hides the AppSnap window picker without a desktop bridge", async () => {

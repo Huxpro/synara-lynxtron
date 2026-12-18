@@ -61,7 +61,6 @@ function requireWebUrl(value: unknown): void {
   if (!["http:", "https:"].includes(url.protocol)) throw new Error("Non-web URL denied.");
 }
 
-/** A browser-shaped connection whose only authority is one leased WebContents. */
 export class BetterwrightCdpTarget {
   private readonly pageSession = randomUUID();
   private readonly browserSessions = new Set<string>();
@@ -110,8 +109,6 @@ export class BetterwrightCdpTarget {
 
   private readonly onDetach = () => {
     this.disposed = true;
-    // Electron detached the debugger outside this lease's teardown. Settle the
-    // lease so pending sends reject instead of hanging on the lease promise.
     this.endLease();
     this.emit({ method: "Target.detachedFromTarget", params: { sessionId: this.pageSession } });
   };
@@ -167,8 +164,6 @@ export class BetterwrightCdpTarget {
 
   private send(method: string, params: Params, sessionId?: string | null): Promise<unknown> {
     if (this.disposed) return Promise.reject(new Error("Browser target lease ended."));
-    // `null` forces the debugger's root connection: browser-level commands are
-    // rejected when addressed to the leased page session.
     const route = sessionId === null ? undefined : (sessionId ?? this.backendSessionId);
     const operation = Promise.race([
       this.contents.debugger.sendCommand(method, params, route),
@@ -232,15 +227,10 @@ export class BetterwrightCdpTarget {
         this.pageSessions.delete(params.sessionId);
         return {};
       }
-      // Cookie reads are bounded to the leased page, never the partition's complete jar.
       if (method === "Storage.getCookies") {
         return this.send("Network.getCookies", { urls: [this.contents.getURL()] });
       }
-      // The worker installs its download guard on every host-owned target by
-      // sending Browser.setDownloadBehavior { behavior: "deny" }. Downloads are
-      // already denied host-side, so deny is a no-op — matching upstream's
-      // Electron transport. Anything else stays denied: the lease must never
-      // open the browser-wide download gate.
+      // The worker sends Browser.setDownloadBehavior deny on every host target; downloads are already denied, so accept it as a no-op.
       if (method === "Browser.setDownloadBehavior" && params.behavior === "deny") return {};
       throw new Error("Browser-wide command denied.");
     }
@@ -258,7 +248,6 @@ export class BetterwrightCdpTarget {
         this.childSessions.has(sessionId!) ? sessionId : undefined,
       );
     }
-    // Only a host-created import worker gets this grant. It never runs model code.
     if (this.cookieImport && ["Network.getAllCookies", "Network.setCookies"].includes(method)) {
       return this.send(method, params, this.childSessions.has(sessionId!) ? sessionId : undefined);
     }
@@ -266,8 +255,6 @@ export class BetterwrightCdpTarget {
       throw new Error("Command outside target scope.");
     }
     if (method === "DOM.setFileInputFiles") {
-      // Only private staged files authorized by the host may cross this lease.
-      // An empty list clears a file input without granting filesystem access.
       if (
         !Array.isArray(params.files) ||
         params.files.length > 512 ||
@@ -284,43 +271,40 @@ export class BetterwrightCdpTarget {
     const dispatch = async () => {
       if (this.disposed || this.contents.isDestroyed())
         throw new Error("Browser target lease ended.");
+      if (
+        method === "Input.dispatchMouseEvent" &&
+        params.type === "mouseMoved" &&
+        (params.buttons === undefined || params.buttons === 0) &&
+        (params.button === undefined || params.button === "none") &&
+        (params.pointerType === undefined || params.pointerType === "mouse") &&
+        !this.childSessions.has(sessionId!) &&
+        this.contents.getType() !== "webview" &&
+        typeof params.x === "number" &&
+        Number.isFinite(params.x) &&
+        typeof params.y === "number" &&
+        Number.isFinite(params.y)
+      ) {
+        // Chromium can leave a hidden view's CDP hover acknowledgement pending, so dispatch directly without borrowing keyboard focus.
+        const zoom = this.contents.getZoomFactor();
+        const modifiers = typeof params.modifiers === "number" ? params.modifiers : 0;
+        this.contents.sendInputEvent({
+          type: "mouseMove",
+          x: Math.round(params.x * zoom),
+          y: Math.round(params.y * zoom),
+          modifiers: (["alt", "control", "meta", "shift"] as const).filter(
+            (_name, bit) => modifiers & (1 << bit),
+          ),
+        });
+        return {};
+      }
       const releases = betterwrightExpectedInputs(method, params).map((input) =>
         this.expectAgentInput?.(input),
       );
+      if (method === "Page.bringToFront" && !this.childSessions.has(sessionId!)) return {};
+      // Never take native focus for agent input: webContents.focus() raises Synara's window on macOS/Linux and user typing lands in the agent page.
       const previousFocus = nativeInput ? webContents.getFocusedWebContents() : null;
       try {
-        // Native focus is shared across tabs; DOM focus alone cannot route text
-        // to an offscreen preview. Keep focus and dispatch in the same lease.
-        if (nativeInput && previousFocus !== this.contents) this.contents.focus();
         const send = async () => {
-          if (
-            method === "Input.dispatchMouseEvent" &&
-            params.type === "mouseMoved" &&
-            (params.buttons === undefined || params.buttons === 0) &&
-            (params.button === undefined || params.button === "none") &&
-            (params.pointerType === undefined || params.pointerType === "mouse") &&
-            !this.childSessions.has(sessionId!) &&
-            this.contents.getType() !== "webview" &&
-            typeof params.x === "number" &&
-            Number.isFinite(params.x) &&
-            typeof params.y === "number" &&
-            Number.isFinite(params.y)
-          ) {
-            // Chromium can leave a move's CDP acknowledgement pending in a
-            // hidden native view. Electron dispatches the same trusted hover
-            // input without waiting for that visual acknowledgement.
-            const zoom = this.contents.getZoomFactor();
-            const modifiers = typeof params.modifiers === "number" ? params.modifiers : 0;
-            this.contents.sendInputEvent({
-              type: "mouseMove",
-              x: Math.round(params.x * zoom),
-              y: Math.round(params.y * zoom),
-              modifiers: (["alt", "control", "meta", "shift"] as const).filter(
-                (_name, bit) => modifiers & (1 << bit),
-              ),
-            });
-            return {};
-          }
           return this.send(
             method,
             params,
@@ -338,6 +322,7 @@ export class BetterwrightCdpTarget {
       } finally {
         try {
           if (
+            !this.disposed &&
             previousFocus &&
             previousFocus !== this.contents &&
             !previousFocus.isDestroyed() &&

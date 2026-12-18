@@ -1,7 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 
 import {
-  appendCodexConfigSection,
   configHasTomlTableHeader,
   extractManagedCodexConfigSection,
   mergeShellEnvPolicyExclude,
@@ -9,10 +8,12 @@ import {
   SYNARA_MANAGED_CODEX_CONFIG_END,
 } from "../codexProcessEnv.ts";
 import {
-  buildAntigravityMcpPluginConfig,
   buildAcpSynaraMcpServers,
   buildClaudeMcpServers,
   buildCodexMcpConfigToml,
+  SYNARA_CODEX_MCP_TOOL_TIMEOUT_SEC,
+  buildCodexMcpThreadConfig,
+  buildOpenCodeConnectorMcpServers,
   buildOpenCodeMcpServer,
   callAgentGatewayMcpTool,
   listAgentGatewayMcpTools,
@@ -30,41 +31,12 @@ const stdioProxy = {
 };
 
 describe("agent gateway MCP injection", () => {
-  it("builds a secret-free Antigravity stdio plugin config", () => {
-    assert.deepEqual(buildAntigravityMcpPluginConfig(stdioProxy), {
-      mcpServers: {
-        synara: {
-          command: stdioProxy.command,
-          args: stdioProxy.args,
-          env: {
-            SYNARA_AGENT_GATEWAY_URL: "$SYNARA_AGENT_GATEWAY_URL",
-            SYNARA_AGENT_GATEWAY_BOOTSTRAP_TOKEN: "$SYNARA_AGENT_GATEWAY_BOOTSTRAP_TOKEN",
-            ELECTRON_RUN_AS_NODE: "1",
-          },
-          disabled: false,
-          disabledTools: [],
-        },
-      },
-    });
-  });
-
   it("builds a codex config block that references the token env var, not the token", () => {
     const block = buildCodexMcpConfigToml(connection.url);
     assert.include(block, "[mcp_servers.synara]");
     assert.include(block, `url = "${connection.url}"`);
     assert.include(block, `bearer_token_env_var = "${SYNARA_AGENT_GATEWAY_TOKEN_ENV}"`);
     assert.notInclude(block, connection.bearerToken);
-  });
-
-  it("appends the codex section once and keeps existing config intact", () => {
-    const base = '[model]\nname = "gpt-5.5"\n';
-    const section = buildCodexMcpConfigToml(connection.url);
-    const appended = appendCodexConfigSection(base, section);
-    assert.include(appended, '[model]\nname = "gpt-5.5"');
-    assert.include(appended, "[mcp_servers.synara]");
-
-    const reappended = appendCodexConfigSection(appended, section);
-    assert.equal(reappended.split("[mcp_servers.synara]").length, 2);
   });
 
   it("merges the token exclusion into a user-defined shell environment policy", () => {
@@ -78,16 +50,13 @@ describe("agent gateway MCP injection", () => {
     const merged = mergeShellEnvPolicyExclude(withExclude, SYNARA_AGENT_GATEWAY_TOKEN_ENV);
     assert.include(merged, `exclude = ["${SYNARA_AGENT_GATEWAY_TOKEN_ENV}", "AWS_*"]`);
 
-    // Idempotent: the var is not added twice.
     assert.equal(mergeShellEnvPolicyExclude(merged, SYNARA_AGENT_GATEWAY_TOKEN_ENV), merged);
 
-    // A policy table without an exclude key gains one.
     const withoutExclude = ["[shell_environment_policy]", 'inherit = "core"'].join("\n");
     const gained = mergeShellEnvPolicyExclude(withoutExclude, SYNARA_AGENT_GATEWAY_TOKEN_ENV);
     assert.include(gained, `exclude = ["${SYNARA_AGENT_GATEWAY_TOKEN_ENV}"]`);
     assert.include(gained, 'inherit = "core"');
 
-    // No policy table: unchanged (the managed section appends its own).
     assert.equal(
       mergeShellEnvPolicyExclude('[model]\nname = "gpt-5.5"', SYNARA_AGENT_GATEWAY_TOKEN_ENV),
       '[model]\nname = "gpt-5.5"',
@@ -164,7 +133,6 @@ describe("agent gateway MCP injection", () => {
     );
     assert.isFalse(configHasTomlTableHeader('["mcp_servers.synara"]', "[mcp_servers.synara]"));
     assert.isFalse(configHasTomlTableHeader('[mcp_servers."syn\\qara"]', "[mcp_servers.synara]"));
-    // A commented-out example block must not count as the table being present.
     assert.isFalse(configHasTomlTableHeader("# [mcp_servers.synara]", "[mcp_servers.synara]"));
     assert.isFalse(
       configHasTomlTableHeader('note = "see [mcp_servers.synara] docs"', "[mcp_servers.synara]"),
@@ -181,21 +149,8 @@ describe("agent gateway MCP injection", () => {
       SYNARA_MANAGED_CODEX_CONFIG_END,
       "",
     ].join("\n");
-    // A rewrite without appendConfigToml recovers the block so concurrent env
-    // preps (version checks, text generation) don't strip the session's MCP entry.
     assert.equal(extractManagedCodexConfigSection(overlayConfig), section);
     assert.isUndefined(extractManagedCodexConfigSection('[model]\nname = "gpt-5.5"\n'));
-  });
-
-  it("builds a claude http server entry with the bearer header", () => {
-    const servers = buildClaudeMcpServers(connection);
-    assert.deepEqual(servers, {
-      synara: {
-        type: "http",
-        url: connection.url,
-        headers: { Authorization: `Bearer ${connection.bearerToken}` },
-      },
-    });
   });
 
   it("builds an authenticated OpenCode remote MCP config with OAuth disabled", () => {
@@ -295,5 +250,87 @@ describe("agent gateway MCP injection", () => {
         ],
       },
     ]);
+  });
+});
+
+describe("connector injection", () => {
+  const withConnectors = {
+    ...connection,
+    connectors: [
+      {
+        name: "supabase_connector",
+        url: "http://127.0.0.1:3773/mcp/connectors/mcp_conn_1",
+      },
+    ],
+  };
+  const authorization = `Bearer ${connection.bearerToken}`;
+
+  it("adds connector proxies to Claude next to synara, with the session bearer", () => {
+    assert.deepEqual(buildClaudeMcpServers(withConnectors), {
+      synara: { type: "http", url: connection.url, headers: { Authorization: authorization } },
+      supabase_connector: {
+        type: "http",
+        url: "http://127.0.0.1:3773/mcp/connectors/mcp_conn_1",
+        headers: { Authorization: authorization },
+      },
+    });
+  });
+
+  it("adds connector proxies only to Codex's per-thread config", () => {
+    assert.deepEqual(buildCodexMcpThreadConfig(withConnectors), {
+      mcp_servers: {
+        synara: {
+          url: connection.url,
+          http_headers: { Authorization: authorization },
+          tool_timeout_sec: SYNARA_CODEX_MCP_TOOL_TIMEOUT_SEC,
+        },
+        supabase_connector: {
+          url: "http://127.0.0.1:3773/mcp/connectors/mcp_conn_1",
+          http_headers: { Authorization: authorization },
+        },
+      },
+    });
+    assert.notInclude(buildCodexMcpConfigToml(connection.url, "thread"), "connector");
+    assert.include(
+      buildCodexMcpConfigToml(connection.url, "thread"),
+      `tool_timeout_sec = ${SYNARA_CODEX_MCP_TOOL_TIMEOUT_SEC}`,
+    );
+  });
+
+  it("adds connectors using the transport advertised by ACP agents", () => {
+    const http = buildAcpSynaraMcpServers({
+      connection: withConnectors,
+      initializeResult: { agentCapabilities: { mcpCapabilities: { http: true } } },
+      stdioProxy,
+    });
+    assert.deepEqual(
+      http.map((server) => server.name),
+      ["synara", "supabase_connector"],
+    );
+    const stdio = buildAcpSynaraMcpServers({
+      connection: withConnectors,
+      initializeResult: {},
+      stdioProxy,
+    });
+    assert.deepEqual(
+      stdio.map((server) => server.name),
+      ["synara", "supabase_connector"],
+    );
+  });
+
+  it("builds OpenCode remote entries for connectors with OAuth disabled", () => {
+    assert.deepEqual(buildOpenCodeConnectorMcpServers(withConnectors), [
+      {
+        name: "supabase_connector",
+        config: {
+          type: "remote",
+          url: "http://127.0.0.1:3773/mcp/connectors/mcp_conn_1",
+          enabled: true,
+          headers: { Authorization: authorization },
+          oauth: false,
+        },
+      },
+    ]);
+    assert.deepEqual(buildOpenCodeConnectorMcpServers(connection), []);
   });
 });

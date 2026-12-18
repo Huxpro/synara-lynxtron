@@ -1,3 +1,4 @@
+import { readExecutionContext } from "~/lib/hosts/executionContext";
 import {
   type AutomationDefinition,
   type AutomationRun,
@@ -35,7 +36,7 @@ import {
   InlineSelect,
   InlineTime,
   InlineToggle,
-  MODE_LABELS,
+  MODE_LABEL_KEYS,
   StatusValue,
   WORKTREE_OPTIONS,
   worktreeModeLabel,
@@ -102,18 +103,15 @@ import {
   weekdayLabel,
 } from "./-automations.shared";
 import { resolveThreadPickerTitle } from "./-chatThreadRoute.logic";
+import { getFormatLocale, t, useTranslation } from "~/i18n";
 
 export const Route = createFileRoute("/_chat/automations/$automationId")({
   component: AutomationDetailView,
 });
 
-// Sidebar summaries carry every field these surfaces read (id, projectId, title,
-// sidechatSourceThreadId) and do not rebuild on streamed message/activity deltas
-// the way the fully derived thread list does.
 const selectAllThreads = createSidebarThreadSummariesSelector();
 
-// Commit the trimmed text: the validators trim before checking, so committing the raw
-// draft would persist stray whitespace the validation never saw.
+// Validators trim before checking; commit the trimmed text so stray whitespace is not persisted.
 const trimDraft = (value: string) => value.trim();
 
 function lastFinishedRun(runs: readonly AutomationRun[]): AutomationRun | null {
@@ -124,51 +122,46 @@ function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
-const RUN_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+const RUN_TIME_OPTIONS = {
   hour: "2-digit",
   minute: "2-digit",
-});
-const RUN_DATE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+} as const;
+const RUN_DATE_TIME_OPTIONS = {
   day: "numeric",
   month: "short",
   year: "numeric",
   hour: "2-digit",
   minute: "2-digit",
-});
+} as const;
 
-// Reference-style absolute timestamp: "Today at 09:00", "Tomorrow at 12:30", "5 May 2026, 09:05".
-function formatRunTimestamp(value: string | null): string {
+function formatRunTimestamp(value: string | null, formatLocale = getFormatLocale()): string {
   if (!value) return "—";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  const time = RUN_TIME_FORMATTER.format(date);
+  const time = new Intl.DateTimeFormat(formatLocale, RUN_TIME_OPTIONS).format(date);
   const dayDelta = Math.round((startOfDay(date) - startOfDay(new Date())) / 86_400_000);
-  if (dayDelta === 0) return `Today at ${time}`;
-  if (dayDelta === 1) return `Tomorrow at ${time}`;
-  if (dayDelta === -1) return `Yesterday at ${time}`;
-  return RUN_DATE_TIME_FORMATTER.format(date);
+  if (dayDelta === 0) return t("automation:relativeTimestamp_today", { time });
+  if (dayDelta === 1) return t("automation:relativeTimestamp_tomorrow", { time });
+  if (dayDelta === -1) return t("automation:relativeTimestamp_yesterday", { time });
+  return new Intl.DateTimeFormat(formatLocale, RUN_DATE_TIME_OPTIONS).format(date);
 }
 
-// Presentation for the Status pill: maps the shared lifecycle state to a label and dot color.
-// The state decision lives in ~/lib/automationStatus so this pill and the list never drift.
 function automationStatusDisplay(definition: AutomationDefinition): {
   readonly label: string;
   readonly dotClassName: string;
 } {
   switch (automationLifecycleState(definition)) {
     case "active":
-      return { label: "Active", dotClassName: "bg-emerald-500" };
+      return { label: t("automation:detail_active"), dotClassName: "bg-emerald-500" };
     case "paused":
-      return { label: "Paused", dotClassName: "bg-amber-500" };
+      return { label: t("automation:detail_paused"), dotClassName: "bg-amber-500" };
     case "scheduled":
-      return { label: "Scheduled", dotClassName: "bg-sky-500" };
+      return { label: t("workspace:detail_scheduled"), dotClassName: "bg-sky-500" };
     case "done":
-      return { label: "Done", dotClassName: "bg-muted-foreground" };
+      return { label: t("git:detail_done"), dotClassName: "bg-muted-foreground" };
   }
 }
 
-// Explanation for an automation the server stopped on its own. "user" and "schedule"
-// return null — the status pill already reads "Paused" / "Done" for those.
 function automationStoppedExplanation(definition: AutomationDefinition): string | null {
   if (definition.enabled || definition.disabledReason == null) return null;
   switch (definition.disabledReason) {
@@ -187,6 +180,8 @@ function automationStoppedExplanation(definition: AutomationDefinition): string 
 }
 
 function AutomationDetailView() {
+  const { t, formatLocale } = useTranslation();
+
   const { automationId } = Route.useParams();
   const navigate = useNavigate();
   const { settings } = useAppSettings();
@@ -194,8 +189,6 @@ function AutomationDetailView() {
     useDesktopTopBarWindowControlsGutterClassName();
   const projects = useStore((state) => state.projects);
   const threads = useStore(selectAllThreads);
-  // Risky inline edits (local checkout, mode changes that claim or release a thread) are
-  // held here and only patched once confirmed through the anchored popover.
   const [pendingWorktreeChange, setPendingWorktreeChange] = useState<AutomationWorktreeMode | null>(
     null,
   );
@@ -215,8 +208,6 @@ function AutomationDetailView() {
     markRunReadMutation,
     archiveRunMutation,
     runsByAutomationId,
-    // Running an automation keeps the user on this info page; the live run surfaces in
-    // "Previous runs" (click a run there to open its thread), matching the reference UX.
   } = useAutomations();
 
   const definition = data.definitions.find((candidate) => candidate.id === automationId) ?? null;
@@ -232,12 +223,6 @@ function AutomationDetailView() {
   const streamedMemory =
     (data.memories ?? []).find((candidate) => candidate.automationId === automationId) ?? null;
   const memory = streamedMemory ?? memoryQuery.data ?? null;
-  const providerOptionsForDispatch = getProviderStartOptions(
-    settings,
-    definition
-      ? (definition.modelSelection.instanceId ?? definition.modelSelection.provider)
-      : undefined,
-  );
 
   if (!definition) {
     return (
@@ -249,17 +234,19 @@ function AutomationDetailView() {
           )}
         >
           <RouteSurfaceHeader>
-            <h1 className="truncate font-heading text-ui-lg font-medium">Automations</h1>
+            <h1 className="truncate font-heading text-ui-lg font-medium">
+              {t("automation:detail_breadcrumb")}
+            </h1>
           </RouteSurfaceHeader>
           <main className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-ui leading-snug text-muted-foreground">
-            Automation not found.
+            {t("automation:detail_notFound")}
             <Button
               type="button"
               size="sm"
               variant="outline"
               onClick={() => void navigate({ to: "/automations" })}
             >
-              Back to automations
+              {t("automation:detail_backToAutomations")}
             </Button>
           </main>
         </div>
@@ -270,9 +257,6 @@ function AutomationDetailView() {
   const project = projects.find((candidate) => candidate.id === definition.projectId);
   const continuationThreadId = automationContinuationThreadId(definition);
   const continuedThread = threads.find((candidate) => candidate.id === continuationThreadId);
-  // Heartbeat inherits its thread's environment, so it never picks one. A dedicated
-  // automation still picks freely until its first run claims a thread: after that every
-  // run reuses that thread, so its project and checkout are fixed.
   const ownsItsEnvironment = !automationRequiresTargetThread(definition.mode);
   const canChooseEnvironment = ownsItsEnvironment && continuationThreadId === null;
   const sourceThread = definition.sourceThreadId
@@ -285,16 +269,13 @@ function AutomationDetailView() {
   const stopWhen = stopWhenFromCompletionPolicy(definition.completionPolicy ?? { type: "none" });
   const pendingProposal = definition.proposalState === "pending";
   const stoppedAfterFailures = !definition.enabled && definition.disabledReason === "failures";
-  // A pending proposal must be accepted before the server allows any update, so every
-  // inline control is read-only until then instead of erroring on each interaction.
+  // A pending proposal must be accepted before the server allows updates, so inline controls are read-only until then.
   const editable = !pendingProposal;
-  const editDisabledTitle = editable ? undefined : "Accept the automation proposal first";
+  const editDisabledTitle = editable ? undefined : t("automation:acceptTheAutomationProposalFirst");
 
   const patch = (input: Omit<AutomationUpdateInput, "id">) =>
     updateMutation.mutate({ id: definition.id, ...input });
 
-  // One-time risk approval surfaced at the top of the panel when an already-created
-  // automation still needs it (e.g. created via the API). Persists on the automation.
   const approvalGaps = automationApprovalGaps({
     schedule: definition.schedule,
     enabled: definition.enabled,
@@ -306,8 +287,7 @@ function AutomationDetailView() {
     acknowledgedRisks: definition.acknowledgedRisks,
   });
   const approveAutomationRisks = () =>
-    // Records consent and any server-required fast-loop cap. Pause/resume stays separate so
-    // approving never silently re-enables an automation the user deliberately paused.
+    // Pause/resume stays separate so approving never re-enables an automation the user deliberately paused.
     updateMutation.mutateAsync({
       id: definition.id,
       acknowledgedRisks: approvalGaps.acknowledgedRisks,
@@ -319,14 +299,12 @@ function AutomationDetailView() {
     try {
       await approveAutomationRisks();
     } catch {
-      return; // update failed; the mutation already surfaced the error toast
+      return;
     }
     runNowMutation.mutate(definition);
   };
   const approvalBusy = updateMutation.isPending || runNowMutation.isPending;
 
-  // Applying a new model selection (model swap or a capability tweak) refreshes the saved
-  // provider start options the same way the model picker does, then patches both at once.
   const applyModelSelection = (nextModelSelection: ModelSelection) => {
     const providerOptions = providerOptionsForAutomationModelSelection(
       definition,
@@ -342,9 +320,7 @@ function AutomationDetailView() {
     });
   };
 
-  // Editing "Runs in" to a mode that can touch the project checkout needs one-time
-  // consent; the confirm patches worktreeMode and the acknowledgement atomically because
-  // the server validates risk acknowledgements against the merged definition.
+  // The server validates risk acknowledgements against the merged definition, so patch worktreeMode and the acknowledgement together.
   const requestWorktreeChange = (value: AutomationWorktreeMode) => {
     if (
       (value === "local" || value === "auto") &&
@@ -363,8 +339,6 @@ function AutomationDetailView() {
     });
     setPendingWorktreeChange(null);
   };
-  // The popover copy comes from the shared draft warnings so the wording can't drift
-  // from the creation dialog.
   const pendingWorktreeWarning = pendingWorktreeChange
     ? buildAutomationDraftWarnings({
         schedule: definition.schedule,
@@ -378,9 +352,7 @@ function AutomationDetailView() {
       }).find((warning) => warning.id === "local-checkout")
     : undefined;
 
-  // Mode changes: switching to heartbeat must patch {mode, targetThreadId} atomically
-  // (the server refuses a heartbeat without a target), and leaving a mode that holds a
-  // thread deserves a confirm — the automation stops writing to it, the thread stays.
+  // Switching to heartbeat must patch {mode, targetThreadId} atomically: the server refuses a heartbeat without a target.
   const projectThreads = automationTargetThreads(threads, definition.projectId);
   const requestModeChange = (nextMode: AutomationDefinition["mode"]) => {
     if (nextMode === definition.mode) return;
@@ -412,7 +384,9 @@ function AutomationDetailView() {
   };
 
   const deleteDefinition = async () => {
-    const confirmed = await ensureNativeApi().dialogs.confirm(`Delete "${definition.name}"?`);
+    const confirmed = await ensureNativeApi().dialogs.confirm(
+      t("automation:delete", { value0: definition.name }),
+    );
     if (!confirmed) return;
     deleteMutation.mutate(definition, {
       onSuccess: () => void navigate({ to: "/automations" }),
@@ -427,7 +401,6 @@ function AutomationDetailView() {
           CHAT_BACKGROUND_CLASS_NAME,
         )}
       >
-        {/* Left column: breadcrumb header + the prompt. */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <RouteSurfaceHeader windowControlsGutter={false}>
             <div className="flex min-w-0 flex-1 items-center gap-1.5 text-ui-lg [-webkit-app-region:no-drag]">
@@ -436,7 +409,7 @@ function AutomationDetailView() {
                 onClick={() => void navigate({ to: "/automations" })}
                 className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
               >
-                Automations
+                {t("automation:detail_breadcrumb")}
               </button>
               <CentralIcon
                 name="chevron-right-small"
@@ -460,6 +433,10 @@ function AutomationDetailView() {
                 disabled={!editable}
                 title={editDisabledTitle}
               />
+              <p className="text-ui-sm text-muted-foreground">
+                Run on {readExecutionContext()?.execution.label ?? "this computer"}. Keep Synara
+                running on that computer.
+              </p>
               <AutomationSaveStatus
                 saving={updateMutation.isPending}
                 failed={updateMutation.isError}
@@ -467,9 +444,11 @@ function AutomationDetailView() {
               {pendingProposal ? (
                 <div className="flex items-center justify-between gap-4 rounded-lg border border-border bg-[var(--color-background-elevated-primary)] p-4">
                   <div className="min-w-0">
-                    <p className="text-ui-lg font-medium text-foreground">Suggested automation</p>
+                    <p className="text-ui-lg font-medium text-foreground">
+                      {t("automation:suggestedAutomation")}
+                    </p>
                     <p className="text-ui leading-snug text-muted-foreground">
-                      Accept it before it can run, or dismiss it to archive the suggestion.
+                      {t("automation:acceptItBeforeItCanRunOrDismissIt")}
                     </p>
                   </div>
                   <AutomationProposalActions
@@ -486,10 +465,6 @@ function AutomationDetailView() {
           </main>
         </div>
 
-        {/* Right column: action header + details panel. The header carries the shared bottom
-            hairline (horizontal), and the body below carries the vertical seam — so the vertical
-            line starts at the header's bottom edge instead of running up through it. Both use the
-            same --app-surface-divider token and meet cleanly at the corner. */}
         <div className="flex min-h-0 w-80 shrink-0 flex-col overflow-hidden">
           <header
             className={cn(
@@ -511,8 +486,12 @@ function AutomationDetailView() {
                     type="button"
                     size="icon-sm"
                     variant="ghost"
-                    aria-label={definition.enabled ? "Pause" : "Resume"}
-                    title={definition.enabled ? "Pause" : "Resume"}
+                    aria-label={
+                      definition.enabled ? t("workspace:detail_pause") : t("chat:detail_resume")
+                    }
+                    title={
+                      definition.enabled ? t("workspace:detail_pause") : t("chat:detail_resume")
+                    }
                     onClick={togglePause}
                   >
                     <CentralIcon name={definition.enabled ? "pause" : "play"} className="size-4" />
@@ -522,8 +501,8 @@ function AutomationDetailView() {
                   type="button"
                   size="icon-sm"
                   variant="ghost"
-                  aria-label="Delete"
-                  title="Delete"
+                  aria-label={t("computer:detail_delete")}
+                  title={t("computer:detail_delete")}
                   onClick={() => void deleteDefinition()}
                 >
                   <CentralIcon name="trash-can-simple" className="size-4" />
@@ -536,25 +515,23 @@ function AutomationDetailView() {
                     runNowMutation.isPending ||
                     pendingProposal ||
                     stoppedAfterFailures ||
-                    // Stay disabled while an approval update is in flight: the cache merges
-                    // acknowledgedRisks optimistically, so warnings clears before the server
-                    // persists and a run dispatched in that window hits the old definition.
+                    // Disabled while an approval update is in flight: acknowledgedRisks merges optimistically, so a run now would hit the old definition.
                     updateMutation.isPending ||
                     approvalGaps.runBlockingWarnings.length > 0
                   }
                   title={
                     pendingProposal
-                      ? "Accept the automation proposal first"
+                      ? t("automation:acceptTheAutomationProposalFirst")
                       : stoppedAfterFailures
-                        ? "Re-enable the automation first"
+                        ? t("automation:reEnableTheAutomationFirst")
                         : approvalGaps.runBlockingWarnings.length > 0
-                          ? "Approve the automation first"
+                          ? t("automation:detail_approveFirst")
                           : undefined
                   }
                   onClick={() => runNowMutation.mutate(definition)}
                 >
                   <CentralIcon name="play" className="size-4" />
-                  Run now
+                  {t("automation:detail_runNow")}
                 </Button>
               </div>
             </div>
@@ -570,26 +547,26 @@ function AutomationDetailView() {
                 onApprove={() => void approveAutomationRisks().catch(() => undefined)}
                 onApproveAndRun={() => void handleApproveAndRunNow()}
               />
-              <DetailGroup title="Status">
-                <DetailRow label="Status">
+              <DetailGroup title={t("chat:detail_status")}>
+                <DetailRow label={t("chat:detail_status")}>
                   <StatusValue>
                     <StatusDot className={status.dotClassName} />
                     {status.label}
                   </StatusValue>
                 </DetailRow>
-                <DetailRow label="Next run">
+                <DetailRow label={t("automation:detail_nextRun")}>
                   {definition.enabled && definition.nextRunAt ? (
                     <StatusValue tone="muted">
-                      {formatRunTimestamp(definition.nextRunAt)}
+                      {formatRunTimestamp(definition.nextRunAt, formatLocale)}
                     </StatusValue>
                   ) : (
                     "—"
                   )}
                 </DetailRow>
-                <DetailRow label="Last ran">
+                <DetailRow label={t("automation:detail_lastRan")}>
                   {lastRun ? (
                     <StatusValue tone="muted">
-                      {formatRunTimestamp(lastRun.finishedAt ?? lastRun.startedAt)}
+                      {formatRunTimestamp(lastRun.finishedAt ?? lastRun.startedAt, formatLocale)}
                     </StatusValue>
                   ) : (
                     "—"
@@ -601,7 +578,7 @@ function AutomationDetailView() {
                       <p className="text-ui leading-snug text-foreground">{stoppedExplanation}</p>
                       {definition.disabledAt ? (
                         <p className="text-ui-sm text-muted-foreground">
-                          {formatRunTimestamp(definition.disabledAt)}
+                          {formatRunTimestamp(definition.disabledAt, formatLocale)}
                         </p>
                       ) : null}
                     </div>
@@ -612,37 +589,33 @@ function AutomationDetailView() {
                       className="self-start"
                       disabled={!editable || updateMutation.isPending}
                       title={editDisabledTitle}
-                      // Server-side, re-enabling clears the disabled reason and resets the
-                      // failure counter (and the iteration count for run-limit stops), so one
-                      // click fully recovers the automation.
                       onClick={() => patch({ enabled: true })}
                     >
-                      Re-enable
+                      {t("automation:reEnable")}
                     </Button>
                   </div>
                 ) : null}
               </DetailGroup>
 
-              {/* Every MUTATING control below carries disabled={!editable} explicitly while a
-                  proposal is pending. A wrapping <fieldset disabled> would be terser, but it
-                  also killed the read-only navigation buttons (Created from, Open thread) —
-                  exactly the context needed to judge the proposal. */}
-              <DetailGroup title="Details">
+              {/* Mutating controls carry disabled explicitly; a wrapping fieldset also disabled read-only navigation (Created from, Open thread). */}
+              <DetailGroup title={t("common:detail_details")}>
                 {!ownsItsEnvironment ? (
-                  <DetailRow label="Runs in">Thread</DetailRow>
+                  <DetailRow label={t("automation:detail_runsIn")}>
+                    {t("workspace:detail_thread")}
+                  </DetailRow>
                 ) : !canChooseEnvironment ? (
-                  <DetailRow label="Runs in">
-                    {worktreeModeLabel(definition.worktreeMode)}
+                  <DetailRow label={t("automation:detail_runsIn")}>
+                    {worktreeModeLabel(definition.worktreeMode, t)}
                   </DetailRow>
                 ) : (
                   <EditRow
                     label={
                       <>
-                        Runs in
+                        {t("automation:detail_runsIn")}
                         <CentralIcon
                           name="info-simple"
-                          className="size-3 text-muted-foreground/60"
-                          aria-label="Where the automation runs: a worktree, a local checkout, or auto"
+                          className="size-3 text-muted-foreground"
+                          aria-label={t("automation:detail_runsInTooltip")}
                         />
                       </>
                     }
@@ -650,7 +623,10 @@ function AutomationDetailView() {
                     <span ref={worktreeAnchorRef} className="flex min-w-0 items-center">
                       <InlineSelect
                         value={definition.worktreeMode}
-                        options={WORKTREE_OPTIONS}
+                        options={WORKTREE_OPTIONS.map((option) => ({
+                          ...option,
+                          label: t(option.labelKey ?? option.label),
+                        }))}
                         disabled={!editable}
                         title={editDisabledTitle}
                         onChange={(value) => requestWorktreeChange(value as AutomationWorktreeMode)}
@@ -659,9 +635,11 @@ function AutomationDetailView() {
                   </EditRow>
                 )}
                 {!canChooseEnvironment ? (
-                  <DetailRow label="Project">{project?.name ?? "Unknown project"}</DetailRow>
+                  <DetailRow label={t("chat:detail_project")}>
+                    {project?.name ?? t("workspace:list_unknownProject")}
+                  </DetailRow>
                 ) : (
-                  <EditRow label="Project">
+                  <EditRow label={t("chat:detail_project")}>
                     <InlineSelect
                       value={definition.projectId}
                       options={projects.map((entry) => ({ value: entry.id, label: entry.name }))}
@@ -674,7 +652,7 @@ function AutomationDetailView() {
                   </EditRow>
                 )}
                 {definition.sourceThreadId ? (
-                  <DetailRow label="Created from">
+                  <DetailRow label={t("automation:detail_createdFrom")}>
                     {sourceThread ? (
                       <button
                         type="button"
@@ -689,11 +667,11 @@ function AutomationDetailView() {
                         {resolveThreadPickerTitle(sourceThread.title)}
                       </button>
                     ) : (
-                      "Thread unavailable"
+                      t("automation:detail_threadUnavailable")
                     )}
                   </DetailRow>
                 ) : null}
-                <EditRow label="Repeats">
+                <EditRow label={t("automation:detail_repeats")}>
                   <InlineSelect
                     value={scheduleKindFromSchedule(schedule)}
                     options={SCHEDULE_KIND_OPTIONS}
@@ -710,10 +688,11 @@ function AutomationDetailView() {
                   />
                 </EditRow>
                 {schedule.type === "interval" && schedule.everySeconds !== 3600 ? (
-                  <EditRow label="Every">
+                  <EditRow label={t("automation:schedule_every")}>
                     <InlineSelect
                       value={String(schedule.everySeconds)}
                       options={automationIntervalPresetOptions({
+                        translate: t,
                         currentSeconds: schedule.everySeconds,
                         includeHourly: true,
                       })}
@@ -731,7 +710,7 @@ function AutomationDetailView() {
                   </EditRow>
                 ) : null}
                 {schedule.type === "once" ? (
-                  <EditRow label="Run at">
+                  <EditRow label={t("automation:schedule_runAt")}>
                     <input
                       type="datetime-local"
                       value={datetimeLocalFromIso(schedule.runAt)}
@@ -752,13 +731,12 @@ function AutomationDetailView() {
                   </EditRow>
                 ) : null}
                 {schedule.type === "cron" ? (
-                  <EditRow label="Cron">
+                  <EditRow label={t("automation:schedule_cron")}>
                     <InlineCommitTextInput
                       value={schedule.expression}
                       validate={automationCronExpressionError}
                       normalize={trimDraft}
-                      // The commit closes over the current schedule; if an external update
-                      // unmounts this row the closure is stale, so never flush through it.
+                      // The commit closes over the current schedule; if an external update unmounts this row the closure is stale, so never flush.
                       flushOnUnmount={false}
                       disabled={!editable}
                       title={editDisabledTitle}
@@ -776,7 +754,7 @@ function AutomationDetailView() {
                   </EditRow>
                 ) : null}
                 {schedule.type === "daily" || schedule.type === "weekdays" ? (
-                  <EditRow label="Time">
+                  <EditRow label={t("workspace:schedule_time")}>
                     <InlineTime
                       value={schedule.timeOfDay}
                       disabled={!editable}
@@ -789,7 +767,7 @@ function AutomationDetailView() {
                 ) : null}
                 {schedule.type === "weekly" ? (
                   <>
-                    <EditRow label="Day">
+                    <EditRow label={t("automation:schedule_day")}>
                       <InlineSelect
                         value={String(schedule.dayOfWeek)}
                         options={[0, 1, 2, 3, 4, 5, 6].map((day) => ({
@@ -805,7 +783,7 @@ function AutomationDetailView() {
                         }
                       />
                     </EditRow>
-                    <EditRow label="Time">
+                    <EditRow label={t("workspace:schedule_time")}>
                       <InlineTime
                         value={schedule.timeOfDay}
                         disabled={!editable}
@@ -826,11 +804,10 @@ function AutomationDetailView() {
                   schedule.type === "weekly" ||
                   schedule.type === "cron") &&
                 schedule.timezone ? (
-                  <EditRow label="Timezone">
+                  <EditRow label={t("automation:schedule_timezone")}>
                     <InlineCommitTextInput
                       value={schedule.timezone}
-                      // Non-empty + real IANA zone: committing "" would unrender this row
-                      // (its only editor) for good, and unknown zones are doomed requests.
+                      // Committing an empty value would unrender this row (its only editor) for good; unknown zones are doomed requests.
                       validate={automationTimezoneError}
                       normalize={trimDraft}
                       flushOnUnmount={false}
@@ -840,7 +817,7 @@ function AutomationDetailView() {
                     />
                   </EditRow>
                 ) : null}
-                <EditRow label="Model">
+                <EditRow label={t("chat:detail_model")}>
                   <AutomationModelPicker
                     value={definition.modelSelection}
                     projectCwd={project?.cwd ?? null}
@@ -854,19 +831,21 @@ function AutomationDetailView() {
                   disabledTitle={editDisabledTitle}
                   onChange={applyModelSelection}
                 />
-                <EditRow label="Mode">
+                <EditRow label={t("chat:mode_label")}>
                   <span ref={modeAnchorRef} className="flex min-w-0 items-center">
                     <InlineSelect
                       value={definition.mode}
                       options={[
-                        { value: "standalone", label: MODE_LABELS.standalone },
-                        { value: "dedicated", label: MODE_LABELS.dedicated },
+                        { value: "standalone", label: t(MODE_LABEL_KEYS.standalone) },
+                        { value: "dedicated", label: t(MODE_LABEL_KEYS.dedicated) },
                         {
                           value: "heartbeat",
-                          label: MODE_LABELS.heartbeat,
+                          label: t(MODE_LABEL_KEYS.heartbeat),
                           disabled: projectThreads.length === 0,
                           title:
-                            projectThreads.length === 0 ? "No threads in this project" : undefined,
+                            projectThreads.length === 0
+                              ? t("automation:form_noThreadsInProject")
+                              : undefined,
                         },
                       ]}
                       disabled={!editable}
@@ -875,12 +854,12 @@ function AutomationDetailView() {
                     />
                   </span>
                 </EditRow>
-                <EditRow label="Notify">
+                <EditRow label={t("automation:notify")}>
                   <InlineSelect
                     value={definition.notificationPolicy ?? "all"}
                     options={[
-                      { value: "all", label: "All runs" },
-                      { value: "failed-runs-only", label: "Failed runs only" },
+                      { value: "all", label: t("automation:allRuns") },
+                      { value: "failed-runs-only", label: t("automation:failedRunsOnly") },
                     ]}
                     disabled={!editable}
                     title={editDisabledTitle}
@@ -892,10 +871,10 @@ function AutomationDetailView() {
                     }
                   />
                 </EditRow>
-                <EditRow label="Stop when">
+                <EditRow label={t("automation:detail_stopWhen")}>
                   <InlineCommitTextInput
                     value={stopWhen}
-                    placeholder="Never"
+                    placeholder={t("settings:detail_never")}
                     disabled={!editable}
                     title={editDisabledTitle}
                     onCommit={(value) =>
@@ -905,7 +884,7 @@ function AutomationDetailView() {
                     }
                   />
                 </EditRow>
-                <EditRow label="On failure">
+                <EditRow label={t("automation:onFailure")}>
                   <InlineSelect
                     value={automationFailurePolicyValue(definition.stopAfterConsecutiveFailures)}
                     options={automationFailurePolicyOptions(
@@ -921,10 +900,10 @@ function AutomationDetailView() {
                     }
                   />
                 </EditRow>
-                <EditRow label="Max iterations">
+                <EditRow label={t("automation:form_maxIterations")}>
                   <InlineSelect
                     value={definition.maxIterations == null ? "" : String(definition.maxIterations)}
-                    options={maxIterationOptions(definition.maxIterations)}
+                    options={maxIterationOptions(definition.maxIterations, t)}
                     disabled={!editable}
                     title={editDisabledTitle}
                     onChange={(value) =>
@@ -933,16 +912,14 @@ function AutomationDetailView() {
                   />
                 </EditRow>
                 {definition.mode === "heartbeat" ? (
-                  // Heartbeat targets are the user's choice, so the thread stays editable.
-                  // Dedicated threads are server-owned and keep the read-only row below.
-                  <EditRow label="Thread">
+                  <EditRow label={t("workspace:detail_thread")}>
                     <div className="flex min-w-0 items-center">
                       {continuedThread ? (
                         <Button
                           type="button"
                           variant="ghost"
                           size="xs"
-                          className="h-5 shrink-0 px-1.5 text-ui-xs text-muted-foreground/70"
+                          className="h-5 shrink-0 px-1.5 text-ui-xs text-muted-foreground"
                           onClick={() =>
                             void navigate({
                               to: "/$threadId",
@@ -950,7 +927,7 @@ function AutomationDetailView() {
                             })
                           }
                         >
-                          Open
+                          {t("onboarding:notification_open")}
                         </Button>
                       ) : null}
                       <InlineSelect
@@ -966,7 +943,7 @@ function AutomationDetailView() {
                     </div>
                   </EditRow>
                 ) : continuationThreadId !== null ? (
-                  <DetailRow label="Thread">
+                  <DetailRow label={t("workspace:detail_thread")}>
                     {continuedThread ? (
                       <button
                         type="button"
@@ -981,22 +958,22 @@ function AutomationDetailView() {
                         {resolveThreadPickerTitle(continuedThread.title)}
                       </button>
                     ) : (
-                      "Thread unavailable"
+                      t("automation:detail_threadUnavailable")
                     )}
                   </DetailRow>
                 ) : null}
               </DetailGroup>
 
-              <DetailGroup title="Memory">
+              <DetailGroup title={t("settings:memory")}>
                 <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-foreground/[0.035] px-2.5 py-2 font-mono text-ui-sm leading-relaxed text-muted-foreground">
-                  {memory?.content || "No persistent memory yet."}
+                  {memory?.content || t("automation:noPersistentMemoryYet")}
                 </div>
               </DetailGroup>
 
-              <DetailGroup title="Previous runs">
+              <DetailGroup title={t("automation:detail_previousRuns")}>
                 {runs.length === 0 ? (
                   <div className="px-1.5 py-1 text-ui leading-snug text-muted-foreground">
-                    No runs yet.
+                    {t("automation:detail_noRunsYet")}
                   </div>
                 ) : (
                   <div className="flex flex-col gap-0.5">
@@ -1026,12 +1003,14 @@ function AutomationDetailView() {
           if (!open) setPendingWorktreeChange(null);
         }}
         anchor={worktreeAnchorRef}
-        title={pendingWorktreeWarning?.title ?? "Local checkout"}
+        title={pendingWorktreeWarning?.title ?? t("automation:localCheckout")}
         detail={
           pendingWorktreeWarning?.detail ?? "Runs may edit files in the active project checkout."
         }
         confirmLabel={
-          pendingWorktreeChange ? `Switch to ${worktreeModeLabel(pendingWorktreeChange)}` : "Switch"
+          pendingWorktreeChange
+            ? t("workspace:switchTo", { value0: worktreeModeLabel(pendingWorktreeChange, t) })
+            : t("automation:switch")
         }
         onConfirm={confirmWorktreeChange}
       />
@@ -1043,8 +1022,8 @@ function AutomationDetailView() {
         anchor={modeAnchorRef}
         title={
           pendingModeChange?.mode === "heartbeat"
-            ? "Continue an existing thread"
-            : "Release the current thread?"
+            ? t("automation:continueAnExistingThread")
+            : t("automation:releaseTheCurrentThread")
         }
         detail={
           pendingModeChange?.mode === "heartbeat"
@@ -1054,7 +1033,9 @@ function AutomationDetailView() {
               }; the thread itself is kept.`
         }
         confirmLabel={
-          pendingModeChange ? `Switch to ${MODE_LABELS[pendingModeChange.mode]}` : "Switch"
+          pendingModeChange
+            ? t("workspace:switchTo", { value0: t(MODE_LABEL_KEYS[pendingModeChange.mode]) })
+            : t("automation:switch")
         }
         confirmDisabled={
           pendingModeChange?.mode === "heartbeat" && pendingModeChange.targetThreadId === ""
@@ -1065,14 +1046,14 @@ function AutomationDetailView() {
           <div className="relative flex items-center">
             <select
               value={pendingModeChange.targetThreadId}
-              aria-label="Target thread"
+              aria-label={t("automation:form_targetThread")}
               onChange={(event) =>
                 setPendingModeChange({ mode: "heartbeat", targetThreadId: event.target.value })
               }
               className="w-full appearance-none rounded-md border border-border bg-transparent px-2 py-1.5 pr-6 text-ui leading-snug outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               {pendingModeChange.targetThreadId === "" ? (
-                <option value="">Pick a thread…</option>
+                <option value="">{t("automation:pickAThread")}</option>
               ) : null}
               {projectThreads.map((thread) => (
                 <option key={thread.id} value={thread.id}>
@@ -1091,13 +1072,6 @@ function AutomationDetailView() {
   );
 }
 
-/**
- * Inline edit rows for the selected model's capabilities — reasoning effort, fast mode,
- * thinking, context window, etc. The knobs are derived from the provider's capability
- * descriptors, so each provider surfaces exactly the controls it supports (and none when it
- * supports nothing). Changing a value reuses the same model-selection patch path as the
- * model picker, keeping provider start options in sync.
- */
 function ModelOptionRows({
   modelSelection,
   disabled,
@@ -1185,6 +1159,8 @@ function RunRow({
   readonly onMarkRead: (unread: boolean) => void;
   readonly onArchive: (archived: boolean) => void;
 }) {
+  const { t, formatLocale } = useTranslation();
+
   const active = canCancelAutomationRun(run);
   const archived = run.result?.archivedAt !== null && run.result?.archivedAt !== undefined;
   const triageActionable = run.result !== null || isTriageRun(run);
@@ -1197,8 +1173,6 @@ function RunRow({
   };
   const resultTitle = runResultTitle(run);
   return (
-    // The whole row opens its thread (the run's chat history); inline actions stop
-    // propagation so they don't also navigate.
     <div
       role={openable ? "button" : undefined}
       tabIndex={openable ? 0 : undefined}
@@ -1223,8 +1197,8 @@ function RunRow({
     >
       <RunStatusIndicator status={run.status} />
       <div className="min-w-0 flex-1 truncate">
-        <span className="text-foreground/90">{runStatusLabel(run.status)}</span>
-        {resultTitle ? <span className="text-foreground/90"> · {resultTitle}</span> : null}
+        <span className="text-foreground">{runStatusLabel(run.status)}</span>
+        {resultTitle ? <span className="text-foreground"> · {resultTitle}</span> : null}
         <span className="text-muted-foreground"> · {runResultSummary(run)}</span>
       </div>
       {triageActionable ? (
@@ -1237,7 +1211,7 @@ function RunRow({
             }}
             className="text-muted-foreground transition-colors hover:text-foreground"
           >
-            {unread ? "Read" : "Unread"}
+            {unread ? t("chat:detail_read") : t("automation:detail_unread")}
           </button>
           <button
             type="button"
@@ -1248,11 +1222,11 @@ function RunRow({
             title={
               run.permissionSnapshot.worktreeMode === "local"
                 ? undefined
-                : "Archiving does not remove generated worktrees or branches."
+                : t("automation:detail_archiveTooltip")
             }
             className="text-muted-foreground transition-colors hover:text-foreground"
           >
-            {archived ? "Unarchive" : "Archive"}
+            {archived ? t("workspace:detail_unarchive") : t("workspace:detail_archive")}
           </button>
         </div>
       ) : null}
@@ -1261,7 +1235,7 @@ function RunRow({
           type="button"
           size="icon-chip"
           variant="ghost"
-          aria-label="Cancel run"
+          aria-label={t("automation:detail_cancelRun")}
           onClick={(event) => {
             event.stopPropagation();
             onCancel();
@@ -1271,7 +1245,7 @@ function RunRow({
         </Button>
       ) : null}
       <span className="shrink-0 tabular-nums text-muted-foreground">
-        {formatRelativeTime(run.finishedAt ?? run.startedAt ?? run.scheduledFor)}
+        {formatRelativeTime(run.finishedAt ?? run.startedAt ?? run.scheduledFor, formatLocale)}
       </span>
     </div>
   );

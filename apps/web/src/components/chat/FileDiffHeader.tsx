@@ -1,10 +1,3 @@
-// FILE: FileDiffHeader.tsx
-// Purpose: Synara-styled file header for @pierre/diffs cards in side panels
-//          (PR Code tab, review DiffPanel, Git pane). Replaces Pierre's default
-//          path/+N chrome with the same icon / filename+dir / DiffStat language
-//          used by the jump menu and explorer rows.
-// Layer: Chat/diff UI primitives
-
 import type { FileDiffMetadata } from "@pierre/diffs/react";
 import { type ReactNode } from "react";
 
@@ -16,6 +9,7 @@ import {
 import { cn } from "~/lib/utils";
 import { DiffStat } from "./DiffStatLabel";
 import { FileEntryIcon } from "./FileEntryIcon";
+import { useTranslation } from "~/i18n";
 
 function stripPatchPathPrefix(path: string): string {
   return path.startsWith("a/") || path.startsWith("b/") ? path.slice(2) : path;
@@ -24,9 +18,10 @@ function stripPatchPathPrefix(path: string): string {
 export const FileDiffHeader = function FileDiffHeader(props: {
   fileDiff: FileDiffMetadata;
   theme: "light" | "dark";
-  /** Optional trailing chrome (file-actions menu, collapse chevron, etc.). */
   trailing?: ReactNode;
 }) {
+  const { t } = useTranslation();
+
   const filePath = resolveFileDiffPath(props.fileDiff);
   const { dir, name } = splitRepoRelativePath(filePath);
   const changeType = props.fileDiff.type;
@@ -46,9 +41,9 @@ export const FileDiffHeader = function FileDiffHeader(props: {
         "font-system-ui flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5",
         "text-ui text-foreground",
       )}
-      title={prevPath ? `${prevPath} → ${filePath}` : filePath}
+      title={prevPath ? t("chat:symbol9", { value0: prevPath, value1: filePath }) : filePath}
     >
-      <span className="inline-flex size-4 shrink-0 items-center justify-center text-muted-foreground/60">
+      <span className="inline-flex size-4 shrink-0 items-center justify-center text-[var(--color-text-foreground-tertiary)]">
         <FileEntryIcon
           pathValue={filePath}
           kind="file"
@@ -59,17 +54,22 @@ export const FileDiffHeader = function FileDiffHeader(props: {
       <div className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
         {prevLeaf ? (
           <>
-            <span className="shrink-0 truncate text-ui-sm text-muted-foreground/65 line-through">
+            <span className="shrink-0 truncate text-ui-sm text-[var(--color-text-foreground-tertiary)] line-through">
               {prevLeaf}
             </span>
-            <span className="shrink-0 text-ui-sm text-muted-foreground/45" aria-hidden>
+            <span
+              className="shrink-0 text-ui-sm text-[var(--color-text-foreground-tertiary)]"
+              aria-hidden
+            >
               →
             </span>
           </>
         ) : null}
-        <span className="shrink-0 truncate text-ui-sm font-medium text-foreground/85">{name}</span>
+        <span className="shrink-0 truncate text-ui-sm font-medium text-foreground">{name}</span>
         {dir ? (
-          <span className="min-w-0 truncate text-ui-sm text-muted-foreground/55">{dir}</span>
+          <span className="min-w-0 truncate text-ui-sm text-[var(--color-text-foreground-tertiary)]">
+            {dir}
+          </span>
         ) : null}
       </div>
       <DiffStat

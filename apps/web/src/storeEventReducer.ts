@@ -1,13 +1,11 @@
-// FILE: storeEventReducer.ts
-// Purpose: Reduces ordered orchestration domain events into normalized client state.
-// Exports: Normal and hot-path event batch reducers.
-
 import {
   type OrchestrationEvent,
   type OrchestrationPendingInteraction,
   type ThreadId,
 } from "@synara/contracts";
+import { pullRequestLinksFromEventPayload } from "@synara/shared/threadPullRequestLinks";
 import { resolveThreadBranchRegressionGuard } from "@synara/shared/git";
+import { deriveTurnStopActivity } from "@synara/shared/turnStopActivity";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
 import {
   clearRemovedAsyncUserInputResponses,
@@ -26,7 +24,7 @@ import {
 } from "@synara/shared/pendingInteractions";
 
 import { advanceMessageTextSegments } from "./messageTextSegments";
-import { isSessionRunningTurn } from "./session-logic";
+import { isBackgroundWorkActivity, isSessionRunningTurn } from "./session-logic";
 import {
   MAX_THREAD_MESSAGES,
   arraysShallowEqual,
@@ -98,6 +96,10 @@ function threadActivityUpdatesSummary(event: ThreadActivityAppendedEvent): boole
   return THREAD_SUMMARY_ACTIVITY_KINDS.has(event.payload.activity.kind);
 }
 
+function threadActivityUpdatesSidebarSummary(event: ThreadActivityAppendedEvent): boolean {
+  return threadActivityUpdatesSummary(event) || isBackgroundWorkActivity(event.payload.activity);
+}
+
 function threadMessageUpdatesSidebarSummary(event: ThreadMessageSentEvent): boolean {
   return event.payload.role === "user" || !event.payload.streaming;
 }
@@ -139,8 +141,6 @@ function markInteractionResponding(
   return changed ? next : thread.pendingInteractions;
 }
 
-/** Pure reconciliation over the pending-interaction list alone: batch callers thread the
- *  accumulated list through directly instead of cloning the whole `Thread` per event. */
 function reconcilePendingInteractionsFromActivity(
   threadId: ThreadId,
   pendingInteractions: Thread["pendingInteractions"],
@@ -254,6 +254,7 @@ function normalizeSingleTurnDiffSummary(
   if (
     previous &&
     previous.turnId === incoming.turnId &&
+    previous.startedAt === (incoming.startedAt ?? previous.startedAt) &&
     previous.completedAt === incoming.completedAt &&
     previous.status === incoming.status &&
     previous.assistantMessageId === incoming.assistantMessageId &&
@@ -263,8 +264,10 @@ function normalizeSingleTurnDiffSummary(
   ) {
     return previous;
   }
+  const startedAt = incoming.startedAt ?? previous?.startedAt;
   return {
     ...incoming,
+    ...(startedAt ? { startedAt } : {}),
     files,
   };
 }
@@ -306,20 +309,78 @@ function buildLatestTurn(params: {
   completedAt: string | null;
   assistantMessageId: NonNullable<Thread["latestTurn"]>["assistantMessageId"];
   sourceProposedPlan?: Thread["pendingSourceProposedPlan"];
+  pendingMessageId?: NonNullable<Thread["latestTurn"]>["pendingMessageId"];
 }): NonNullable<Thread["latestTurn"]> {
-  const sourceProposedPlan =
-    params.previous?.turnId === params.turnId
-      ? (params.previous.sourceProposedPlan ?? params.sourceProposedPlan)
-      : params.sourceProposedPlan;
+  const sameTurn = params.previous?.turnId === params.turnId;
+  const sourceProposedPlan = sameTurn
+    ? (params.previous?.sourceProposedPlan ?? params.sourceProposedPlan)
+    : params.sourceProposedPlan;
+  const pendingMessageId = sameTurn
+    ? (params.previous?.pendingMessageId ?? params.pendingMessageId)
+    : params.pendingMessageId;
   return {
     turnId: params.turnId,
     state: params.state,
     requestedAt: params.requestedAt,
     startedAt: params.startedAt,
     completedAt: params.completedAt,
+    ...(pendingMessageId != null ? { pendingMessageId } : {}),
     assistantMessageId: params.assistantMessageId,
     ...(sourceProposedPlan ? { sourceProposedPlan } : {}),
   };
+}
+
+// A queued message is written long before its turn starts, so the turn can be grouped under it only once the message carries the turn id.
+function bindPendingTurnStartMessage(
+  thread: Thread,
+  session: NonNullable<ReadModelThread["session"]>,
+): Thread | null {
+  if (!isSessionRunningTurn(session)) {
+    return null;
+  }
+  const pendingMessageId = pendingTurnStartRequestId(thread, session);
+  if (pendingMessageId === null) {
+    return null;
+  }
+  // A cancelled prompt can stay unanswered after a cold reload; only an observed request owns a new turn.
+  const messageIndex = thread.messages.findLastIndex((message) => message.id === pendingMessageId);
+  const rest = { ...thread, pendingTurnStartMessageId: null };
+  const message = messageIndex >= 0 ? thread.messages[messageIndex] : undefined;
+  const turnId = session.activeTurnId;
+  if (
+    !message ||
+    !isUnboundTurnRequest(message) ||
+    // Only a turn that has produced nothing yet is the one just started; the shell stream may already have advanced latestTurn.
+    thread.messages.some((candidate) => candidate.turnId === turnId) ||
+    thread.activities.some((activity) => activity.turnId === turnId)
+  ) {
+    return rest;
+  }
+  return { ...rest, messages: thread.messages.with(messageIndex, { ...message, turnId }) };
+}
+
+function pendingTurnStartRequestId(
+  thread: Thread,
+  session: NonNullable<ReadModelThread["session"]>,
+): NonNullable<Thread["pendingTurnStartMessageId"]> | null {
+  const pendingMessageId = thread.pendingTurnStartMessageId;
+  if (
+    pendingMessageId === null ||
+    pendingMessageId === undefined ||
+    thread.claudeCacheReview?.status === "compacting" ||
+    thread.claudeCacheReview?.compactionTurnId === session.activeTurnId
+  ) {
+    return null;
+  }
+  return pendingMessageId;
+}
+
+function isUnboundTurnRequest(message: Thread["messages"][number]): boolean {
+  return (
+    message.role === "user" &&
+    message.startsNewTurn !== false &&
+    (message.turnId === undefined || message.turnId === null)
+  );
 }
 
 function reconcileLatestTurnFromSession(
@@ -346,15 +407,11 @@ function reconcileLatestTurnFromSession(
           ? thread.latestTurn.assistantMessageId
           : null,
       sourceProposedPlan: thread.pendingSourceProposedPlan,
+      pendingMessageId: pendingTurnStartRequestId(thread, session),
     });
   }
 
-  // Mirror of the server projector's settlement rule: once the session leaves
-  // "running", no later event is guaranteed to close the turn (checkpoint diff
-  // events only enrich it), so a still-running latestTurn settles here. A retained
-  // activeTurnId blocks settlement (except on error): stop-requested flows emit
-  // "interrupted" while keeping the turn active until the provider's terminal
-  // event decides the real outcome.
+  // Once the session leaves running no later event is guaranteed to close the turn; a retained activeTurnId blocks settlement except on error.
   const settledState =
     session.status === "error"
       ? ("error" as const)
@@ -363,11 +420,7 @@ function reconcileLatestTurnFromSession(
         : session.status === "ready"
           ? ("completed" as const)
           : null;
-  // A non-error session snapshot whose updatedAt predates the running turn's
-  // start reflects the state from before that turn existed; settling on it
-  // would close a just-started turn with a bogus fresh completedAt (and fire a
-  // phantom completion notification). Errors still settle regardless: an error
-  // snapshot is terminal whatever its ordering.
+  // A non-error snapshot older than the turn's start would close a just-started turn with a bogus completedAt and a phantom notification.
   if (
     settledState !== null &&
     thread.latestTurn?.state === "running" &&
@@ -407,7 +460,7 @@ function rebindTurnDiffSummariesForAssistantMessage(
       assistantMessageId: assistantMessageId ?? undefined,
     };
   });
-  return changed ? nextSummaries : [...turnDiffSummaries];
+  return changed ? nextSummaries : (turnDiffSummaries as Thread["turnDiffSummaries"]);
 }
 
 function retainThreadMessagesAfterRevert(
@@ -539,14 +592,17 @@ function applyTurnDiffSummaryToThread(
       )
     : sortTurnDiffSummaries([...thread.turnDiffSummaries, nextSummary]);
 
-  // Mirror of the server projector's placeholder guard: a provider-diff
-  // placeholder only carries live diff totals and must never change the turn
-  // lifecycle — neither close a running turn nor flip an already-settled one
-  // to "interrupted" when it loses the race against session settlement.
+  // A provider-diff placeholder only carries live diff totals and must not change the turn lifecycle (mirrors the server projector).
   const isSameTurnPlaceholder =
     isProviderDiffPlaceholderRef(nextSummary.checkpointRef) &&
     nextSummary.status === "missing" &&
     thread.latestTurn?.turnId === nextSummary.turnId;
+  // A missing capture (e.g. a turn a background task woke has no git baseline) says nothing about how the turn ended; the session decides.
+  const keepsLatestTurnLifecycle =
+    thread.latestTurn?.turnId === nextSummary.turnId &&
+    (thread.latestTurn.state === "interrupted" ||
+      thread.latestTurn.state === "error" ||
+      nextSummary.status === "missing");
   const latestTurn =
     thread.latestTurn === null || thread.latestTurn.turnId === nextSummary.turnId
       ? isSameTurnPlaceholder
@@ -554,14 +610,19 @@ function applyTurnDiffSummaryToThread(
         : buildLatestTurn({
             previous: thread.latestTurn,
             turnId: nextSummary.turnId,
-            state: checkpointStatusToLatestTurnState(nextSummary.status),
+            state:
+              keepsLatestTurnLifecycle && thread.latestTurn
+                ? thread.latestTurn.state
+                : checkpointStatusToLatestTurnState(nextSummary.status),
             requestedAt: thread.latestTurn?.requestedAt ?? nextSummary.completedAt,
             startedAt: thread.latestTurn?.startedAt ?? nextSummary.completedAt,
-            completedAt: nextSummary.completedAt,
-            // Prefer the incoming assistantMessageId when present; otherwise keep
-            // the previous one from the same turn. Turn-diff events may arrive
-            // before the message has been finalized and carry a null id — they
-            // must not erase a real id already recorded by thread.message-sent.
+            completedAt:
+              nextSummary.status === "missing" && keepsLatestTurnLifecycle && thread.latestTurn
+                ? thread.latestTurn.state === "running"
+                  ? null
+                  : (thread.latestTurn.completedAt ?? nextSummary.completedAt)
+                : nextSummary.completedAt,
+            // Turn-diff events may arrive before the message is finalized with a null id; they must not erase a real id from thread.message-sent.
             assistantMessageId:
               nextSummary.assistantMessageId ??
               (thread.latestTurn?.turnId === nextSummary.turnId
@@ -628,9 +689,6 @@ function mergeStreamingMessage(
   } else if (incomingMessage.streaming || incomingMessage.text.length === 0) {
     nextText = `${existingMessage.text}${incomingMessage.text}`;
   } else {
-    // Non-streaming completions carry the server's authoritative accumulated
-    // text. Always prefer them so a duplicated or divergent local stream cannot
-    // survive after the turn settles.
     if (
       import.meta.env.DEV &&
       incomingMessage.text !== existingMessage.text &&
@@ -677,8 +735,6 @@ function mergeStreamingMessage(
       ? incomingMessage.startsNewTurn
       : existingMessage.startsNewTurn;
   const nextSource = incomingMessage.source ?? existingMessage.source;
-  // Segments from a mid-stream snapshot must follow the deltas that land after
-  // it, or a settled reply renders only the text the snapshot had.
   const advancedTextSegments = advanceMessageTextSegments(existingMessage.textSegments, {
     streaming: incomingMessage.streaming,
     deltaText: incomingMessage.text,
@@ -736,9 +792,7 @@ function mergeStreamingMessage(
 
 function applyThreadMessageSentEvent(thread: Thread, event: ThreadMessageSentEvent): Thread {
   const payload = event.payload;
-  // Single backward scan: streaming deltas target the newest message, so walking from the tail
-  // finds it in O(1) instead of scanning the (up to MAX_THREAD_MESSAGES) list front-to-back on
-  // every delta. Message ids are unique per thread, so scan direction cannot change the match.
+  // Streaming deltas target the newest message, so scan from the tail instead of the whole list per delta; ids are unique.
   let existingIndex = -1;
   for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
     if (thread.messages[index]!.id === payload.messageId) {
@@ -775,7 +829,6 @@ function applyThreadMessageSentEvent(thread: Thread, event: ThreadMessageSentEve
       segmentSequence: payload.segmentSequence ?? event.sequence,
     });
     if (mergedMessage !== null) {
-      // Only the affected slot is replaced; every other message stays reference-identical.
       messages = thread.messages.with(existingIndex, mergedMessage);
     }
   } else {
@@ -798,10 +851,14 @@ function applyThreadMessageSentEvent(thread: Thread, event: ThreadMessageSentEve
     (thread.latestTurn === null || thread.latestTurn.turnId === payload.turnId)
   ) {
     const previousTurn = thread.latestTurn;
+    // A settled message is not the end of its turn while the session still runs it; the session settles the turn.
+    const turnStillRunning =
+      payload.streaming ||
+      (isSessionRunningTurn(thread.session) && thread.session.activeTurnId === payload.turnId);
     latestTurn = buildLatestTurn({
       previous: previousTurn,
       turnId: payload.turnId,
-      state: payload.streaming
+      state: turnStillRunning
         ? "running"
         : previousTurn?.state === "interrupted"
           ? "interrupted"
@@ -810,7 +867,7 @@ function applyThreadMessageSentEvent(thread: Thread, event: ThreadMessageSentEve
             : "completed",
       requestedAt: previousTurn?.requestedAt ?? payload.createdAt,
       startedAt: previousTurn?.startedAt ?? payload.createdAt,
-      completedAt: payload.streaming ? (previousTurn?.completedAt ?? null) : payload.updatedAt,
+      completedAt: turnStillRunning ? (previousTurn?.completedAt ?? null) : payload.updatedAt,
       assistantMessageId: payload.messageId,
       sourceProposedPlan: thread.pendingSourceProposedPlan,
     });
@@ -920,7 +977,7 @@ function applyOrchestrationEvent(
             event.payload.spaceId !== undefined
               ? event.payload.spaceId
               : (existingProject.spaceId ?? null),
-          additionalFolders: existingProject.additionalFolders,
+          additionalFolders: event.payload.additionalFolders ?? existingProject.additionalFolders,
           createdAt: existingProject.createdAt ?? event.payload.updatedAt,
           updatedAt: event.payload.updatedAt,
         },
@@ -933,7 +990,6 @@ function applyOrchestrationEvent(
     }
 
     case "thread.deleted":
-      // Deletion is terminal for both active sidebar rows and archived settings rows.
       return removeDeletedThreadFromClientState(state, event.payload.threadId, event.sequence);
 
     case "thread.meta-updated":
@@ -941,6 +997,10 @@ function applyOrchestrationEvent(
         state,
         event.payload.threadId,
         (thread) => {
+          const pullRequests = pullRequestLinksFromEventPayload(
+            event.payload,
+            event.payload.updatedAt,
+          );
           const modelSelection =
             event.payload.modelSelection !== undefined
               ? normalizeModelSelection(event.payload.modelSelection, thread.modelSelection)
@@ -1009,6 +1069,10 @@ function applyOrchestrationEvent(
               event.payload.isPinned === (thread.isPinned ?? false)) &&
             (event.payload.settledAt === undefined ||
               (event.payload.settledAt ?? null) === (thread.settledAt ?? null)) &&
+            (event.payload.usageLimitRecovery === undefined ||
+              event.sequence < (thread.usageLimitRecoverySequence ?? 0) ||
+              (deepEqualJson(event.payload.usageLimitRecovery, thread.usageLimitRecovery ?? null) &&
+                thread.usageLimitRecoverySequence === event.sequence)) &&
             (event.payload.snoozedUntil === undefined ||
               (event.payload.snoozedUntil ?? null) === (thread.snoozedUntil ?? null)) &&
             (event.payload.snoozeReminderAt === undefined ||
@@ -1026,6 +1090,8 @@ function applyOrchestrationEvent(
               (event.payload.subagentRole ?? null) === (thread.subagentRole ?? null)) &&
             (event.payload.lastKnownPr === undefined ||
               deepEqualJson(event.payload.lastKnownPr ?? null, thread.lastKnownPr ?? null)) &&
+            (pullRequests === undefined ||
+              deepEqualJson(pullRequests, thread.pullRequests ?? [])) &&
             (event.payload.handoff === undefined ||
               (event.payload.handoff ?? null) === (thread.handoff ?? null)) &&
             (event.payload.pinnedMessages === undefined ||
@@ -1059,6 +1125,18 @@ function applyOrchestrationEvent(
             ...(event.payload.settledAt !== undefined
               ? { settledAt: event.payload.settledAt }
               : {}),
+            ...(event.payload.usageLimitRecovery !== undefined &&
+            event.sequence >= (thread.usageLimitRecoverySequence ?? 0)
+              ? {
+                  usageLimitRecovery: deepEqualJson(
+                    event.payload.usageLimitRecovery,
+                    thread.usageLimitRecovery ?? null,
+                  )
+                    ? (thread.usageLimitRecovery ?? null)
+                    : event.payload.usageLimitRecovery,
+                  usageLimitRecoverySequence: event.sequence,
+                }
+              : {}),
             ...(event.payload.snoozedUntil !== undefined
               ? { snoozedUntil: event.payload.snoozedUntil }
               : {}),
@@ -1084,6 +1162,7 @@ function applyOrchestrationEvent(
             ...(event.payload.lastKnownPr !== undefined
               ? { lastKnownPr: event.payload.lastKnownPr }
               : {}),
+            ...(pullRequests !== undefined ? { pullRequests } : {}),
             ...(event.payload.handoff !== undefined ? { handoff: event.payload.handoff } : {}),
             ...(event.payload.pinnedMessages !== undefined
               ? {
@@ -1258,8 +1337,26 @@ function applyOrchestrationEvent(
               ? (thread.claudeCacheReview ?? null)
               : event.payload.review,
             claudeCacheReviewSequence: event.sequence,
+            ...(event.payload.review?.status === "compacting"
+              ? { pendingTurnStartMessageId: null }
+              : {}),
             updatedAt,
           };
+        },
+        options,
+      );
+
+    case "thread.claude-cache-response-requested":
+      if (event.payload.decision === "compact") return state;
+      return applyThreadUpdate(
+        state,
+        event.payload.threadId,
+        (thread) => {
+          const pendingTurnStartMessageId =
+            event.payload.decision === "continue" ? event.payload.review.messageId : null;
+          return thread.pendingTurnStartMessageId === pendingTurnStartMessageId
+            ? thread
+            : { ...thread, pendingTurnStartMessageId };
         },
         options,
       );
@@ -1272,7 +1369,9 @@ function applyOrchestrationEvent(
           const session = normalizeThreadSession(event.payload.session, thread.session);
           const error = normalizeThreadErrorMessage(event.payload.session.lastError);
           const latestTurn = reconcileLatestTurnFromSession(thread, event.payload.session, error);
+          const boundThread = bindPendingTurnStartMessage(thread, event.payload.session);
           if (
+            boundThread === null &&
             session === thread.session &&
             error === thread.error &&
             latestTurn === thread.latestTurn &&
@@ -1283,7 +1382,7 @@ function applyOrchestrationEvent(
             return thread;
           }
           return {
-            ...thread,
+            ...(boundThread ?? thread),
             session,
             error,
             latestTurn,
@@ -1345,9 +1444,20 @@ function applyOrchestrationEvent(
       );
 
     case "thread.turn-interrupt-requested": {
-      // Interrupt requests are best-effort and can fail or time out. Keep the
-      // latest-turn clock/state live until the provider confirms a terminal event.
-      return state;
+      return applyThreadUpdate(
+        state,
+        event.payload.threadId,
+        (thread) => {
+          const activity = deriveTurnStopActivity(event, thread.session?.activeTurnId ?? null);
+          if (!activity) return thread;
+          const activities = normalizeActivities(
+            [...thread.activities, activity],
+            thread.activities,
+          );
+          return activities === thread.activities ? thread : { ...thread, activities };
+        },
+        options,
+      );
     }
 
     case "thread.session-stop-requested":
@@ -1356,7 +1466,9 @@ function applyOrchestrationEvent(
         event.payload.threadId,
         (thread) => {
           if (thread.session === null) {
-            return thread;
+            return thread.pendingTurnStartMessageId === null
+              ? thread
+              : { ...thread, pendingTurnStartMessageId: null };
           }
           const latestTurn =
             thread.latestTurn !== null &&
@@ -1374,6 +1486,7 @@ function applyOrchestrationEvent(
               : thread.latestTurn;
           return {
             ...thread,
+            pendingTurnStartMessageId: null,
             session: {
               ...thread.session,
               status: "closed",
@@ -1403,9 +1516,7 @@ function applyOrchestrationEvent(
             event.payload.modelSelection !== undefined
               ? normalizeModelSelection(event.payload.modelSelection, thread.modelSelection)
               : thread.modelSelection;
-          // Automation-dispatched turns must not repaint the thread's persisted
-          // modes (mirrors the server projection): the automation's modes govern
-          // its own turn only, while the user's composer selection stays put.
+          // Automation modes govern only its own turn, so adopt turn modes only for non-automation dispatches (mirrors the server).
           const adoptTurnModes = event.payload.dispatchOrigin !== "automation";
           const runtimeMode = adoptTurnModes ? event.payload.runtimeMode : thread.runtimeMode;
           const interactionMode = adoptTurnModes
@@ -1416,6 +1527,7 @@ function applyOrchestrationEvent(
             thread.runtimeMode === runtimeMode &&
             thread.interactionMode === interactionMode &&
             thread.pendingSourceProposedPlan === event.payload.sourceProposedPlan &&
+            thread.pendingTurnStartMessageId === event.payload.messageId &&
             (!isSidechatThread(thread) ||
               thread.sidechatLastActivityAt === event.payload.createdAt) &&
             (thread.updatedAt ?? thread.createdAt) >= event.payload.createdAt
@@ -1428,6 +1540,7 @@ function applyOrchestrationEvent(
             runtimeMode,
             interactionMode,
             pendingSourceProposedPlan: event.payload.sourceProposedPlan,
+            pendingTurnStartMessageId: event.payload.messageId,
             ...(isSidechatThread(thread)
               ? { sidechatLastActivityAt: event.payload.createdAt }
               : {}),
@@ -1523,7 +1636,7 @@ function applyOrchestrationEvent(
           ...options,
           recomputeSummarySignals: threadActivityUpdatesSummary(event),
           updateSidebarSummary:
-            options?.updateSidebarSummary === true || threadActivityUpdatesSummary(event),
+            options?.updateSidebarSummary === true || threadActivityUpdatesSidebarSummary(event),
         },
       );
 
@@ -1573,6 +1686,9 @@ function applyOrchestrationEvent(
         (thread) =>
           applyTurnDiffSummaryToThread(thread, {
             turnId: event.payload.turnId,
+            ...(thread.latestTurn?.turnId === event.payload.turnId && thread.latestTurn.startedAt
+              ? { startedAt: thread.latestTurn.startedAt }
+              : {}),
             completedAt: event.payload.completedAt,
             status: event.payload.status,
             files: event.payload.files.map((file) => ({
@@ -1737,6 +1853,7 @@ function applyOrchestrationEvent(
         (thread) => ({
           ...thread,
           archivedAt: event.payload.archivedAt ?? event.occurredAt,
+          pendingTurnStartMessageId: null,
           snoozedUntil: null,
           snoozeReminderAt: null,
           snoozeSequence: event.sequence,
@@ -1778,12 +1895,11 @@ function applyThreadActivityEventBatch(
     return state;
   }
   const updatesSummary = events.some(threadActivityUpdatesSummary);
+  const updatesSidebarSummary = events.some(threadActivityUpdatesSidebarSummary);
   return applyThreadUpdate(
     state,
     firstEvent.payload.threadId,
     (thread) => {
-      // One accumulator for the whole batch: appending N activities used to re-normalize the
-      // full activity list N times (O(batch x activities)); it is now O(batch) amortised.
       const activityAccumulator = createThreadActivityAccumulator(thread.activities);
       let nextPendingInteractions = thread.pendingInteractions;
       let updatedAt = thread.updatedAt ?? thread.createdAt;
@@ -1824,7 +1940,7 @@ function applyThreadActivityEventBatch(
     {
       ...options,
       recomputeSummarySignals: updatesSummary,
-      updateSidebarSummary: options.updateSidebarSummary === true || updatesSummary,
+      updateSidebarSummary: options.updateSidebarSummary === true || updatesSidebarSummary,
     },
   );
 }
@@ -1866,6 +1982,22 @@ export function applyOrchestrationEventsHotPath(
       continue;
     }
     nextState = applyOrchestrationEvent(nextState, event, normalizedOptions);
+    if (
+      (event.type === "thread.reverted" || event.type === "thread.conversation-rolled-back") &&
+      nextState.threadDetailRevisionSequenceById?.[event.payload.threadId] !== undefined
+    ) {
+      const threadId = event.payload.threadId;
+      nextState = {
+        ...nextState,
+        threadDetailRevisionSequenceById: {
+          ...nextState.threadDetailRevisionSequenceById,
+          [threadId]: Math.max(
+            nextState.threadDetailRevisionSequenceById[threadId]!,
+            event.sequence,
+          ),
+        },
+      };
+    }
   }
   return nextState;
 }

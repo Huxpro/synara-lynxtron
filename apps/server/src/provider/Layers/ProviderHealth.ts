@@ -1,13 +1,3 @@
-/**
- * ProviderHealthLive - Cache-backed provider health service.
- *
- * Seeds provider status from disk cache when available, then refreshes from
- * CLI probes without blocking the rest of server startup.
- *
- * Uses effect's ChildProcessSpawner to run CLI probes natively.
- *
- * @module ProviderHealthLive
- */
 import * as OS from "node:os";
 import nodePath from "node:path";
 import type {
@@ -31,7 +21,6 @@ import {
 } from "@synara/shared/providerInstances";
 import { decodeJsonResult } from "@synara/shared/schemaJson";
 import { expandHomePath } from "@synara/shared/synaraHome";
-import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   Array,
   DateTime,
@@ -48,6 +37,7 @@ import {
   Result,
   Schema,
   Scope,
+  Semaphore,
   Stream,
 } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
@@ -68,7 +58,7 @@ import {
   type ProviderChildKind,
 } from "../../providerChildEnvironment.ts";
 import { buildOpenCodeServerProcessEnv } from "../providerBinaryResolution.ts";
-import { ServerSettingsService } from "../../serverSettings";
+import { ServerSettingsService, withoutNewThreadDefaultsOnlyChanges } from "../../serverSettings";
 import { isWindowsShellCommandMissingResult } from "../../shell-command-detection";
 import {
   buildCursorAgentCommand,
@@ -77,6 +67,7 @@ import {
   resolveCursorAgentBinaryPath,
 } from "../acp/CursorAcpCommand";
 import { hasDroidApiKeyEnv, resolveDroidCliBinaryPath } from "../acp/DroidAcpSupport";
+import { withAntigravityFileTokenStore } from "../antigravityCli";
 import { hasGrokApiKeyEnv } from "../acp/GrokAcpSupport";
 import { resolveOmpCliBinaryPath } from "../acp/OmpAcpSupport";
 import {
@@ -85,13 +76,14 @@ import {
   resolveDevinBinaryPath,
 } from "../acp/DevinAcpSupport";
 import {
+  claudeAccountIdentityFromSessionAccount,
   claudeAuthMetadata,
-  isStructuredClaudeAuthFalseNegativeCandidate,
-  parseClaudeAuthStatusFromOutput,
+  claudeAuthStatusFromSessionAccount,
+  type ClaudeSessionAccount,
 } from "../claudeAuthStatus";
-import { acquireClaudeAuthStatusLock } from "../claudeAuthStatusLock";
-import { loadClaudeAgentSdk } from "../claudeAgentSdk.ts";
-import { buildClaudeProcessEnv, readClaudeCliCredentialsSummary } from "../claudeProcessEnv";
+import { codexAccountIdentityFromAuthRecord } from "../codexAccountIdentity";
+import { buildClaudeProcessEnv } from "../claudeProcessEnv";
+import { withClaudeProbeSession } from "../claudeProbeSession.ts";
 import {
   detailFromResult,
   extractAuthBoolean,
@@ -107,6 +99,7 @@ import {
   orderProviderStatuses,
   readProviderStatusCache,
   resolveProviderStatusCachePath,
+  withoutProviderAccountIdentity,
   writeProviderStatusCache,
 } from "../providerStatusCache";
 import { makeProviderMaintenanceCommandCoordinator } from "../providerMaintenanceCommandCoordinator";
@@ -122,16 +115,21 @@ import {
 } from "../providerMaintenance";
 import { isClaudeAutoModeCliVersionSupported } from "../claudeCliVersion.ts";
 import { collectUint8StreamText } from "../../stream/collectUint8StreamText";
-import { buildCodexProcessEnv } from "../../codexProcessEnv.ts";
+import {
+  buildCodexProcessEnv,
+  readEffectiveCodexAuthCredentialsStoreMode,
+} from "../../codexProcessEnv.ts";
 import { readGrokCachedLogin } from "../../providerUsage/providers/grok";
 import { buildProviderProcessEnv, type ProviderProcessEnvDriver } from "../providerProcessEnv.ts";
+import { PiNotInstalledError, resolvePiInstallation } from "../piSdkImports.ts";
 
-export { parseClaudeAuthStatusFromOutput } from "../claudeAuthStatus";
 export type { CommandResult } from "../providerCliOutput";
 
 const DEFAULT_TIMEOUT_MS = 4_000;
 const CLAUDE_HEALTH_TIMEOUT_MS = 20_000;
 const OPENCODE_HEALTH_TIMEOUT_MS = 20_000;
+const PI_HEALTH_TIMEOUT_MS = 20_000;
+const DEVIN_HEALTH_TIMEOUT_MS = 20_000;
 const CODEX_AUTH_STATUS_ARGS = ["-c", "mcp_servers={}", "login", "status"] as const;
 const CODEX_PROVIDER = "codex" as const;
 const CLAUDE_AGENT_PROVIDER = "claudeAgent" as const;
@@ -145,7 +143,7 @@ const PI_PROVIDER = "pi" as const;
 const OMP_PROVIDER = "omp" as const;
 type ProviderStatuses = ReadonlyArray<ServerProviderStatus>;
 const DISABLED_PROVIDER_STATUS_MESSAGE = "Provider is disabled in Synara settings.";
-const MINIMUM_ANTIGRAVITY_CLI_VERSION = "1.0.12";
+const MINIMUM_ANTIGRAVITY_CLI_VERSION = "1.5.0";
 
 const PROVIDERS = [
   CODEX_PROVIDER,
@@ -168,17 +166,12 @@ const providerCommandEnv = (provider: ProviderKind): NodeJS.ProcessEnv =>
     ? buildOpenCodeServerProcessEnv({})
     : buildProviderChildEnvironment({ provider: providerChildKind(provider) });
 
-// Windows spreads the inherited environment under its native "Path" key. Writing a
-// literal `PATH` next to it makes Node's spawn keep only one casing, `PATH`, so the
-// child sees just the prepended entry and CLIs such as opencode cannot find their
-// package manager. Keep a single path key that carries the prepended entry followed
-// by the inherited value.
+// Windows inherits native "Path"; a literal PATH beside it makes Node keep one casing, so CLIs lose the inherited entries.
 export const prependPathEntry = (
   env: NodeJS.ProcessEnv,
   entry: string,
   platform: NodeJS.Platform = OS.platform(),
 ): NodeJS.ProcessEnv => {
-  // Read own keys: `in` on Windows' process.env reports every casing as present.
   const pathKeys = Object.keys(env).filter((key) =>
     platform === "win32" ? isPathName(key) : key === "PATH",
   );
@@ -223,8 +216,6 @@ function providerStatusInstanceKey(status: ServerProviderStatus): ProviderInstan
   return status.instanceId ?? status.provider;
 }
 
-// Instance ids are editable settings keys, so driver identity must travel with
-// them to prevent a reused id from inheriting another provider's auth/status.
 function providerStatusIdentityKey(status: ServerProviderStatus): string {
   return `${status.driver ?? status.provider}\u0000${providerStatusInstanceKey(status)}`;
 }
@@ -294,8 +285,6 @@ export const PACKAGE_MANAGED_PROVIDER_UPDATES: Partial<
       args: () => ["update"],
       lockKey: "claude-native",
       strategy: "matching-path",
-      // Native Claude owns stable/latest channel selection. npm's latest tag cannot
-      // tell whether the installed CLI is current for the user's configured channel.
       latestVersionSource: null,
       isCommandPath: isClaudeNativeCommandPath,
     },
@@ -303,7 +292,6 @@ export const PACKAGE_MANAGED_PROVIDER_UPDATES: Partial<
   antigravity: {
     provider: ANTIGRAVITY_PROVIDER,
     binaryName: "agy",
-    // Antigravity is distributed as a native binary and owns its update channel.
     npmPackageName: null,
     homebrew: null,
     latestVersionSource: null,
@@ -365,11 +353,6 @@ export const PACKAGE_MANAGED_PROVIDER_UPDATES: Partial<
   },
 };
 
-// ── Pure helpers ────────────────────────────────────────────────────
-//
-// Generic CLI-output parsing lives in ../providerCliOutput; Claude auth-status
-// interpretation lives in ../claudeAuthStatus.
-
 function resolveVoiceTranscriptionAvailability(
   authMethod: string | undefined,
 ): boolean | undefined {
@@ -378,12 +361,6 @@ function resolveVoiceTranscriptionAvailability(
   }
   return authMethod === "chatgpt" || authMethod === "chatgptAuthTokens";
 }
-
-// ── Subscription type detection ─────────────────────────────────────
-//
-// Walks arbitrary JSON output from `<provider> auth status` looking for a
-// subscription/plan identifier. Used as a best-effort first pass; the SDK
-// probe below is the reliable source when available.
 
 const SUBSCRIPTION_TYPE_KEYS = [
   "subscriptionType",
@@ -395,8 +372,6 @@ const SUBSCRIPTION_TYPE_KEYS = [
 ] as const;
 
 const SUBSCRIPTION_CONTAINER_KEYS = ["account", "subscription", "user", "billing"] as const;
-const AUTH_METHOD_KEYS = ["authMethod", "auth_method"] as const;
-const AUTH_METHOD_CONTAINER_KEYS = ["auth", "account", "session"] as const;
 
 const asNonEmptyString = (v: unknown): Option.Option<string> =>
   typeof v === "string" && v.length > 0 ? Option.some(v) : Option.none();
@@ -425,25 +400,6 @@ function findSubscriptionType(value: unknown): Option.Option<string> {
   );
 }
 
-function findAuthMethodDeep(value: unknown): Option.Option<string> {
-  if (Array.isArray(value)) {
-    return Option.firstSomeOf(value.map(findAuthMethodDeep));
-  }
-  return asRecord(value).pipe(
-    Option.flatMap((record) => {
-      const direct = Option.firstSomeOf(
-        AUTH_METHOD_KEYS.map((key) => asNonEmptyString(record[key])),
-      );
-      if (Option.isSome(direct)) return direct;
-      return Option.firstSomeOf(
-        AUTH_METHOD_CONTAINER_KEYS.map((key) =>
-          asRecord(record[key]).pipe(Option.flatMap(findAuthMethodDeep)),
-        ),
-      );
-    }),
-  );
-}
-
 const decodeUnknownJson = decodeJsonResult(Schema.Unknown);
 
 function extractSubscriptionTypeFromOutput(result: CommandResult): string | undefined {
@@ -451,14 +407,6 @@ function extractSubscriptionTypeFromOutput(result: CommandResult): string | unde
   if (Result.isFailure(parsed)) return undefined;
   return Option.getOrUndefined(findSubscriptionType(parsed.success));
 }
-
-function extractClaudeAuthMethodFromOutput(result: CommandResult): string | undefined {
-  const parsed = decodeUnknownJson(result.stdout.trim());
-  if (Result.isFailure(parsed)) return undefined;
-  return Option.getOrUndefined(findAuthMethodDeep(parsed.success));
-}
-
-// ── Codex subscription label ────────────────────────────────────────
 
 type CodexPlanTypeLiteral =
   | "free"
@@ -505,9 +453,18 @@ function codexAccountAuthLabel(input: {
   }
 }
 
-function extractCodexAccountTypeFromOutput(result: CommandResult): string | undefined {
+const CODEX_CHATGPT_LOGIN = /^logged in using chatgpt\s*$/m;
+const CODEX_API_KEY_LOGIN = /^logged in using an api key\b/m;
+
+function extractCodexAccountTypeFromOutput(
+  result: CommandResult,
+): "apiKey" | "chatgpt" | undefined {
   const parsed = decodeUnknownJson(result.stdout.trim());
-  if (Result.isFailure(parsed)) return undefined;
+  if (Result.isFailure(parsed)) {
+    const output = `${result.stdout}\n${result.stderr}`.toLowerCase();
+    if (CODEX_API_KEY_LOGIN.test(output)) return "apiKey";
+    return CODEX_CHATGPT_LOGIN.test(output) ? "chatgpt" : undefined;
+  }
   const walk = (value: unknown): string | undefined => {
     if (Array.isArray(value)) {
       for (const entry of value) {
@@ -528,73 +485,33 @@ function extractCodexAccountTypeFromOutput(result: CommandResult): string | unde
     }
     return undefined;
   };
-  return walk(parsed.success);
+  const reportedTypes = [walk(parsed.success), extractAuthMethod(parsed.success)].map((type) =>
+    type?.toLowerCase().replace(/[\s_-]+/g, ""),
+  );
+  if (reportedTypes.includes("apikey")) return "apiKey";
+  if (reportedTypes.includes("chatgpt") || reportedTypes.includes("chatgptauthtokens")) {
+    return "chatgpt";
+  }
+  return undefined;
 }
 
-// ── Claude SDK capability probe ─────────────────────────────────────
-//
-// Spawns a lightweight Claude Agent SDK session and reads the
-// initialization result. The prompt is a never-yielding AsyncIterable so
-// no user message reaches the Anthropic API — we get account metadata
-// (including subscription type) from local IPC, then abort the
-// subprocess. Used as a fallback when `claude auth status` output
-// doesn't include subscription info.
-
-const CAPABILITIES_PROBE_TIMEOUT_MS = 8_000;
-const CLAUDE_SUBSCRIPTION_CACHE_TTL_MS = 5 * 60 * 1_000;
-
-interface ClaudeSubscriptionProbeInput {
-  readonly instanceId?: ProviderInstanceId;
+export interface ClaudeAccountProbeInput {
+  readonly instanceId?: ProviderInstanceId | undefined;
   readonly binaryPath?: string | undefined;
   readonly homePath?: string | undefined;
   readonly environment?: Readonly<Record<string, string>> | undefined;
   readonly homeDir?: string | undefined;
-  readonly isolationRootDir?: string;
+  readonly isolationRootDir?: string | undefined;
 }
 
-function waitForAbortSignal(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    signal.addEventListener("abort", () => resolve(), { once: true });
-  });
-}
+export type ClaudeAccountProbeOutcome =
+  | { readonly outcome: "resolved"; readonly account: ClaudeSessionAccount }
+  | { readonly outcome: "timeout" }
+  | { readonly outcome: "failed"; readonly detail?: string };
 
-function hashCacheComponent(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(36);
-}
-
-function environmentFingerprint(
-  environment: Readonly<Record<string, string>> | undefined,
-): Record<string, string> | null {
-  if (!environment || Object.keys(environment).length === 0) {
-    return null;
-  }
-  return Object.fromEntries(
-    Object.entries(environment)
-      .toSorted(([left], [right]) => left.localeCompare(right))
-      .map(([name, value]) => [name, hashCacheComponent(value)]),
-  );
-}
-
-function claudeSubscriptionProbeKey(input: ClaudeSubscriptionProbeInput): string {
-  return JSON.stringify({
-    instanceId: input.instanceId?.trim() || null,
-    binaryPath: input.binaryPath?.trim() || null,
-    homeDir: input.homeDir?.trim() || null,
-    homePath: input.homePath?.trim() || null,
-    isolationRootDir: input.isolationRootDir?.trim() || null,
-    environment: environmentFingerprint(input.environment),
-  });
-}
-
-const probeClaudeSubscription = (input: ClaudeSubscriptionProbeInput) => {
-  const abort = new AbortController();
-  const executable = nonEmptyTrimmed(input.binaryPath) ?? "claude";
+export const probeClaudeAccount = (
+  input: ClaudeAccountProbeInput,
+): Effect.Effect<ClaudeAccountProbeOutcome> => {
   const env = makeClaudeProbeEnv(
     input.homePath,
     input.environment,
@@ -602,36 +519,32 @@ const probeClaudeSubscription = (input: ClaudeSubscriptionProbeInput) => {
     input.instanceId,
     input.isolationRootDir,
   );
-  return Effect.tryPromise(async () => {
-    const { query: claudeQuery } = await loadClaudeAgentSdk();
-    const q = claudeQuery({
-      // oxlint-disable-next-line require-yield
-      prompt: (async function* (): AsyncGenerator<SDKUserMessage> {
-        await waitForAbortSignal(abort.signal);
-      })(),
-      options: {
-        persistSession: false,
-        abortController: abort,
-        pathToClaudeCodeExecutable: executable,
-        settingSources: ["user", "project", "local"],
-        allowedTools: [],
-        env,
-        stderr: () => {},
-      },
-    });
-    const init = await q.initializationResult();
-    return { subscriptionType: init.account?.subscriptionType };
-  }).pipe(
-    Effect.ensuring(
-      Effect.sync(() => {
-        if (!abort.signal.aborted) abort.abort();
-      }),
-    ),
-    Effect.timeoutOption(CAPABILITIES_PROBE_TIMEOUT_MS),
+  return Effect.tryPromise((signal) =>
+    withClaudeProbeSession({ binaryPath: input.binaryPath, env, signal }, async (query) => {
+      const account = (await query.initializationResult()).account;
+      return {
+        email: account?.email,
+        organization: account?.organization,
+        subscriptionType: account?.subscriptionType,
+        tokenSource: account?.tokenSource,
+        apiKeySource: account?.apiKeySource,
+        apiProvider: account?.apiProvider,
+      } satisfies ClaudeSessionAccount;
+    }),
+  ).pipe(
+    Effect.timeoutOption(CLAUDE_HEALTH_TIMEOUT_MS),
     Effect.result,
-    Effect.map((result) => {
-      if (Result.isFailure(result)) return undefined;
-      return Option.isSome(result.success) ? result.success.value : undefined;
+    Effect.map((result): ClaudeAccountProbeOutcome => {
+      if (Result.isFailure(result)) {
+        const cause = (result.failure as { readonly cause?: unknown }).cause ?? result.failure;
+        return {
+          outcome: "failed",
+          ...(cause instanceof Error && cause.message ? { detail: cause.message } : {}),
+        };
+      }
+      return Option.isSome(result.success)
+        ? { outcome: "resolved", account: result.success.value }
+        : { outcome: "timeout" };
     }),
   );
 };
@@ -721,12 +634,10 @@ export function parseAuthStatusFromOutput(result: CommandResult): {
     };
   }
   if (result.code === 0) {
-    // Current Codex CLI prints login status as plain text (on stderr), not JSON.
-    // Only explicit login methods establish voice capability; unknown successful
-    // output remains authenticated without advertising ChatGPT-only dictation.
-    const voiceTranscriptionAvailable = /^logged in using chatgpt\s*$/m.test(lowerOutput)
+    // Current Codex CLI prints login status as plain text on stderr, not JSON.
+    const voiceTranscriptionAvailable = CODEX_CHATGPT_LOGIN.test(lowerOutput)
       ? true
-      : /^logged in using an api key\b/m.test(lowerOutput)
+      : CODEX_API_KEY_LOGIN.test(lowerOutput)
         ? false
         : undefined;
     return {
@@ -746,18 +657,7 @@ export function parseAuthStatusFromOutput(result: CommandResult): {
   };
 }
 
-// ── Codex CLI config detection ──────────────────────────────────────
-
-/**
- * Providers that use OpenAI-native authentication via `codex login`.
- * When the configured `model_provider` is one of these, the `codex login
- * status` probe still runs. For any other provider value the auth probe
- * is skipped because authentication is handled externally (e.g. via
- * environment variables like `PORTKEY_API_KEY` or `AZURE_API_KEY`).
- */
 const OPENAI_AUTH_PROVIDERS = new Set(["openai"]);
-
-// ── Effect-native command execution ─────────────────────────────────
 
 const collectStreamAsString = <E>(stream: Stream.Stream<Uint8Array, E>): Effect.Effect<string, E> =>
   Stream.runFold(
@@ -769,7 +669,11 @@ const collectStreamAsString = <E>(stream: Stream.Stream<Uint8Array, E>): Effect.
 const runProviderCommand = (
   executable: string,
   args: ReadonlyArray<string>,
-  options: { readonly env: NodeJS.ProcessEnv; readonly cwd?: string | undefined },
+  options: {
+    readonly env: NodeJS.ProcessEnv;
+    readonly cwd?: string | undefined;
+    readonly killSignal?: "SIGKILL";
+  },
 ) =>
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -799,7 +703,6 @@ const runCodexCommand = (
   executable = "codex",
   env: NodeJS.ProcessEnv = providerCommandEnv(CODEX_PROVIDER),
 ) =>
-  // Account health must not merge project config from the desktop's working directory.
   runProviderCommand(executable, args, { env, cwd: env.CODEX_HOME }).pipe(
     Effect.flatMap((result) =>
       isWindowsShellCommandMissingResult({ code: result.code, stderr: result.stderr })
@@ -880,6 +783,7 @@ function isAccountIsolatedProviderDriver(
   provider: ProviderChildKind,
 ): provider is Extract<ProviderProcessEnvDriver, ProviderChildKind> {
   return (
+    provider === "antigravity" ||
     provider === "cursor" ||
     provider === "grok" ||
     provider === "opencode" ||
@@ -1056,15 +960,20 @@ const runAntigravityCommand = (
   executable = "agy",
   env: NodeJS.ProcessEnv = providerCommandEnv(ANTIGRAVITY_PROVIDER),
 ) =>
-  runProviderCommand(executable, args, { env }).pipe(
+  runProviderCommand(executable, args, {
+    env,
+    // macOS agy ignores termination during catalog lookup. Only this disposable
+    // read can be killed immediately, never a login or credential refresh.
+    ...(process.platform === "darwin" && args[0] === "models"
+      ? { killSignal: "SIGKILL" as const }
+      : {}),
+  }).pipe(
     Effect.flatMap((result) =>
       isWindowsShellCommandMissingResult({ code: result.code, stderr: result.stderr })
         ? Effect.fail(new Error(`spawn ${executable} ENOENT`))
         : Effect.succeed(result),
     ),
   );
-
-// ── Health check ────────────────────────────────────────────────────
 
 async function makeCodexProbeEnv(
   homePath?: string,
@@ -1076,7 +985,9 @@ async function makeCodexProbeEnv(
   const normalizedShadowHomePath = nonEmptyTrimmed(shadowHomePath);
   const normalizedAccountId = nonEmptyTrimmed(accountId);
   return buildCodexProcessEnv({
-    ...(environment ? { env: { ...process.env, ...environment } } : {}),
+    ...(environment
+      ? { env: { ...process.env, ...environment }, explicitProviderEnvironment: environment }
+      : {}),
     ...(normalizedHomePath ? { homePath: normalizedHomePath } : {}),
     ...(normalizedShadowHomePath ? { shadowHomePath: normalizedShadowHomePath } : {}),
     ...(normalizedAccountId ? { accountId: normalizedAccountId } : {}),
@@ -1105,21 +1016,34 @@ export function makeClaudeProbeEnv(
   });
 }
 
-export const readCodexConfigModelProviderForEnv = (env: NodeJS.ProcessEnv) =>
+const readCodexHomeFile = (env: NodeJS.ProcessEnv, fileName: string) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const codexHome = env.CODEX_HOME?.trim() || path.join(OS.homedir(), ".codex");
-    const configPath = path.join(codexHome, "config.toml");
-
-    const content = yield* fileSystem
-      .readFileString(configPath)
+    return yield* fileSystem
+      .readFileString(path.join(codexHome, fileName))
       .pipe(Effect.orElseSucceed(() => undefined));
-    if (content === undefined) {
-      return undefined;
+  });
+
+export const readCodexConfigModelProviderForEnv = (env: NodeJS.ProcessEnv) =>
+  Effect.map(readCodexHomeFile(env, "config.toml"), (content) =>
+    content === undefined ? undefined : parseCodexConfigModelProvider(content),
+  );
+
+const readCodexAccountIdentity = (env: NodeJS.ProcessEnv) =>
+  Effect.gen(function* () {
+    const config = yield* readCodexHomeFile(env, "config.toml");
+    try {
+      if (readEffectiveCodexAuthCredentialsStoreMode(config ?? "") !== "file") return {};
+    } catch {
+      return {};
     }
 
-    return parseCodexConfigModelProvider(content);
+    const content = yield* readCodexHomeFile(env, "auth.json");
+    if (content === undefined) return {};
+    const record = decodeUnknownJson(content);
+    return Result.isFailure(record) ? {} : codexAccountIdentityFromAuthRecord(record.success);
   });
 
 const hasCustomModelProviderForEnv = (env: NodeJS.ProcessEnv) =>
@@ -1142,9 +1066,6 @@ export const makeCheckCodexProviderStatus = (
   const executable = nonEmptyTrimmed(binaryPath) ?? "codex";
   return Effect.gen(function* () {
     const checkedAt = new Date().toISOString();
-    // Overlay materialization can reject misconfigured account homes (e.g. a
-    // symlinked shadow auth.json); report that as this instance's status instead
-    // of letting a defect take down the whole provider refresh.
     const probeEnvResult = yield* Effect.tryPromise({
       try: () => makeCodexProbeEnv(homePath, shadowHomePath, accountId, environment),
       catch: (cause) => cause,
@@ -1164,7 +1085,6 @@ export const makeCheckCodexProviderStatus = (
     }
     const probeEnv = probeEnvResult.success;
 
-    // Probe 1: `codex --version` — is the CLI reachable?
     const versionProbe = yield* probeProviderCliVersion(
       runCodexCommand(["--version"], executable, probeEnv),
       DEFAULT_TIMEOUT_MS,
@@ -1178,6 +1098,7 @@ export const makeCheckCodexProviderStatus = (
         driver: CODEX_PROVIDER,
         status: "error" as const,
         available: false,
+        ...(versionProbe.outcome === "missing" ? { installed: false } : {}),
         authStatus: "unknown" as const,
         checkedAt,
         message:
@@ -1247,12 +1168,6 @@ export const makeCheckCodexProviderStatus = (
       parsedVersion !== null &&
       compareCodexCliVersions(parsedVersion, MINIMUM_CODEX_AUTO_REVIEW_CLI_VERSION) >= 0;
 
-    // Probe 2: `codex login status` — is the user authenticated?
-    //
-    // Custom model providers (e.g. Portkey, Azure OpenAI proxy) handle
-    // authentication through their own environment variables, so `codex
-    // login status` will report "not logged in" even when the CLI works
-    // fine.  Skip the auth probe entirely for non-OpenAI providers.
     if (yield* hasCustomModelProviderForEnv(probeEnv)) {
       return {
         provider: CODEX_PROVIDER,
@@ -1309,8 +1224,14 @@ export const makeCheckCodexProviderStatus = (
 
     const authOutput = authProbe.success.value;
     const parsed = parseAuthStatusFromOutput(authOutput);
-    const codexPlanType = extractSubscriptionTypeFromOutput(authOutput);
     const codexAccountType = extractCodexAccountTypeFromOutput(authOutput);
+    const accountIdentity =
+      parsed.authStatus === "authenticated" &&
+      authOutput.code === 0 &&
+      codexAccountType === "chatgpt"
+        ? yield* readCodexAccountIdentity(probeEnv)
+        : {};
+    const codexPlanType = extractSubscriptionTypeFromOutput(authOutput) ?? accountIdentity.planType;
     const codexLabel =
       parsed.authStatus === "authenticated"
         ? codexAccountAuthLabel({ type: codexAccountType, planType: codexPlanType })
@@ -1333,6 +1254,7 @@ export const makeCheckCodexProviderStatus = (
       supportsAutoRuntimeMode,
       ...(codexAuthType ? { authType: codexAuthType } : {}),
       ...(codexLabel ? { authLabel: codexLabel } : {}),
+      ...(accountIdentity.email ? { accountEmail: accountIdentity.email } : {}),
       ...(parsed.voiceTranscriptionAvailable !== undefined
         ? { voiceTranscriptionAvailable: parsed.voiceTranscriptionAvailable }
         : {}),
@@ -1349,16 +1271,11 @@ export const makeCheckCodexProviderStatus = (
 
 export const checkCodexProviderStatus = makeCheckCodexProviderStatus();
 
-// ── Claude Agent health check ───────────────────────────────────────
-
-const CLAUDE_AUTH_FALSE_NEGATIVE_RETRY_DELAY_MS = 1_000;
-
 export const makeCheckClaudeProviderStatus = (
-  resolveSubscriptionType?: Effect.Effect<string | undefined>,
+  resolveAccount?: Effect.Effect<ClaudeAccountProbeOutcome>,
   binaryPath?: string,
   homeDir?: string,
   options?: {
-    readonly falseNegativeRetryDelayMs?: number;
     readonly providerInstanceId?: ProviderInstanceId;
     readonly isolationRootDir?: string;
     readonly fallbackHomeDir?: string;
@@ -1376,7 +1293,6 @@ export const makeCheckClaudeProviderStatus = (
       options?.isolationRootDir,
     );
 
-    // Probe 1: `claude --version` — is the CLI reachable?
     const versionProbe = yield* probeProviderCliVersion(
       runClaudeCommand(["--version"], executable, claudeEnv),
       CLAUDE_HEALTH_TIMEOUT_MS,
@@ -1390,6 +1306,7 @@ export const makeCheckClaudeProviderStatus = (
         driver: CLAUDE_AGENT_PROVIDER,
         status: "error" as const,
         available: false,
+        ...(versionProbe.outcome === "missing" ? { installed: false } : {}),
         authStatus: "unknown" as const,
         checkedAt,
         message:
@@ -1433,23 +1350,38 @@ export const makeCheckClaudeProviderStatus = (
     const parsedVersion = parseGenericCliVersion(`${version.stdout}\n${version.stderr}`);
     const supportsAutoRuntimeMode = isClaudeAutoModeCliVersionSupported(parsedVersion);
 
-    // Probe 2: `claude auth status` — is the user authenticated? The command can
-    // redeem a single-use rotating OAuth refresh token, so it is serialized with
-    // every other `claude auth status` invocation in this process (credential
-    // keepalive, concurrent health probes) via the shared lock.
-    const runAuthStatusProbe = Effect.acquireUseRelease(
-      Effect.promise(() => acquireClaudeAuthStatusLock()),
-      () =>
-        runClaudeCommand(["auth", "status"], executable, claudeEnv).pipe(
-          Effect.timeoutOption(CLAUDE_HEALTH_TIMEOUT_MS),
-        ),
-      (release) => Effect.sync(release),
-    ).pipe(Effect.result);
+    // Read from a session's startup result: a separate `claude auth status` process could redeem the account's single-use refresh token.
+    const probeStartedAt = Date.now();
+    const accountProbe = yield* (
+      resolveAccount ??
+        probeClaudeAccount({
+          instanceId: options?.providerInstanceId,
+          binaryPath,
+          homePath: homeDir,
+          environment,
+          homeDir: options?.fallbackHomeDir,
+          isolationRootDir: options?.isolationRootDir,
+        })
+    );
+    const account = accountProbe.outcome === "resolved" ? accountProbe.account : undefined;
+    const authStatus = account ? claudeAuthStatusFromSessionAccount(account) : undefined;
+    // Never the email, organization or any token.
+    yield* Effect.logInfo("claude auth check", {
+      account: options?.providerInstanceId ?? CLAUDE_AGENT_PROVIDER,
+      source: "session-startup",
+      outcome: authStatus ?? accountProbe.outcome,
+      durationMs: Date.now() - probeStartedAt,
+      ...(account
+        ? {
+            tokenSource: account.tokenSource ?? null,
+            apiKeySource: account.apiKeySource ?? null,
+            apiProvider: account.apiProvider ?? null,
+            subscriptionType: account.subscriptionType ?? null,
+          }
+        : {}),
+    });
 
-    const authProbe = yield* runAuthStatusProbe;
-
-    if (Result.isFailure(authProbe)) {
-      const error = authProbe.failure;
+    if (!account) {
       return {
         provider: CLAUDE_AGENT_PROVIDER,
         instanceId: CLAUDE_AGENT_PROVIDER,
@@ -1461,102 +1393,50 @@ export const makeCheckClaudeProviderStatus = (
         supportsAutoRuntimeMode,
         checkedAt,
         message:
-          error instanceof Error
-            ? `Could not verify Claude authentication status: ${error.message}.`
-            : "Could not verify Claude authentication status.",
+          accountProbe.outcome === "timeout"
+            ? "Could not verify Claude authentication status. Timed out while running command."
+            : accountProbe.outcome === "failed" && accountProbe.detail
+              ? `Could not verify Claude authentication status: ${accountProbe.detail}.`
+              : "Could not verify Claude authentication status.",
       };
     }
 
-    if (Option.isNone(authProbe.success)) {
+    if (authStatus === "unauthenticated") {
       return {
         provider: CLAUDE_AGENT_PROVIDER,
         instanceId: CLAUDE_AGENT_PROVIDER,
         driver: CLAUDE_AGENT_PROVIDER,
-        status: "warning" as const,
+        status: "error" as const,
         available: true,
-        authStatus: "unknown" as const,
+        authStatus: "unauthenticated" as const,
         version: parsedVersion,
         supportsAutoRuntimeMode,
         checkedAt,
-        message: "Could not verify Claude authentication status. Timed out while running command.",
+        message: "Claude is not authenticated. Run `claude auth login` and try again.",
       };
     }
 
-    let authOutput = authProbe.success.value;
-    let parsed = parseClaudeAuthStatusFromOutput(authOutput);
-    const credentialsHome = nonEmptyTrimmed(claudeEnv.HOME) ?? homeDir;
-    const credentialSummary = readClaudeCliCredentialsSummary(
-      credentialsHome ? { env: claudeEnv, homeDir: credentialsHome } : { env: claudeEnv },
-    );
-    // A structured `loggedIn:false` with a clean exit and no local credential
-    // record to rescue it (macOS keeps OAuth in the Keychain, not on disk) is
-    // the signature of a lost refresh-token rotation race with a concurrent
-    // `claude auth status` invocation. Re-probe once after the rotation settles.
-    if (
-      !credentialSummary.usable &&
-      isStructuredClaudeAuthFalseNegativeCandidate(authOutput, parsed)
-    ) {
-      const retryDelayMs =
-        options?.falseNegativeRetryDelayMs ?? CLAUDE_AUTH_FALSE_NEGATIVE_RETRY_DELAY_MS;
-      if (retryDelayMs > 0) {
-        yield* Effect.sleep(retryDelayMs);
-      }
-      const retryProbe = yield* runAuthStatusProbe;
-      if (Result.isSuccess(retryProbe) && Option.isSome(retryProbe.success)) {
-        authOutput = retryProbe.success.value;
-        parsed = parseClaudeAuthStatusFromOutput(authOutput);
-      }
-    }
-    const structuredFalseNegative = isStructuredClaudeAuthFalseNegativeCandidate(
-      authOutput,
-      parsed,
-    );
-    const credentialProbeSubscriptionType =
-      credentialSummary.usable && structuredFalseNegative && resolveSubscriptionType
-        ? yield* resolveSubscriptionType
-        : undefined;
-    // Claude 2.1.x can report `loggedIn:false` from `auth status` while a live
-    // SDK init still reads account metadata. Token strings alone are not enough:
-    // require the SDK probe before treating the credential file as authenticated.
-    const effectiveParsed: ReturnType<typeof parseClaudeAuthStatusFromOutput> =
-      credentialProbeSubscriptionType !== undefined
-        ? { status: "ready", authStatus: "authenticated" }
-        : parsed;
-    const useCredentialMetadata = credentialProbeSubscriptionType !== undefined;
-
-    // Determine subscription type from multiple sources (cheapest first):
-    // 1. JSON output of `claude auth status` (may or may not contain it)
-    // 2. Cached SDK probe (spawns a Claude process on miss, reads
-    //    `initializationResult()` for account metadata, then aborts
-    //    immediately — no API tokens are consumed)
-    let subscriptionType =
-      extractSubscriptionTypeFromOutput(authOutput) ??
-      credentialProbeSubscriptionType ??
-      (useCredentialMetadata ? credentialSummary.subscriptionType : undefined);
-    const authMethod =
-      extractClaudeAuthMethodFromOutput(authOutput) ??
-      (useCredentialMetadata ? "claude.ai" : undefined);
-    if (
-      !subscriptionType &&
-      resolveSubscriptionType &&
-      effectiveParsed.authStatus === "authenticated"
-    ) {
-      subscriptionType = yield* resolveSubscriptionType;
-    }
-    const authMetadata = claudeAuthMetadata({ subscriptionType, authMethod });
+    const authMetadata = claudeAuthMetadata({
+      subscriptionType: account.subscriptionType,
+      apiKeySource: account.apiKeySource,
+    });
+    const accountIdentity = claudeAccountIdentityFromSessionAccount(account);
 
     return {
       provider: CLAUDE_AGENT_PROVIDER,
       instanceId: CLAUDE_AGENT_PROVIDER,
       driver: CLAUDE_AGENT_PROVIDER,
-      status: effectiveParsed.status,
+      status: "ready" as const,
       available: true,
-      authStatus: effectiveParsed.authStatus,
+      authStatus: "authenticated" as const,
       version: parsedVersion,
       supportsAutoRuntimeMode,
       ...(authMetadata ? { authType: authMetadata.type, authLabel: authMetadata.label } : {}),
+      ...(accountIdentity.email ? { accountEmail: accountIdentity.email } : {}),
+      ...(accountIdentity.organization
+        ? { accountOrganization: accountIdentity.organization }
+        : {}),
       checkedAt,
-      ...(effectiveParsed.message ? { message: effectiveParsed.message } : {}),
     } satisfies ServerProviderStatus;
   }).pipe(
     Effect.map((status) => ({
@@ -1567,8 +1447,6 @@ export const makeCheckClaudeProviderStatus = (
 };
 
 export const checkClaudeProviderStatus = makeCheckClaudeProviderStatus();
-
-// ── Grok health check ───────────────────────────────────────────────
 
 export const makeCheckGrokProviderStatus = (
   binaryPath?: string,
@@ -1599,6 +1477,7 @@ export const makeCheckGrokProviderStatus = (
         driver: GROK_PROVIDER,
         status: "error" as const,
         available: false,
+        ...(versionProbe.outcome === "missing" ? { installed: false } : {}),
         authStatus: "unknown" as const,
         checkedAt,
         message:
@@ -1640,8 +1519,6 @@ export const makeCheckGrokProviderStatus = (
     const version = versionProbe.result;
     const parsedVersion = parseGenericCliVersion(`${version.stdout}\n${version.stderr}`);
     const hasApiKey = hasGrokApiKeyEnv(probeEnv);
-    // Sessions authenticate with the API key when one is set, otherwise with the
-    // cached `grok login` session (ACP `cached_token`), so report the same source.
     const hasCachedLogin =
       !hasApiKey &&
       (yield* Effect.promise(() => readCachedLogin(probeEnv, paths?.homeDir))) !== null;
@@ -1667,8 +1544,6 @@ export const makeCheckGrokProviderStatus = (
   });
 
 export const checkGrokProviderStatus = makeCheckGrokProviderStatus();
-
-// ── Droid health check ─────────────────────────────────────────────
 
 const runDroidCommand = (
   args: ReadonlyArray<string>,
@@ -1698,6 +1573,7 @@ export const makeCheckDroidProviderStatus = (
         driver: DROID_PROVIDER,
         status: "error" as const,
         available: false,
+        ...(versionProbe.outcome === "missing" ? { installed: false } : {}),
         authStatus: "unknown" as const,
         checkedAt,
         message:
@@ -1757,8 +1633,6 @@ export const makeCheckDroidProviderStatus = (
           }),
     } satisfies ServerProviderStatus;
   });
-
-// ── OpenCode health check ───────────────────────────────────────────
 
 function openCodeExternalServerStatus(input: {
   readonly checkedAt: string;
@@ -1843,6 +1717,7 @@ export const makeCheckOpenCodeProviderStatus = (
         driver: OPENCODE_PROVIDER,
         status: "error" as const,
         available: false,
+        ...(versionProbe.outcome === "missing" ? { installed: false } : {}),
         authStatus: "unknown" as const,
         checkedAt,
         message:
@@ -1900,8 +1775,6 @@ export const makeCheckOpenCodeProviderStatus = (
 
 export const checkOpenCodeProviderStatus = makeCheckOpenCodeProviderStatus();
 
-// ── Pi health check ─────────────────────────────────────────────
-
 export const checkPiProviderStatus = (
   agentDir?: string,
   binaryPath?: string,
@@ -1911,20 +1784,38 @@ export const checkPiProviderStatus = (
 ): Effect.Effect<ServerProviderStatus, never, ChildProcessSpawner.ChildProcessSpawner> =>
   Effect.gen(function* () {
     const checkedAt = new Date().toISOString();
-    const executable = nonEmptyTrimmed(binaryPath) ?? "pi";
     const probeEnvResult = tryMakeProviderProbeEnv(PI_PROVIDER, environment, instanceId, paths);
     if (!probeEnvResult.ok) {
       return providerHomePreparationFailure(PI_PROVIDER, checkedAt, probeEnvResult.cause);
     }
     const probeEnv = probeEnvResult.env;
+    const installation = yield* Effect.result(
+      Effect.tryPromise({
+        try: () => resolvePiInstallation({ binaryPath, env: probeEnv }),
+        catch: (cause) => cause,
+      }),
+    );
+    if (Result.isFailure(installation)) {
+      return {
+        provider: PI_PROVIDER,
+        instanceId: PI_PROVIDER,
+        driver: PI_PROVIDER,
+        status: "error" as const,
+        available: false,
+        ...(installation.failure instanceof PiNotInstalledError ? { installed: false } : {}),
+        authStatus: "unknown" as const,
+        checkedAt,
+        message:
+          installation.failure instanceof Error
+            ? installation.failure.message
+            : "Could not locate the selected Pi CLI installation.",
+      } satisfies ServerProviderStatus;
+    }
 
     const versionProbe = yield* probeProviderCliVersion(
-      runPiCommand(["--version"], executable, probeEnv),
-      DEFAULT_TIMEOUT_MS,
+      runPiCommand(["--version"], installation.success.binaryPath, probeEnv),
+      PI_HEALTH_TIMEOUT_MS,
     );
-
-    // Pi itself is SDK-backed in Synara. Keep this CLI probe advisory so health
-    // refreshes do not import the SDK and initialize its native clipboard module.
     if (versionProbe.outcome === "missing" || versionProbe.outcome === "failure") {
       const error = versionProbe.cause;
       return {
@@ -1935,10 +1826,7 @@ export const checkPiProviderStatus = (
         available: true,
         authStatus: "unknown" as const,
         checkedAt,
-        message:
-          versionProbe.outcome === "missing"
-            ? "Pi SDK is bundled, but the Pi CLI (`pi`) is not on PATH, so Synara could not verify the installed CLI version."
-            : `Pi SDK is bundled, but the CLI health check failed: ${error instanceof Error ? error.message : String(error)}.`,
+        message: `Pi is installed, but the CLI health check failed: ${error instanceof Error ? error.message : String(error)}.`,
       } satisfies ServerProviderStatus;
     }
 
@@ -1952,7 +1840,7 @@ export const checkPiProviderStatus = (
         authStatus: "unknown" as const,
         checkedAt,
         message:
-          "Pi SDK is bundled, but the CLI health check timed out before Synara could verify the installed version.",
+          "Pi is installed, but the CLI health check timed out before Synara could verify the installed version.",
       } satisfies ServerProviderStatus;
     }
 
@@ -1968,8 +1856,8 @@ export const checkPiProviderStatus = (
         authStatus: "unknown" as const,
         checkedAt,
         message: detail
-          ? `Pi SDK is bundled, but the CLI health check failed. ${detail}`
-          : "Pi SDK is bundled, but the CLI health check failed.",
+          ? `Pi is installed, but the CLI health check failed. ${detail}`
+          : "Pi is installed, but the CLI health check failed.",
       } satisfies ServerProviderStatus;
     }
 
@@ -2023,6 +1911,7 @@ export const checkOmpProviderStatus = (
         driver: OMP_PROVIDER,
         status: "error" as const,
         available: false,
+        ...(versionProbe.outcome === "missing" ? { installed: false } : {}),
         authStatus: "unknown" as const,
         checkedAt,
         message:
@@ -2078,23 +1967,24 @@ export const checkOmpProviderStatus = (
     } satisfies ServerProviderStatus;
   });
 
-// ── Antigravity CLI health check ──────────────────────────────────
-
 export const checkAntigravityProviderStatus = (
   binaryPath?: string,
   environment?: Readonly<Record<string, string>>,
+  instanceId?: string,
+  paths?: { readonly homeDir: string; readonly isolationRootDir: string },
 ): Effect.Effect<ServerProviderStatus, never, ChildProcessSpawner.ChildProcessSpawner> =>
   Effect.gen(function* () {
     const checkedAt = new Date().toISOString();
     const executable = nonEmptyTrimmed(binaryPath) ?? "agy";
-    const probeEnv = {
-      ...makeProviderProbeEnv(ANTIGRAVITY_PROVIDER, environment),
+    const prepared = tryMakeProviderProbeEnv(ANTIGRAVITY_PROVIDER, environment, instanceId, paths);
+    if (!prepared.ok)
+      return providerHomePreparationFailure(ANTIGRAVITY_PROVIDER, checkedAt, prepared.cause);
+    const probeEnv = withAntigravityFileTokenStore({
+      ...prepared.env,
       NO_BROWSER: "true",
-      // Health probes are read-only. Prevent Antigravity from starting its
-      // detached updater, which can flash a console on Windows when Synara
-      // refreshes provider status (#1029).
+      // Stops Antigravity's detached updater, which can flash a console on Windows when provider status refreshes (#1029).
       AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-    };
+    });
     const versionProbe = yield* probeProviderCliVersion(
       runAntigravityCommand(["--version"], executable, probeEnv),
       DEFAULT_TIMEOUT_MS,
@@ -2106,6 +1996,7 @@ export const checkAntigravityProviderStatus = (
         driver: ANTIGRAVITY_PROVIDER,
         status: "error",
         available: false,
+        ...(versionProbe.outcome === "missing" ? { installed: false } : {}),
         authStatus: "unknown",
         checkedAt,
         message:
@@ -2179,20 +2070,28 @@ export const checkAntigravityProviderStatus = (
         message: "Antigravity CLI is installed, authenticated, and returned available models.",
       } satisfies ServerProviderStatus;
     }
+    const probeOutput =
+      Result.isSuccess(models) && Option.isSome(models.success)
+        ? `${models.success.value.stdout}
+${models.success.value.stderr}`
+        : "";
+    const signedOut = /please sign in|not signed in|unauthorized|authentication required/i.test(
+      probeOutput,
+    );
     return {
       provider: ANTIGRAVITY_PROVIDER,
       instanceId: ANTIGRAVITY_PROVIDER,
       driver: ANTIGRAVITY_PROVIDER,
       status: "warning",
-      available: true,
-      authStatus: "unknown",
+      available: !signedOut,
+      authStatus: signedOut ? "unauthenticated" : "unknown",
       version: parsedVersion,
       checkedAt,
-      message: "Antigravity CLI is installed, but Synara could not verify login by listing models.",
+      message: signedOut
+        ? "Antigravity CLI is installed but not signed in. Sign in to use it."
+        : "Antigravity CLI is installed, but Synara could not verify login by listing models.",
     } satisfies ServerProviderStatus;
   });
-
-// ── Cursor health check ─────────────────────────────────────────────
 
 export const makeCheckCursorProviderStatus = (
   binaryPath?: string,
@@ -2222,6 +2121,7 @@ export const makeCheckCursorProviderStatus = (
         driver: CURSOR_PROVIDER,
         status: "error" as const,
         available: false,
+        ...(versionProbe.outcome === "missing" ? { installed: false } : {}),
         authStatus: "unknown" as const,
         checkedAt,
         message:
@@ -2430,8 +2330,6 @@ export const makeCheckCursorProviderStatus = (
 
 export const checkCursorProviderStatus = makeCheckCursorProviderStatus();
 
-// ── Devin health check ───────────────────────────────────────────────
-
 export const makeCheckDevinProviderStatus = (
   binaryPath?: string,
   readStoredCredentials: typeof readDevinStoredCredentials = readDevinStoredCredentials,
@@ -2439,12 +2337,12 @@ export const makeCheckDevinProviderStatus = (
 ): Effect.Effect<ServerProviderStatus, never, ChildProcessSpawner.ChildProcessSpawner> =>
   Effect.gen(function* () {
     const checkedAt = new Date().toISOString();
-    const executable = resolveDevinBinaryPath(binaryPath);
     const env = makeProviderProbeEnv(DEVIN_PROVIDER, environment);
+    const executable = resolveDevinBinaryPath(binaryPath, { env });
 
     const versionProbe = yield* probeProviderCliVersion(
       runProviderCommand(executable, ["--version"], { env }),
-      DEFAULT_TIMEOUT_MS,
+      DEVIN_HEALTH_TIMEOUT_MS,
     );
 
     if (versionProbe.outcome === "missing" || versionProbe.outcome === "failure") {
@@ -2455,6 +2353,7 @@ export const makeCheckDevinProviderStatus = (
         driver: DEVIN_PROVIDER,
         status: "error" as const,
         available: false,
+        ...(versionProbe.outcome === "missing" ? { installed: false } : {}),
         authStatus: "unknown" as const,
         checkedAt,
         message:
@@ -2521,8 +2420,6 @@ export const makeCheckDevinProviderStatus = (
 
 export const checkDevinProviderStatus = makeCheckDevinProviderStatus();
 
-// ── Snapshot helpers ────────────────────────────────────────────────
-
 function comparableProviderVersionAdvisory(
   advisory: ServerProviderStatus["versionAdvisory"] | undefined,
 ): Omit<NonNullable<ServerProviderStatus["versionAdvisory"]>, "checkedAt"> | null {
@@ -2554,6 +2451,8 @@ export function providerStatusesEqual(
       status.authStatus === next.authStatus &&
       (status.authType ?? null) === (next.authType ?? null) &&
       (status.authLabel ?? null) === (next.authLabel ?? null) &&
+      (status.accountEmail ?? null) === (next.accountEmail ?? null) &&
+      (status.accountOrganization ?? null) === (next.accountOrganization ?? null) &&
       status.voiceTranscriptionAvailable === next.voiceTranscriptionAvailable &&
       status.supportsAutoRuntimeMode === next.supportsAutoRuntimeMode &&
       (status.autoRuntimeModeBinaryPath ?? null) === (next.autoRuntimeModeBinaryPath ?? null) &&
@@ -2568,9 +2467,6 @@ export function providerStatusesEqual(
 
 function isTransientProviderCommandTimeout(status: ServerProviderStatus): boolean {
   const message = status.message ?? "";
-  // Most providers use the shared detail string, but Pi's advisory probe has
-  // a provider-specific explanation. Keep a slow CLI probe from replacing an
-  // already usable status just because its wording differs.
   const describesTimeout =
     message.includes(PROVIDER_COMMAND_TIMEOUT_DETAIL) || /\btimed out\b/i.test(message);
   return status.status !== "ready" && status.authStatus === "unknown" && describesTimeout;
@@ -2602,11 +2498,8 @@ export function stabilizeProviderStatusesAgainstTransientTimeouts(
       return status;
     }
 
-    // A single slow CLI probe should not make an already usable provider look broken.
-    // The previous update advisory is network-backed evidence, though, so it must
-    // not survive a probe that could not confirm the installed version.
     const stabilizedStatus = {
-      ...previous,
+      ...withoutProviderAccountIdentity(previous),
       checkedAt: status.checkedAt,
       ...(status.updateState !== undefined ? { updateState: status.updateState } : {}),
     };
@@ -2671,9 +2564,18 @@ function projectStatusForProviderInstance(
   if (isExactInstanceStatus || instance.isDefault || status.authStatus === "unknown") {
     return projected;
   }
-  const { authType, authLabel, voiceTranscriptionAvailable, ...withoutAuthMetadata } = projected;
+  const {
+    authType,
+    authLabel,
+    accountEmail,
+    accountOrganization,
+    voiceTranscriptionAvailable,
+    ...withoutAuthMetadata
+  } = projected;
   void authType;
   void authLabel;
+  void accountEmail;
+  void accountOrganization;
   void voiceTranscriptionAvailable;
   return {
     ...withoutAuthMetadata,
@@ -2745,7 +2647,6 @@ function mergeProviderStatusUpdates(
   return orderProviderStatuses([...statusByInstance.values()]);
 }
 
-// Keeps local CLI version/status visible while removing network-backed update metadata.
 function makeSuppressedProviderVersionAdvisory(
   status: ServerProviderStatus,
   currentVersion?: string | null,
@@ -2768,8 +2669,6 @@ function suppressProviderVersionAdvisory(status: ServerProviderStatus): ServerPr
   };
 }
 
-// Disabled providers are a settings overlay, not a probe result. Keep the raw
-// cached/probed status intact so re-enabling a provider can reuse it immediately.
 export function projectProviderStatusesForSettings(
   statuses: ReadonlyArray<ServerProviderStatus>,
   settings: ServerSettings,
@@ -2885,8 +2784,6 @@ export function projectProviderStatusesForSettings(
   return orderProviderStatuses(projected);
 }
 
-// ── Layer ───────────────────────────────────────────────────────────
-
 export function makeProviderHealthLive(options?: { readonly providerUpdateTimeoutMs?: number }) {
   const providerUpdateTimeoutMs = options?.providerUpdateTimeoutMs ?? PROVIDER_UPDATE_TIMEOUT_MS;
   return Layer.effect(
@@ -2901,13 +2798,10 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
         PubSub.unbounded<ReadonlyArray<ServerProviderStatus>>(),
         PubSub.shutdown,
       );
-      const refreshScope = yield* Scope.make("sequential");
+      const refreshScope = yield* Scope.make("parallel");
       yield* Effect.addFinalizer(() => Scope.close(refreshScope, Exit.void));
 
-      // Provider health is part of the server layer graph, which is acquired
-      // before Server.start can run. Initialize settings here so waiting for
-      // readiness below cannot deadlock layer acquisition. The start effect is
-      // idempotent, so the server lifecycle can still call it explicitly.
+      // Provider health is built during layer acquisition, before Server.start; start settings here so waiting for readiness cannot deadlock.
       yield* serverSettings.start;
 
       const cachePathForProviderTarget = (input: {
@@ -2956,6 +2850,7 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
         new Map(),
       );
       const refreshFiberRef = yield* Ref.make<Fiber.Fiber<ProviderStatuses, never> | null>(null);
+      const refreshFiberLock = yield* Semaphore.make(1);
       const refreshNeedsFollowUpRef = yield* Ref.make(false);
       const commandCoordinator = yield* makeProviderMaintenanceCommandCoordinator({
         makeAlreadyRunningError: (provider) =>
@@ -2964,30 +2859,6 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
             reason: "An update is already running for this provider.",
           }),
       });
-
-      const claudeSubscriptionCacheRef = yield* Ref.make(
-        new Map<string, { readonly expiresAt: number; readonly subscriptionType?: string }>(),
-      );
-      const resolveClaudeSubscription = (input: ClaudeSubscriptionProbeInput) =>
-        Effect.gen(function* () {
-          const key = claudeSubscriptionProbeKey(input);
-          const now = Date.now();
-          const cached = (yield* Ref.get(claudeSubscriptionCacheRef)).get(key);
-          if (cached && cached.expiresAt > now) {
-            return cached.subscriptionType;
-          }
-          const probe = yield* probeClaudeSubscription(input);
-          const subscriptionType = probe?.subscriptionType;
-          yield* Ref.update(claudeSubscriptionCacheRef, (cache) => {
-            const next = new Map(cache);
-            next.set(key, {
-              expiresAt: now + CLAUDE_SUBSCRIPTION_CACHE_TTL_MS,
-              ...(subscriptionType !== undefined ? { subscriptionType } : {}),
-            });
-            return next;
-          });
-          return subscriptionType;
-        });
 
       const readInstanceConfigString = (
         instance: ResolvedProviderInstance,
@@ -3255,8 +3126,6 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
         const binaryPath = readInstanceConfigString(instance, "binaryPath");
         switch (instance.driver) {
           case "codex": {
-            // Launches derive their Codex homes and seeded account discriminator
-            // from these start options, so probe the same isolated account.
             const codexOptions = providerStartOptionsFromInstance(instance)?.codex;
             return checkProviderInstanceWhenEnabled(
               instance,
@@ -3276,14 +3145,7 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
             return checkProviderInstanceWhenEnabled(
               instance,
               makeCheckClaudeProviderStatus(
-                resolveClaudeSubscription({
-                  instanceId: instance.instanceId,
-                  binaryPath,
-                  homePath,
-                  environment: claudeEnvironment,
-                  homeDir: serverConfig.homeDir,
-                  isolationRootDir: serverConfig.stateDir,
-                }),
+                undefined,
                 binaryPath,
                 homePath,
                 {
@@ -3319,7 +3181,12 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
           case "antigravity":
             return checkProviderInstanceWhenEnabled(
               instance,
-              checkAntigravityProviderStatus(binaryPath, instance.environment),
+              checkAntigravityProviderStatus(
+                binaryPath,
+                providerStartOptionsFromInstance(instance)?.antigravity?.environment,
+                instance.instanceId,
+                { homeDir: serverConfig.homeDir, isolationRootDir: serverConfig.stateDir },
+              ),
             );
           case "grok": {
             const grokOptions = providerStartOptionsFromInstance(instance)?.grok;
@@ -3435,22 +3302,12 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
         let revisionRetries = 0;
         while (true) {
           const refreshRevision = (yield* serverSettings.getSnapshot).revision;
-          // Drop the cached Claude subscription probe so switching accounts (login
-          // / logout / add account outside the app) is reflected on the next
-          // refresh instead of being pinned to the old account for up to 5 minutes.
-          yield* Ref.set(claudeSubscriptionCacheRef, new Map());
           const loadedStatuses = yield* loadProviderStatuses;
           if ((yield* serverSettings.getSnapshot).revision !== refreshRevision) {
-            // A caller that joined this refresh expects the settings mutation it
-            // just made to be reflected. Retry in the same shared fiber so an
-            // enable cannot resolve with the stale pre-mutation probe.
             if (revisionRetries < MAX_REFRESH_REVISION_RETRIES) {
               revisionRetries += 1;
               continue;
             }
-            // Keep the joined refresh bounded, but queue one final cycle so a
-            // second settings mutation cannot leave the newest provider state
-            // waiting for an unrelated future refresh.
             yield* Ref.set(refreshNeedsFollowUpRef, true);
             const currentStatuses = yield* Ref.get(statusesRef);
             return yield* projectStatusesForCurrentSettings(currentStatuses);
@@ -3476,8 +3333,6 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
         }
       });
 
-      // Keep a single refresh in flight so repeated config reads do not spawn
-      // overlapping CLI probes while the cache already gives us a usable answer.
       function ensureRefreshFiber(): Effect.Effect<Fiber.Fiber<ProviderStatuses, never>> {
         return Effect.gen(function* () {
           const inFlight = yield* Ref.get(refreshFiberRef);
@@ -3497,20 +3352,19 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
             if (Exit.isSuccess(refreshExit)) {
               return refreshExit.value;
             }
-            // Keep the current in-memory snapshot as the source of truth if a
-            // foreground refresh fails after startup.
             const rawStatuses = yield* Ref.get(statusesRef);
             return yield* projectStatusesForCurrentSettings(rawStatuses);
           }).pipe(
             Effect.ensuring(
               Effect.gen(function* () {
-                yield* Ref.set(refreshFiberRef, null);
+                yield* Effect.withFiber((self) =>
+                  refreshFiberLock.withPermits(1)(
+                    Ref.update(refreshFiberRef, (current) => (current === self ? null : current)),
+                  ),
+                );
                 if (!(yield* Ref.getAndSet(refreshNeedsFollowUpRef, false))) {
                   return;
                 }
-                // The bounded follow-up was dirtied too. Debounce one more
-                // shared refresh so a sustained settings burst cannot keep the
-                // current callers stuck or spin CLI probes without a pause.
                 yield* Effect.sleep(Duration.millis(REFRESH_REVISION_RESCHEDULE_DELAY_MS)).pipe(
                   Effect.andThen(ensureRefreshFiber().pipe(Effect.asVoid)),
                   Effect.forkIn(refreshScope),
@@ -3522,18 +3376,16 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
           );
           yield* Ref.set(refreshFiberRef, refreshFiber);
           return refreshFiber;
-        });
+        }).pipe(Effect.uninterruptible, refreshFiberLock.withPermits(1));
       }
 
-      yield* serverSettings.streamChanges.pipe(
+      yield* withoutNewThreadDefaultsOnlyChanges(
+        serverSettings.streamChanges,
+        yield* serverSettings.getSettings.pipe(Effect.catch(() => Effect.succeed(null))),
+      ).pipe(
         Stream.runForEach((settings) =>
           Effect.gen(function* () {
-            // Publish settings-only projection changes immediately from the
-            // cached raw probes; a CLI refresh can finish in the background.
             yield* publishProjectedStatusesForSettings(settings).pipe(Effect.asVoid);
-            // If this settings change lands during a CLI probe, make the shared
-            // refresh fiber run (or schedule) one more pass after the current
-            // snapshot so the change cannot be hidden by the in-flight result.
             if (yield* Ref.get(refreshFiberRef)) {
               yield* Ref.set(refreshNeedsFollowUpRef, true);
             }
@@ -3816,8 +3668,6 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
       });
 
       return {
-        // Mirror upstream's behavior here: reads consume the latest stable
-        // snapshot, while refreshes happen explicitly or from provider streams.
         getStatuses: Ref.get(statusesRef).pipe(Effect.flatMap(projectStatusesForCurrentSettings)),
         refresh,
         updateProvider,

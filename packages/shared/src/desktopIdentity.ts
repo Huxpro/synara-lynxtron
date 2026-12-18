@@ -1,6 +1,3 @@
-// FILE: desktopIdentity.ts
-// Purpose: Defines the canonical desktop application identity across packaging and runtime.
-
 export const SYNARA_DESKTOP_SCHEME = "synara";
 export const SYNARA_DESKTOP_ORIGIN = `${SYNARA_DESKTOP_SCHEME}://app`;
 export const SYNARA_DESKTOP_ENTRY_URL = `${SYNARA_DESKTOP_ORIGIN}/index.html`;
@@ -8,7 +5,6 @@ export const SYNARA_DESKTOP_UPDATE_CHANNEL = "synara";
 export const SYNARA_PRODUCTION_BUNDLE_ID = "com.emanueledipietro.synara";
 export const SYNARA_DEVELOPMENT_BUNDLE_ID = `${SYNARA_PRODUCTION_BUNDLE_ID}.dev`;
 export const SYNARA_CANARY_BUNDLE_ID = `${SYNARA_PRODUCTION_BUNDLE_ID}.canary`;
-/** Display/setup identity of the GUI host; this value does not confer native authority. */
 export const SYNARA_DESKTOP_BUNDLE_ID_ENV = "SYNARA_DESKTOP_BUNDLE_ID";
 export const SYNARA_CANARY_DESKTOP_SCHEME = "synara-canary";
 export const SYNARA_CANARY_DESKTOP_ORIGIN = `${SYNARA_CANARY_DESKTOP_SCHEME}://app`;
@@ -17,24 +13,20 @@ export const SYNARA_CUA_BUNDLE_ID = `${SYNARA_PRODUCTION_BUNDLE_ID}.cua`;
 export const SYNARA_CUA_DESKTOP_SCHEME = "synara-cua";
 export const SYNARA_CUA_DESKTOP_ORIGIN = `${SYNARA_CUA_DESKTOP_SCHEME}://app`;
 export const SYNARA_CUA_DESKTOP_ENTRY_URL = `${SYNARA_CUA_DESKTOP_ORIGIN}/index.html`;
-export const SYNARA_BETA_BUNDLE_ID = `${SYNARA_PRODUCTION_BUNDLE_ID}.beta`;
-export const SYNARA_BETA_DESKTOP_SCHEME = "synara-beta";
-export const SYNARA_BETA_DESKTOP_ORIGIN = `${SYNARA_BETA_DESKTOP_SCHEME}://app`;
-export const SYNARA_BETA_DESKTOP_ENTRY_URL = `${SYNARA_BETA_DESKTOP_ORIGIN}/index.html`;
+export const SYNARA_REMOTE_BUNDLE_ID = `${SYNARA_PRODUCTION_BUNDLE_ID}.remote`;
+export const SYNARA_REMOTE_DESKTOP_SCHEME = "synara-remote";
+export const SYNARA_REMOTE_DESKTOP_ORIGIN = `${SYNARA_REMOTE_DESKTOP_SCHEME}://app`;
+export const SYNARA_REMOTE_DESKTOP_ENTRY_URL = `${SYNARA_REMOTE_DESKTOP_ORIGIN}/index.html`;
 export const SYNARA_SOURCE_DESKTOP_BUILD_MARKER = "synara-source-desktop-build-v2";
 export const SYNARA_DESKTOP_SMOKE_USER_DATA_ENV = "SYNARA_DESKTOP_SMOKE_USER_DATA";
 
-export type SynaraDesktopFlavor = "production" | "development" | "canary" | "cua" | "beta";
-export const SYNARA_PACKAGED_DESKTOP_FLAVORS = ["production", "canary", "cua", "beta"] as const;
+export type SynaraDesktopFlavor = "production" | "development" | "canary" | "cua" | "remote";
+export const SYNARA_PACKAGED_DESKTOP_FLAVORS = ["production", "canary", "cua", "remote"] as const;
 export type SynaraPackagedDesktopFlavor = (typeof SYNARA_PACKAGED_DESKTOP_FLAVORS)[number];
 
-/**
- * electron-updater matches the update channel against the release tag's
- * prerelease identifier, so the beta flavor must use the `beta` channel to see
- * `vX.Y.Z-beta.N` releases. Every other flavor keeps the `synara` channel.
- */
+/** Remote follows its own update lane; the channel stays arch-independent since electron-updater derives `<channel>-linux[-arch]`. */
 export function desktopUpdateChannel(flavor: SynaraDesktopFlavor): string {
-  return flavor === "beta" ? "beta" : SYNARA_DESKTOP_UPDATE_CHANNEL;
+  return flavor === "remote" ? flavor : SYNARA_DESKTOP_UPDATE_CHANNEL;
 }
 
 export interface SynaraDesktopIdentity {
@@ -46,6 +38,7 @@ export interface SynaraDesktopIdentity {
   readonly entryUrl: string;
   readonly userDataDirectoryName: string;
   readonly defaultHomeDirectoryName: string;
+  readonly defaultAccountUrl?: string;
   readonly usesScriptedUpdates: boolean;
 }
 
@@ -55,14 +48,17 @@ export function resolveSynaraDesktopFlavor(input: {
   readonly allowDevelopmentOverride?: boolean | undefined;
 }): SynaraDesktopFlavor {
   const requestedFlavor = input.requestedFlavor?.trim().toLowerCase();
+  if (requestedFlavor === "beta") {
+    throw new Error("Synara Beta has been retired. Choose a supported desktop flavor.");
+  }
   if (requestedFlavor === "cua") {
     return "cua";
   }
   if (requestedFlavor === "canary") {
     return "canary";
   }
-  if (requestedFlavor === "beta") {
-    return "beta";
+  if (requestedFlavor === "remote") {
+    return requestedFlavor;
   }
   if (
     requestedFlavor === "development" &&
@@ -73,7 +69,6 @@ export function resolveSynaraDesktopFlavor(input: {
   return input.isDevelopment ? "development" : "production";
 }
 
-/** Packaged identity is fixed when the artifact is staged, before it is signed. */
 export function resolveSynaraDesktopRuntimeFlavor(input: {
   readonly isPackaged: boolean;
   readonly isDevelopment: boolean;
@@ -83,14 +78,11 @@ export function resolveSynaraDesktopRuntimeFlavor(input: {
 }): SynaraDesktopFlavor {
   if (input.isPackaged && input.packagedFlavor !== undefined) {
     const flavor = input.packagedFlavor;
-    if (flavor === "production" || flavor === "canary" || flavor === "cua" || flavor === "beta") {
+    if (flavor === "production" || flavor === "canary" || flavor === "cua" || flavor === "remote") {
       return flavor;
     }
     throw new Error("The packaged Synara desktop flavor is invalid. Rebuild the application.");
   }
-  // Source launchers also use an app bundle on macOS. Their build marker keeps
-  // the existing environment-based routing, while legacy packaged apps remain
-  // Stable even when a developer shell happens to export a different flavor.
   if (input.isPackaged && input.allowDevelopmentOverride !== true) {
     return "production";
   }
@@ -103,7 +95,7 @@ export function canOverrideDesktopSmokeUserData(input: {
 }): boolean {
   return (
     input.packagedFlavor === "cua" ||
-    input.packagedFlavor === "beta" ||
+    input.packagedFlavor === "remote" ||
     (input.packagedFlavor === undefined &&
       input.sourceBuildMarker === SYNARA_SOURCE_DESKTOP_BUILD_MARKER)
   );
@@ -136,16 +128,17 @@ export function synaraDesktopIdentity(flavor: SynaraDesktopFlavor): SynaraDeskto
       usesScriptedUpdates: true,
     };
   }
-  if (flavor === "beta") {
+  if (flavor === "remote") {
     return {
       flavor,
-      displayName: "Synara Beta",
-      bundleId: SYNARA_BETA_BUNDLE_ID,
-      scheme: SYNARA_BETA_DESKTOP_SCHEME,
-      origin: SYNARA_BETA_DESKTOP_ORIGIN,
-      entryUrl: SYNARA_BETA_DESKTOP_ENTRY_URL,
-      userDataDirectoryName: "synara-beta",
-      defaultHomeDirectoryName: ".synara-beta",
+      displayName: "Synara Remote",
+      bundleId: SYNARA_REMOTE_BUNDLE_ID,
+      scheme: SYNARA_REMOTE_DESKTOP_SCHEME,
+      origin: SYNARA_REMOTE_DESKTOP_ORIGIN,
+      entryUrl: SYNARA_REMOTE_DESKTOP_ENTRY_URL,
+      userDataDirectoryName: "synara-remote",
+      defaultHomeDirectoryName: ".synara-remote",
+      defaultAccountUrl: "https://synara-account-api-trial.synara-orgs.workers.dev",
       usesScriptedUpdates: false,
     };
   }
@@ -172,5 +165,17 @@ export function synaraDesktopIdentity(flavor: SynaraDesktopFlavor): SynaraDeskto
     userDataDirectoryName: "synara",
     defaultHomeDirectoryName: ".synara",
     usesScriptedUpdates: false,
+  };
+}
+
+/** Source launches are ad-hoc signed; sharing a release identifier mismatches its privacy grants and the re-sign reset clears them. */
+export function synaraSourceDesktopIdentity(
+  identity: SynaraDesktopIdentity,
+): SynaraDesktopIdentity {
+  if (identity.flavor !== "remote") return identity;
+  return {
+    ...identity,
+    displayName: `${identity.displayName} (Source)`,
+    bundleId: `${identity.bundleId}.source`,
   };
 }

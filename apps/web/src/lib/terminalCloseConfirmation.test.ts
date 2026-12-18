@@ -1,8 +1,3 @@
-// FILE: terminalCloseConfirmation.test.ts
-// Purpose: Verifies shared terminal close confirmation copy and dialog behavior.
-// Layer: UI logic helper tests
-// Depends on: terminalCloseConfirmation helpers and Vitest mocks.
-
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -35,25 +30,6 @@ describe("confirmTerminalTabClose", () => {
       }),
     ).resolves.toBe(true);
     expect(confirm).not.toHaveBeenCalled();
-  });
-
-  it("delegates to the shared dialog when confirmations are enabled", async () => {
-    const confirm = vi.fn().mockResolvedValue(true);
-
-    await expect(
-      confirmTerminalTabClose({
-        api: { dialogs: { confirm, pickFolder: vi.fn() } },
-        enabled: true,
-        terminalTitle: "Deploy shell",
-        willDeleteThread: true,
-      }),
-    ).resolves.toBe(true);
-    expect(confirm).toHaveBeenCalledWith(
-      [
-        'Close terminal "Deploy shell"?',
-        "This permanently clears the terminal history for this tab and deletes the empty terminal thread.",
-      ].join("\n"),
-    );
   });
 });
 

@@ -47,7 +47,7 @@ describe("Components Lab overlay truthfulness", () => {
       await expect.element(close).toBeVisible();
       const button = close.element();
       const glyph = button.querySelector("svg");
-      expect(getComputedStyle(button).color).toBe("rgba(13, 13, 13, 0.596)");
+      expect(getComputedStyle(button).color).toBe("rgba(9, 13, 20, 0.65)");
       expect(glyph).not.toBeNull();
       expect(getComputedStyle(glyph!).opacity).toBe("0.8");
     } finally {

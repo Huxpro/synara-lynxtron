@@ -24,13 +24,13 @@ import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-} from "@synara/contracts/attachmentLimits";
+} from "../../../../../packages/contracts/src/attachmentLimits";
 import {
   ATTACHMENT_CANCEL_ROUTE_PATH,
   ATTACHMENT_UPLOAD_ROUTE_PATH,
 } from "@synara/shared/binaryTransfer";
 import { WebSocketServer } from "ws";
-import { submitFeedbackPayload } from "../../logic/feedbackDelivery";
+import { buildFeedbackReport, submitFeedbackPayload } from "../../logic/feedbackDelivery";
 import { resolveShellPaths, resolveShellUserDataDir, SHELL_CAPABILITIES } from "./shellRuntime";
 import { resolveSynaraWsUrl } from "./runtimeEndpoint.logic";
 import {
@@ -666,11 +666,15 @@ export async function handleShell(w: LynxWindow, method: string, data: any): Pro
       return JSON.stringify({ opened: true });
     }
     case "feedbackSubmit": {
-      const submission = data?.submission as { readonly details?: unknown } | undefined;
+      const submission = data?.submission as
+        | { readonly category?: unknown; readonly details?: unknown }
+        | undefined;
       if (!submission || typeof submission.details !== "string") {
         return JSON.stringify({ error: "Feedback submission is required." });
       }
-      await submitFeedbackPayload(submission);
+      await submitFeedbackPayload(
+        buildFeedbackReport({ category: submission.category, details: submission.details }),
+      );
       return JSON.stringify({ ok: true });
     }
     case "shellShowInFolder": {

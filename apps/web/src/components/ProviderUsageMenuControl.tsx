@@ -1,6 +1,3 @@
-// FILE: ProviderUsageMenuControl.tsx
-// Purpose: Shared provider-usage chip/menu used in the chat header and Environment panel.
-
 import {
   PROVIDER_DISPLAY_NAMES,
   type ProviderInstanceId,
@@ -8,7 +5,6 @@ import {
   type ServerCodexResetCredits,
   type ServerGetProviderUsageSnapshotResult,
 } from "@synara/contracts";
-import { providerUsageNeedsAuthDetail } from "@synara/shared/providerUsage";
 import { type ReactNode } from "react";
 
 import { useAppSettings } from "~/appSettings";
@@ -18,6 +14,7 @@ import {
 } from "~/hooks/useProviderUsageSummary";
 import {
   deriveProviderUsageDisplayRows,
+  localizedProviderUsageNeedsAuthDetail,
   selectPrimaryProviderUsageDisplayRow,
   type ProviderUsageDisplayRow,
 } from "~/lib/providerUsageDisplay";
@@ -32,6 +29,7 @@ import { ProviderIcon } from "./ProviderIcon";
 import { ProviderUsagePanelContent } from "./ProviderUsagePanelContent";
 import { Menu, MenuTrigger } from "./ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
+import { t, useTranslation } from "~/i18n";
 
 export interface ProviderUsageMenuModel {
   menuTitle: string;
@@ -45,41 +43,48 @@ export interface ProviderUsageMenuModel {
   resetCredits?: ServerCodexResetCredits | undefined;
 }
 
-export function buildProviderUsageMenuModel(input: {
-  provider: ProviderKind;
-  providerSnapshot?: ServerGetProviderUsageSnapshotResult | undefined;
-  usageSummary: ProviderUsageSummaryData & { readonly isLoading: boolean };
-}): ProviderUsageMenuModel {
-  const rows = deriveProviderUsageDisplayRows(input.usageSummary.rateLimits);
+export function buildProviderUsageMenuModel(
+  input: {
+    provider: ProviderKind;
+    providerSnapshot?: ServerGetProviderUsageSnapshotResult | undefined;
+    usageSummary: ProviderUsageSummaryData & { readonly isLoading: boolean };
+  },
+  translate: typeof t = t,
+): ProviderUsageMenuModel {
+  const rows = deriveProviderUsageDisplayRows(input.usageSummary.rateLimits, translate);
 
   return {
-    menuTitle: `${PROVIDER_DISPLAY_NAMES[input.provider]} usage`,
+    menuTitle: translate("common:providerUsageTitle", {
+      provider: PROVIDER_DISPLAY_NAMES[input.provider],
+    }),
     primaryRow: selectPrimaryProviderUsageDisplayRow(rows),
     rows,
     rateLimits: input.usageSummary.rateLimits,
     usageLines: input.usageSummary.usageLines,
     notice: input.usageSummary.usageNotice,
-    emptyMessage: providerUsageEmptyMessage(input.provider, input.providerSnapshot),
+    emptyMessage: providerUsageEmptyMessage(input.provider, input.providerSnapshot, translate),
     isLoading: input.usageSummary.isLoading,
     resetCredits: input.usageSummary.resetCredits,
   };
 }
 
-// Module-level: the selector memoizes on store slices, so recreating it per render would
-// defeat the memo and rebuild every thread on each streaming flush.
+// Module-level: the selector memoizes on store slices; recreating it per render would rebuild every thread on each streaming flush.
 const selectAccountRateLimitThreads = createAccountRateLimitThreadsSelector();
 
 function providerUsageEmptyMessage(
   provider: ProviderKind,
   snapshot: ServerGetProviderUsageSnapshotResult | undefined,
+  translate: typeof t = t,
 ): string | undefined {
   switch (snapshot?.status) {
     case "needs-auth":
-      return snapshot.detail ?? providerUsageNeedsAuthDetail(provider);
+      return snapshot.detail ?? localizedProviderUsageNeedsAuthDetail(provider, translate);
     case "unsupported":
-      return snapshot.detail ?? "Live usage is not available for this provider configuration.";
+      return (
+        snapshot.detail ?? translate("common:liveUsageIsNotAvailableForThisProviderConfiguration")
+      );
     case "error":
-      return snapshot.detail ?? "Usage is currently unavailable.";
+      return snapshot.detail ?? translate("common:usageIsCurrentlyUnavailable");
     default:
       return undefined;
   }
@@ -92,6 +97,7 @@ export function useProviderUsageMenuModel(
     providerSnapshot?: ServerGetProviderUsageSnapshotResult | undefined;
   } = {},
 ): ProviderUsageMenuModel {
+  const { t } = useTranslation();
   const { settings } = useAppSettings();
   const threads = useStore(selectAccountRateLimitThreads);
   const usageSummary = useProviderUsageSummary({
@@ -103,11 +109,14 @@ export function useProviderUsageMenuModel(
     fetchOpenUsageData: false,
   });
 
-  return buildProviderUsageMenuModel({
-    provider,
-    providerSnapshot: input.providerSnapshot,
-    usageSummary,
-  });
+  return buildProviderUsageMenuModel(
+    {
+      provider,
+      providerSnapshot: input.providerSnapshot,
+      usageSummary,
+    },
+    t,
+  );
 }
 
 export function ProviderUsageMenuPopup({

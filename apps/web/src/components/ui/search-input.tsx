@@ -1,8 +1,3 @@
-// FILE: search-input.tsx
-// Purpose: General-purpose search input — the standard Input with a leading
-//          magnifier icon (e.g. "Search files...", "Search settings...").
-// Layer: UI primitives
-
 import { forwardRef } from "react";
 
 import { SearchIcon } from "~/lib/icons";
@@ -32,7 +27,7 @@ export const SearchInput = forwardRef<HTMLInputElement, InputProps>(function Sea
       />
       <SearchIcon
         className={cn(
-          "pointer-events-none absolute top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground/70",
+          "pointer-events-none absolute top-1/2 size-3.5 -translate-y-1/2 text-[var(--color-text-foreground-tertiary)]",
           shape === "capsule" ? "left-3.5" : "left-2.5",
         )}
         aria-hidden="true"

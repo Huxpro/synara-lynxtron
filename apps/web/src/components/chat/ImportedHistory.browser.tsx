@@ -110,7 +110,6 @@ it("prepends older imported messages without moving the reading position and iso
     const firstRow = () =>
       host.querySelector('[data-message-id="recent-0"]')!.getBoundingClientRect().top;
     const before = firstRow();
-    await page.screenshot({ path: "__screenshots__/import-history-before.png" });
     await page.getByRole("button", { name: "Retry loading earlier messages" }).click();
     await expect
       .element(page.getByRole("button", { name: "Load earlier messages" }))
@@ -118,7 +117,6 @@ it("prepends older imported messages without moving the reading position and iso
     await vi.waitFor(() => expect(Math.abs(firstRow() - before)).toBeLessThan(4));
     await props.listRef.current!.scrollToOffset({ offset: 0, animated: false });
     await expect.element(page.getByText("Older message 0", { exact: true })).toBeInTheDocument();
-    await page.screenshot({ path: "__screenshots__/import-history-after.png" });
     await page.getByRole("button", { name: "Load earlier messages" }).click();
     await expect
       .element(page.getByRole("button", { name: "Loading earlier messages…" }))
@@ -224,6 +222,7 @@ it.each(["initial", "older-page"])(
         .toBeDisabled();
       expect(page.getByRole("alert").query()).toBeNull();
       releaseCapacity = true;
+      await props.listRef.current!.scrollToOffset({ offset: 0, animated: false });
       await expect
         .element(page.getByText("Recovered earlier message", { exact: true }))
         .toBeInTheDocument();
@@ -268,6 +267,11 @@ it("cancels a scheduled capacity retry when switching to an ordinary chat", asyn
   }
 });
 
+function History() {
+  const history = useImportedHistory("imported", true);
+  return <ImportedHistoryButton history={history} />;
+}
+
 it("continues capacity recovery after backoff reaches its maximum delay", async () => {
   api.loadProjectImportHistory.mockReset();
   api.loadProjectImportHistory.mockRejectedValue(
@@ -277,10 +281,6 @@ it("continues capacity recovery after backoff reaches its maximum delay", async 
       retryAfterMs: 10_000,
     }),
   );
-  function History() {
-    const history = useImportedHistory("imported", true);
-    return <ImportedHistoryButton history={history} />;
-  }
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const screen = await render(<History />);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

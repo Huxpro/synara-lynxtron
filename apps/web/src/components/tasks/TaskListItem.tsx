@@ -1,11 +1,3 @@
-// FILE: TaskListItem.tsx
-// Purpose: One row of the floating Tasks list: the status circle (tap to finish), the title,
-//          one quiet word for its due day or what its agent is doing, and the agent's mark.
-//          Clicking the row opens the task card; right-click has the rest (rename, open or
-//          unlink the chat, delegate, delete).
-// Layer: Tasks UI component
-// Exports: TaskListItem
-
 import type { TodoUpdateInput } from "@synara/contracts";
 import { formatModelDisplayName } from "@synara/shared/model";
 import type { MouseEvent } from "react";
@@ -21,12 +13,14 @@ import { TaskRowTitle, useTaskRename } from "./TaskRowTitle";
 import { buildTaskRowContextMenu } from "./taskRowContextMenu";
 import {
   describeTaskMeta,
+  taskStatusPresentation,
   formatDueLabel,
   type TaskRowModel,
   unlinkChatInput,
 } from "./tasks.logic";
 import { useTaskCanUnlink } from "./taskDelegationState";
 import { useOpenChat } from "./useOpenChat";
+import { useTranslation } from "~/i18n";
 
 export function TaskListItem({
   row,
@@ -38,22 +32,25 @@ export function TaskListItem({
 }: {
   row: TaskRowModel;
   selected: boolean;
-  /** Opens the card, which also holds the hand-off form. */
   onSelect: () => void;
   now: Date;
   onUpdate: (input: TodoUpdateInput) => void;
   onDelete: () => void;
 }) {
+  const { t, formatLocale } = useTranslation();
+
   const { todo, status, thread } = row;
   const openChat = useOpenChat(todo.threadId);
   const rename = useTaskRename(todo, onUpdate);
   const isDone = status.kind === "done";
   const canUnlink = useTaskCanUnlink(todo, status.kind, now);
-  // Linked to a chat that still exists, even before its summary loads ("Starting").
   const isDelegated = todo.threadId !== null && !status.chatMissing;
-  const meta = describeTaskMeta(status, todo.dueDate ? formatDueLabel(todo.dueDate, now) : null);
+  const meta = describeTaskMeta(
+    status,
+    todo.dueDate ? formatDueLabel(todo.dueDate, now, t, formatLocale) : null,
+    t,
+  );
   const agent = thread && !isDone ? thread.modelSelection : null;
-  // Only the priorities worth a mark; the card shows every level.
   const flagsPriority = !isDone && (todo.priority === "urgent" || todo.priority === "high");
 
   const toggleDone = (event: MouseEvent) => {
@@ -68,12 +65,15 @@ export function TaskListItem({
     onSelect();
     void (async () => {
       const clicked = await api.contextMenu.show(
-        buildTaskRowContextMenu({
-          isDelegated,
-          isDone,
-          hasLink: todo.threadId !== null,
-          canUnlink,
-        }),
+        buildTaskRowContextMenu(
+          {
+            isDelegated,
+            isDone,
+            hasLink: todo.threadId !== null,
+            canUnlink,
+          },
+          t,
+        ),
         { x: event.clientX, y: event.clientY },
       );
       if (clicked === "rename") rename.startEditing();
@@ -86,8 +86,6 @@ export function TaskListItem({
   };
 
   return (
-    // Mouse convenience: the whole row opens the card. Keyboard users reach the same through
-    // the title button, which is the row's accessible control.
     <div
       role="listitem"
       aria-current={selected ? "true" : undefined}
@@ -101,7 +99,11 @@ export function TaskListItem({
       <button
         type="button"
         onClick={toggleDone}
-        aria-label={`${isDone ? "Mark as not done" : "Mark as done"}: ${todo.title} (${status.label})`}
+        aria-label={t("common:symbol11", {
+          value0: isDone ? t("common:markAsNotDone") : t("common:markAsDone"),
+          value1: todo.title,
+          value2: taskStatusPresentation(status, t).label,
+        })}
         className="flex shrink-0 rounded-full outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <TaskStatusGlyph kind={status.kind} className="size-4.5" />

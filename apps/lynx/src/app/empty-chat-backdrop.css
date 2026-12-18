@@ -1,0 +1,16 @@
+/* Upstream EmptyChatBackdrop: `pointer-events-none absolute inset-0 overflow-hidden`, with the
+   scene anchored to the pane's bottom centre. */
+.EmptyChatBackdrop {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  overflow: hidden;
+}
+
+.EmptyChatBackdropScene {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+}

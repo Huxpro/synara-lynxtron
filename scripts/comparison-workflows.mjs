@@ -18,6 +18,7 @@ import {
   openPullRequestsSurface,
   openSettings,
   pick,
+  SETTINGS_SECTION_LABELS,
   settingsShown,
 } from "./comparison-navigation.mjs";
 import { waitFor } from "./comparison-workflow.mjs";
@@ -1098,6 +1099,34 @@ export async function workflowJ2(context) {
  * text nodes). `scope` limits the search: "explorer" is the Explorer pane,
  * whose preview must not be confused with the same text in the transcript.
  */
+/**
+ * What a renderer shows right now, in one line: the open thread and the first texts on
+ * screen. The runner attaches it to a failed step, so a timeout says where the app
+ * was instead of only what it was waiting for.
+ */
+export async function describeScreen(driver, { maxTexts = 14 } = {}) {
+  const threadId = await activeThreadId(driver);
+  let texts;
+  if (driver.kind === "electron") {
+    texts = await driver.evaluate(
+      `(() => { const out = []; const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); while (out.length < ${maxTexts} && walker.nextNode()) { const node = walker.currentNode; const text = node.textContent.trim(); const box = node.parentElement?.getBoundingClientRect(); if (text.length > 1 && box && box.width > 0 && box.height > 0) out.push(text.slice(0, 40)); } return out; })()`,
+    );
+  } else {
+    texts = [];
+    const queue = [await driver.documentRoot()];
+    while (queue.length > 0 && texts.length < maxTexts) {
+      const node = queue.shift();
+      const attributes = node?.attributes ?? [];
+      for (let index = 0; index + 1 < attributes.length; index += 2) {
+        const text = String(attributes[index + 1]).trim();
+        if (attributes[index] === "text" && text.length > 1) texts.push(text.slice(0, 40));
+      }
+      queue.push(...(node?.children ?? []));
+    }
+  }
+  return { threadId: threadId ?? null, texts };
+}
+
 export async function renderedTextIncludes(driver, needle, scope = null) {
   if (driver.kind === "electron") {
     const root =
@@ -1107,8 +1136,10 @@ export async function renderedTextIncludes(driver, needle, scope = null) {
     // File previews render inside a shadow root (<diffs-container>), which
     // innerText does not cross; read the rendered text of both (displayed
     // shadow children only: innerText of a hidden <style> is its source).
+    // Whitespace is compared collapsed: upstream's source editor separates words with
+    // non-breaking spaces, which a literal needle never contains.
     return driver.evaluate(
-      `(() => { const root = ${root}; if (!root) return false; const shadowText = Array.from(root.querySelectorAll("*")).flatMap((node) => Array.from(node.shadowRoot?.children ?? [])).filter((child) => getComputedStyle(child).display !== "none").map((child) => child.innerText ?? "").join("\\n"); return (root.innerText + "\\n" + shadowText).includes(${JSON.stringify(needle)}); })()`,
+      `(() => { const root = ${root}; if (!root) return false; const shadowText = Array.from(root.querySelectorAll("*")).flatMap((node) => Array.from(node.shadowRoot?.children ?? [])).filter((child) => getComputedStyle(child).display !== "none").map((child) => child.innerText ?? "").join("\\n"); const flat = (text) => text.replace(/\\s+/g, " "); return flat(root.innerText + "\\n" + shadowText).includes(flat(${JSON.stringify(needle)})); })()`,
     );
   }
   const documentNode = await driver.documentRoot();
@@ -1169,7 +1200,11 @@ export async function openDockTab(driver, title) {
 function treeRow(driver, path, kind) {
   return pick(driver, {
     electron: { selector: `button[title=${JSON.stringify(path)}]` },
-    native: { label: kind === "directory" ? `Expand ${path}` : `Open ${path}` },
+    // Scoped to the tree: a transcript file card's button is also labelled "Open <path>".
+    native: {
+      label: kind === "directory" ? `Expand ${path}` : `Open ${path}`,
+      className: "ExplorerDockEntry",
+    },
   });
 }
 
@@ -1192,7 +1227,7 @@ export async function openTreeFile(driver, path) {
     // Expand only a collapsed directory; tapping an expanded one would close it.
     const collapsed = pick(driver, {
       electron: { selector: `button[title=${JSON.stringify(directory)}][aria-expanded="false"]` },
-      native: { label: `Expand ${directory}` },
+      native: { label: `Expand ${directory}`, className: "ExplorerDockEntry" },
     });
     if (await driver.find(collapsed)) await driver.tap(collapsed);
   }
@@ -1244,15 +1279,9 @@ export async function workflowJ3(context) {
   await step("search the workspace for a file", async () => {
     await driver.tap(DOCK_TARGETS.search);
     await driver.type("math");
-    const result = pick(driver, {
-      electron: { selector: 'button[title="src/math.ts"]' },
-      native: { label: "Open src/math.ts" },
-    });
+    const result = treeRow(driver, "src/math.ts", "file");
     await waitFor(() => driver.find(result), { label: "the src/math.ts result" });
-    const excluded = pick(driver, {
-      electron: { selector: 'button[title="src/greeting.ts"]' },
-      native: { label: "Open src/greeting.ts" },
-    });
+    const excluded = treeRow(driver, "src/greeting.ts", "file");
     if (await driver.find(excluded)) throw new Error("Search did not filter out greeting.ts.");
     // Clear the query. Electron: Escape in the field. The DevTool cannot send
     // keys to Native, whose query resets on a thread switch, so go away and back.
@@ -1382,7 +1411,7 @@ const SETTINGS_TARGETS = {
 const AUTOMATION_ROW_SELECTOR = '[role="button"]';
 
 /** Settings nav label of the section that owns the streaming switch (`settingsNavigation.ts`). */
-const BEHAVIOR_SECTION = "Chat behavior";
+const BEHAVIOR_SECTION = SETTINGS_SECTION_LABELS.behavior;
 
 /** Scrolls the page content until `target` is on screen. */
 async function scrollIntoView(driver, target, point, maxSteps = 10) {
@@ -1698,9 +1727,11 @@ export async function workflowJ5(context) {
       await driver.tap({ label: "Automation prompt" });
       await driver.type(prompt);
       // The local-checkout fallback warning must be acknowledged before Create.
+      // Electron: upstream's Checkbox (v1.8.1) draws a box and keeps its input
+      // hidden outside the dialog's box; a tap on that input closes the dialog.
       await driver.tap(
         pick(driver, {
-          electron: { selector: '[role="dialog"] input[type="checkbox"]' },
+          electron: { selector: '[role="dialog"] [data-slot="checkbox"]' },
           native: { label: /^Auto fallback may use local checkout\./ },
         }),
       );

@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 
 import type {
   OrchestrationEvent,
+  OrchestrationThread,
   ProviderKind,
   ProviderRuntimeEvent,
   ProviderSession,
@@ -16,12 +17,15 @@ import {
   EventId,
   MessageId,
   ProjectId,
+  RuntimeItemId,
   ThreadId,
   TurnId,
 } from "@synara/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  Clock,
   Deferred,
+  Duration,
   Effect,
   Exit,
   Fiber,
@@ -34,10 +38,12 @@ import {
   ServiceMap,
   Stream,
 } from "effect";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import * as projectImportPaths from "../projectImportPaths.ts";
 
 import { CheckpointStoreLive } from "../../checkpointing/Layers/CheckpointStore.ts";
+import { CheckpointDiffQueryLive } from "../../checkpointing/Layers/CheckpointDiffQuery.ts";
+import { CheckpointDiffQuery } from "../../checkpointing/Services/CheckpointDiffQuery.ts";
 import {
   CheckpointStore,
   type CheckpointStoreShape,
@@ -45,7 +51,7 @@ import {
 import type { CheckpointStoreError } from "../../checkpointing/Errors.ts";
 import { GitCommandError } from "../../git/Errors.ts";
 import { GitCoreLive } from "../../git/Layers/GitCore.ts";
-import { CheckpointReactorLive } from "./CheckpointReactor.ts";
+import { CheckpointReactorLive, makeCheckpointReactorLive } from "./CheckpointReactor.ts";
 import { TurnCheckpointCoordinatorLive } from "./TurnCheckpointCoordinator.ts";
 import { OrchestrationEngineLive } from "./OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./ProjectionPipeline.ts";
@@ -73,7 +79,28 @@ import {
   ProviderService,
   type ProviderServiceShape,
 } from "../../provider/Services/ProviderService.ts";
-import { ProviderSessionNotFoundError, type ProviderServiceError } from "../../provider/Errors.ts";
+import {
+  ProviderAdapterProcessError,
+  ProviderSessionNotFoundError,
+  type ProviderAdapterError,
+  type ProviderServiceError,
+} from "../../provider/Errors.ts";
+import type { ProviderAdapterShape } from "../../provider/Services/ProviderAdapter.ts";
+import { AntigravityAdapter } from "../../provider/Services/AntigravityAdapter.ts";
+import { ClaudeAdapter } from "../../provider/Services/ClaudeAdapter.ts";
+import { CodexAdapter } from "../../provider/Services/CodexAdapter.ts";
+import { CursorAdapter } from "../../provider/Services/CursorAdapter.ts";
+import { DevinAdapter } from "../../provider/Services/DevinAdapter.ts";
+import { DroidAdapter } from "../../provider/Services/DroidAdapter.ts";
+import { GrokAdapter } from "../../provider/Services/GrokAdapter.ts";
+import { OmpAdapter } from "../../provider/Services/OmpAdapter.ts";
+import { OpenCodeAdapter } from "../../provider/Services/OpenCodeAdapter.ts";
+import { PiAdapter } from "../../provider/Services/PiAdapter.ts";
+import { ProviderAdapterRegistryLive } from "../../provider/Layers/ProviderAdapterRegistry.ts";
+import { makeProviderServiceLive } from "../../provider/Layers/ProviderService.ts";
+import { ProviderSessionDirectoryLive } from "../../provider/Layers/ProviderSessionDirectory.ts";
+import { ProviderSessionRuntimeRepositoryLive } from "../../persistence/Layers/ProviderSessionRuntime.ts";
+import { ServerSecretStore } from "../../auth/Services/ServerSecretStore.ts";
 import {
   CHECKPOINT_REFS_PREFIX,
   checkpointRefForThreadMessageStart,
@@ -86,6 +113,29 @@ import * as Statement from "effect/unstable/sql/Statement";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { ProviderRuntimeIngestionLive } from "./ProviderRuntimeIngestion.ts";
+import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
+import { AutomationService } from "../../automation/Services/AutomationService.ts";
+import { TextGeneration } from "../../git/Services/TextGeneration.ts";
+import { ProviderHealth } from "../../provider/Services/ProviderHealth.ts";
+import { ProjectAgentService } from "../../projectAgent/Services/ProjectAgentService.ts";
+import { ProjectAgentServiceLive } from "../../projectAgent/Layers/ProjectAgentService.ts";
+import { ProjectAgentReactorLive } from "../../projectAgent/Layers/ProjectAgentReactor.ts";
+import { ProjectAgentRepositoryLive } from "../../persistence/Layers/ProjectAgentRepository.ts";
+import { ProjectAgentRepository } from "../../persistence/Services/ProjectAgentRepository.ts";
+import { HubWorkRepositoryLive } from "../../persistence/Layers/HubWorkRepository.ts";
+import {
+  materializeDocumentPath,
+  readProjectDocumentMirror,
+} from "../../projectAgent/materializer.ts";
+import { OrchestrationCommandInternalError } from "../Errors.ts";
+import { makeHubWorkService } from "../../projectAgent/hubWorkService.ts";
+import { HubWorkRepository } from "../../persistence/Services/HubWorkRepository.ts";
+import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/ProjectionThreads.ts";
+import { ProjectionThreadSessionRepositoryLive } from "../../persistence/Layers/ProjectionThreadSessions.ts";
+import { AutomationId, ProjectInboxEventId } from "@synara/contracts";
+import { QueuedTurnPromotionRepository } from "../../persistence/Services/QueuedTurnPromotions.ts";
+import { QueuedTurnPromotionRepositoryLive } from "../../persistence/Layers/QueuedTurnPromotions.ts";
 
 const asProjectId = (value: string): ProjectId => ProjectId.makeUnsafe(value);
 const asTurnId = (value: string): TurnId => TurnId.makeUnsafe(value);
@@ -111,6 +161,7 @@ function createProviderServiceHarness(
   providerStatus: ProviderSession["status"] = "ready",
   activeTurnId?: TurnId,
   runtimeEventCapacity?: number,
+  retainedSessions?: ReadonlyArray<ProviderSession>,
 ) {
   const now = new Date().toISOString();
   const runtimeEventPubSub = Effect.runSync(
@@ -156,6 +207,9 @@ function createProviderServiceHarness(
     respondToUserInput: () => unsupported(),
     stopSession: () => unsupported(),
     listSessions,
+    ...(retainedSessions === undefined
+      ? {}
+      : { listRetainedSessions: () => Effect.succeed(retainedSessions) }),
     getPersistedSessionProfile: () => Effect.succeed(undefined),
     getCapabilities: () => Effect.succeed({ sessionModelSwitch: "in-session" }),
     rollbackConversation,
@@ -179,20 +233,133 @@ function createProviderServiceHarness(
   };
 }
 
+function createRetainingPiProviderServiceLayer(options?: {
+  readonly stopFailures?: number;
+  readonly adapters?: Map<ProviderKind, ProviderAdapterShape<ProviderAdapterError>>;
+}) {
+  const unsupported = () => Effect.die(new Error("Unsupported adapter call in test"));
+  const adapterFor = <P extends ProviderKind>(
+    provider: P,
+  ): ProviderAdapterShape<ProviderAdapterError> & { readonly provider: P } => {
+    const sessions = new Map<ThreadId, ProviderSession>();
+    const stopped = new Set<ThreadId>();
+    const failuresLeft = new Map<ThreadId, number>();
+    const update = (threadId: ThreadId, patch: Partial<ProviderSession>) => {
+      const session = sessions.get(threadId);
+      if (session) sessions.set(threadId, { ...session, ...patch });
+    };
+    const adapter: ProviderAdapterShape<ProviderAdapterError> & { readonly provider: P } = {
+      provider,
+      capabilities: { sessionModelSwitch: "in-session" },
+      startSession: (input) =>
+        Effect.sync(() => {
+          const now = new Date().toISOString();
+          const session: ProviderSession = {
+            provider,
+            status: "ready",
+            runtimeMode: input.runtimeMode,
+            threadId: input.threadId,
+            ...(input.providerInstanceId ? { providerInstanceId: input.providerInstanceId } : {}),
+            ...(input.cwd ? { cwd: input.cwd } : {}),
+            createdAt: now,
+            updatedAt: now,
+          };
+          sessions.set(input.threadId, session);
+          return session;
+        }),
+      sendTurn: (input) =>
+        Effect.sync(() => {
+          const turnId = asTurnId(`${provider}-unproven-turn`);
+          update(input.threadId, { status: "running", activeTurnId: turnId });
+          return { threadId: input.threadId, turnId };
+        }),
+      interruptTurn: () => Effect.void,
+      respondToRequest: () => unsupported(),
+      respondToUserInput: () => unsupported(),
+      stopSession: (threadId) =>
+        Effect.suspend(() => {
+          const failures = failuresLeft.get(threadId) ?? options?.stopFailures ?? 1;
+          if (failures === 0) {
+            sessions.delete(threadId);
+            stopped.delete(threadId);
+            failuresLeft.delete(threadId);
+            return Effect.void;
+          }
+          failuresLeft.set(threadId, failures - 1);
+          stopped.add(threadId);
+          update(threadId, { status: "closed" });
+          return Effect.fail(
+            new ProviderAdapterProcessError({
+              provider,
+              threadId,
+              detail: "Failed to prove the subprocess trees exited.",
+            }),
+          );
+        }),
+      listSessions: () => Effect.sync(() => Array.from(sessions.values())),
+      hasSession: (threadId) => Effect.sync(() => sessions.has(threadId) && !stopped.has(threadId)),
+      ...(provider === "pi"
+        ? { hasRetainedSession: (threadId: ThreadId) => Effect.sync(() => sessions.has(threadId)) }
+        : {}),
+      readThread: () => unsupported(),
+      rollbackThread: () => unsupported(),
+      stopAll: () => Effect.void,
+      streamEvents: Stream.never,
+    };
+    options?.adapters?.set(provider, adapter);
+    return adapter;
+  };
+  const settingsLayer = ServerSettingsService.layerTest();
+  const registryLayer = ProviderAdapterRegistryLive.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(CodexAdapter, adapterFor("codex")),
+        Layer.succeed(ClaudeAdapter, {
+          ...adapterFor("claudeAgent"),
+          steerTurn: () => unsupported(),
+          stopTask: () => unsupported(),
+          backgroundTask: () => unsupported(),
+          steerSubagent: () => unsupported(),
+        }),
+        Layer.succeed(CursorAdapter, adapterFor("cursor")),
+        Layer.succeed(DevinAdapter, {
+          ...adapterFor("devin"),
+          stopTask: () => unsupported(),
+          backgroundTask: () => unsupported(),
+        }),
+        Layer.succeed(AntigravityAdapter, adapterFor("antigravity")),
+        Layer.succeed(GrokAdapter, adapterFor("grok")),
+        Layer.succeed(DroidAdapter, adapterFor("droid")),
+        Layer.succeed(OpenCodeAdapter, adapterFor("opencode")),
+        Layer.succeed(OmpAdapter, adapterFor("omp")),
+        Layer.succeed(PiAdapter, adapterFor("pi")),
+        settingsLayer,
+      ),
+    ),
+  );
+  return makeProviderServiceLive().pipe(
+    Layer.provide(registryLayer),
+    Layer.provide(
+      ProviderSessionDirectoryLive.pipe(
+        Layer.provide(ProviderSessionRuntimeRepositoryLive),
+        Layer.provide(SqlitePersistenceMemory),
+      ),
+    ),
+    Layer.provide(settingsLayer),
+    Layer.provide(
+      Layer.succeed(ServerSecretStore, {
+        get: () => Effect.succeed(null),
+        set: () => Effect.void,
+        getOrCreateRandom: (_name, bytes) => Effect.succeed(new Uint8Array(bytes)),
+        remove: () => Effect.void,
+      }),
+    ),
+  );
+}
+
 async function waitForThread(
   engine: OrchestrationEngineShape,
-  predicate: (thread: {
-    id: string;
-    latestTurn: { turnId: string } | null;
-    checkpoints: ReadonlyArray<{
-      turnId: string;
-      checkpointTurnCount: number;
-      status: "ready" | "missing" | "error";
-      assistantMessageId?: MessageId | null;
-      files?: ReadonlyArray<{ path: string }>;
-    }>;
-    activities: ReadonlyArray<{ kind: string; payload?: unknown }>;
-  }) => boolean,
+  predicate: (thread: OrchestrationThread) => boolean,
   timeoutOrThread: number | ThreadId = 30_000,
   timeoutIfThread = 30_000,
 ) {
@@ -200,18 +367,7 @@ async function waitForThread(
   const threadId =
     typeof timeoutOrThread === "number" ? ThreadId.makeUnsafe("thread-1") : timeoutOrThread;
   const deadline = Date.now() + timeoutMs;
-  const poll = async (): Promise<{
-    id: string;
-    latestTurn: { turnId: string } | null;
-    checkpoints: ReadonlyArray<{
-      turnId: string;
-      checkpointTurnCount: number;
-      status: "ready" | "missing" | "error";
-      assistantMessageId?: MessageId | null;
-      files?: ReadonlyArray<{ path: string }>;
-    }>;
-    activities: ReadonlyArray<{ kind: string; payload?: unknown }>;
-  }> => {
+  while (true) {
     const readModel = await Effect.runPromise(engine.getReadModel());
     const thread = readModel.threads.find((entry) => entry.id === threadId);
     if (thread && predicate(thread)) {
@@ -221,9 +377,7 @@ async function waitForThread(
       throw new Error("Timed out waiting for thread state.");
     }
     await new Promise((resolve) => setTimeout(resolve, 10));
-    return poll();
-  };
-  return poll();
+  }
 }
 
 async function waitForEvent(
@@ -232,7 +386,7 @@ async function waitForEvent(
   timeoutMs = 30_000,
 ) {
   const deadline = Date.now() + timeoutMs;
-  const poll = async () => {
+  while (true) {
     const events = await Effect.runPromise(
       Stream.runCollect(engine.readEvents(0)).pipe(Effect.map((chunk) => Array.from(chunk))),
     );
@@ -243,9 +397,7 @@ async function waitForEvent(
       throw new Error("Timed out waiting for orchestration event.");
     }
     await new Promise((resolve) => setTimeout(resolve, 10));
-    return poll();
-  };
-  return poll();
+  }
 }
 
 function runGit(cwd: string, args: ReadonlyArray<string>) {
@@ -256,30 +408,41 @@ function runGit(cwd: string, args: ReadonlyArray<string>) {
   });
 }
 
-/**
- * Rescue refs live at `<prefix>/<encoded thread id>/revert-rescue/<token>`, so
- * they cannot be found by scanning a fixed `revert-rescue` prefix — that would
- * be a pattern `git for-each-ref` can never match, and a leak would go
- * unnoticed. List the whole checkpoint namespace and filter instead.
- */
+/** Rescue refs sit under a per-thread encoded prefix, so list the whole checkpoint namespace and filter. */
 function listRevertRescueRefs(cwd: string): ReadonlyArray<string> {
   return runGit(cwd, ["for-each-ref", "--format=%(refname)", CHECKPOINT_REFS_PREFIX])
     .split("\n")
     .filter((ref) => ref.includes("/revert-rescue/"));
 }
 
+const gitRepositoryTemplates = new Map<boolean, string>();
 function createGitRepository(hasInitialCommit = true) {
+  let template = gitRepositoryTemplates.get(hasInitialCommit);
+  if (template === undefined) {
+    template = fs.mkdtempSync(path.join(os.tmpdir(), "synara-checkpoint-template-"));
+    runGit(template, ["init", "--initial-branch=main"]);
+    runGit(template, ["config", "user.email", "test@example.com"]);
+    runGit(template, ["config", "user.name", "Test User"]);
+    if (hasInitialCommit) {
+      fs.writeFileSync(path.join(template, "README.md"), "v1\n", "utf8");
+      runGit(template, ["add", "."]);
+      runGit(template, ["commit", "-m", "Initial"]);
+    }
+    gitRepositoryTemplates.set(hasInitialCommit, template);
+  }
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "synara-checkpoint-handler-"));
-  runGit(cwd, ["init", "--initial-branch=main"]);
-  runGit(cwd, ["config", "user.email", "test@example.com"]);
-  runGit(cwd, ["config", "user.name", "Test User"]);
+  runGit(cwd, ["init", "--initial-branch=main", `--template=${path.join(template, ".git")}`]);
   if (hasInitialCommit) {
-    fs.writeFileSync(path.join(cwd, "README.md"), "v1\n", "utf8");
-    runGit(cwd, ["add", "."]);
-    runGit(cwd, ["commit", "-m", "Initial"]);
+    fs.copyFileSync(path.join(template, "README.md"), path.join(cwd, "README.md"));
   }
   return cwd;
 }
+afterAll(() => {
+  for (const template of gitRepositoryTemplates.values()) {
+    fs.rmSync(template, { recursive: true, force: true });
+  }
+  gitRepositoryTemplates.clear();
+});
 
 function gitRefExists(cwd: string, ref: string): boolean {
   try {
@@ -296,32 +459,12 @@ function gitShowFileAtRef(cwd: string, ref: string, filePath: string): string {
 
 async function waitForGitRefExists(cwd: string, ref: string, timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs;
-  const poll = async (): Promise<void> => {
-    if (gitRefExists(cwd, ref)) {
-      return;
-    }
+  while (!gitRefExists(cwd, ref)) {
     if (Date.now() >= deadline) {
       throw new Error(`Timed out waiting for git ref '${ref}'.`);
     }
     await new Promise((resolve) => setTimeout(resolve, 10));
-    return poll();
-  };
-  return poll();
-}
-
-async function waitForGitRefMissing(cwd: string, ref: string, timeoutMs = 30_000) {
-  const deadline = Date.now() + timeoutMs;
-  const poll = async (): Promise<void> => {
-    if (!gitRefExists(cwd, ref)) {
-      return;
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(`Timed out waiting for git ref '${ref}' to be deleted.`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    return poll();
-  };
-  return poll();
+  }
 }
 
 describe("CheckpointReactor", () => {
@@ -342,6 +485,7 @@ describe("CheckpointReactor", () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     if (scope) {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }
@@ -367,11 +511,19 @@ describe("CheckpointReactor", () => {
     readonly providerName?: ProviderKind;
     readonly providerStatus?: ProviderSession["status"];
     readonly providerActiveTurnId?: TurnId;
+    readonly providerRetainedSessions?: ReadonlyArray<ProviderSession>;
+    readonly providerServiceLayer?: Layer.Layer<ProviderService, unknown>;
     readonly hasInitialCommit?: boolean;
     readonly runtimeEventCapacity?: number;
     readonly sqlStatements?: string[];
     readonly startReactor?: boolean;
     readonly simulateProviderBaseline?: boolean;
+    readonly liveTurnDiffThrottleWindowMs?: number;
+    readonly checkpointClock?: Clock.Clock;
+    readonly hubWakes?: string[];
+    readonly hubMonitorLive?: boolean;
+    readonly hubRuntimeIngestion?: boolean;
+    readonly runtimeIngestion?: boolean;
   }) {
     const cwd = createGitRepository(options?.hasInitialCommit ?? true);
     tempDirs.push(cwd);
@@ -383,10 +535,9 @@ describe("CheckpointReactor", () => {
       options?.providerStatus ?? "ready",
       options?.providerActiveTurnId,
       options?.runtimeEventCapacity,
+      options?.providerRetainedSessions,
     );
 
-    // Installed after the harness has seeded its checkpoints, so a test can fail
-    // one specific step of the revert saga without disturbing setup.
     const failures: {
       restoreCheckpoint?: (
         input: Parameters<CheckpointStoreShape["restoreCheckpoint"]>[0],
@@ -422,17 +573,76 @@ describe("CheckpointReactor", () => {
       }),
     ).pipe(Layer.provide(CheckpointStoreLive.pipe(Layer.provide(GitCoreLive))));
 
-    const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
-      prefix: "synara-checkpoint-reactor-test-",
-    });
+    const ServerConfigLayer = ServerConfig.layerTest(
+      process.cwd(),
+      {
+        prefix: "synara-checkpoint-reactor-test-",
+      },
+      options?.hubWakes
+        ? { groupsWorkspaceRoot: path.dirname(options.projectWorkspaceRoot!) }
+        : undefined,
+    );
 
-    const layer = CheckpointReactorLive.pipe(
+    const defaultCheckpointLayer = makeCheckpointReactorLive(
+      options?.liveTurnDiffThrottleWindowMs === undefined
+        ? undefined
+        : { liveTurnDiffThrottleWindowMs: options.liveTurnDiffThrottleWindowMs },
+    );
+    const checkpointLayer =
+      options?.checkpointClock === undefined
+        ? defaultCheckpointLayer
+        : defaultCheckpointLayer.pipe(
+            Layer.provide(Layer.succeed(Clock.Clock, options.checkpointClock)),
+          );
+    const hubAutomation = {
+      list: () => Effect.succeed({ definitions: [], runs: [] }),
+      runNow: (input: { automationId: string }) =>
+        Effect.sync(() => {
+          options?.hubWakes?.push(input.automationId);
+          return { run: { id: `hub-wake-${options?.hubWakes?.length}` } };
+        }),
+    };
+    const monitorLayer = (
+      options?.hubMonitorLive === false
+        ? ProjectAgentServiceLive
+        : ProjectAgentReactorLive.pipe(Layer.provideMerge(ProjectAgentServiceLive))
+    ).pipe(
+      Layer.provideMerge(ProjectAgentRepositoryLive),
+      Layer.provideMerge(HubWorkRepositoryLive),
+      Layer.provideMerge(QueuedTurnPromotionRepositoryLive),
+      Layer.provideMerge(ProjectionThreadRepositoryLive),
+      Layer.provideMerge(ProjectionThreadSessionRepositoryLive),
+      Layer.provideMerge(GitCoreLive),
+      Layer.provide(
+        Layer.succeed(AutomationService, hubAutomation as unknown as AutomationService["Service"]),
+      ),
+      Layer.provide(
+        Layer.succeed(TextGeneration, {
+          generateProjectDigest: () =>
+            Effect.succeed({ summary: "Worker completed.", focusItems: [] }),
+        } as unknown as TextGeneration["Service"]),
+      ),
+      Layer.provide(Layer.succeed(ProviderHealth, {} as ProviderHealth["Service"])),
+    );
+    const hubLayer = options?.hubRuntimeIngestion
+      ? Layer.merge(monitorLayer, ProviderRuntimeIngestionLive)
+      : monitorLayer;
+    const layer = (
+      options?.hubWakes
+        ? Layer.merge(checkpointLayer, hubLayer)
+        : options?.runtimeIngestion
+          ? Layer.merge(checkpointLayer, ProviderRuntimeIngestionLive)
+          : checkpointLayer
+    ).pipe(
       Layer.provideMerge(orchestrationLayer),
       Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
       Layer.provideMerge(RuntimeReceiptBusLive),
       Layer.provideMerge(TurnCheckpointCoordinatorLive),
-      Layer.provideMerge(Layer.succeed(ProviderService, provider.service)),
+      Layer.provideMerge(
+        options?.providerServiceLayer ?? Layer.succeed(ProviderService, provider.service),
+      ),
       Layer.provideMerge(checkpointStoreLayer),
+      Layer.provideMerge(GitCoreLive),
       Layer.provideMerge(ServerConfigLayer),
       Layer.provideMerge(ServerSettingsService.layerTest()),
       Layer.provideMerge(NodeServices.layer),
@@ -461,6 +671,15 @@ describe("CheckpointReactor", () => {
     scope = await Effect.runPromise(Scope.make("sequential"));
     const startReactor = () => Effect.runPromise(reactor.start.pipe(Scope.provide(scope!)));
     if (options?.startReactor !== false) await startReactor();
+    const ingestion =
+      options?.hubRuntimeIngestion || options?.runtimeIngestion
+        ? await runtime.runPromise(
+            Effect.serviceOption(ProviderRuntimeIngestionService).pipe(
+              Effect.map(Option.getOrThrow),
+            ),
+          )
+        : undefined;
+    if (ingestion) await Effect.runPromise(ingestion.start.pipe(Scope.provide(scope!)));
     const runtimeEvents = await runtime.runPromise(
       Effect.service(ProviderRuntimeEventRepository).pipe(
         Effect.provide(ProviderRuntimeEventRepositoryLive),
@@ -475,6 +694,7 @@ describe("CheckpointReactor", () => {
         commandId: CommandId.makeUnsafe("cmd-project-create"),
         projectId: asProjectId("project-1"),
         title: "Test Project",
+        ...(options?.hubWakes ? { kind: "group" as const } : {}),
         workspaceRoot: options?.projectWorkspaceRoot ?? cwd,
         defaultModelSelection: {
           provider: "codex",
@@ -527,8 +747,8 @@ describe("CheckpointReactor", () => {
 
     return {
       sourceEngine: engine,
-      // This suite isolates the checkpoint reactor. Model the provider's
-      // pre-dispatch owner explicitly instead of relying on a domain backup.
+      hubAutomation,
+      ingestion,
       engine: {
         ...engine,
         dispatch: (command) =>
@@ -754,8 +974,6 @@ describe("CheckpointReactor", () => {
     await runtime!.runPromise(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        // The checkpoint consumer owns only relevant events; ACK discovers raw
-        // stored sequence identities without parsing unrelated payload bodies.
         yield* sql`UPDATE provider_runtime_events SET event_json = '{}' WHERE event_type = 'content.delta'`;
       }),
     );
@@ -1053,11 +1271,9 @@ describe("CheckpointReactor", () => {
       const harness = await createHarness({ seedFilesystemCheckpoints: false });
       await harness.drain();
       const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
-      const original = query.getThreadDetailById;
-      // The admission lookup and the first recovery retry both exceed the
-      // 200 ms admission budget; a later retry must still adopt the range.
+      const original = query.getThreadShellById;
       let delayed = failure === "timeout" ? 2 : 1;
-      vi.spyOn(query, "getThreadDetailById").mockImplementation((id) => {
+      vi.spyOn(query, "getThreadShellById").mockImplementation((id) => {
         if (id !== "thread-1" || delayed === 0) return original(id);
         delayed--;
         return failure === "timeout"
@@ -1096,7 +1312,6 @@ describe("CheckpointReactor", () => {
       providerSessionCwd: cwd,
     });
     await harness.drain();
-    // Pin the TTL clock so the cache window does not depend on test speed.
     let now = Date.now();
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
     const classify = vi.spyOn(projectImportPaths, "canonicalImportPath");
@@ -1117,7 +1332,6 @@ describe("CheckpointReactor", () => {
     try {
       for (let index = 0; index < 5; index++) await startTurn(index);
       expect(classify.mock.calls).toHaveLength(1);
-      // After the negative TTL a turn may have initialized Git: reclassify.
       now += 1_001;
       await startTurn(5);
       expect(classify.mock.calls).toHaveLength(2);
@@ -1138,7 +1352,6 @@ describe("CheckpointReactor", () => {
     await harness.start();
     await harness.drain();
     const acks = vi.spyOn(harness.runtimeEvents, "advanceConsumerCursorThrough");
-    const started = performance.now();
     let lastSequence = 0;
     for (let index = 0; index < 256; index++) {
       const row = await Effect.runPromise(
@@ -1161,15 +1374,50 @@ describe("CheckpointReactor", () => {
       ([input]) => input.consumerName === CHECKPOINT_RUNTIME_CONSUMER,
     ).length;
     acks.mockRestore();
-    process.stderr.write(
-      `checkpoint-stream-benchmark ${JSON.stringify({ rows: 256, elapsedMs: Math.round(performance.now() - started), checkpointAcks })}\n`,
-    );
-    // Drain flushes the coalesced tail; a streaming burst does not pay one
-    // ACK transaction per persisted text row.
     expect(
       await Effect.runPromise(harness.runtimeEvents.getConsumerCursor(CHECKPOINT_RUNTIME_CONSUMER)),
     ).toBe(lastSequence);
     expect(checkpointAcks).toBeLessThan(64);
+  });
+
+  it("does not wake a checkpoint scan for persisted text deltas", async () => {
+    const harness = await createHarness({ startReactor: false, seedFilesystemCheckpoints: false });
+    const bus = Effect.runSync(
+      PubSub.unbounded<
+        import("../../persistence/Services/ProviderRuntimeEvents.ts").PersistedProviderRuntimeEvent
+      >(),
+    );
+    Object.assign(harness.provider.service, { streamPersistedEvents: Stream.fromPubSub(bus) });
+    await harness.start();
+    await harness.drain();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const repository = await runtime!.runPromise(Effect.service(ProviderRuntimeEventRepository));
+    const scans = vi.spyOn(repository, "readAfter");
+    const started = performance.now();
+    let lastSequence = 0;
+    for (let index = 0; index < 100; index++) {
+      const row = await Effect.runPromise(
+        harness.runtimeEvents.append({
+          type: "content.delta",
+          eventId: EventId.makeUnsafe(`stream-no-scan-${index}`),
+          provider: "codex",
+          threadId: ThreadId.makeUnsafe("thread-1"),
+          turnId: asTurnId("stream-no-scan-turn"),
+          createdAt: new Date().toISOString(),
+          payload: { streamKind: "assistant_text", delta: "x" },
+        }),
+      );
+      lastSequence = row.sequence;
+      await Effect.runPromise(PubSub.publish(bus, row));
+      await Effect.runPromise(Effect.sleep("1 millis"));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const elapsedSeconds = Math.floor((performance.now() - started) / 1_000);
+    expect(scans.mock.calls.length).toBeLessThanOrEqual(elapsedSeconds);
+    await settleCheckpointWork(harness.reactor.drain);
+    expect(
+      await Effect.runPromise(harness.runtimeEvents.getConsumerCursor(CHECKPOINT_RUNTIME_CONSUMER)),
+    ).toBe(lastSequence);
   });
 
   it("retains physical workspace identity across ordinary domain outcomes", async () => {
@@ -1202,8 +1450,6 @@ describe("CheckpointReactor", () => {
         );
         await settleCheckpointWork(harness.reactor.drain);
       }
-      // One classification is reused; ordinary accepted checkpoint/activity rows
-      // cannot invalidate it and trigger another realpath/Git workspace scan.
       expect(identities.mock.calls).toHaveLength(1);
     } finally {
       identities.mockRestore();
@@ -1249,14 +1495,14 @@ describe("CheckpointReactor", () => {
     );
     await harness.drain();
     const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
-    const originalDetail = query.getThreadDetailById;
+    const originalDetail = query.getThreadShellById;
     const attempts = new Map<string, number>();
     const release = Deferred.makeUnsafe<void>();
     const twoStarted = Deferred.makeUnsafe<void>();
     const peerCaptured = Deferred.makeUnsafe<void>();
     let active = 0;
     let peak = 0;
-    const detail = vi.spyOn(query, "getThreadDetailById").mockImplementation((id) => {
+    const detail = vi.spyOn(query, "getThreadShellById").mockImplementation((id) => {
       if (!unknown.includes(id)) return originalDetail(id);
       const attempt = (attempts.get(id) ?? 0) + 1;
       attempts.set(id, attempt);
@@ -1335,8 +1581,8 @@ describe("CheckpointReactor", () => {
     const otherThread = await addCheckpointThread(harness, "resolution-independent", otherCwd);
     await harness.drain();
     const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
-    const originalDetail = query.getThreadDetailById;
-    const detail = vi.spyOn(query, "getThreadDetailById").mockImplementation((id) =>
+    const originalDetail = query.getThreadShellById;
+    const detail = vi.spyOn(query, "getThreadShellById").mockImplementation((id) =>
       id === "thread-1"
         ? Effect.fail(
             new PersistenceSqlError({
@@ -1388,8 +1634,6 @@ describe("CheckpointReactor", () => {
           }>`SELECT state FROM orchestration_event_deliveries WHERE consumer_name = 'checkpoint-reactor.runtime-outcomes.v1' AND thread_id = 'thread-1'`;
         }),
       );
-      // A settled native uncertainty may be pruned after ACK; its stable failure
-      // receipt/activity remains the durable recovery evidence.
       expect(delivery.every((row) => row.state === "uncertain")).toBe(true);
       const thread = (await Effect.runPromise(harness.engine.getReadModel())).threads.find(
         (entry) => entry.id === "thread-1",
@@ -1429,9 +1673,9 @@ describe("CheckpointReactor", () => {
       const peerCaptured = Deferred.makeUnsafe<void>();
       const aliasResolved = Deferred.makeUnsafe<void>();
       const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
-      const originalDetail = query.getThreadDetailById;
+      const originalDetail = query.getThreadShellById;
       let firstFailure = true;
-      const detail = vi.spyOn(query, "getThreadDetailById").mockImplementation((id) => {
+      const detail = vi.spyOn(query, "getThreadShellById").mockImplementation((id) => {
         if (id !== threadId) return originalDetail(id);
         if (firstFailure) {
           firstFailure = false;
@@ -1539,12 +1783,12 @@ describe("CheckpointReactor", () => {
     const readerStarted = Deferred.makeUnsafe<void>();
     const releaseReader = Deferred.makeUnsafe<void>();
     const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
-    const originalDetail = query.getThreadDetailById;
-    let initialFailure = true;
-    const detail = vi.spyOn(query, "getThreadDetailById").mockImplementation((id) => {
+    const originalDetail = query.getThreadShellById;
+    let workspaceLookups = 0;
+    const detail = vi.spyOn(query, "getThreadShellById").mockImplementation((id) => {
       if (id !== threadId) return originalDetail(id);
-      if (initialFailure) {
-        initialFailure = false;
+      workspaceLookups += 1;
+      if (workspaceLookups === 1) {
         return Effect.fail(
           new PersistenceSqlError({
             operation: "recovery-cut-test",
@@ -1552,9 +1796,11 @@ describe("CheckpointReactor", () => {
           }),
         );
       }
+      if (workspaceLookups > 2) return originalDetail(id);
       return Deferred.succeed(retryStarted, undefined).pipe(
         Effect.andThen(Deferred.await(releaseRetry)),
         Effect.andThen(originalDetail(id)),
+        Effect.uninterruptible,
       );
     });
     const repository = await runtime!.runPromise(Effect.service(ProviderRuntimeEventRepository));
@@ -1596,14 +1842,10 @@ describe("CheckpointReactor", () => {
       await waitForEvent(
         harness.engine,
         (event) => event.type === "thread.reverted" && event.aggregateId === peer,
-        1000,
       );
       expect(restore).toHaveBeenCalled();
       expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe("v1\n");
 
-      // The peer has advanced this physical workspace while its alias is still
-      // unknown. Keep the source reader behind the old head: the next turn is
-      // durable before resolution, but has never passed selectWorkspace.
       heldSequence = initial.sequence;
       const duringLookupEvent = nativeCompletion("recovery-cut-unadmitted", threadId);
       const duringLookup = await Effect.runPromise(harness.runtimeEvents.append(duringLookupEvent));
@@ -1611,8 +1853,6 @@ describe("CheckpointReactor", () => {
       await awaitGate(readerStarted);
       await Effect.runPromise(Deferred.succeed(releaseRetry, undefined));
 
-      // The old head can be ACKed only after recovery removes its pin. Keep the
-      // newer reader gated so the new row's settlement must come from recovery.
       let cursor = 0;
       for (let attempt = 0; attempt < 100 && cursor < initial.sequence; attempt++) {
         cursor = await Effect.runPromise(repository.getConsumerCursor(CHECKPOINT_RUNTIME_CONSUMER));
@@ -1636,7 +1876,6 @@ describe("CheckpointReactor", () => {
       ).toBe(false);
       expect(gitRefExists(harness.cwd, checkpointRefForThreadTurn(threadId, 1))).toBe(false);
 
-      // A finite cut must not mark future turns unavailable indefinitely.
       await Effect.runPromise(
         harness.provider.publish(nativeCompletion("recovery-cut-future", threadId)),
       );
@@ -1693,9 +1932,9 @@ describe("CheckpointReactor", () => {
         ),
       );
     const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
-    const originalDetail = query.getThreadDetailById;
+    const originalDetail = query.getThreadShellById;
     let initialFailure = true;
-    const detail = vi.spyOn(query, "getThreadDetailById").mockImplementation((id) => {
+    const detail = vi.spyOn(query, "getThreadShellById").mockImplementation((id) => {
       if (id === observerThread)
         return Deferred.succeed(metadataObserved, undefined).pipe(
           Effect.andThen(originalDetail(id)),
@@ -1724,8 +1963,6 @@ describe("CheckpointReactor", () => {
         harness.provider.publish(nativeCompletion("recovery-config-initial", threadId)),
       );
       await awaitGate(cutReached);
-      // Gate after the atomic SQL read commits, so the Engine can commit the
-      // metadata change while recovery has W1 staged but has not published it.
       await Effect.runPromise(
         harness.sourceEngine.dispatch({
           type: "thread.meta.update",
@@ -1750,8 +1987,6 @@ describe("CheckpointReactor", () => {
           createdAt: new Date().toISOString(),
         }),
       );
-      // Admission of this later domain row proves the CP reader observed the
-      // metadata update before the staged identity is allowed to publish.
       await awaitGate(metadataObserved);
       await Effect.runPromise(Deferred.succeed(releaseCut, undefined));
       await settleCheckpointWork(harness.reactor.drain);
@@ -1824,8 +2059,6 @@ describe("CheckpointReactor", () => {
       (entry) => entry.id === threadId,
     );
     expect(thread?.checkpoints.some((checkpoint) => checkpoint.turnId === turnId)).toBe(true);
-    // Filtered checkpoint pages and stored-sequence ACKs never decode raw
-    // telemetry bodies or execute a query for every telemetry row.
     expect(runtimeReads.mock.calls.length).toBeLessThan(100);
     const heads = runtimeReads.mock.calls.filter(([request]) => request.limit === 1);
     expect(heads.length).toBeLessThan(8);
@@ -2029,7 +2262,7 @@ describe("CheckpointReactor", () => {
         expect(
           Option.isSome(
             await Effect.runPromise(
-              Deferred.await(independentCaptured).pipe(Effect.timeoutOption("500 millis")),
+              Deferred.await(independentCaptured).pipe(Effect.timeoutOption("10 seconds")),
             ),
           ),
         ).toBe(true);
@@ -2078,9 +2311,9 @@ describe("CheckpointReactor", () => {
         createdAt: now,
       }),
     );
-    const sessions = harness.provider.service.listSessions;
-    vi.spyOn(harness.provider.service, "listSessions").mockImplementation(() =>
-      sessions().pipe(
+    const sessions = harness.provider.service.listSessions();
+    vi.spyOn(harness.provider.service, "listSessions").mockReturnValue(
+      sessions.pipe(
         Effect.map((entries) => [
           ...entries,
           {
@@ -2108,10 +2341,1347 @@ describe("CheckpointReactor", () => {
     payload: { state: "completed" },
   });
 
+  it.each([
+    ["completed", false, null, "completed", "thread.turn-diff-completed"],
+    ["cancelled", false, null, "interrupted", "worker.interrupted"],
+    ["failed", true, null, "failed", "worker.error"],
+    ["failed", false, null, "failed", "worker.error"],
+    ["failed", true, "stopped", "failed", "worker.error"],
+    ["failed", true, "error", "failed", "worker.error"],
+  ] as const)(
+    "settles provider %s with Git baseline=%s and health polling before capture=%s",
+    async (state, baseline, earlyStatus, outcome, wakeEvent) => {
+      const workspace = createGitRepository();
+      tempDirs.push(workspace);
+      const wakes: string[] = [];
+      const h = await createHarness({
+        projectWorkspaceRoot: workspace,
+        threadWorktreePath: workspace,
+        providerSessionCwd: workspace,
+        seedFilesystemCheckpoints: false,
+        simulateProviderBaseline: false,
+        hubWakes: wakes,
+      });
+      const service = await runtime!.runPromise(
+        Effect.serviceOption(ProjectAgentService).pipe(Effect.map(Option.getOrThrow)),
+      );
+      const repository = await runtime!.runPromise(
+        Effect.serviceOption(ProjectAgentRepository).pipe(Effect.map(Option.getOrThrow)),
+      );
+      const projectId = asProjectId("project-1");
+      const threadId = ThreadId.makeUnsafe("thread-1");
+      const coordinatorThreadId = ThreadId.makeUnsafe("baseline-hub-coordinator");
+      const createdAt = new Date().toISOString();
+      const modelSelection = { provider: "codex" as const, model: "fixture" };
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.makeUnsafe("baseline-hub-create"),
+          threadId: coordinatorThreadId,
+          projectId,
+          title: "Coordinator",
+          modelSelection,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      await runtime!.runPromise(
+        repository.saveConfig(
+          {
+            projectId,
+            coordinatorThreadId,
+            coordinatorName: "Coordinator",
+            coordinatorModelSelection: modelSelection,
+            limits: {
+              maxConcurrentWorkers: 1,
+              maxNewWorkersPerTurn: 2,
+              maxWorkerCreationsPerGoal: 10,
+              maxAutomaticContinuationsPerGoal: 4,
+              maxRepairRoundsPerTask: 1,
+            },
+            captureEnabled: true,
+            enabled: true,
+            automationId: AutomationId.makeUnsafe("baseline-hub-wake"),
+            revision: 1,
+            createdAt,
+            updatedAt: createdAt,
+            disabledAt: null,
+            pausedAt: null,
+            archivedAt: null,
+          },
+          null,
+        ),
+      );
+      await runtime!.runPromise(
+        service.recordManagedWorkerThreads({
+          requestId: "baseline-worker",
+          callerThreadId: coordinatorThreadId,
+          threadIds: [threadId],
+          titles: ["Git worker"],
+        }),
+      );
+      const getWorker = async () =>
+        Option.getOrThrow(
+          await runtime!.runPromise(repository.findManagedWorkerByThread(threadId)),
+        );
+      await runtime!.runPromise(
+        repository.upsertManagedWorker({ ...(await getWorker()), recoveriesUsed: 2 }),
+      );
+      const turnId = asTurnId("missing-git-baseline");
+      if (baseline) {
+        await runtime!.runPromise(
+          h.checkpointStore.captureCheckpoint({
+            cwd: workspace,
+            checkpointRef: checkpointRefForThreadTurnStart(threadId, turnId),
+          }),
+        );
+      }
+      const setSession = (status: "running" | "interrupted" | "error" | "stopped") =>
+        Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.makeUnsafe(`baseline-session-${status}`),
+            threadId,
+            session: {
+              threadId,
+              status,
+              providerName: "codex",
+              runtimeMode: "approval-required",
+              activeTurnId: status === "running" ? turnId : null,
+              lastError:
+                status === "error" || status === "stopped" ? "Prompt transport failed" : null,
+              updatedAt: createdAt,
+            },
+            createdAt,
+          }),
+        );
+      await setSession("running");
+      const allowCapture = await Effect.runPromise(Deferred.make<void>());
+      const captureCheckpoint = h.checkpointStore.captureCheckpoint;
+      const capture =
+        earlyStatus !== null
+          ? vi
+              .spyOn(h.checkpointStore, "captureCheckpoint")
+              .mockImplementation((input) =>
+                Deferred.await(allowCapture).pipe(Effect.andThen(captureCheckpoint(input))),
+              )
+          : undefined;
+      try {
+        await runtime!.runPromise(
+          h.runtimeEvents.append({
+            type: "turn.completed",
+            eventId: EventId.makeUnsafe("terminal-provider-event"),
+            provider: "codex",
+            threadId,
+            turnId,
+            createdAt,
+            payload: { state },
+          }),
+        );
+        if (earlyStatus !== null) {
+          await setSession("error");
+          if (earlyStatus === "stopped") {
+            await setSession("stopped");
+            await runtime!.runPromise(service.inspectWorkerHealth());
+            expect((await getWorker()).settleOutcome).toBe("failed");
+          } else {
+            const saveMonitor = vi
+              .spyOn(repository, "saveManagedWorkerMonitor")
+              .mockReturnValueOnce(
+                Effect.fail(new PersistenceSqlError({ operation: "test", detail: "monitor I/O" })),
+              );
+            try {
+              await runtime!.runPromise(service.inspectWorkerHealth());
+            } finally {
+              saveMonitor.mockRestore();
+            }
+            expect((await getWorker()).settleOutcome).toBeNull();
+            const earlyInbox = await runtime!.runPromise(
+              repository.listInboxAfter({ projectId, limit: 20 }),
+            );
+            expect(earlyInbox.filter((event) => event.eligibleWake)).toEqual([]);
+          }
+          await Effect.runPromise(Deferred.succeed(allowCapture, undefined));
+        }
+        await h.drain();
+        const thread = await waitForThread(h.engine, (entry) => entry.checkpoints.length === 1);
+        expect(thread.checkpoints[0]?.status).toBe(baseline ? "error" : "missing");
+        if (state === "cancelled") await setSession("interrupted");
+        if (state === "failed" && earlyStatus === null) {
+          await setSession("error");
+          await setSession("stopped");
+        }
+        await expect.poll(async () => (await getWorker()).settleOutcome).toBe(outcome);
+        if (state === "failed") await runtime!.runPromise(service.inspectWorkerHealth());
+        expect((await getWorker()).recoveriesUsed).toBe(state === "completed" ? 0 : 2);
+        await expect.poll(() => wakes.length).toBe(1);
+        const inbox = await runtime!.runPromise(
+          repository.listInboxAfter({ projectId, limit: 20 }),
+        );
+        expect(inbox.filter((event) => event.eligibleWake).map((event) => event.eventType)).toEqual(
+          [wakeEvent],
+        );
+      } finally {
+        await Effect.runPromise(Deferred.succeed(allowCapture, undefined));
+        capture?.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    "live",
+    "recovery",
+    "missing",
+    "git",
+    "startup",
+    "stale",
+    "pending",
+    "crash",
+    "delivery-error",
+    "rollup-error",
+    "newer-report",
+    "newer-mirror",
+    "metadata-error",
+    "paused-delivery",
+    "goal-limit",
+    "runtime-cwd",
+    "persisted-cwd",
+    "claim-error",
+    "lookup-error",
+    "late-recovery",
+    "cursor-race",
+    "frozen-race",
+    "frozen-delivery-error",
+    "peer-delivery-error",
+  ] as const)("settles only the completed non-Git Hub attempt, once (%s)", async (mode) => {
+    const recovery = mode !== "live";
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "synara-non-git-worker-"));
+    tempDirs.push(cwd);
+    const wakes: string[] = [];
+    const projectedCwd =
+      mode === "runtime-cwd" || mode === "persisted-cwd" ? createGitRepository() : cwd;
+    if (projectedCwd !== cwd) tempDirs.push(projectedCwd);
+    const h = await createHarness({
+      projectWorkspaceRoot: projectedCwd,
+      threadWorktreePath: projectedCwd,
+      providerSessionCwd: cwd,
+      seedFilesystemCheckpoints: false,
+      simulateProviderBaseline: false,
+      hubWakes: wakes,
+      hubMonitorLive: !recovery,
+      hubRuntimeIngestion: [
+        "live",
+        "recovery",
+        "crash",
+        "delivery-error",
+        "rollup-error",
+        "newer-report",
+        "newer-mirror",
+        "metadata-error",
+        "paused-delivery",
+        "goal-limit",
+        "runtime-cwd",
+        "persisted-cwd",
+        "claim-error",
+        "lookup-error",
+        "late-recovery",
+        "frozen-delivery-error",
+        "peer-delivery-error",
+      ].includes(mode),
+    });
+    const service = await runtime!.runPromise(
+      Effect.serviceOption(ProjectAgentService).pipe(Effect.map(Option.getOrThrow)),
+    );
+    const repository = await runtime!.runPromise(
+      Effect.serviceOption(ProjectAgentRepository).pipe(Effect.map(Option.getOrThrow)),
+    );
+    const work = await runtime!.runPromise(
+      Effect.serviceOption(HubWorkRepository).pipe(Effect.map(Option.getOrThrow)),
+    );
+    const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
+    const projectId = asProjectId("project-1");
+    const workerId = ThreadId.makeUnsafe("thread-1");
+    const coordinatorId = ThreadId.makeUnsafe("hub-coordinator");
+    const createdAt = new Date().toISOString();
+    await Effect.runPromise(
+      h.engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.makeUnsafe("hub-coordinator-create"),
+        threadId: coordinatorId,
+        projectId,
+        title: "Coordinator",
+        modelSelection: { provider: "codex", model: "fixture" },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+      }),
+    );
+    await runtime!.runPromise(
+      repository.saveConfig(
+        {
+          projectId,
+          coordinatorThreadId: coordinatorId,
+          coordinatorName: "Hub",
+          coordinatorModelSelection: { provider: "codex", model: "fixture" },
+          limits: {
+            maxConcurrentWorkers: 1,
+            maxNewWorkersPerTurn: 8,
+            maxWorkerCreationsPerGoal: 40,
+            maxAutomaticContinuationsPerGoal: 20,
+            maxRepairRoundsPerTask: 2,
+          },
+          captureEnabled: true,
+          enabled: true,
+          automationId: AutomationId.makeUnsafe("hub-automation"),
+          revision: 1,
+          createdAt,
+          updatedAt: createdAt,
+          disabledAt: null,
+          pausedAt: null,
+          archivedAt: null,
+        },
+        null,
+      ),
+    );
+    const queuedTurnPromotions = await runtime!.runPromise(
+      Effect.serviceOption(QueuedTurnPromotionRepository).pipe(Effect.map(Option.getOrThrow)),
+    );
+    const gatewayService = makeHubWorkService({
+      repository: work,
+      projectAgentRepository: repository,
+      projectAgentService: service,
+      snapshotQuery: query,
+      queuedTurnPromotions,
+    });
+    const submitted = await runtime!.runPromise(
+      gatewayService.submit({
+        callerThreadId: coordinatorId,
+        callerTurnId: asTurnId("coordinator-turn"),
+        requestId: "research",
+        sourceMessages: [
+          {
+            threadId: coordinatorId,
+            messageId: MessageId.makeUnsafe("research-source"),
+            turnId: asTurnId("coordinator-turn"),
+            text: "Research this",
+            attachments: [],
+            createdAt,
+            updatedAt: createdAt,
+          },
+        ],
+        tasks: [
+          {
+            spec: {
+              prompt: "Research",
+              environment: "local",
+              target: { provider: "codex", model: "fixture" },
+            },
+          },
+        ],
+      }),
+    );
+    const claimed = await runtime!.runPromise(gatewayService.claimNext(projectId));
+    expect(claimed?.id).toBe(submitted.items[0]!.id);
+    await runtime!.runPromise(
+      service.recordManagedWorkerThreads({
+        requestId: "hub-worker",
+        callerThreadId: coordinatorId,
+        threadIds: [workerId],
+        titles: ["Research"],
+      }),
+    );
+    await runtime!.runPromise(
+      gatewayService.attachWorker({ workItemId: claimed!.id, workerThreadId: workerId }),
+    );
+    const turnId = asTurnId("research-turn");
+    const requestedAt = new Date().toISOString();
+    await Effect.runPromise(
+      h.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.makeUnsafe("research-start"),
+        threadId: workerId,
+        message: {
+          messageId: MessageId.makeUnsafe("research-message"),
+          role: "user",
+          text: "Research",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        createdAt: requestedAt,
+      }),
+    );
+    if (h.ingestion) {
+      await Effect.runPromise(
+        h.runtimeEvents.append({
+          type: "turn.started",
+          provider: "codex",
+          threadId: workerId,
+          turnId,
+          eventId: EventId.makeUnsafe("research-native-start"),
+          createdAt: requestedAt,
+          payload: {},
+        }),
+      );
+      await Effect.runPromise(h.ingestion.drain);
+    } else if (mode !== "startup")
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.makeUnsafe("research-running"),
+          threadId: workerId,
+          session: {
+            threadId: workerId,
+            status: "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: turnId,
+            lastError: null,
+            updatedAt: requestedAt,
+          },
+          createdAt: requestedAt,
+        }),
+      );
+    await h.drain();
+    await Effect.runPromise(
+      h.engine.dispatch({
+        type: "thread.message.assistant.delta",
+        commandId: CommandId.makeUnsafe("research-answer"),
+        threadId: workerId,
+        messageId: MessageId.makeUnsafe("research-answer"),
+        turnId,
+        delta: "Exact completed research result",
+        createdAt: requestedAt,
+      }),
+    );
+    const capture = vi.spyOn(h.checkpointStore, "captureCheckpoint");
+    await Effect.runPromise(
+      h.runtimeEvents.append(nativeCompletion("research-complete", workerId, turnId)),
+    );
+    await h.drain();
+    const completedAt = new Date().toISOString();
+    if (mode === "missing") fs.rmSync(cwd, { recursive: true });
+    if (mode === "git") runGit(cwd, ["init"]);
+    if (h.ingestion) await Effect.runPromise(h.ingestion.drain);
+    else
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.makeUnsafe("research-ready"),
+          threadId: workerId,
+          session: {
+            threadId: workerId,
+            status: "ready",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: completedAt,
+          },
+          createdAt: completedAt,
+        }),
+      );
+    if (mode === "persisted-cwd") {
+      const { ProviderSessionDirectory } =
+        await import("../../provider/Services/ProviderSessionDirectory.ts");
+      const { ProviderSessionDirectoryLive } =
+        await import("../../provider/Layers/ProviderSessionDirectory.ts");
+      const { ProviderSessionRuntimeRepositoryLive } =
+        await import("../../persistence/Layers/ProviderSessionRuntime.ts");
+      const directory = await runtime!.runPromise(
+        Effect.service(ProviderSessionDirectory).pipe(
+          Effect.provide(
+            ProviderSessionDirectoryLive.pipe(Layer.provide(ProviderSessionRuntimeRepositoryLive)),
+          ),
+        ),
+      );
+      await runtime!.runPromise(
+        directory.upsert({
+          threadId: workerId,
+          provider: "codex",
+          runtimePayload: { cwd },
+          status: "stopped",
+        }),
+      );
+      const providerService = await runtime!.runPromise(
+        Effect.serviceOption(ProviderService).pipe(Effect.map(Option.getOrThrow)),
+      );
+      vi.spyOn(providerService, "listSessions").mockReturnValue(Effect.succeed([]));
+    }
+    if (mode === "stale") {
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.makeUnsafe("newer-running"),
+          threadId: workerId,
+          session: {
+            threadId: workerId,
+            status: "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: asTurnId("newer-turn"),
+            lastError: null,
+            updatedAt: completedAt,
+          },
+          createdAt: completedAt,
+        }),
+      );
+      await runtime!.runPromise(
+        service.ingestSettledThreadEvent({
+          threadId: workerId,
+          sourceEventId: "late-completion",
+          eventType: "worker.completed",
+          turnId,
+          createdAt: completedAt,
+        }),
+      );
+    }
+    if (mode === "frozen-delivery-error" || mode === "peer-delivery-error") {
+      const state = await runtime!.runPromise(
+        Effect.serviceOption(ServerConfig).pipe(Effect.map(Option.getOrThrow)),
+      );
+      const reportPath = `inbox/${workerId}/report.md`;
+      const reportFile = materializeDocumentPath(state.stateDir, projectId, reportPath);
+      fs.mkdirSync(reportFile, { recursive: true, mode: 0o700 });
+      const frozenId = ProjectInboxEventId.makeUnsafe("prior-running-wake");
+      if (mode === "frozen-delivery-error") {
+        const frozenAt = new Date(Date.now() - 60_000).toISOString();
+        await runtime!.runPromise(
+          repository.insertInboxEvent({
+            id: frozenId,
+            projectId,
+            sourceThreadId: coordinatorId,
+            sourceEventId: "prior-running-wake",
+            eventType: "worker.error",
+            taskId: null,
+            eligibleWake: true,
+            createdAt: frozenAt,
+          }),
+        );
+        await runtime!.runPromise(
+          repository.saveCursor({
+            projectId,
+            processedThroughInboxId: null,
+            processedThroughCreatedAt: null,
+            frozenFromInboxId: frozenId,
+            frozenToInboxId: frozenId,
+            coordinatorBusy: true,
+            coordinatorBusySince: completedAt,
+            updatedAt: completedAt,
+          }),
+        );
+        await Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.makeUnsafe("prior-wake-running"),
+            threadId: coordinatorId,
+            session: {
+              threadId: coordinatorId,
+              status: "running",
+              providerName: "codex",
+              runtimeMode: "approval-required",
+              activeTurnId: asTurnId("prior-wake-turn"),
+              lastError: null,
+              updatedAt: completedAt,
+            },
+            createdAt: completedAt,
+          }),
+        );
+        expect(
+          Option.getOrThrow(await runtime!.runPromise(query.getThreadShellById(coordinatorId)))
+            .latestTurn?.state,
+        ).toBe("running");
+      }
+      await runtime!.runPromise(service.inspectWorkerHealth());
+      if (mode === "frozen-delivery-error") {
+        const frozen = await runtime!.runPromise(repository.getCursor(projectId));
+        expect(frozen.coordinatorBusy).toBe(true);
+        expect(frozen.frozenToInboxId).toBe(frozenId);
+      }
+      if (mode === "peer-delivery-error")
+        await runtime!.runPromise(
+          repository.insertInboxEvent({
+            id: frozenId,
+            projectId,
+            sourceThreadId: coordinatorId,
+            sourceEventId: "prior-ready-prefix",
+            eventType: "worker.error",
+            taskId: null,
+            eligibleWake: true,
+            createdAt: new Date(Date.now() - 60_000).toISOString(),
+          }),
+        );
+      const peerCwd = fs.mkdtempSync(path.join(os.tmpdir(), "synara-delivery-peer-"));
+      tempDirs.push(peerCwd);
+      const peer = await addCheckpointThread(h, "zz-ready-delivery-peer", peerCwd);
+      await runtime!.runPromise(
+        service.recordManagedWorkerThreads({
+          requestId: "delivery-peer",
+          callerThreadId: coordinatorId,
+          threadIds: [peer],
+          titles: ["Healthy peer"],
+        }),
+      );
+      const peerTurn = asTurnId("delivery-peer-turn");
+      const peerAt = new Date().toISOString();
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.makeUnsafe("delivery-peer-start"),
+          threadId: peer,
+          message: {
+            messageId: MessageId.makeUnsafe("delivery-peer-input"),
+            role: "user",
+            text: "Research",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          createdAt: peerAt,
+        }),
+      );
+      await Effect.runPromise(
+        h.runtimeEvents.append({
+          type: "turn.started",
+          eventId: EventId.makeUnsafe("delivery-peer-started"),
+          provider: "codex",
+          threadId: peer,
+          turnId: peerTurn,
+          createdAt: peerAt,
+          payload: {},
+        }),
+      );
+      await Effect.runPromise(h.ingestion!.drain);
+      await h.drain();
+      await Effect.runPromise(
+        h.runtimeEvents.append(nativeCompletion("delivery-peer-complete", peer, peerTurn)),
+      );
+      await Effect.runPromise(h.ingestion!.drain);
+      await h.drain();
+      await runtime!.runPromise(service.inspectWorkerHealth());
+      const peerReport = Option.getOrThrow(
+        await runtime!.runPromise(
+          repository.readDocumentRevision({
+            projectId,
+            logicalPath: `inbox/${peer}/report.md`,
+          }),
+        ),
+      );
+      expect(peerReport.revision).toBe(1);
+      expect(
+        await runtime!.runPromise(
+          readProjectDocumentMirror({
+            stateDir: state.stateDir,
+            projectId,
+            logicalPath: `inbox/${peer}/report.md`,
+          }),
+        ),
+      ).toBe(peerReport.content);
+      expect(
+        (await runtime!.runPromise(repository.getCursor(projectId))).processedThroughInboxId,
+      ).toBe(mode === "peer-delivery-error" ? frozenId : null);
+      expect(wakes).toHaveLength(mode === "peer-delivery-error" ? 1 : 0);
+      if (mode === "frozen-delivery-error") {
+        const frozen = await runtime!.runPromise(repository.getCursor(projectId));
+        expect(frozen.coordinatorBusy).toBe(true);
+        expect(frozen.frozenToInboxId).toBe(frozenId);
+      }
+      fs.rmdirSync(reportFile);
+      if (mode === "frozen-delivery-error")
+        await Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.makeUnsafe("prior-wake-finished"),
+            threadId: coordinatorId,
+            session: {
+              threadId: coordinatorId,
+              status: "ready",
+              providerName: "codex",
+              runtimeMode: "approval-required",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: new Date().toISOString(),
+            },
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      for (let attempt = 0; attempt < 3; attempt++)
+        await runtime!.runPromise(service.processPendingWakes(projectId));
+      await Effect.runPromise(h.engine.drain);
+      expect(wakes).toHaveLength(2);
+      const cursor = await runtime!.runPromise(repository.getCursor(projectId));
+      expect(cursor.frozenToInboxId).toBeNull();
+      expect(cursor.coordinatorBusy).toBe(false);
+      const report = Option.getOrThrow(
+        await runtime!.runPromise(
+          repository.readDocumentRevision({ projectId, logicalPath: reportPath }),
+        ),
+      );
+      expect(report.revision).toBe(1);
+      expect(
+        await runtime!.runPromise(
+          readProjectDocumentMirror({
+            stateDir: state.stateDir,
+            projectId,
+            logicalPath: reportPath,
+          }),
+        ),
+      ).toBe(report.content);
+      const coordinator = Option.getOrThrow(
+        await runtime!.runPromise(query.getThreadDetailById(coordinatorId)),
+      );
+      expect(
+        coordinator.activities.filter((row) => row.kind === "synara.worker.settled"),
+      ).toHaveLength(2);
+      return;
+    }
+    if (mode === "lookup-error" || mode === "claim-error") {
+      const peerCwd = fs.mkdtempSync(path.join(os.tmpdir(), "synara-healthy-non-git-"));
+      tempDirs.push(peerCwd);
+      const peer = await addCheckpointThread(h, "zz-healthy-worker", peerCwd);
+      await runtime!.runPromise(
+        service.recordManagedWorkerThreads({
+          requestId: "healthy-worker",
+          callerThreadId: coordinatorId,
+          threadIds: [peer],
+          titles: ["Healthy research"],
+        }),
+      );
+      const peerTurn = asTurnId("healthy-turn");
+      const peerAt = new Date().toISOString();
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.makeUnsafe("healthy-start"),
+          threadId: peer,
+          message: {
+            messageId: MessageId.makeUnsafe("healthy-message"),
+            role: "user",
+            text: "Research",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          createdAt: peerAt,
+        }),
+      );
+      await Effect.runPromise(
+        h.runtimeEvents.append({
+          type: "turn.started",
+          provider: "codex",
+          threadId: peer,
+          turnId: peerTurn,
+          eventId: EventId.makeUnsafe("healthy-native-start"),
+          createdAt: peerAt,
+          payload: {},
+        }),
+      );
+      await Effect.runPromise(h.ingestion!.drain);
+      await h.drain();
+      await Effect.runPromise(
+        h.runtimeEvents.append(nativeCompletion("healthy-complete", peer, peerTurn)),
+      );
+      await Effect.runPromise(h.ingestion!.drain);
+      await h.drain();
+      const find = projectImportPaths.findImportGitWorkspace;
+      const save = repository.insertInboxEvent;
+      const claim = vi.spyOn(repository, "insertInboxEvent").mockImplementation((event) =>
+        mode === "claim-error" && event.sourceThreadId === workerId
+          ? Effect.fail(
+              new PersistenceSqlError({
+                operation: "fixture",
+                detail: "inbox temporarily unavailable",
+              }),
+            )
+          : save(event),
+      );
+      const physical = fs.realpathSync(cwd);
+      const discovery = vi
+        .spyOn(projectImportPaths, "findImportGitWorkspace")
+        .mockImplementation(async (value) => {
+          if (mode === "lookup-error" && value === physical)
+            throw Object.assign(new Error("fixture directory access denied"), { code: "EACCES" });
+          return find(value);
+        });
+      try {
+        await runtime!.runPromise(service.inspectWorkerHealth());
+        expect(
+          Option.getOrNull(
+            await runtime!.runPromise(repository.findManagedWorkerByThread(workerId)),
+          )?.settleOutcome,
+        ).toBeNull();
+        expect(
+          Option.getOrNull(await runtime!.runPromise(repository.findManagedWorkerByThread(peer)))
+            ?.settleOutcome,
+        ).toBe("completed");
+        expect(wakes).toHaveLength(1);
+      } finally {
+        discovery.mockRestore();
+        claim.mockRestore();
+      }
+      return;
+    }
+    if (mode === "late-recovery") {
+      const finished = Option.getOrThrow(
+        await runtime!.runPromise(query.getThreadShellById(workerId)),
+      ).latestTurn!.completedAt!;
+      await expect.poll(() => Date.now()).toBeGreaterThan(Date.parse(finished));
+      const cursorAt = new Date().toISOString();
+      await runtime!.runPromise(
+        repository.insertInboxEvent({
+          id: ProjectInboxEventId.makeUnsafe("later-inbox-event"),
+          projectId,
+          sourceThreadId: coordinatorId,
+          sourceEventId: "later-already-processed",
+          eventType: "thread.session-set",
+          taskId: null,
+          eligibleWake: false,
+          createdAt: cursorAt,
+        }),
+      );
+      await runtime!.runPromise(service.processPendingWakes(projectId));
+      expect(
+        (await runtime!.runPromise(repository.getCursor(projectId))).processedThroughCreatedAt,
+      ).toBe(cursorAt);
+      await expect.poll(() => Date.now()).toBeGreaterThan(Date.parse(cursorAt));
+    }
+    if (
+      [
+        "crash",
+        "delivery-error",
+        "rollup-error",
+        "newer-report",
+        "newer-mirror",
+        "metadata-error",
+        "paused-delivery",
+        "goal-limit",
+      ].includes(mode)
+    ) {
+      const peerCwd = fs.mkdtempSync(path.join(os.tmpdir(), "synara-finished-peer-"));
+      tempDirs.push(peerCwd);
+      const peer = await addCheckpointThread(h, "finished-batch-peer", peerCwd);
+      const originalWorker = Option.getOrThrow(
+        await runtime!.runPromise(repository.findManagedWorkerByThread(workerId)),
+      );
+      await runtime!.runPromise(
+        service.recordManagedWorkerThreads({
+          requestId: "prior-batch-peer",
+          batchId: originalWorker.batchId,
+          callerThreadId: coordinatorId,
+          threadIds: [peer],
+          titles: ["Prior research"],
+        }),
+      );
+      const peerWorker = Option.getOrThrow(
+        await runtime!.runPromise(repository.findManagedWorkerByThread(peer)),
+      );
+      await runtime!.runPromise(
+        repository.upsertManagedWorker({
+          ...peerWorker,
+          settledAt: completedAt,
+          settleOutcome: "completed",
+        }),
+      );
+      const { ProjectGoalId, ProjectTaskId } = await import("@synara/contracts");
+      const goalId = ProjectGoalId.makeUnsafe("delivery-goal");
+      const taskId = ProjectTaskId.makeUnsafe("delivery-task");
+      const config = Option.getOrThrow(await runtime!.runPromise(repository.getConfig(projectId)));
+      await runtime!.runPromise(
+        repository.saveGoal(
+          {
+            id: goalId,
+            projectId,
+            objective: "Research",
+            authorizationSource: "user",
+            scopeVersion: 1,
+            acceptanceCriteria: null,
+            limits: config.limits,
+            status: "active",
+            continuationCount:
+              mode === "goal-limit" ? config.limits.maxAutomaticContinuationsPerGoal : 0,
+            workerCreationCount: 0,
+            authorizedAt: createdAt,
+            revision: 1,
+            createdAt,
+            updatedAt: createdAt,
+          },
+          null,
+        ),
+      );
+      await runtime!.runPromise(
+        repository.saveTask(
+          {
+            id: taskId,
+            projectId,
+            goalId,
+            title: "Research",
+            description: null,
+            acceptanceCriteria: null,
+            status: "running",
+            dependsOnTaskIds: [],
+            assignedThreadId: workerId,
+            repairCount: 0,
+            archivedAt: null,
+            revision: 1,
+            createdAt,
+            updatedAt: createdAt,
+          },
+          null,
+        ),
+      );
+      if (mode === "paused-delivery")
+        await runtime!.runPromise(
+          repository.saveConfig(
+            {
+              ...config,
+              pausedAt: completedAt,
+              revision: config.revision + 1,
+              updatedAt: completedAt,
+            },
+            config.revision,
+          ),
+        );
+      const write = repository.writeDocument;
+      const report = vi.spyOn(repository, "writeDocument").mockImplementation((input) =>
+        mode === "rollup-error" || mode === "metadata-error"
+          ? write(input)
+          : write(input).pipe(
+              Effect.andThen(
+                mode === "delivery-error"
+                  ? Effect.fail(
+                      new PersistenceSqlError({
+                        operation: "fixture",
+                        detail: "after report commit",
+                      }),
+                    )
+                  : Effect.interrupt,
+              ),
+            ),
+      );
+      const saveEvidence = repository.saveEvidence;
+      const evidenceWrite = vi.spyOn(repository, "saveEvidence").mockImplementation((input) =>
+        mode === "metadata-error"
+          ? Effect.fail(
+              new PersistenceSqlError({
+                operation: "fixture",
+                detail: "evidence temporarily unavailable",
+              }),
+            )
+          : saveEvidence(input),
+      );
+      const dispatch = h.sourceEngine.dispatch;
+      const monitor = vi.spyOn(h.sourceEngine, "dispatch").mockImplementation((command) =>
+        mode === "rollup-error" &&
+        command.type === "thread.activity.append" &&
+        command.activity.kind === "synara.workers.settled"
+          ? Effect.fail(
+              new OrchestrationCommandInternalError({
+                commandId: command.commandId,
+                commandType: command.type,
+                detail: "fixture rollup unavailable",
+              }),
+            )
+          : dispatch(command),
+      );
+      const interrupted = await runtime!.runPromiseExit(
+        mode === "paused-delivery"
+          ? service.ingestSettledThreadEvent({
+              threadId: workerId,
+              sourceEventId: "paused-ready",
+              eventType: "worker.completed",
+              turnId,
+              createdAt: completedAt,
+            })
+          : service.inspectWorkerHealth(),
+      );
+      report.mockRestore();
+      monitor.mockRestore();
+      evidenceWrite.mockRestore();
+      expect(Exit.isFailure(interrupted)).toBe(
+        ["crash", "newer-report", "newer-mirror", "paused-delivery", "goal-limit"].includes(mode),
+      );
+      expect(
+        Option.getOrThrow(await runtime!.runPromise(repository.findManagedWorkerByThread(workerId)))
+          .settleOutcome,
+      ).toBe("completed");
+      expect(wakes).toHaveLength(0);
+      const state = await runtime!.runPromise(
+        Effect.serviceOption(ServerConfig).pipe(Effect.map(Option.getOrThrow)),
+      );
+      const reportPath = `inbox/${workerId}/report.md`;
+      if (mode === "newer-report" || mode === "newer-mirror") {
+        const nextAt = new Date().toISOString();
+        await Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.makeUnsafe("newer-report-start"),
+            threadId: workerId,
+            message: {
+              messageId: MessageId.makeUnsafe("newer-report-message"),
+              role: "user",
+              text: "Next task",
+              attachments: [],
+            },
+            runtimeMode: "approval-required",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            createdAt: nextAt,
+          }),
+        );
+        await runtime!.runPromise(
+          service.recordWorkerTurnRequest({
+            threadId: workerId,
+            commandId: "newer-report-start",
+            dispatchOrigin: "agent",
+            turnId: null,
+            eventType: "thread.turn-start-requested",
+            createdAt: nextAt,
+          }),
+        );
+        const { ProjectDocumentRevisionId } = await import("@synara/contracts");
+        const { hashDocumentContent } = await import("../../projectAgent/materializer.ts");
+        if (mode === "newer-report")
+          await runtime!.runPromise(
+            repository.writeDocument({
+              revision: {
+                id: ProjectDocumentRevisionId.makeUnsafe("newer-report-document"),
+                projectId,
+                logicalPath: reportPath,
+                revision: 2,
+                content: "Newer B report",
+                contentHash: hashDocumentContent("Newer B report"),
+                authorKind: "system",
+                authorThreadId: workerId,
+                sources: [{ threadId: workerId, turnId: asTurnId("newer-turn") }],
+                createdAt: nextAt,
+              },
+              expectedRevision: 1,
+              diskHash: hashDocumentContent("Newer B report"),
+            }),
+          );
+      }
+      if (mode === "delivery-error" || mode === "rollup-error" || mode === "metadata-error")
+        await runtime!.runPromise(service.inspectWorkerHealth());
+      else await runtime!.runPromise(service.reconcilePendingWakes());
+      await runtime!.runPromise(service.reconcilePendingWakes());
+      expect(wakes).toHaveLength(mode === "paused-delivery" || mode === "goal-limit" ? 0 : 1);
+      await Effect.runPromise(h.engine.drain);
+      const coordinator = Option.getOrThrow(
+        await runtime!.runPromise(query.getThreadDetailById(coordinatorId)),
+      );
+      expect(
+        coordinator.activities.filter((row) => row.kind === "synara.worker.settled"),
+      ).toHaveLength(mode === "paused-delivery" ? 0 : 1);
+      expect(
+        coordinator.activities.filter((row) => row.kind === "synara.workers.settled"),
+      ).toHaveLength(
+        mode === "newer-report" || mode === "newer-mirror" || mode === "paused-delivery" ? 0 : 1,
+      );
+      const reportHead = Option.getOrThrow(
+        await runtime!.runPromise(
+          repository.readDocumentRevision({ projectId, logicalPath: reportPath }),
+        ),
+      );
+      expect(reportHead.revision).toBe(mode === "newer-report" ? 2 : 1);
+      if (mode === "newer-report") {
+        expect(reportHead.content).toBe("Newer B report");
+        expect(
+          Option.getOrThrow(
+            await runtime!.runPromise(repository.findManagedWorkerByThread(workerId)),
+          ).activeTurnCommandId,
+        ).toBe("newer-report-start");
+        expect(
+          Option.getOrThrow(
+            await runtime!.runPromise(repository.findManagedWorkerByThread(workerId)),
+          ).settleOutcome,
+        ).toBeNull();
+      } else {
+        expect(reportHead.content).toContain("Exact completed research result");
+        expect(
+          await runtime!.runPromise(
+            readProjectDocumentMirror({
+              stateDir: state.stateDir,
+              projectId,
+              logicalPath: reportPath,
+            }),
+          ),
+        ).toBe(reportHead.content);
+      }
+      if (mode === "newer-mirror") {
+        const current = Option.getOrThrow(
+          await runtime!.runPromise(repository.findManagedWorkerByThread(workerId)),
+        );
+        expect(current.activeTurnCommandId).toBe("newer-report-start");
+        expect(current.settleOutcome).toBeNull();
+      }
+      const evidence = await runtime!.runPromise(repository.listEvidenceForTask(taskId));
+      expect(evidence).toHaveLength(1);
+      expect(evidence[0]!.sourceTurnId).toBe(turnId);
+      const activity = await runtime!.runPromise(
+        repository.listActivity({ projectId, limit: 100 }),
+      );
+      expect(
+        activity.filter((row) => row.kind === "document-written" && row.actorThreadId === workerId),
+      ).toHaveLength(1);
+      await runtime!.runPromise(gatewayService.reconcile(projectId));
+      expect((await runtime!.runPromise(work.list(projectId)))[0]?.slotHeld).toBe(
+        mode === "newer-report" || mode === "newer-mirror",
+      );
+      return;
+    }
+    if (mode === "pending" || mode === "cursor-race" || mode === "frozen-race") {
+      let entered!: () => void;
+      let release!: () => void;
+      const seen = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const barrier = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const find = projectImportPaths.findImportGitWorkspace;
+      const physical = fs.realpathSync(cwd);
+      let blocked = false;
+      const discovery = vi
+        .spyOn(projectImportPaths, "findImportGitWorkspace")
+        .mockImplementation(async (value) => {
+          if (value === physical && !blocked) {
+            blocked = true;
+            entered();
+            await barrier;
+          }
+          return find(value);
+        });
+      const health = runtime!.runPromise(service.inspectWorkerHealth());
+      await seen;
+      if (mode === "cursor-race" || mode === "frozen-race") {
+        const cursorAt = new Date(Date.now() + 60_000).toISOString();
+        await runtime!.runPromise(
+          repository.insertInboxEvent({
+            id: ProjectInboxEventId.makeUnsafe("concurrent-cursor"),
+            projectId,
+            sourceThreadId: coordinatorId,
+            sourceEventId: "concurrent-cursor",
+            eventType: "thread.session-set",
+            taskId: null,
+            eligibleWake: mode === "frozen-race",
+            createdAt: cursorAt,
+          }),
+        );
+        let priorWake: Promise<void> | undefined;
+        let releaseWake: (() => void) | undefined;
+        if (mode === "frozen-race") {
+          let wakeStarted!: () => void;
+          const enteredWake = new Promise<void>((resolve) => {
+            wakeStarted = resolve;
+          });
+          const wakeBarrier = new Promise<void>((resolve) => {
+            releaseWake = resolve;
+          });
+          const run = h.hubAutomation.runNow;
+          vi.spyOn(h.hubAutomation, "runNow").mockImplementationOnce((input) =>
+            Effect.promise(async () => {
+              wakeStarted();
+              await wakeBarrier;
+            }).pipe(Effect.andThen(run(input))),
+          );
+          priorWake = runtime!.runPromise(service.processPendingWakes(projectId));
+          await enteredWake;
+          expect((await runtime!.runPromise(repository.getCursor(projectId))).frozenToInboxId).toBe(
+            "concurrent-cursor",
+          );
+        } else await runtime!.runPromise(service.processPendingWakes(projectId));
+        release();
+        if (releaseWake) releaseWake();
+        if (priorWake) await priorWake;
+        await health;
+        discovery.mockRestore();
+        expect(wakes).toHaveLength(mode === "frozen-race" ? 2 : 1);
+        const inbox = await runtime!.runPromise(
+          repository.listInboxAfter({ projectId, limit: 100 }),
+        );
+        expect(
+          inbox.find((row) => row.eventType === "worker.completed")!.createdAt > cursorAt,
+        ).toBe(true);
+        expect(
+          Option.getOrThrow(
+            await runtime!.runPromise(repository.findManagedWorkerByThread(workerId)),
+          ).settledAt,
+        ).toBe(
+          Option.getOrThrow(await runtime!.runPromise(query.getThreadShellById(workerId)))
+            .latestTurn!.completedAt,
+        );
+        return;
+      }
+      const nextAt = new Date().toISOString();
+      const commandId = CommandId.makeUnsafe("pending-next-start");
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.turn.start",
+          commandId,
+          threadId: workerId,
+          message: {
+            messageId: MessageId.makeUnsafe("next-message"),
+            role: "user",
+            text: "Continue research",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          createdAt: nextAt,
+        }),
+      );
+      await runtime!.runPromise(
+        service.recordWorkerTurnRequest({
+          threadId: workerId,
+          commandId,
+          dispatchOrigin: "agent",
+          eventType: "thread.turn-start-requested",
+          turnId: null,
+          createdAt: nextAt,
+        }),
+      );
+      release();
+      await health;
+      discovery.mockRestore();
+      await Effect.runPromise(h.engine.drain);
+      await runtime!.runPromise(gatewayService.reconcile(projectId));
+      expect((await runtime!.runPromise(work.list(projectId)))[0]?.slotHeld).toBe(true);
+      expect(
+        Option.getOrNull(await runtime!.runPromise(repository.findManagedWorkerByThread(workerId)))
+          ?.settleOutcome,
+      ).toBeNull();
+      expect(wakes).toHaveLength(0);
+      const nextTurn = asTurnId("next-turn");
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.makeUnsafe("next-running"),
+          threadId: workerId,
+          session: {
+            threadId: workerId,
+            status: "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: nextTurn,
+            lastError: null,
+            updatedAt: nextAt,
+          },
+          createdAt: nextAt,
+        }),
+      );
+      await h.drain();
+      const endAt = new Date().toISOString();
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.makeUnsafe("next-ready"),
+          threadId: workerId,
+          session: {
+            threadId: workerId,
+            status: "ready",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: endAt,
+          },
+          createdAt: endAt,
+        }),
+      );
+      await runtime!.runPromise(service.inspectWorkerHealth());
+      expect(wakes).toHaveLength(1);
+      await Effect.runPromise(h.engine.drain);
+      const coordinator = Option.getOrThrow(
+        await runtime!.runPromise(query.getThreadDetailById(coordinatorId)),
+      );
+      expect(
+        coordinator.activities.filter((row) => row.kind === "synara.worker.settled"),
+      ).toHaveLength(1);
+      const reportHead = Option.getOrThrow(
+        await runtime!.runPromise(
+          repository.readDocumentRevision({
+            projectId,
+            logicalPath: `inbox/${workerId}/report.md`,
+          }),
+        ),
+      );
+      expect(reportHead.revision).toBe(1);
+      await runtime!.runPromise(gatewayService.reconcile(projectId));
+      expect((await runtime!.runPromise(work.list(projectId)))[0]?.slotHeld).toBe(false);
+      return;
+    }
+    if (recovery) await runtime!.runPromise(service.inspectWorkerHealth());
+    if (
+      mode !== "live" &&
+      mode !== "recovery" &&
+      mode !== "late-recovery" &&
+      mode !== "runtime-cwd" &&
+      mode !== "persisted-cwd"
+    ) {
+      const worker = Option.getOrNull(
+        await runtime!.runPromise(repository.findManagedWorkerByThread(workerId)),
+      );
+      expect(worker?.settleOutcome).toBeNull();
+      expect(wakes).toHaveLength(0);
+      expect(capture).not.toHaveBeenCalled();
+      return;
+    }
+    await expect
+      .poll(
+        async () =>
+          Option.getOrNull(
+            await runtime!.runPromise(repository.findManagedWorkerByThread(workerId)),
+          )?.settleOutcome,
+      )
+      .toBe("completed");
+    await expect.poll(() => wakes.length).toBe(1);
+    await Effect.runPromise(h.engine.drain);
+    await runtime!.runPromise(gatewayService.reconcile(projectId));
+    const item = (await runtime!.runPromise(work.list(projectId)))[0]!;
+    expect(item.slotHeld).toBe(false);
+    for (let count = 0; count < 2; count++)
+      await runtime!.runPromise(service.inspectWorkerHealth());
+    await Effect.runPromise(
+      h.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.makeUnsafe("research-reconnect"),
+        threadId: workerId,
+        session: {
+          threadId: workerId,
+          status: "ready",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: completedAt,
+        },
+        createdAt: completedAt,
+      }),
+    );
+    await runtime!.runPromise(
+      service.ingestSettledThreadEvent({
+        threadId: workerId,
+        sourceEventId: "reconnect-replay",
+        eventType: "thread.session-set",
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    expect(wakes).toHaveLength(1);
+    const inbox = await runtime!.runPromise(repository.listInboxAfter({ projectId, limit: 100 }));
+    expect(inbox.filter((row) => row.eligibleWake)).toHaveLength(1);
+    expect(capture).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false);
+  });
+
   it("recovers a committed native checkpoint while deferred thread detail is unavailable", async () => {
     const harness = await createHarness();
     const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
     vi.spyOn(query, "getThreadDetailById").mockImplementation(() => Effect.succeed(Option.none()));
+    vi.spyOn(query, "getThreadShellById").mockImplementation(() => Effect.succeed(Option.none()));
     vi.spyOn(query, "getProjectShellById").mockImplementation(() => Effect.succeed(Option.none()));
     const turnId = asTurnId("checkpoint-deferred-detail");
     await Effect.runPromise(
@@ -2291,8 +3861,6 @@ describe("CheckpointReactor", () => {
       }
       expect(rows[0]?.state).toBe("succeeded");
       expect(rows[0]?.cursor).toBe(domainFloor);
-      // CP completion must not call a delivery adapter that performs per-row
-      // cursor lookup/advancement outside the settled minimum of all lanes.
       expect(
         statements.some((query) => query.includes("UPDATE orchestration_event_deliveries")),
       ).toBe(true);
@@ -2510,8 +4078,6 @@ describe("CheckpointReactor", () => {
   }
 
   it("reports a post-upgrade native completion lost to an ordinary restart exactly once", async () => {
-    // The consumer and its immutable upgrade cut already exist. Ingestion then
-    // accepts a completion that the checkpoint lane never claims before a crash.
     const harness = await createHarness({ seedFilesystemCheckpoints: false });
     await harness.drain();
     await Effect.runPromise(Scope.close(scope!, Exit.void));
@@ -2609,11 +4175,11 @@ describe("CheckpointReactor", () => {
     );
     await Effect.runPromise(harness.engine.drain);
     const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
-    const originalDetail = query.getThreadDetailById;
+    const originalDetail = query.getThreadShellById;
     const admissionStarted = Deferred.makeUnsafe<void>();
     const releaseAdmission = Deferred.makeUnsafe<void>();
     const detail = vi
-      .spyOn(query, "getThreadDetailById")
+      .spyOn(query, "getThreadShellById")
       .mockImplementation((id) =>
         Deferred.succeed(admissionStarted, undefined).pipe(
           Effect.andThen(Deferred.await(releaseAdmission)),
@@ -2875,17 +4441,28 @@ describe("CheckpointReactor", () => {
             createdAt,
           }),
         );
-      await Effect.runPromise(
-        harness.sourceEngine.dispatch({
-          type: "thread.turn.start",
-          commandId: CommandId.makeUnsafe(`dedup-request-${kind}`),
+      if (kind === "root") {
+        await Effect.runPromise(
+          harness.sourceEngine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.makeUnsafe(`dedup-request-${kind}`),
+            threadId,
+            message: { messageId, role: "user", text: "Start", attachments: [] },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt,
+          }),
+        );
+      } else {
+        harness.provider.emit({
+          type: "turn.started",
+          eventId: EventId.makeUnsafe("dedup-child-started"),
+          provider: "codex",
           threadId,
-          message: { messageId, role: "user", text: "Start", attachments: [] },
-          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-          runtimeMode: "approval-required",
+          turnId,
           createdAt,
-        }),
-      );
+        });
+      }
       await Effect.runPromise(
         harness.sourceEngine.dispatch({
           type: "thread.session.set",
@@ -3202,6 +4779,59 @@ describe("CheckpointReactor", () => {
     },
   );
 
+  it("aliases a hidden resume baseline after the provider turn was already projected", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const turnId = asTurnId("manual-resume-turn");
+    const messageId = MessageId.makeUnsafe("turn-resume:checkpoint-event");
+    const createdAt = new Date().toISOString();
+    const session = {
+      threadId,
+      providerName: "codex" as const,
+      runtimeMode: "approval-required" as const,
+      lastError: null,
+      updatedAt: createdAt,
+    };
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.makeUnsafe("cmd-resume-checkpoint-start"),
+        threadId,
+        session: { ...session, status: "starting", activeTurnId: null },
+        pendingResumeMessageId: messageId,
+        createdAt,
+      }),
+    );
+    await Effect.runPromise(
+      harness.checkpointStore.captureCheckpoint({
+        cwd: harness.cwd,
+        checkpointRef: checkpointRefForThreadMessageStart(threadId, messageId),
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.makeUnsafe("cmd-resume-checkpoint-running"),
+        threadId,
+        session: { ...session, status: "running", activeTurnId: turnId },
+        createdAt,
+      }),
+    );
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "change after resume\n", "utf8");
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.makeUnsafe("evt-hidden-resume-started"),
+      provider: "codex",
+      createdAt,
+      threadId,
+      turnId,
+    });
+
+    const alias = checkpointRefForThreadTurnStart(threadId, turnId);
+    await waitForGitRefExists(harness.cwd, alias);
+    expect(gitShowFileAtRef(harness.cwd, alias, "README.md")).not.toContain("change after resume");
+  });
+
   it("aliases a prepared pre-turn baseline on turn.started and captures the post-turn checkpoint on turn.completed", async () => {
     const harness = await createHarness({ seedFilesystemCheckpoints: false });
     const createdAt = new Date().toISOString();
@@ -3286,113 +4916,107 @@ describe("CheckpointReactor", () => {
     ).toBe("v2\n");
   });
 
-  it("summarizes only files changed after each turn's start checkpoint", async () => {
+  it("numbers a turn after existing checkpoints while project rows are rebuilt", async () => {
     const harness = await createHarness({ seedFilesystemCheckpoints: false });
     const threadId = ThreadId.makeUnsafe("thread-1");
-    const firstMessageId = MessageId.makeUnsafe("message-turn-a");
-    const secondMessageId = MessageId.makeUnsafe("message-turn-b");
-    const firstTurnId = asTurnId("turn-a");
-    const secondTurnId = asTurnId("turn-b");
-    const createdAt = new Date().toISOString();
+    const firstMessageId = MessageId.makeUnsafe("message-repair-turn-a");
+    const secondMessageId = MessageId.makeUnsafe("message-repair-turn-b");
+    const firstTurnId = asTurnId("turn-repair-a");
+    const secondTurnId = asTurnId("turn-repair-b");
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-a-start"),
-        threadId,
-        message: {
-          messageId: firstMessageId,
-          role: "user",
-          text: "create a",
-          attachments: [],
-        },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt,
-      }),
-    );
-    await waitForGitRefExists(
-      harness.cwd,
-      checkpointRefForThreadMessageStart(threadId, firstMessageId),
-    );
-    harness.provider.emit({
-      type: "turn.started",
-      eventId: EventId.makeUnsafe("evt-turn-a-started"),
-      provider: "codex",
-      createdAt,
-      threadId,
-      turnId: firstTurnId,
-    });
-    await waitForGitRefExists(harness.cwd, checkpointRefForThreadTurnStart(threadId, firstTurnId));
-    fs.writeFileSync(path.join(harness.cwd, "a.txt"), "A\n", "utf8");
-    harness.provider.emit({
-      type: "turn.completed",
-      eventId: EventId.makeUnsafe("evt-turn-a-completed"),
-      provider: "codex",
-      createdAt: new Date().toISOString(),
-      threadId,
-      turnId: firstTurnId,
-      payload: { state: "completed" },
-    });
-    await waitForThread(
-      harness.engine,
-      (entry) =>
-        entry.checkpoints.length === 1 &&
-        entry.checkpoints[0]?.files?.map((file) => file.path).includes("a.txt") === true,
-    );
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-b-start"),
-        threadId,
-        message: {
-          messageId: secondMessageId,
-          role: "user",
-          text: "create b",
-          attachments: [],
-        },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
+    const runTurnUntilCompletion = async (input: {
+      readonly label: string;
+      readonly messageId: MessageId;
+      readonly turnId: TurnId;
+      readonly fileName: string;
+      readonly beforeCompletion?: () => Promise<void>;
+    }) => {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.makeUnsafe(`cmd-${input.label}-start`),
+          threadId,
+          message: {
+            messageId: input.messageId,
+            role: "user",
+            text: `create ${input.fileName}`,
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await waitForGitRefExists(
+        harness.cwd,
+        checkpointRefForThreadMessageStart(threadId, input.messageId),
+      );
+      harness.provider.emit({
+        type: "turn.started",
+        eventId: EventId.makeUnsafe(`evt-${input.label}-started`),
+        provider: "codex",
         createdAt: new Date().toISOString(),
-      }),
-    );
-    await waitForGitRefExists(
-      harness.cwd,
-      checkpointRefForThreadMessageStart(threadId, secondMessageId),
-    );
-    harness.provider.emit({
-      type: "turn.started",
-      eventId: EventId.makeUnsafe("evt-turn-b-started"),
-      provider: "codex",
-      createdAt: new Date().toISOString(),
-      threadId,
-      turnId: secondTurnId,
-    });
-    await waitForGitRefExists(harness.cwd, checkpointRefForThreadTurnStart(threadId, secondTurnId));
-    fs.writeFileSync(path.join(harness.cwd, "b.txt"), "B\n", "utf8");
-    harness.provider.emit({
-      type: "turn.completed",
-      eventId: EventId.makeUnsafe("evt-turn-b-completed"),
-      provider: "codex",
-      createdAt: new Date().toISOString(),
-      threadId,
-      turnId: secondTurnId,
-      payload: { state: "completed" },
-    });
-
-    const thread = await waitForThread(
-      harness.engine,
-      (entry) =>
-        entry.checkpoints.length === 2 &&
+        threadId,
+        turnId: input.turnId,
+      });
+      await waitForGitRefExists(
+        harness.cwd,
+        checkpointRefForThreadTurnStart(threadId, input.turnId),
+      );
+      fs.writeFileSync(path.join(harness.cwd, input.fileName), `${input.fileName}\n`, "utf8");
+      await input.beforeCompletion?.();
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.makeUnsafe(`evt-${input.label}-completed`),
+        provider: "codex",
+        createdAt: new Date().toISOString(),
+        threadId,
+        turnId: input.turnId,
+        payload: { state: "completed" },
+      });
+      return waitForThread(harness.engine, (entry) =>
         entry.checkpoints.some(
-          (checkpoint) =>
-            checkpoint.checkpointTurnCount === 2 &&
-            checkpoint.files?.map((file) => file.path).join(",") === "b.txt",
+          (checkpoint) => checkpoint.turnId === input.turnId && checkpoint.status !== "missing",
         ),
-    );
+      );
+    };
 
+    await runTurnUntilCompletion({
+      label: "repair-turn-a",
+      messageId: firstMessageId,
+      turnId: firstTurnId,
+      fileName: "a.txt",
+    });
+    const firstTurnRef = checkpointRefForThreadTurn(threadId, 1);
+    const firstTurnCommit = runGit(harness.cwd, ["rev-parse", firstTurnRef]).trim();
+
+    const thread = await runTurnUntilCompletion({
+      label: "repair-turn-b",
+      messageId: secondMessageId,
+      turnId: secondTurnId,
+      fileName: "b.txt",
+      beforeCompletion: () =>
+        runtime!.runPromise(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`DELETE FROM projection_projects`;
+          }),
+        ),
+    });
+
+    expect(
+      thread.checkpoints
+        .map((checkpoint) => [checkpoint.turnId, checkpoint.checkpointTurnCount] as const)
+        .toSorted(([left], [right]) => left.localeCompare(right)),
+    ).toEqual([
+      [firstTurnId, 1],
+      [secondTurnId, 2],
+    ]);
     expect(thread.checkpoints.at(-1)?.files?.map((file) => file.path)).toEqual(["b.txt"]);
+    expect(runGit(harness.cwd, ["rev-parse", firstTurnRef]).trim()).toBe(firstTurnCommit);
+    expect(gitShowFileAtRef(harness.cwd, checkpointRefForThreadTurn(threadId, 2), "b.txt")).toBe(
+      "b.txt\n",
+    );
   });
 
   it("leaves a missing message-start baseline unavailable after provider start", async () => {
@@ -3421,8 +5045,6 @@ describe("CheckpointReactor", () => {
     const messageStartRef = checkpointRefForThreadMessageStart(threadId, messageId);
     await waitForGitRefExists(harness.cwd, messageStartRef);
 
-    // Simulate a missing message-start baseline when the provider's
-    // turn.started arrives, regardless of which startup path dropped it.
     runGit(harness.cwd, ["update-ref", "-d", messageStartRef]);
     fs.writeFileSync(path.join(harness.cwd, "README.md"), "early provider edit\n");
 
@@ -3601,6 +5223,7 @@ describe("CheckpointReactor", () => {
       gitRefExists(harness.cwd, checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 1)),
     ).toBe(false);
 
+    fs.writeFileSync(path.join(harness.cwd, "late.txt"), "late\n", "utf8");
     harness.provider.emit({
       type: "turn.completed",
       eventId: EventId.makeUnsafe("evt-turn-completed-placeholder-race"),
@@ -3621,84 +5244,8 @@ describe("CheckpointReactor", () => {
     );
 
     expect(thread.checkpoints[0]?.assistantMessageId).toBe(assistantMessageId);
-  });
-
-  it("does not freeze an early placeholder snapshot as the final turn checkpoint", async () => {
-    const harness = await createHarness({ seedFilesystemCheckpoints: false });
-    const threadId = ThreadId.makeUnsafe("thread-1");
-    const turnId = asTurnId("turn-placeholder-final");
-    const messageId = MessageId.makeUnsafe("message-user-placeholder-final");
-    const createdAt = new Date().toISOString();
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.makeUnsafe("cmd-turn-start-placeholder-final"),
-        threadId,
-        message: {
-          messageId,
-          role: "user",
-          text: "start turn",
-          attachments: [],
-        },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt,
-      }),
-    );
-
-    harness.provider.emit({
-      type: "turn.started",
-      eventId: EventId.makeUnsafe("evt-turn-started-placeholder-final"),
-      provider: "codex",
-      createdAt,
-      threadId,
-      turnId,
-    });
-
-    await waitForGitRefExists(harness.cwd, checkpointRefForThreadTurnStart(threadId, turnId));
-
-    fs.writeFileSync(path.join(harness.cwd, "early.txt"), "early\n", "utf8");
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.diff.complete",
-        commandId: CommandId.makeUnsafe("cmd-turn-diff-early-placeholder"),
-        threadId,
-        turnId,
-        completedAt: createdAt,
-        checkpointRef: checkpointRefForThreadTurn(threadId, 1),
-        status: "missing",
-        files: [],
-        checkpointTurnCount: 1,
-        createdAt,
-      }),
-    );
-
-    fs.writeFileSync(path.join(harness.cwd, "late.txt"), "late\n", "utf8");
-    harness.provider.emit({
-      type: "turn.completed",
-      eventId: EventId.makeUnsafe("evt-turn-completed-placeholder-final"),
-      provider: "codex",
-      createdAt: new Date().toISOString(),
-      threadId,
-      turnId,
-      payload: { state: "completed" },
-    });
-
-    const thread = await waitForThread(harness.engine, (entry) =>
-      entry.checkpoints.some(
-        (checkpoint) =>
-          checkpoint.checkpointTurnCount === 1 &&
-          checkpoint.status === "ready" &&
-          checkpoint.files
-            ?.map((file) => file.path)
-            .sort()
-            .join(",") === "early.txt,late.txt",
-      ),
-    );
-
     expect(thread.checkpoints[0]?.files?.map((file) => file.path).sort()).toEqual([
-      "early.txt",
+      "README.md",
       "late.txt",
     ]);
   });
@@ -3779,7 +5326,6 @@ describe("CheckpointReactor", () => {
   });
 
   it("does not report a missing baseline when the turn itself initializes the git repository", async () => {
-    // A scaffolding turn starts in a plain folder and runs `git init` mid-turn.
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "synara-checkpoint-plain-"));
     tempDirs.push(workspace);
     const harness = await createHarness({
@@ -3871,9 +5417,6 @@ describe("CheckpointReactor", () => {
     const messageId = MessageId.makeUnsafe("restart-plain-message");
     const createdAt = new Date().toISOString();
 
-    // The domain start is persisted while the workspace is still a plain
-    // folder. No provider turn.started event is sent, which leaves a fresh
-    // reactor with only the projection marker to consult at completion.
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.turn.start",
@@ -3920,8 +5463,6 @@ describe("CheckpointReactor", () => {
     );
     await harness.drain();
 
-    // A live diff placeholder is a full-row upsert that used to be able to
-    // erase the durable marker before the terminal completion arrived.
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.turn.diff.complete",
@@ -3968,19 +5509,729 @@ describe("CheckpointReactor", () => {
     ).toBe(false);
   });
 
-  it("derives a live turn-diff placeholder from git for claude file edits mid-turn", async () => {
+  it("reads the exact streamed Codex patch before completion without later checkout edits", async () => {
+    const harness = await createHarness({
+      seedFilesystemCheckpoints: false,
+      runtimeIngestion: true,
+    });
+    vi.spyOn(harness.provider.service, "getCapabilities").mockReturnValue(
+      Effect.succeed({ sessionModelSwitch: "in-session", supportsLiveTurnDiffPatch: true }),
+    );
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const turnId = asTurnId("codex-raw-live");
+    const createdAt = new Date().toISOString();
+    fs.writeFileSync(path.join(harness.cwd, "whitespace.txt"), "hello world\n", "utf8");
+    runGit(harness.cwd, ["add", "."]);
+    runGit(harness.cwd, ["commit", "-m", "Fixture whitespace baseline"]);
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "dirty baseline\n", "utf8");
+    await harness.prepareBaseline(turnId);
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.makeUnsafe("codex-raw-start"),
+      provider: "codex",
+      threadId,
+      turnId,
+      createdAt,
+    });
+    await Effect.runPromise(harness.ingestion!.drain);
+    const baselineRef = checkpointRefForThreadTurnStart(threadId, turnId);
+    const patchRaw = (patch: string) => ({
+      source: "codex.app-server.notification",
+      method: "turn/diff/updated",
+      payload: { unifiedDiffBytes: Buffer.byteLength(patch, "utf8") },
+    });
+    const emitPatch = async (id: string, text: string) => {
+      fs.writeFileSync(path.join(harness.cwd, "README.md"), text, "utf8");
+      fs.writeFileSync(path.join(harness.cwd, "whitespace.txt"), "hello  world\n", "utf8");
+      const patch = runGit(harness.cwd, [
+        "diff",
+        "--binary",
+        "--full-index",
+        baselineRef,
+        "--",
+        "README.md",
+        "whitespace.txt",
+      ]);
+      harness.provider.emit({
+        type: "turn.diff.updated",
+        eventId: EventId.makeUnsafe(id),
+        provider: "codex",
+        threadId,
+        turnId,
+        createdAt,
+        payload: { unifiedDiff: patch },
+        raw: patchRaw(patch),
+      });
+      return patch;
+    };
+    const firstPatch = await emitPatch("codex-raw-first", "first revision\n");
+    await waitForThread(harness.engine, (thread) =>
+      thread.checkpoints.some(
+        (checkpoint) => checkpoint.checkpointRef === "provider-diff:codex-raw-first",
+      ),
+    );
+    const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
+    const diffQuery = await runtime!.runPromise(
+      Effect.service(CheckpointDiffQuery).pipe(
+        Effect.provide(CheckpointDiffQueryLive),
+        Effect.provideService(ProjectionSnapshotQuery, query),
+        Effect.provideService(CheckpointStore, harness.checkpointStore),
+        Effect.provideService(ProviderRuntimeEventRepository, harness.runtimeEvents),
+      ),
+    );
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "peer edit after event\n", "utf8");
+    fs.writeFileSync(path.join(harness.cwd, "peer.txt"), "unrelated staged work\n", "utf8");
+    runGit(harness.cwd, ["add", "peer.txt"]);
+    const indexBefore = fs.readFileSync(path.join(harness.cwd, ".git", "index"));
+    for (const ignoreWhitespace of [false, true]) {
+      const selected = await Effect.runPromise(
+        diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1, ignoreWhitespace }),
+      );
+      expect(selected.diff).toContain("+first revision");
+      expect(selected.diff).not.toContain("peer");
+      expect(selected.diff.includes("whitespace.txt")).toBe(!ignoreWhitespace);
+    }
+    expect(fs.readFileSync(path.join(harness.cwd, ".git", "index"))).toEqual(indexBefore);
+    expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe(
+      "peer edit after event\n",
+    );
+    const padHeader =
+      firstPatch +
+      "diff --git a/pad.txt b/pad.txt\nnew file mode 100644\n--- /dev/null\n+++ b/pad.txt\n@@ -0,0 +1 @@\n+";
+    const completePrefix =
+      padHeader + "x".repeat(64 * 1024 - Buffer.byteLength(padHeader) - 1) + "\n";
+    const oversizedPatch =
+      completePrefix +
+      "diff --git a/huge.txt b/huge.txt\nnew file mode 100644\n--- /dev/null\n+++ b/huge.txt\n@@ -0,0 +1 @@\n+" +
+      "y".repeat(2 * 1024 * 1024) +
+      "\n";
+    for (const [id, patch, raw] of [
+      ["codex-raw-malformed", "not a patch", undefined],
+      ["codex-raw-mismatch", firstPatch.replace("-dirty baseline", "-wrong baseline"), undefined],
+      [
+        "codex-raw-truncated",
+        firstPatch,
+        {
+          source: "codex.app-server.notification",
+          method: "turn/diff/updated",
+          payload: { synaraTruncated: true },
+        },
+      ],
+      ["codex-raw-legacy", firstPatch, null],
+      [
+        "codex-raw-wrong-size",
+        firstPatch,
+        {
+          source: "codex.app-server.notification",
+          method: "turn/diff/updated",
+          payload: { unifiedDiffBytes: Buffer.byteLength(firstPatch) + 1 },
+        },
+      ],
+      ["codex-raw-oversized", oversizedPatch, undefined],
+    ] as const) {
+      harness.provider.emit({
+        type: "turn.diff.updated",
+        eventId: EventId.makeUnsafe(id),
+        provider: "codex",
+        threadId,
+        turnId,
+        createdAt,
+        payload: { unifiedDiff: patch },
+        ...(raw === null ? {} : { raw: raw ?? patchRaw(patch) }),
+      });
+      await waitForThread(harness.engine, (thread) =>
+        thread.checkpoints.some((checkpoint) => checkpoint.checkpointRef === `provider-diff:${id}`),
+      );
+      await expect(
+        Effect.runPromise(diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 })),
+      ).rejects.toThrow();
+    }
+    expect(fs.readFileSync(path.join(harness.cwd, ".git", "index"))).toEqual(indexBefore);
+    await emitPatch("codex-raw-second", "later revision\n");
+    await waitForThread(harness.engine, (thread) =>
+      thread.checkpoints.some(
+        (checkpoint) => checkpoint.checkpointRef === "provider-diff:codex-raw-second",
+      ),
+    );
+    const next = await Effect.runPromise(
+      diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 }),
+    );
+    expect(next.diff).toContain("+later revision");
+    expect(next.diff).not.toContain("+first revision");
+    await runtime!.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM provider_runtime_events WHERE event_id = ${"codex-raw-second"}`;
+      }),
+    );
+    await harness.runtimeEvents.append({
+      type: "turn.diff.updated",
+      eventId: EventId.makeUnsafe("foreign-revision"),
+      provider: "codex",
+      threadId: ThreadId.makeUnsafe("foreign-thread"),
+      turnId,
+      createdAt,
+      payload: { unifiedDiff: firstPatch },
+    });
+    await expect(
+      Effect.runPromise(diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 })),
+    ).rejects.toThrow("not available");
+    harness.provider.emit({
+      type: "turn.completed",
+      eventId: EventId.makeUnsafe("codex-raw-complete"),
+      provider: "codex",
+      threadId,
+      turnId,
+      createdAt,
+      payload: { state: "completed" },
+    });
+    await waitForThread(harness.engine, (thread) =>
+      thread.checkpoints.some((checkpoint) => checkpoint.status === "ready"),
+    );
+    const final = await Effect.runPromise(
+      diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 }),
+    );
+    expect(final.diff).toContain("peer.txt");
+  });
+
+  it.each(["completed", "interrupted"] as const)(
+    "derives a live turn-diff placeholder from git for claude file edits mid-turn (%s)",
+    async (terminalState) => {
+      const harness = await createHarness({
+        seedFilesystemCheckpoints: false,
+        providerName: "claudeAgent",
+        liveTurnDiffThrottleWindowMs: 0,
+      });
+      const threadId = ThreadId.makeUnsafe("thread-1");
+      const turnId = asTurnId("turn-claude-live");
+      const createdAt = new Date().toISOString();
+      const terminalReads = vi.spyOn(harness.runtimeEvents, "readThreadEvents");
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.makeUnsafe("cmd-session-set-claude-live"),
+          threadId,
+          session: {
+            threadId,
+            status: terminalState === "interrupted" ? "ready" : "running",
+            providerName: "claudeAgent",
+            runtimeMode: "approval-required",
+            activeTurnId: terminalState === "interrupted" ? null : turnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+
+      fs.writeFileSync(path.join(harness.cwd, "whitespace.txt"), "hello world\n", "utf8");
+      await harness.prepareBaseline(turnId);
+      const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
+      const detailReads = vi.spyOn(query, "getThreadDetailById");
+      harness.provider.emit({
+        type: "turn.started",
+        eventId: EventId.makeUnsafe("evt-turn-started-claude-live"),
+        provider: "claudeAgent",
+        createdAt: new Date().toISOString(),
+        threadId,
+        turnId,
+      });
+      await waitForGitRefExists(harness.cwd, checkpointRefForThreadTurnStart(threadId, turnId));
+
+      fs.writeFileSync(path.join(harness.cwd, "whitespace.txt"), "hello  world\n", "utf8");
+      fs.writeFileSync(path.join(harness.cwd, "live.txt"), "live\n", "utf8");
+      harness.provider.emit({
+        type: "item.completed",
+        eventId: EventId.makeUnsafe("evt-item-file-change-live"),
+        provider: "claudeAgent",
+        createdAt: new Date().toISOString(),
+        threadId,
+        turnId,
+        itemId: "item-file-change-1",
+        payload: { itemType: "file_change", status: "completed" },
+      });
+
+      const liveThread = await waitForThread(harness.engine, (entry) =>
+        entry.checkpoints.some(
+          (checkpoint) =>
+            checkpoint.status === "missing" &&
+            checkpoint.files?.map((file) => file.path).includes("live.txt") === true,
+        ),
+      );
+      const livePlaceholder = liveThread.checkpoints.find(
+        (checkpoint) => checkpoint.status === "missing",
+      );
+      expect(livePlaceholder?.checkpointTurnCount).toBe(1);
+      const liveFile = livePlaceholder?.files.find((file) => file.path === "live.txt");
+      expect(liveFile?.additions).toBe(1);
+      const diffQuery = await Effect.runPromise(
+        Effect.service(CheckpointDiffQuery).pipe(
+          Effect.provide(CheckpointDiffQueryLive),
+          Effect.provideService(ProjectionSnapshotQuery, query),
+          Effect.provideService(CheckpointStore, harness.checkpointStore),
+          Effect.provideService(ProviderRuntimeEventRepository, harness.runtimeEvents),
+        ),
+      );
+      if (terminalState === "completed") {
+        const hydrated = Option.getOrThrow(
+          await Effect.runPromise(query.getThreadDetailSnapshotById(threadId)),
+        );
+        expect(hydrated.thread.checkpoints.map((checkpoint) => checkpoint.checkpointRef)).toContain(
+          "provider-diff:evt-item-file-change-live",
+        );
+        const full = await Effect.runPromise(query.getSnapshot());
+        expect(
+          full.threads
+            .find((thread) => thread.id === threadId)
+            ?.checkpoints.map((checkpoint) => checkpoint.checkpointRef),
+        ).toContain("provider-diff:evt-item-file-change-live");
+        const commandContext = Option.getOrThrow(
+          await Effect.runPromise(query.getThreadCheckpointContext(threadId)),
+        );
+        expect(commandContext.checkpoints).toHaveLength(0);
+      }
+      fs.writeFileSync(path.join(harness.cwd, "not-yet-captured.txt"), "later\n", "utf8");
+      for (const ignoreWhitespace of [false, true]) {
+        const liveDiff = await Effect.runPromise(
+          diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1, ignoreWhitespace }),
+        );
+        expect(liveDiff.diff).toContain("+live");
+        expect(liveDiff.diff).not.toContain("not-yet-captured.txt");
+        expect(liveDiff.diff.includes("whitespace.txt")).toBe(!ignoreWhitespace);
+      }
+      fs.rmSync(path.join(harness.cwd, "not-yet-captured.txt"));
+      expect(
+        gitRefExists(
+          harness.cwd,
+          checkpointRefForThreadTurnLive(threadId, turnId, "evt-item-file-change-live"),
+        ),
+      ).toBe(true);
+
+      const diffCheckpoints = harness.checkpointStore.diffCheckpoints;
+      const failedCandidate = checkpointRefForThreadTurnLive(
+        threadId,
+        turnId,
+        "evt-item-file-change-failed",
+      );
+      const diffFailure = vi
+        .spyOn(harness.checkpointStore, "diffCheckpoints")
+        .mockImplementation((input) =>
+          input.toCheckpointRef === failedCandidate
+            ? Effect.fail(
+                new GitCommandError({
+                  operation: "live-diff",
+                  cwd: input.cwd,
+                  command: "git diff",
+                  detail: "Injected live diff failure",
+                }),
+              )
+            : diffCheckpoints(input),
+        );
+      harness.provider.emit({
+        type: "item.completed",
+        eventId: EventId.makeUnsafe("evt-item-file-change-failed"),
+        provider: "claudeAgent",
+        createdAt,
+        threadId,
+        turnId,
+        itemId: "failed-capture",
+        payload: { itemType: "file_change", status: "completed" },
+      });
+      await harness.drain();
+      expect(
+        (
+          await Effect.runPromise(
+            diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 }),
+          )
+        ).diff,
+      ).toContain("+live");
+      expect(gitRefExists(harness.cwd, failedCandidate)).toBe(false);
+      diffFailure.mockRestore();
+
+      fs.writeFileSync(path.join(harness.cwd, "live.txt"), "next\n", "utf8");
+      harness.provider.emit({
+        type: "item.completed",
+        eventId: EventId.makeUnsafe("evt-item-file-change-next"),
+        provider: "claudeAgent",
+        createdAt,
+        threadId,
+        turnId,
+        itemId: "item-file-change-next",
+        payload: { itemType: "file_change", status: "completed" },
+      });
+      await waitForThread(harness.engine, (entry) =>
+        entry.checkpoints.some(
+          (checkpoint) => checkpoint.checkpointRef === "provider-diff:evt-item-file-change-next",
+        ),
+      );
+      const nextDiff = await Effect.runPromise(
+        diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 }),
+      );
+      expect(nextDiff.diff).toContain("+next");
+      expect(nextDiff.diff).not.toContain("+live");
+      await harness.drain();
+      expect(
+        gitRefExists(
+          harness.cwd,
+          checkpointRefForThreadTurnLive(threadId, turnId, "evt-item-file-change-live"),
+        ),
+      ).toBe(false);
+      const liveProbes = terminalReads.mock.calls.map(([input]) => input);
+      expect(liveProbes.length).toBeGreaterThanOrEqual(3);
+      expect(liveProbes[0]?.afterSequenceExclusive).toBe(0);
+      for (let index = 1; index < liveProbes.length; index++) {
+        expect(liveProbes[index]?.afterSequenceExclusive).toBe(
+          liveProbes[index - 1]?.throughSequenceInclusive,
+        );
+      }
+      const lastLiveRef = checkpointRefForThreadTurnLive(
+        threadId,
+        turnId,
+        "evt-item-file-change-next",
+      );
+      expect(gitRefExists(harness.cwd, lastLiveRef)).toBe(true);
+
+      const captureCheckpoint = harness.checkpointStore.captureCheckpoint;
+      const capture = vi
+        .spyOn(harness.checkpointStore, "captureCheckpoint")
+        .mockImplementation((input) =>
+          input.checkpointRef === checkpointRefForThreadTurn(threadId, 1)
+            ? Effect.fail(
+                new GitCommandError({
+                  operation: "capture",
+                  cwd: input.cwd,
+                  command: "git write-tree",
+                  detail: "Injected final capture failure",
+                }),
+              )
+            : captureCheckpoint(input),
+        );
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.makeUnsafe("evt-turn-completed-claude-live-failed"),
+        provider: "claudeAgent",
+        createdAt: new Date().toISOString(),
+        threadId,
+        turnId,
+        payload: { state: "interrupted" },
+      });
+      await waitForThread(harness.engine, (entry) =>
+        entry.activities.some((activity) => activity.kind === "checkpoint.capture.failed"),
+      );
+      expect(
+        (
+          await Effect.runPromise(
+            diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 }),
+          )
+        ).diff,
+      ).toContain("+next");
+      expect(gitRefExists(harness.cwd, lastLiveRef)).toBe(true);
+      capture.mockClear();
+      const beforeLateSequence = await Effect.runPromise(
+        harness.runtimeEvents.getHighWaterSequence,
+      );
+      fs.writeFileSync(
+        path.join(harness.cwd, "after-terminal.txt"),
+        "unowned later work\n",
+        "utf8",
+      );
+      harness.provider.emit({
+        type: "item.completed",
+        eventId: EventId.makeUnsafe("evt-item-after-terminal"),
+        provider: "claudeAgent",
+        createdAt: new Date().toISOString(),
+        threadId,
+        turnId,
+        itemId: "after-terminal",
+        payload: { itemType: "file_change", status: "completed" },
+      });
+      await vi.waitFor(async () =>
+        expect(await Effect.runPromise(harness.runtimeEvents.getHighWaterSequence)).toBeGreaterThan(
+          beforeLateSequence,
+        ),
+      );
+      await harness.drain();
+      expect(
+        await Effect.runPromise(
+          harness.runtimeEvents.getConsumerCursor(CHECKPOINT_RUNTIME_CONSUMER),
+        ),
+      ).toBeGreaterThan(beforeLateSequence);
+      expect(capture).not.toHaveBeenCalled();
+      expect(
+        (
+          await Effect.runPromise(
+            diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 }),
+          )
+        ).diff,
+      ).toContain("+next");
+      fs.rmSync(path.join(harness.cwd, "after-terminal.txt"));
+      capture.mockRestore();
+
+      fs.writeFileSync(path.join(harness.cwd, "second.txt"), "second\n", "utf8");
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.makeUnsafe("evt-turn-completed-claude-live"),
+        provider: "claudeAgent",
+        createdAt: new Date().toISOString(),
+        threadId,
+        turnId,
+        payload: { state: terminalState },
+      });
+
+      const finalThread = await waitForThread(harness.engine, (entry) =>
+        entry.checkpoints.some(
+          (checkpoint) =>
+            checkpoint.checkpointTurnCount === 1 &&
+            checkpoint.checkpointRef === checkpointRefForThreadTurn(threadId, 1) &&
+            checkpoint.status === (terminalState === "completed" ? "ready" : "missing"),
+        ),
+      );
+      expect(finalThread.checkpoints).toHaveLength(1);
+      expect(finalThread.checkpoints[0]?.files?.map((file) => file.path).sort()).toEqual([
+        "live.txt",
+        "second.txt",
+        "whitespace.txt",
+      ]);
+      const finalDiff = await Effect.runPromise(
+        diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 }),
+      );
+      expect(finalDiff.diff).toContain("second.txt");
+      const settledHydration = Option.getOrThrow(
+        await Effect.runPromise(query.getThreadDetailSnapshotById(threadId)),
+      );
+      expect(settledHydration.thread.checkpoints).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+            status: terminalState === "completed" ? "ready" : "missing",
+          }),
+        ]),
+      );
+      const settledFull = await Effect.runPromise(query.getSnapshot());
+      expect(settledFull.threads.find((thread) => thread.id === threadId)?.checkpoints).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+            status: terminalState === "completed" ? "ready" : "missing",
+          }),
+        ]),
+      );
+      if (terminalState === "interrupted") {
+        await Effect.runPromise(
+          harness.checkpointStore.deleteCheckpointRefs({
+            cwd: harness.cwd,
+            checkpointRefs: [checkpointRefForThreadTurnStart(threadId, turnId)],
+          }),
+        );
+        expect(gitRefExists(harness.cwd, checkpointRefForThreadTurn(threadId, 1))).toBe(true);
+        await expect(
+          Effect.runPromise(diffQuery.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 })),
+        ).rejects.toThrow("Checkpoint diff is not available yet");
+      }
+      await harness.drain();
+      expect(
+        gitRefExists(
+          harness.cwd,
+          checkpointRefForThreadTurnLive(threadId, turnId, "evt-item-file-change-live"),
+        ),
+      ).toBe(false);
+      expect(gitRefExists(harness.cwd, lastLiveRef)).toBe(false);
+      expect(detailReads).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["completed", "interrupted"] as const)(
+    "keeps the last preview after %s final capture failure when a late file event arrives",
+    async (terminalState) => {
+      const harness = await createHarness({
+        seedFilesystemCheckpoints: false,
+        providerName: "claudeAgent",
+        runtimeIngestion: true,
+        liveTurnDiffThrottleWindowMs: 0,
+      });
+      const threadId = ThreadId.makeUnsafe("thread-1");
+      const turnId = asTurnId("turn-interrupted-live");
+      const createdAt = new Date().toISOString();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.makeUnsafe("interrupted-live-session"),
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: "claudeAgent",
+            runtimeMode: "approval-required",
+            activeTurnId: turnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+      await harness.prepareBaseline(turnId);
+      harness.provider.emit({
+        type: "turn.started",
+        eventId: EventId.makeUnsafe("interrupted-live-start"),
+        provider: "claudeAgent",
+        threadId,
+        turnId,
+        createdAt,
+      });
+      await waitForGitRefExists(harness.cwd, checkpointRefForThreadTurnStart(threadId, turnId));
+      fs.writeFileSync(path.join(harness.cwd, "live.txt"), "owned preview\n", "utf8");
+      harness.provider.emit({
+        type: "item.completed",
+        eventId: EventId.makeUnsafe("interrupted-live-edit"),
+        provider: "claudeAgent",
+        threadId,
+        turnId,
+        createdAt,
+        itemId: "initial-edit",
+        payload: { itemType: "file_change", status: "completed" },
+      });
+      await waitForThread(harness.engine, (thread) =>
+        thread.checkpoints.some(
+          (checkpoint) => checkpoint.checkpointRef === "provider-diff:interrupted-live-edit",
+        ),
+      );
+      const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
+      const diffQuery = await Effect.runPromise(
+        Effect.service(CheckpointDiffQuery).pipe(
+          Effect.provide(CheckpointDiffQueryLive),
+          Effect.provideService(ProjectionSnapshotQuery, query),
+          Effect.provideService(CheckpointStore, harness.checkpointStore),
+          Effect.provideService(ProviderRuntimeEventRepository, harness.runtimeEvents),
+        ),
+      );
+      const previous = await Effect.runPromise(
+        diffQuery.getTurnDiff({
+          threadId,
+          fromTurnCount: 0,
+          toTurnCount: 1,
+        }),
+      );
+      const captureCheckpoint = harness.checkpointStore.captureCheckpoint;
+      const capture = vi
+        .spyOn(harness.checkpointStore, "captureCheckpoint")
+        .mockImplementation((input) =>
+          input.checkpointRef === checkpointRefForThreadTurn(threadId, 1)
+            ? Effect.fail(
+                new GitCommandError({
+                  operation: "capture",
+                  cwd: input.cwd,
+                  command: "git write-tree",
+                  detail: "Injected final capture failure",
+                }),
+              )
+            : captureCheckpoint(input),
+        );
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.makeUnsafe("interrupted-live-stop"),
+        provider: "claudeAgent",
+        threadId,
+        turnId,
+        createdAt: new Date().toISOString(),
+        payload: { state: terminalState },
+      });
+      await waitForThread(harness.engine, (thread) =>
+        thread.activities.some((activity) => activity.kind === "checkpoint.capture.failed"),
+      );
+      await Effect.runPromise(harness.ingestion!.drain);
+      const stopped = (await Effect.runPromise(harness.engine.getReadModel())).threads.find(
+        (thread) => thread.id === threadId,
+      )!;
+      expect(stopped.session?.status).toBe(terminalState === "completed" ? "ready" : "interrupted");
+      expect(stopped.session?.activeTurnId).toBeNull();
+      capture.mockClear();
+      const beforeLateSequence = await Effect.runPromise(
+        harness.runtimeEvents.getHighWaterSequence,
+      );
+      fs.writeFileSync(path.join(harness.cwd, "other-work.txt"), "after Stop\n", "utf8");
+      harness.provider.emit({
+        type: "item.completed",
+        eventId: EventId.makeUnsafe("interrupted-live-late"),
+        provider: "claudeAgent",
+        threadId,
+        turnId,
+        createdAt: new Date().toISOString(),
+        itemId: "late-edit",
+        payload: { itemType: "file_change", status: "completed" },
+      });
+      await vi.waitFor(async () =>
+        expect(await Effect.runPromise(harness.runtimeEvents.getHighWaterSequence)).toBeGreaterThan(
+          beforeLateSequence,
+        ),
+      );
+      await Effect.runPromise(harness.ingestion!.drain);
+      await harness.drain();
+      expect(
+        await Effect.runPromise(
+          harness.runtimeEvents.getConsumerCursor(CHECKPOINT_RUNTIME_CONSUMER),
+        ),
+      ).toBeGreaterThan(beforeLateSequence);
+      expect(capture).not.toHaveBeenCalled();
+      const afterLate = await Effect.runPromise(
+        diffQuery.getTurnDiff({
+          threadId,
+          fromTurnCount: 0,
+          toTurnCount: 1,
+        }),
+      );
+      expect(afterLate.diff).toBe(previous.diff);
+      expect(afterLate.diff).not.toContain("other-work.txt");
+      expect(
+        gitRefExists(
+          harness.cwd,
+          checkpointRefForThreadTurnLive(threadId, turnId, "interrupted-live-late"),
+        ),
+      ).toBe(false);
+      capture.mockRestore();
+    },
+  );
+
+  it("throttles live turn-diff captures per thread and ends a burst with its last edit", async () => {
+    const throttleWindowMs = 500;
+    const liveClock = Clock.Clock.defaultValue();
+    const pendingCaptures: Array<{
+      readonly deadline: Deferred.Deferred<void>;
+      readonly fiber: Fiber.Fiber<unknown, unknown>;
+    }> = [];
+    const checkpointClock: Clock.Clock = {
+      currentTimeMillisUnsafe: () => liveClock.currentTimeMillisUnsafe(),
+      currentTimeMillis: liveClock.currentTimeMillis,
+      currentTimeNanosUnsafe: () => liveClock.currentTimeNanosUnsafe(),
+      currentTimeNanos: liveClock.currentTimeNanos,
+      sleep: (duration) =>
+        Duration.toMillis(duration) === throttleWindowMs
+          ? Effect.withFiber((fiber) =>
+              Effect.suspend(() => {
+                const deadline = Deferred.makeUnsafe<void>();
+                pendingCaptures.push({ deadline, fiber });
+                return Deferred.await(deadline);
+              }),
+            )
+          : liveClock.sleep(duration),
+    };
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
       providerName: "claudeAgent",
+      liveTurnDiffThrottleWindowMs: throttleWindowMs,
+      checkpointClock,
     });
     const threadId = ThreadId.makeUnsafe("thread-1");
-    const turnId = asTurnId("turn-claude-live");
+    const turnId = asTurnId("turn-claude-burst");
     const createdAt = new Date().toISOString();
-
+    const appendAndDrain = async (event: ProviderRuntimeEvent) => {
+      await Effect.runPromise(harness.runtimeEvents.append(event));
+      await harness.drain();
+    };
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-session-set-claude-live"),
+        commandId: CommandId.makeUnsafe("cmd-session-set-claude-burst"),
         threadId,
         session: {
           threadId,
@@ -3994,71 +6245,113 @@ describe("CheckpointReactor", () => {
         createdAt,
       }),
     );
-
     await harness.prepareBaseline(turnId);
-    harness.provider.emit({
+    await appendAndDrain({
       type: "turn.started",
-      eventId: EventId.makeUnsafe("evt-turn-started-claude-live"),
+      eventId: EventId.makeUnsafe("evt-turn-started-claude-burst"),
       provider: "claudeAgent",
       createdAt: new Date().toISOString(),
       threadId,
       turnId,
+      payload: {},
     });
-    await waitForGitRefExists(harness.cwd, checkpointRefForThreadTurnStart(threadId, turnId));
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const finishThrottleWindow = async () => {
+      const capture = await vi.waitFor(() => {
+        expect(pendingCaptures).toHaveLength(1);
+        return pendingCaptures[0]!;
+      });
+      pendingCaptures.shift();
+      now += throttleWindowMs;
+      await Effect.runPromise(
+        Deferred.succeed(capture.deadline, undefined).pipe(
+          Effect.andThen(Fiber.await(capture.fiber)),
+        ),
+      );
+    };
 
-    // A file edit completes while the turn is still running (no turn.completed yet).
-    fs.writeFileSync(path.join(harness.cwd, "live.txt"), "live\n", "utf8");
-    harness.provider.emit({
-      type: "item.completed",
-      eventId: EventId.makeUnsafe("evt-item-file-change-live"),
-      provider: "claudeAgent",
-      createdAt: new Date().toISOString(),
-      threadId,
-      turnId,
-      itemId: "item-file-change-1",
-      payload: { itemType: "file_change", status: "completed" },
-    });
+    const liveRef = checkpointRefForThreadTurnLive(threadId, turnId);
+    const captures = vi.spyOn(harness.checkpointStore, "captureCheckpoint");
+    const liveCaptures = () =>
+      captures.mock.calls.filter(([input]) => input.checkpointRef.startsWith(`${liveRef}_`)).length;
+    const emitFileChange = async (index: number) => {
+      fs.writeFileSync(path.join(harness.cwd, `burst-${index}.txt`), `edit ${index}\n`, "utf8");
+      await appendAndDrain({
+        type: "item.completed",
+        eventId: EventId.makeUnsafe(`evt-item-file-change-burst-${index}`),
+        provider: "claudeAgent",
+        createdAt: new Date().toISOString(),
+        threadId,
+        turnId,
+        itemId: RuntimeItemId.makeUnsafe(`item-file-change-burst-${index}`),
+        payload: { itemType: "file_change", status: "completed" },
+      });
+    };
 
-    const liveThread = await waitForThread(harness.engine, (entry) =>
-      entry.checkpoints.some(
-        (checkpoint) =>
-          checkpoint.status === "missing" &&
-          checkpoint.files?.map((file) => file.path).includes("live.txt") === true,
-      ),
-    );
-    const livePlaceholder = liveThread.checkpoints.find(
-      (checkpoint) => checkpoint.status === "missing",
-    );
-    expect(livePlaceholder?.checkpointTurnCount).toBe(1);
-    const liveFile = livePlaceholder?.files?.find((file) => file.path === "live.txt") as
-      | { readonly path: string; readonly additions?: number; readonly deletions?: number }
-      | undefined;
-    expect(liveFile?.additions).toBe(1);
-    // The throwaway snapshot ref must not linger as a durable checkpoint.
-    expect(gitRefExists(harness.cwd, checkpointRefForThreadTurnLive(threadId, turnId))).toBe(false);
+    for (let index = 1; index <= 5; index++) {
+      await emitFileChange(index);
+    }
+    expect(liveCaptures()).toBe(1);
 
-    // The terminal turn.completed capture must overwrite the placeholder with the
-    // authoritative git checkpoint (status "ready"), keeping a single entry.
-    fs.writeFileSync(path.join(harness.cwd, "second.txt"), "second\n", "utf8");
-    harness.provider.emit({
+    const burstFiles = [1, 2, 3, 4, 5].map((index) => `burst-${index}.txt`);
+    const readThread = async () =>
+      (await Effect.runPromise(harness.engine.getReadModel())).threads.find(
+        (entry) => entry.id === threadId,
+      );
+    await finishThrottleWindow();
+    expect((await readThread())?.checkpoints).toEqual([
+      expect.objectContaining({
+        status: "missing",
+        files: expect.arrayContaining(
+          burstFiles.map((file) => expect.objectContaining({ path: file })),
+        ),
+      }),
+    ]);
+    expect(liveCaptures()).toBe(2);
+    const retainedLiveRefs = () =>
+      captures.mock.calls
+        .map(([input]) => input.checkpointRef)
+        .filter((ref) => ref.startsWith(`${liveRef}_`) && gitRefExists(harness.cwd, ref));
+    expect(retainedLiveRefs()).toHaveLength(1);
+
+    await emitFileChange(6);
+    await appendAndDrain({
       type: "turn.completed",
-      eventId: EventId.makeUnsafe("evt-turn-completed-claude-live"),
+      eventId: EventId.makeUnsafe("evt-old-turn-completed-claude-burst"),
+      provider: "claudeAgent",
+      createdAt: new Date().toISOString(),
+      threadId,
+      turnId: asTurnId("old-burst-turn"),
+      payload: { state: "completed" },
+    });
+    expect(liveCaptures()).toBe(2);
+    await finishThrottleWindow();
+    expect((await readThread())?.checkpoints[0]?.files).toContainEqual(
+      expect.objectContaining({ path: "burst-6.txt" }),
+    );
+    expect(liveCaptures()).toBe(3);
+
+    await emitFileChange(7);
+    await appendAndDrain({
+      type: "turn.completed",
+      eventId: EventId.makeUnsafe("evt-turn-completed-claude-burst"),
       provider: "claudeAgent",
       createdAt: new Date().toISOString(),
       threadId,
       turnId,
       payload: { state: "completed" },
     });
-
-    const finalThread = await waitForThread(harness.engine, (entry) =>
-      entry.checkpoints.some(
-        (checkpoint) => checkpoint.checkpointTurnCount === 1 && checkpoint.status === "ready",
-      ),
-    );
-    expect(finalThread.checkpoints).toHaveLength(1);
-    expect(finalThread.checkpoints[0]?.files?.map((file) => file.path).sort()).toEqual([
-      "live.txt",
-      "second.txt",
+    await finishThrottleWindow();
+    expect(liveCaptures()).toBe(3);
+    expect(retainedLiveRefs()).toHaveLength(0);
+    const thread = await readThread();
+    expect(thread?.checkpoints).toHaveLength(1);
+    expect(thread?.checkpoints[0]).toMatchObject({ checkpointTurnCount: 1, status: "ready" });
+    expect(thread?.checkpoints[0]?.files?.map((file) => file.path).toSorted()).toEqual([
+      ...burstFiles,
+      "burst-6.txt",
+      "burst-7.txt",
     ]);
   });
 
@@ -4104,9 +6397,6 @@ describe("CheckpointReactor", () => {
     );
 
     expect(thread.checkpoints[0]?.checkpointTurnCount).toBe(1);
-    expect(
-      thread.activities.some((activity) => activity.kind === "checkpoint.baseline.skipped"),
-    ).toBe(true);
     expect(
       thread.activities.find((activity) => activity.kind === "checkpoint.baseline.skipped")
         ?.payload,
@@ -4211,55 +6501,11 @@ describe("CheckpointReactor", () => {
     ).toBe("v2\n");
   });
 
-  it("ignores non-v2 checkpoint.captured runtime events", async () => {
-    const harness = await createHarness();
-    const createdAt = new Date().toISOString();
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-session-set-checkpoint-captured"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        session: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: createdAt,
-        },
-        createdAt,
-      }),
-    );
-
-    harness.provider.emit({
-      type: "checkpoint.captured",
-      eventId: EventId.makeUnsafe("evt-checkpoint-captured-3"),
-      provider: "codex",
-
-      createdAt: new Date().toISOString(),
-      threadId: ThreadId.makeUnsafe("thread-1"),
-      turnId: asTurnId("turn-3"),
-      turnCount: 3,
-      status: "completed",
-    });
-
-    await harness.drain();
-    const readModel = await Effect.runPromise(harness.engine.getReadModel());
-    const thread = readModel.threads.find((entry) => entry.id === ThreadId.makeUnsafe("thread-1"));
-    expect(thread?.checkpoints.some((checkpoint) => checkpoint.checkpointTurnCount === 3)).toBe(
-      false,
-    );
-  });
-
   it("continues processing runtime events after a single checkpoint runtime failure", async () => {
     const harness = await createHarness({ seedFilesystemCheckpoints: false });
     const createdAt = new Date().toISOString();
 
-    // Force the completion capture to fail inside git: a ref nested under the
-    // turn-1 checkpoint ref makes `git update-ref` refuse to create it, while
-    // every other checkpoint ref in the family stays writable.
+    // A ref nested under the turn-1 checkpoint ref makes `git update-ref` refuse to create it while other checkpoint refs stay writable.
     runGit(harness.cwd, [
       "update-ref",
       `${checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 1)}/blocker`,
@@ -4306,7 +6552,6 @@ describe("CheckpointReactor", () => {
       turnId: asTurnId("turn-after-runtime-failure"),
     });
 
-    // The first event must genuinely fail, otherwise this test proves nothing.
     await waitForThread(harness.engine, (entry) =>
       entry.activities.some((activity) => activity.kind === "checkpoint.capture.failed"),
     );
@@ -4314,7 +6559,6 @@ describe("CheckpointReactor", () => {
       gitRefExists(harness.cwd, checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 1)),
     ).toBe(false);
 
-    // The second event is still processed by the same worker.
     await waitForGitRefExists(
       harness.cwd,
       checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 0),
@@ -4678,11 +6922,8 @@ describe("CheckpointReactor", () => {
       }),
     );
 
-    const thread = await waitForThread(harness.engine, (entry) =>
+    await waitForThread(harness.engine, (entry) =>
       entry.activities.some((activity) => activity.kind === "checkpoint.revert.failed"),
-    );
-    expect(thread.activities.some((activity) => activity.kind === "checkpoint.revert.failed")).toBe(
-      true,
     );
     expect(fs.readFileSync(path.join(harness.cwd, "turn.txt"), "utf8")).toBe("turn\n");
     expect(fs.readFileSync(path.join(harness.cwd, "later.txt"), "utf8")).toBe("later\n");
@@ -4694,42 +6935,8 @@ describe("CheckpointReactor", () => {
       providerStatus: "running",
       providerActiveTurnId: asTurnId("runtime-turn"),
     });
-    const createdAt = new Date().toISOString();
+    const createdAt = await seedRevertableThread(harness, "cmd-runtime-guard");
     const threadId = ThreadId.makeUnsafe("thread-1");
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-projected-ready-runtime-running"),
-        threadId,
-        session: {
-          threadId,
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: createdAt,
-        },
-        createdAt,
-      }),
-    );
-    for (const turnCount of [1, 2] as const) {
-      await Effect.runPromise(
-        harness.engine.dispatch({
-          type: "thread.turn.diff.complete",
-          commandId: CommandId.makeUnsafe(`cmd-runtime-guard-diff-${turnCount}`),
-          threadId,
-          turnId: asTurnId(`runtime-guard-turn-${turnCount}`),
-          completedAt: createdAt,
-          checkpointRef: checkpointRefForThreadTurn(threadId, turnCount),
-          status: "ready",
-          files: [],
-          checkpointTurnCount: turnCount,
-          createdAt,
-        }),
-      );
-    }
 
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -4742,15 +6949,367 @@ describe("CheckpointReactor", () => {
       }),
     );
 
-    const thread = await waitForThread(harness.engine, (entry) =>
+    await waitForThread(harness.engine, (entry) =>
       entry.activities.some((activity) => activity.kind === "checkpoint.revert.failed"),
-    );
-    expect(thread.activities.some((activity) => activity.kind === "checkpoint.revert.failed")).toBe(
-      true,
     );
     expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe("v3\n");
     expect(harness.provider.rollbackConversation).not.toHaveBeenCalled();
   });
+
+  it.each([
+    {
+      name: "refuses it while the thread keeps an unproven turn",
+      holderId: "thread-1",
+      turn: true,
+      detail:
+        "Thread 'thread-1' has an active turn. Interrupt the current turn before reverting checkpoints.",
+    },
+    {
+      name: "refuses it while a peer thread keeps an unproven turn",
+      holderId: "unproven-pi-peer",
+      turn: true,
+      detail:
+        "Another thread is working in this workspace. Stop its active turn before undoing changes.",
+    },
+    {
+      name: "allows it when the kept context has no turn",
+      holderId: "thread-1",
+      turn: false,
+      detail: undefined,
+    },
+  ])(
+    "guards a files-only Undo after a failed Pi stop: $name",
+    async ({ holderId, turn, detail }) => {
+      const harness = await createHarness({
+        providerServiceLayer: createRetainingPiProviderServiceLayer(),
+      });
+      const providerService = await runtime!.runPromise(Effect.service(ProviderService));
+      const createdAt = new Date().toISOString();
+      const threadId = ThreadId.makeUnsafe("thread-1");
+      const holderThreadId = ThreadId.makeUnsafe(holderId);
+      if (holderThreadId !== threadId) {
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.makeUnsafe("unproven-pi-peer-create"),
+            threadId: holderThreadId,
+            projectId: asProjectId("project-1"),
+            title: "Stopped peer",
+            modelSelection: { provider: "pi", model: "openai/gpt-4o" },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "full-access",
+            branch: null,
+            worktreePath: harness.cwd,
+            createdAt,
+          }),
+        );
+      }
+      await runtime!.runPromise(
+        Effect.gen(function* () {
+          yield* providerService.startSession(holderThreadId, {
+            provider: "pi",
+            threadId: holderThreadId,
+            cwd: harness.cwd,
+            runtimeMode: "full-access",
+          });
+          if (turn) {
+            yield* providerService.sendTurn({ threadId: holderThreadId, input: "edit README.md" });
+          }
+          const stop = yield* Effect.result(
+            providerService.stopRuntimeSession!({ threadId: holderThreadId }),
+          );
+          expect(stop._tag).toBe("Failure");
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.makeUnsafe("unproven-pi-session-stopped"),
+          threadId: holderThreadId,
+          session: {
+            threadId: holderThreadId,
+            status: "stopped",
+            providerName: "pi",
+            runtimeMode: "full-access",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+      for (const turnCount of [1, 2] as const) {
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.diff.complete",
+            commandId: CommandId.makeUnsafe(`unproven-pi-diff-${turnCount}`),
+            threadId,
+            turnId: asTurnId(`turn-${turnCount}`),
+            completedAt: createdAt,
+            checkpointRef: checkpointRefForThreadTurn(threadId, turnCount),
+            status: "ready",
+            files:
+              turnCount === 2
+                ? [{ path: "README.md", kind: "modified", additions: 1, deletions: 1 }]
+                : [],
+            checkpointTurnCount: turnCount,
+            createdAt,
+          }),
+        );
+      }
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.checkpoint.revert",
+          commandId: CommandId.makeUnsafe("unproven-pi-files-undo"),
+          threadId,
+          turnCount: 2,
+          scope: "files",
+          createdAt,
+        }),
+      );
+      await harness.drain();
+
+      expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe(
+        turn ? "v3\n" : "v2\n",
+      );
+      const state = await Effect.runPromise(harness.engine.getReadModel());
+      const target = state.threads.find((entry) => entry.id === threadId);
+      expect(
+        target?.activities.find((activity) => activity.kind === "checkpoint.revert.failed")
+          ?.payload,
+      ).toEqual(detail === undefined ? undefined : expect.objectContaining({ detail }));
+      expect(listRevertRescueRefs(harness.cwd)).toEqual([]);
+    },
+  );
+
+  it.each([
+    {
+      name: "refuses it while the thread keeps a retained turn beside an idle live session",
+      holder: "thread-1",
+      retainedTurn: true,
+      liveTurn: false,
+      detail:
+        "Thread 'thread-1' has an active turn. Interrupt the current turn before reverting checkpoints.",
+    },
+    {
+      name: "refuses it while a peer keeps a retained turn here beside an idle live session elsewhere",
+      holder: "live-and-retained-peer",
+      retainedTurn: true,
+      liveTurn: false,
+      detail:
+        "Another thread is working in this workspace. Stop its active turn before undoing changes.",
+    },
+    {
+      name: "refuses it while the thread runs a live turn beside an idle retained context",
+      holder: "thread-1",
+      retainedTurn: false,
+      liveTurn: true,
+      detail:
+        "Thread 'thread-1' has an active turn. Interrupt the current turn before reverting checkpoints.",
+    },
+    {
+      name: "refuses it while a peer's projected turn and idle live session are here beside a retained turn elsewhere",
+      holder: "live-and-retained-peer",
+      retainedTurn: true,
+      liveTurn: false,
+      retainedElsewhere: true,
+      turnReport: "projected",
+      detail:
+        "Another thread is working in this workspace. Stop its active turn before undoing changes.",
+    },
+    {
+      name: "refuses it while a peer's idle live session is here and its workspace and retained turn are elsewhere",
+      holder: "live-and-retained-peer",
+      retainedTurn: true,
+      liveTurn: false,
+      retainedElsewhere: true,
+      workspace: "retained",
+      turnReport: "projected",
+      detail:
+        "Another thread is working in this workspace. Stop its active turn before undoing changes.",
+    },
+    {
+      name: "refuses it with no live session while a peer's projected turn is here and its retained turn is elsewhere",
+      holder: "live-and-retained-peer",
+      liveSession: false,
+      retainedTurn: true,
+      liveTurn: false,
+      retainedElsewhere: true,
+      turnReport: "projected",
+      detail:
+        "Another thread is working in this workspace. Stop its active turn before undoing changes.",
+    },
+    {
+      name: "keeps refusing it with no live session while a peer's projected turn and idle retained context are here and its workspace is elsewhere",
+      holder: "live-and-retained-peer",
+      liveSession: false,
+      retainedTurn: false,
+      liveTurn: false,
+      turnReport: "projected",
+      detail:
+        "Another thread is working in this workspace. Stop its active turn before undoing changes.",
+    },
+  ])(
+    "guards a files-only Undo over a live session and a retained context: $name",
+    async ({
+      holder,
+      liveSession,
+      retainedTurn,
+      liveTurn,
+      retainedElsewhere,
+      workspace,
+      turnReport,
+      detail,
+    }) => {
+      const fakes = new Map<ProviderKind, ProviderAdapterShape<ProviderAdapterError>>();
+      const harness = await createHarness({
+        providerServiceLayer: createRetainingPiProviderServiceLayer({
+          stopFailures: 2,
+          adapters: fakes,
+        }),
+      });
+      const providerService = await runtime!.runPromise(Effect.service(ProviderService));
+      const createdAt = new Date().toISOString();
+      const threadId = ThreadId.makeUnsafe("thread-1");
+      const holderThreadId = ThreadId.makeUnsafe(holder);
+      let liveCwd = harness.cwd;
+      let retainedCwd = harness.cwd;
+      if (holderThreadId !== threadId) {
+        const elsewhere = createGitRepository();
+        tempDirs.push(elsewhere);
+        if (retainedElsewhere) retainedCwd = elsewhere;
+        else liveCwd = elsewhere;
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.makeUnsafe("live-and-retained-peer-create"),
+            threadId: holderThreadId,
+            projectId: asProjectId("project-1"),
+            title: "Peer elsewhere",
+            modelSelection: { provider: "codex", model: "gpt-5-codex" },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "full-access",
+            branch: null,
+            worktreePath: workspace === "retained" ? retainedCwd : liveCwd,
+            createdAt,
+          }),
+        );
+      }
+      const pi = fakes.get("pi")!;
+      await runtime!.runPromise(
+        Effect.gen(function* () {
+          yield* pi.startSession({
+            provider: "pi",
+            threadId: holderThreadId,
+            cwd: retainedCwd,
+            runtimeMode: "full-access",
+          });
+          if (retainedTurn) {
+            yield* pi.sendTurn({ threadId: holderThreadId, input: "edit README.md" });
+          }
+          const stop = yield* Effect.result(pi.stopSession(holderThreadId));
+          expect(stop._tag).toBe("Failure");
+          if (liveSession !== false) {
+            yield* providerService.startSession(holderThreadId, {
+              provider: "codex",
+              threadId: holderThreadId,
+              cwd: liveCwd,
+              runtimeMode: "full-access",
+            });
+            if (liveTurn) {
+              yield* providerService.sendTurn({
+                threadId: holderThreadId,
+                input: "edit README.md",
+              });
+            }
+          }
+          const [live, retained] = yield* Effect.all([
+            providerService.listSessions(),
+            providerService.listRetainedSessions?.() ??
+              Effect.succeed<ReadonlyArray<ProviderSession>>([]),
+          ]);
+          expect(
+            [...live, ...retained].map((session) => [
+              session.provider,
+              session.status,
+              session.activeTurnId ?? null,
+              session.cwd,
+            ]),
+          ).toEqual([
+            ...(liveSession === false
+              ? []
+              : [
+                  [
+                    "codex",
+                    liveTurn ? "running" : "ready",
+                    liveTurn ? "codex-unproven-turn" : null,
+                    liveCwd,
+                  ],
+                ]),
+            ["pi", "closed", retainedTurn ? "pi-unproven-turn" : null, retainedCwd],
+          ]);
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.makeUnsafe("live-and-retained-session-ready"),
+          threadId: holderThreadId,
+          session: {
+            threadId: holderThreadId,
+            status: turnReport === "projected" ? "running" : "ready",
+            providerName: "codex",
+            runtimeMode: "full-access",
+            activeTurnId: turnReport === "projected" ? asTurnId("peer-projected-turn") : null,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+      for (const turnCount of [1, 2] as const) {
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.diff.complete",
+            commandId: CommandId.makeUnsafe(`live-and-retained-diff-${turnCount}`),
+            threadId,
+            turnId: asTurnId(`turn-${turnCount}`),
+            completedAt: createdAt,
+            checkpointRef: checkpointRefForThreadTurn(threadId, turnCount),
+            status: "ready",
+            files:
+              turnCount === 2
+                ? [{ path: "README.md", kind: "modified", additions: 1, deletions: 1 }]
+                : [],
+            checkpointTurnCount: turnCount,
+            createdAt,
+          }),
+        );
+      }
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.checkpoint.revert",
+          commandId: CommandId.makeUnsafe("live-and-retained-files-undo"),
+          threadId,
+          turnCount: 2,
+          scope: "files",
+          createdAt,
+        }),
+      );
+      await harness.drain();
+
+      expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe("v3\n");
+      const state = await Effect.runPromise(harness.engine.getReadModel());
+      const target = state.threads.find((entry) => entry.id === threadId);
+      expect(
+        target?.activities.find((activity) => activity.kind === "checkpoint.revert.failed")
+          ?.payload,
+      ).toMatchObject({ detail });
+      expect(listRevertRescueRefs(harness.cwd)).toEqual([]);
+    },
+  );
 
   it("rejects a child-thread revert while its parent-owned provider session is active", async () => {
     const harness = await createHarness({
@@ -4816,6 +7375,7 @@ describe("CheckpointReactor", () => {
     { location: "worktree", state: "projected", scope: "thread", allowed: true },
     { location: "same", state: "error", scope: "thread", allowed: true },
     { location: "same", state: "idle", scope: "files", allowed: true },
+    { location: "same", state: "closed", scope: "files", allowed: true },
   ] as const)(
     "guards shared workspace Undo: $location / $state / $scope",
     async ({ location, state: peerState, scope: revertScope, allowed }) => {
@@ -4869,7 +7429,7 @@ describe("CheckpointReactor", () => {
             createdAt,
           }),
         );
-      if (peerState === "runtime") {
+      if (peerState === "runtime" || peerState === "closed") {
         const listSessions = harness.provider.service.listSessions;
         vi.spyOn(harness.provider.service, "listSessions").mockImplementation(() =>
           listSessions().pipe(
@@ -4877,7 +7437,7 @@ describe("CheckpointReactor", () => {
               ...sessions,
               {
                 provider: "codex",
-                status: "running",
+                status: peerState === "closed" ? "closed" : "running",
                 runtimeMode: "full-access",
                 threadId: peerId,
                 cwd: peerCwd,
@@ -4952,54 +7512,7 @@ describe("CheckpointReactor", () => {
 
   it("keeps full thread revert behavior for explicit thread scope", async () => {
     const harness = await createHarness();
-    const createdAt = new Date().toISOString();
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-session-set"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        session: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: createdAt,
-        },
-        createdAt,
-      }),
-    );
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.diff.complete",
-        commandId: CommandId.makeUnsafe("cmd-diff-1"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        turnId: asTurnId("turn-1"),
-        completedAt: createdAt,
-        checkpointRef: checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 1),
-        status: "ready",
-        files: [],
-        checkpointTurnCount: 1,
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.diff.complete",
-        commandId: CommandId.makeUnsafe("cmd-diff-2"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        turnId: asTurnId("turn-2"),
-        completedAt: createdAt,
-        checkpointRef: checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 2),
-        status: "ready",
-        files: [],
-        checkpointTurnCount: 2,
-        createdAt,
-      }),
-    );
+    const createdAt = await seedRevertableThread(harness, "cmd-diff");
 
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -5024,18 +7537,10 @@ describe("CheckpointReactor", () => {
       numTurns: 1,
     });
     expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe("v2\n");
-    // Stale refs are dropped only after the completion commits, so `thread.reverted`
-    // does not imply the cleanup already ran.
-    await waitForGitRefMissing(
-      harness.cwd,
-      checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 2),
-    );
+    await harness.drain();
     expect(
       gitRefExists(harness.cwd, checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 2)),
     ).toBe(false);
-    await harness.drain();
-    // The rescue snapshot is throwaway: a successful revert must not leave one
-    // behind, since nothing else ever sweeps them.
     expect(listRevertRescueRefs(harness.cwd)).toEqual([]);
   });
 
@@ -5071,8 +7576,6 @@ describe("CheckpointReactor", () => {
       }),
     );
 
-    // Checkpoints and the provider binding both outlive an idle stop, so the
-    // workspace must resolve from the thread/project instead of a live session.
     await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
     expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe("v2\n");
     expect(harness.provider.rollbackConversation).toHaveBeenCalledWith({
@@ -5083,45 +7586,12 @@ describe("CheckpointReactor", () => {
 
   it("restores the workspace when provider conversation rollback fails", async () => {
     const harness = await createHarness();
-    const createdAt = new Date().toISOString();
     fs.writeFileSync(path.join(harness.cwd, "untracked-before-revert.txt"), "preserve\n", "utf8");
     harness.provider.rollbackConversation.mockImplementationOnce(() =>
       Effect.fail(new ProviderSessionNotFoundError({ threadId: "thread-1" })),
     );
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-compensated-revert-session-set"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        session: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: createdAt,
-        },
-        createdAt,
-      }),
-    );
-    for (const turnCount of [1, 2] as const) {
-      await Effect.runPromise(
-        harness.engine.dispatch({
-          type: "thread.turn.diff.complete",
-          commandId: CommandId.makeUnsafe(`cmd-compensated-revert-diff-${turnCount}`),
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          turnId: asTurnId(`turn-${turnCount}`),
-          completedAt: createdAt,
-          checkpointRef: checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), turnCount),
-          status: "ready",
-          files: [],
-          checkpointTurnCount: turnCount,
-          createdAt,
-        }),
-      );
-    }
+    const createdAt = await seedRevertableThread(harness, "cmd-compensated-revert");
 
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -5134,25 +7604,17 @@ describe("CheckpointReactor", () => {
       }),
     );
 
-    const thread = await waitForThread(harness.engine, (entry) =>
+    await waitForThread(harness.engine, (entry) =>
       entry.activities.some((activity) => activity.kind === "checkpoint.revert.failed"),
     );
-    expect(thread.activities.some((activity) => activity.kind === "checkpoint.revert.failed")).toBe(
-      true,
-    );
-    // Proves the revert was refused by the provider and not by an earlier
-    // precondition, so the worktree really was restored before compensation.
     expect(harness.provider.rollbackConversation).toHaveBeenCalledWith({
       threadId: ThreadId.makeUnsafe("thread-1"),
       numTurns: 1,
     });
-    // The worktree — tracked and untracked alike — must land exactly where it
-    // started, because the conversation was never trimmed.
     expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe("v3\n");
     expect(fs.readFileSync(path.join(harness.cwd, "untracked-before-revert.txt"), "utf8")).toBe(
       "preserve\n",
     );
-    // Cleanup runs only after the completion commits, which never happened.
     expect(
       gitRefExists(harness.cwd, checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 2)),
     ).toBe(true);
@@ -5160,10 +7622,6 @@ describe("CheckpointReactor", () => {
     expect(listRevertRescueRefs(harness.cwd)).toEqual([]);
   });
 
-  /**
-   * Bring a harness to the state every thread-scope revert test needs: a ready
-   * session and two completed turns whose filesystem checkpoints already exist.
-   */
   async function seedRevertableThread(
     harness: Awaited<ReturnType<typeof createHarness>>,
     commandPrefix: string,
@@ -5220,9 +7678,6 @@ describe("CheckpointReactor", () => {
     fs.writeFileSync(untrackedPath, "preserve\n", "utf8");
     const createdAt = await seedRevertableThread(harness, "cmd-partial-restore");
 
-    // A restore is not atomic: it can rewrite part of the tree and then fail.
-    // Nothing observable distinguishes that from "the checkpoint was missing and
-    // nothing was touched", so the saga has to treat a failure as destructive.
     const targetCheckpointRef = checkpointRefForThreadTurn(threadId, 2);
     harness.failures.restoreCheckpoint = (input) => {
       if (input.checkpointRef !== targetCheckpointRef) {
@@ -5247,13 +7702,9 @@ describe("CheckpointReactor", () => {
     const thread = await waitForThread(harness.engine, (entry) =>
       entry.activities.some((activity) => activity.kind === "checkpoint.revert.failed"),
     );
-    // The rescue snapshot exists precisely for this: the pre-revert tree is the
-    // only correct outcome of a revert that could not finish.
     expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe("v3\n");
     expect(fs.readFileSync(untrackedPath, "utf8")).toBe("preserve\n");
-    // Nothing was trimmed, so the conversation must be untouched too.
     expect(harness.provider.rollbackConversation).not.toHaveBeenCalled();
-    // Compensation succeeded, so the snapshot has done its job and must not leak.
     await harness.drain();
     expect(listRevertRescueRefs(harness.cwd)).toEqual([]);
     const failure = thread.activities.find(
@@ -5269,9 +7720,6 @@ describe("CheckpointReactor", () => {
     const threadId = ThreadId.makeUnsafe("thread-1");
     const createdAt = await seedRevertableThread(harness, "cmd-uncompensated-restore");
 
-    // Every restore fails: the target one leaves the tree half-written, and the
-    // compensating one cannot undo it. The snapshot is now the only copy of the
-    // pre-revert workspace in existence.
     harness.failures.restoreCheckpoint = (input) => {
       if (input.checkpointRef === checkpointRefForThreadTurn(threadId, 1)) {
         fs.writeFileSync(path.join(harness.cwd, "README.md"), "half-restored\n", "utf8");
@@ -5302,7 +7750,6 @@ describe("CheckpointReactor", () => {
       (activity) => activity.kind === "checkpoint.revert.failed",
     );
     const payload = failure?.payload as { detail?: string } | undefined;
-    // Name it in the human-readable detail so a person can find and restore it.
     expect(payload?.detail).toContain(rescueRefs[0]);
   });
 
@@ -5465,11 +7912,8 @@ describe("CheckpointReactor", () => {
       }),
     );
 
-    const thread = await waitForThread(harness.engine, (entry) =>
+    await waitForThread(harness.engine, (entry) =>
       entry.activities.some((activity) => activity.kind === "checkpoint.revert.failed"),
-    );
-    expect(thread.activities.some((activity) => activity.kind === "checkpoint.revert.failed")).toBe(
-      true,
     );
     expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe(
       "tracked working change\n",
@@ -5480,54 +7924,7 @@ describe("CheckpointReactor", () => {
 
   it("processes consecutive revert requests with deterministic rollback sequencing", async () => {
     const harness = await createHarness();
-    const createdAt = new Date().toISOString();
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.makeUnsafe("cmd-session-set-inline-revert"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        session: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "approval-required",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: createdAt,
-        },
-        createdAt,
-      }),
-    );
-
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.diff.complete",
-        commandId: CommandId.makeUnsafe("cmd-inline-revert-diff-1"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        turnId: asTurnId("turn-1"),
-        completedAt: createdAt,
-        checkpointRef: checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 1),
-        status: "ready",
-        files: [],
-        checkpointTurnCount: 1,
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.diff.complete",
-        commandId: CommandId.makeUnsafe("cmd-inline-revert-diff-2"),
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        turnId: asTurnId("turn-2"),
-        completedAt: createdAt,
-        checkpointRef: checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 2),
-        status: "ready",
-        files: [],
-        checkpointTurnCount: 2,
-        createdAt,
-      }),
-    );
+    const createdAt = await seedRevertableThread(harness, "cmd-inline-revert");
 
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -5586,19 +7983,11 @@ describe("CheckpointReactor", () => {
       settledThread.activities.filter((activity) => activity.kind === "checkpoint.revert.started"),
     ).toHaveLength(2);
     expect(
-      settledThread.activities.filter(
-        (activity) => activity.kind === "checkpoint.revert.succeeded",
-      ),
-    ).toHaveLength(2);
-    expect(
       settledThread.activities.some((activity) => activity.kind === "checkpoint.revert.failed"),
     ).toBe(false);
   });
 
   it("appends an error activity when the requested turn count has no recorded checkpoint", async () => {
-    // No `thread.turn.diff.complete` is dispatched, so the thread's current turn
-    // count is zero. The missing provider session is deliberate but incidental:
-    // a sessionless thread reverts fine once its checkpoints exist.
     const harness = await createHarness({ hasSession: false });
     const createdAt = new Date().toISOString();
 

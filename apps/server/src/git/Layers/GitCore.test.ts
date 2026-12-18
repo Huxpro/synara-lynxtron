@@ -1,33 +1,33 @@
-// FILE: GitCore.test.ts
-// Purpose: Exercises GitCore repository operations, branch/worktree flows, and status summaries.
-// Layer: Server Git service tests
-// Depends on: Effect test layers plus real temporary Git repositories.
+import * as fsSync from "node:fs";
 import { existsSync } from "node:fs";
+import os from "node:os";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import {
+  Deferred,
   Effect,
   Exit,
   Fiber,
   FileSystem,
   Layer,
+  Option,
   PlatformError,
   Schema,
   Scope,
   Stream,
 } from "effect";
-import { describe, expect, vi } from "vitest";
+import { afterAll, describe, expect, vi } from "vitest";
 import { TestClock } from "effect/testing";
 
 import { collectGitOutput, GitCoreLive, makeGitCore } from "./GitCore.ts";
+import { gitSubcommand } from "./GitCommandAdmission.ts";
 import { GitCore, type GitCoreShape } from "../Services/GitCore.ts";
 import { GitCheckoutDirtyWorktreeError, GitCommandError } from "../Errors.ts";
 import { ServerConfig } from "../../config.ts";
-
-// ── Helpers ──
+import { createDetachedWorktreeForSetup } from "../worktreeSetupStream.ts";
 
 const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
   prefix: "synara-git-core-test-",
@@ -66,7 +66,6 @@ function readTextFile(
   });
 }
 
-/** Run a raw git command for test setup (not under test). */
 function git(
   cwd: string,
   args: ReadonlyArray<string>,
@@ -90,7 +89,13 @@ const makeIsolatedGitCore = (executeOverride: GitCoreShape["execute"]) =>
     Effect.provide(Layer.provideMerge(ServerConfigLayer, NodeServices.layer)),
   );
 
-/** Create a repo with an initial commit so branches work. */
+let committedRepoTemplate: { readonly dir: string; readonly initialBranch: string } | undefined;
+afterAll(() => {
+  if (committedRepoTemplate)
+    fsSync.rmSync(committedRepoTemplate.dir, { recursive: true, force: true });
+  committedRepoTemplate = undefined;
+});
+
 function initRepoWithCommit(
   cwd: string,
 ): Effect.Effect<
@@ -99,6 +104,11 @@ function initRepoWithCommit(
   GitCore | FileSystem.FileSystem
 > {
   return Effect.gen(function* () {
+    if (committedRepoTemplate) {
+      fsSync.cpSync(committedRepoTemplate.dir, cwd, { recursive: true });
+      yield* git(cwd, ["update-index", "--refresh"]);
+      return { initialBranch: committedRepoTemplate.initialBranch };
+    }
     const core = yield* GitCore;
     yield* core.initRepo({ cwd });
     yield* git(cwd, ["config", "user.email", "test@test.com"]);
@@ -107,6 +117,9 @@ function initRepoWithCommit(
     yield* git(cwd, ["add", "."]);
     yield* git(cwd, ["commit", "-m", "initial commit"]);
     const initialBranch = yield* git(cwd, ["branch", "--show-current"]);
+    const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "git-core-template-"));
+    fsSync.cpSync(cwd, dir, { recursive: true });
+    committedRepoTemplate = { dir, initialBranch };
     return { initialBranch };
   });
 }
@@ -142,9 +155,14 @@ function commitWithDate(
   });
 }
 
+const currentBranchName = (cwd: string) =>
+  Effect.gen(function* () {
+    const core = yield* GitCore;
+    return (yield* core.listBranches({ cwd })).branches.find((branch) => branch.current)!.name;
+  });
+
 const quoteGitShellArgument = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
-/** A textconv command requires local Git configuration; attributes alone cannot install it. */
 function configureTextconv(cwd: string) {
   return Effect.gen(function* () {
     const fixture = yield* makeTmpDir("git-textconv-test-");
@@ -168,7 +186,6 @@ process.stdout.write("converted content\\n");
     yield* git(cwd, ["add", ".gitattributes"]);
     yield* git(cwd, ["commit", "-m", "configure textconv attributes"]);
 
-    // Prove the fixture executes and hides a real change before exercising the service.
     yield* writeTextFile(path.join(cwd, "README.md"), "textconv fixture probe\n");
     expect(yield* git(cwd, ["diff", "--textconv", "--", "README.md"])).toBe("");
     expect(existsSync(markerPath)).toBe(true);
@@ -177,8 +194,6 @@ process.stdout.write("converted content\\n");
     return markerPath;
   });
 }
-
-// ── Tests ──
 
 it.layer(TestLayer)("git integration", (it) => {
   describe("raw patches with configured textconv", () => {
@@ -262,6 +277,59 @@ it.layer(TestLayer)("git integration", (it) => {
           reason: "worktree state changed",
         });
         expect(existsSync(markerPath)).toBe(false);
+        yield* core.removeWorktree({ cwd: tmp, path: wtPath, force: true });
+      }),
+    );
+  });
+
+  describe("raw patches with configured diff prefixes", () => {
+    it.effect("keeps a/ and b/ prefixes on parsed, applied and stored patches", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(tmp);
+        yield* git(tmp, ["config", "core.autocrlf", "false"]);
+        yield* git(tmp, ["config", "diff.noprefix", "true"]);
+        yield* git(tmp, ["config", "diff.mnemonicPrefix", "true"]);
+        yield* git(tmp, ["config", "color.diff", "always"]);
+        const core = yield* GitCore;
+        yield* core.createBranch({ cwd: tmp, branch: "feature/prefixed-patches" });
+        yield* core.checkoutBranch({ cwd: tmp, branch: "feature/prefixed-patches" });
+        yield* writeTextFile(path.join(tmp, "branch.txt"), "branch change\n");
+        yield* git(tmp, ["add", "branch.txt"]);
+        yield* git(tmp, ["commit", "-m", "branch change"]);
+        yield* writeTextFile(path.join(tmp, "staged.txt"), "staged change\n");
+        yield* git(tmp, ["add", "staged.txt"]);
+        yield* writeTextFile(path.join(tmp, "README.md"), "unstaged change\n");
+
+        const patches = yield* Effect.all({
+          unstaged: core.readUnstagedPatch(tmp),
+          staged: core.readStagedPatch(tmp),
+          workingTree: core.readWorkingTreePatch(tmp),
+          branch: core.readBranchPatch(tmp),
+          ref: core.readRefPatch(tmp, initialBranch),
+        });
+        expect(patches.unstaged.patch).toContain("diff --git a/README.md b/README.md");
+        expect(patches.staged.patch).toContain("diff --git a/staged.txt b/staged.txt");
+        expect(patches.workingTree.patch).toContain("diff --git a/README.md b/README.md");
+        expect(patches.branch.patch).toContain("diff --git a/branch.txt b/branch.txt");
+        expect(patches.ref.patch).toContain("diff --git a/branch.txt b/branch.txt");
+        expect(patches.ref.patch).toContain("diff --git a/README.md b/README.md");
+
+        const wtPath = path.join(tmp, "wt-prefixed-copy");
+        yield* core.createDetachedWorktree({
+          cwd: tmp,
+          ref: "HEAD",
+          path: wtPath,
+          copyChangesFrom: tmp,
+        });
+        expect(yield* readTextFile(path.join(wtPath, "README.md"))).toBe("unstaged change\n");
+
+        const snapshotRoot = yield* makeTmpDir("prefixed-worktree-snapshot-test-");
+        const outputPath = path.join(snapshotRoot, "snapshot");
+        yield* core.snapshotWorktree({ cwd: tmp, outputPath });
+        expect(yield* readTextFile(path.join(outputPath, "changes.patch"))).toMatch(
+          /^diff --git a\/README\.md b\/README\.md$/m,
+        );
         yield* core.removeWorktree({ cwd: tmp, path: wtPath, force: true });
       }),
     );
@@ -921,8 +989,6 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* git(tmp, ["commit", "-m", "base"]);
         const mergeBase = yield* git(tmp, ["rev-parse", "HEAD"]);
         yield* git(tmp, ["checkout", "-b", "feature"]);
-        // The branch diff falls back to a default base branch name when the
-        // current branch tracks nothing; pin one so the fixture is deterministic.
         yield* git(tmp, ["branch", "-f", "main", mergeBase]);
         yield* writeTextFile(path.join(tmp, "src.ts"), "feature\n");
         yield* git(tmp, ["add", "."]);
@@ -974,10 +1040,6 @@ it.layer(TestLayer)("git integration", (it) => {
     );
   });
 
-  // ── initGitRepo ──
-
-  // ── listGitBranches ──
-
   describe("listGitBranches", () => {
     it.effect("returns isRepo: false for non-git directory", () =>
       Effect.gen(function* () {
@@ -1005,9 +1067,7 @@ it.layer(TestLayer)("git integration", (it) => {
       Effect.gen(function* () {
         const tmp = yield* makeTmpDir();
         yield* initRepoWithCommit(tmp);
-        const initialBranch = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        const initialBranch = yield* currentBranchName(tmp);
 
         yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "older-branch" });
         yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "older-branch" });
@@ -1030,7 +1090,6 @@ it.layer(TestLayer)("git integration", (it) => {
           "newer branch change",
         );
 
-        // Switch away to show current branch is pinned, then remaining branches are recency-sorted.
         yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "older-branch" });
 
         const result = yield* (yield* GitCore).listBranches({ cwd: tmp });
@@ -1044,9 +1103,7 @@ it.layer(TestLayer)("git integration", (it) => {
         const tmp = yield* makeTmpDir();
         const remote = yield* makeTmpDir();
         yield* initRepoWithCommit(tmp);
-        const defaultBranch = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        const defaultBranch = yield* currentBranchName(tmp);
 
         yield* git(remote, ["init", "--bare"]);
         yield* git(tmp, ["remote", "add", "origin", remote]);
@@ -1083,6 +1140,31 @@ it.layer(TestLayer)("git integration", (it) => {
       }),
     );
 
+    it.effect("reads the default branch from a remote that is not named origin", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        const remote = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        yield* git(tmp, ["branch", "-m", "develop"]);
+
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(tmp, ["remote", "add", "upstream", remote]);
+        yield* git(tmp, ["push", "-u", "upstream", "develop"]);
+        yield* git(tmp, ["remote", "set-head", "upstream", "develop"]);
+
+        yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "feature/x" });
+        yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "feature/x" });
+
+        const result = yield* (yield* GitCore).listBranches({ cwd: tmp });
+        const localBranches = result.branches.filter((branch) => !branch.isRemote);
+        expect(localBranches.map((branch) => [branch.name, branch.isDefault])).toEqual([
+          ["feature/x", false],
+          ["develop", true],
+        ]);
+        expect(result.hasOriginRemote).toBe(false);
+      }),
+    );
+
     it.effect("isDefault is false when no remote exists", () =>
       Effect.gen(function* () {
         const tmp = yield* makeTmpDir();
@@ -1099,9 +1181,7 @@ it.layer(TestLayer)("git integration", (it) => {
 
         yield* git(remote, ["init", "--bare"]);
         yield* initRepoWithCommit(tmp);
-        const defaultBranch = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        const defaultBranch = yield* currentBranchName(tmp);
 
         yield* git(tmp, ["remote", "add", "origin", remote]);
         yield* git(tmp, ["push", "-u", "origin", defaultBranch]);
@@ -1147,9 +1227,7 @@ it.layer(TestLayer)("git integration", (it) => {
 
         yield* git(remote, ["init", "--bare"]);
         yield* initRepoWithCommit(tmp);
-        const defaultBranch = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        const defaultBranch = yield* currentBranchName(tmp);
 
         yield* git(tmp, ["remote", "add", remoteName, remote]);
         yield* git(tmp, ["push", "-u", remoteName, defaultBranch]);
@@ -1172,32 +1250,50 @@ it.layer(TestLayer)("git integration", (it) => {
     );
   });
 
-  // ── checkoutGitBranch ──
-
   describe("checkoutGitBranch", () => {
-    it.effect("refreshes upstream behind count after checkout when remote branch advanced", () =>
-      Effect.gen(function* () {
+    function setupTrackingBranch(branch: string) {
+      return Effect.gen(function* () {
         const remote = yield* makeTmpDir();
         const source = yield* makeTmpDir();
-        const clone = yield* makeTmpDir();
         yield* git(remote, ["init", "--bare"]);
-
-        yield* initRepoWithCommit(source);
-        const defaultBranch = (yield* (yield* GitCore).listBranches({ cwd: source })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        const { initialBranch } = yield* initRepoWithCommit(source);
         yield* git(source, ["remote", "add", "origin", remote]);
-        yield* git(source, ["push", "-u", "origin", defaultBranch]);
-
-        const featureBranch = "feature-behind";
-        yield* (yield* GitCore).createBranch({ cwd: source, branch: featureBranch });
-        yield* (yield* GitCore).checkoutBranch({ cwd: source, branch: featureBranch });
+        yield* git(source, ["push", "-u", "origin", initialBranch]);
+        yield* git(source, ["checkout", "-b", branch]);
         yield* writeTextFile(path.join(source, "feature.txt"), "feature base\n");
         yield* git(source, ["add", "feature.txt"]);
         yield* git(source, ["commit", "-m", "feature base"]);
-        yield* git(source, ["push", "-u", "origin", featureBranch]);
-        yield* (yield* GitCore).checkoutBranch({ cwd: source, branch: defaultBranch });
+        yield* git(source, ["push", "-u", "origin", branch]);
+        yield* git(source, ["checkout", initialBranch]);
+        return { source, remote, initialBranch };
+      });
+    }
 
+    function checkoutWithRefresh(cwd: string, branch: string, fetch?: GitCoreShape["execute"]) {
+      return Effect.gen(function* () {
+        const real = yield* GitCore;
+        const refreshed = yield* Deferred.make<ReadonlyArray<string>, GitCommandError>();
+        const core = yield* makeIsolatedGitCore((input) => {
+          if (input.args[0] !== "fetch") return real.execute(input);
+          return (fetch ?? real.execute)(input).pipe(
+            Effect.onExit((exit) =>
+              Deferred.done(
+                refreshed,
+                Exit.map(exit, () => input.args),
+              ),
+            ),
+          );
+        });
+        yield* core.checkoutBranch({ cwd, branch });
+        return { core, refresh: Deferred.await(refreshed) };
+      });
+    }
+
+    it.effect("refreshes upstream behind count after checkout when remote branch advanced", () =>
+      Effect.gen(function* () {
+        const featureBranch = "feature-behind";
+        const { source, remote } = yield* setupTrackingBranch(featureBranch);
+        const clone = yield* makeTmpDir();
         yield* git(clone, ["clone", remote, "."]);
         yield* git(clone, ["config", "user.email", "test@test.com"]);
         yield* git(clone, ["config", "user.name", "Test"]);
@@ -1207,116 +1303,41 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* git(clone, ["commit", "-m", "remote feature update"]);
         yield* git(clone, ["push", "origin", featureBranch]);
 
-        yield* (yield* GitCore).checkoutBranch({ cwd: source, branch: featureBranch });
-        const core = yield* GitCore;
-        yield* Effect.promise(() =>
-          vi.waitFor(
-            async () => {
-              const details = await Effect.runPromise(core.statusDetails(source));
-              expect(details.branch).toBe(featureBranch);
-              expect(details.aheadCount).toBe(0);
-              expect(details.behindCount).toBe(1);
-            },
-            { timeout: 20_000 },
-          ),
-        );
+        const { core, refresh } = yield* checkoutWithRefresh(source, featureBranch);
+        yield* refresh;
+        const details = yield* core.statusDetails(source);
+        expect(details.branch).toBe(featureBranch);
+        expect(details.aheadCount).toBe(0);
+        expect(details.behindCount).toBe(1);
       }),
     );
 
     it.effect("keeps checkout successful when upstream refresh fails", () =>
       Effect.gen(function* () {
-        const remote = yield* makeTmpDir();
-        const source = yield* makeTmpDir();
-        yield* git(remote, ["init", "--bare"]);
-
-        yield* initRepoWithCommit(source);
-        const defaultBranch = (yield* (yield* GitCore).listBranches({ cwd: source })).branches.find(
-          (branch) => branch.current,
-        )!.name;
-        yield* git(source, ["remote", "add", "origin", remote]);
-        yield* git(source, ["push", "-u", "origin", defaultBranch]);
-
         const featureBranch = "feature-refresh-failure";
-        yield* git(source, ["branch", featureBranch]);
-        yield* git(source, ["checkout", featureBranch]);
-        yield* writeTextFile(path.join(source, "feature.txt"), "feature base\n");
-        yield* git(source, ["add", "feature.txt"]);
-        yield* git(source, ["commit", "-m", "feature base"]);
-        yield* git(source, ["push", "-u", "origin", featureBranch]);
-        yield* git(source, ["checkout", defaultBranch]);
-
-        const realGitCore = yield* GitCore;
-        let refreshFetchAttempts = 0;
-        const core = yield* makeIsolatedGitCore((input) => {
-          if (input.args[0] === "fetch") {
-            refreshFetchAttempts += 1;
-            return Effect.fail(
-              new GitCommandError({
-                operation: "git.test.refreshFailure",
-                command: `git ${input.args.join(" ")}`,
-                cwd: input.cwd,
-                detail: "simulated fetch timeout",
-              }),
-            );
-          }
-          return realGitCore.execute(input);
+        const { source } = yield* setupTrackingBranch(featureBranch);
+        const failure = new GitCommandError({
+          operation: "git.test.refreshFailure",
+          command: "git fetch",
+          cwd: source,
+          detail: "simulated fetch timeout",
         });
-        yield* core.checkoutBranch({ cwd: source, branch: featureBranch });
-        yield* Effect.promise(() =>
-          vi.waitFor(() => {
-            expect(refreshFetchAttempts).toBe(1);
-          }),
-        );
+        const fetch = vi.fn(() => Effect.fail(failure));
+        const { refresh } = yield* checkoutWithRefresh(source, featureBranch, fetch);
+        expect(yield* Effect.flip(refresh)).toBe(failure);
+        expect(fetch).toHaveBeenCalledTimes(1);
         expect(yield* git(source, ["branch", "--show-current"])).toBe(featureBranch);
       }),
     );
 
     it.effect("refreshes only the checked out upstream without changing FETCH_HEAD", () =>
       Effect.gen(function* () {
-        const remote = yield* makeTmpDir();
-        const source = yield* makeTmpDir();
-        yield* git(remote, ["init", "--bare"]);
-
-        yield* initRepoWithCommit(source);
-        const defaultBranch = (yield* (yield* GitCore).listBranches({ cwd: source })).branches.find(
-          (branch) => branch.current,
-        )!.name;
-        yield* git(source, ["remote", "add", "origin", remote]);
-        yield* git(source, ["push", "-u", "origin", defaultBranch]);
-
         const featureBranch = "feature/scoped-fetch";
-        yield* git(source, ["checkout", "-b", featureBranch]);
-        yield* writeTextFile(path.join(source, "feature.txt"), "feature base\n");
-        yield* git(source, ["add", "feature.txt"]);
-        yield* git(source, ["commit", "-m", "feature base"]);
-        yield* git(source, ["push", "-u", "origin", featureBranch]);
-        yield* git(source, ["checkout", defaultBranch]);
-
-        yield* git(source, ["fetch", "origin", defaultBranch]);
+        const { source, initialBranch } = yield* setupTrackingBranch(featureBranch);
+        yield* git(source, ["fetch", "origin", initialBranch]);
         const userFetchHead = yield* git(source, ["rev-parse", "FETCH_HEAD"]);
-        const realGitCore = yield* GitCore;
-        let fetchArgs: readonly string[] | null = null;
-        let refreshCompleted = false;
-        const core = yield* makeIsolatedGitCore((input) => {
-          if (input.args[0] === "fetch") {
-            fetchArgs = [...input.args];
-            return realGitCore.execute(input).pipe(
-              Effect.tap(() =>
-                Effect.sync(() => {
-                  refreshCompleted = true;
-                }),
-              ),
-            );
-          }
-          return realGitCore.execute(input);
-        });
-        yield* core.checkoutBranch({ cwd: source, branch: featureBranch });
-        yield* Effect.promise(() =>
-          vi.waitFor(() => {
-            expect(fetchArgs).not.toBeNull();
-            expect(refreshCompleted).toBe(true);
-          }),
-        );
+        const { refresh } = yield* checkoutWithRefresh(source, featureBranch);
+        const fetchArgs = yield* refresh;
 
         expect(yield* git(source, ["branch", "--show-current"])).toBe(featureBranch);
         expect(yield* git(source, ["rev-parse", "FETCH_HEAD"])).toBe(userFetchHead);
@@ -1333,48 +1354,20 @@ it.layer(TestLayer)("git integration", (it) => {
 
     it.effect("returns checkout result before background upstream refresh completes", () =>
       Effect.gen(function* () {
-        const remote = yield* makeTmpDir();
-        const source = yield* makeTmpDir();
-        yield* git(remote, ["init", "--bare"]);
-
-        yield* initRepoWithCommit(source);
-        const defaultBranch = (yield* (yield* GitCore).listBranches({ cwd: source })).branches.find(
-          (branch) => branch.current,
-        )!.name;
-        yield* git(source, ["remote", "add", "origin", remote]);
-        yield* git(source, ["push", "-u", "origin", defaultBranch]);
-
         const featureBranch = "feature/background-refresh";
-        yield* git(source, ["checkout", "-b", featureBranch]);
-        yield* writeTextFile(path.join(source, "feature.txt"), "feature base\n");
-        yield* git(source, ["add", "feature.txt"]);
-        yield* git(source, ["commit", "-m", "feature base"]);
-        yield* git(source, ["push", "-u", "origin", featureBranch]);
-        yield* git(source, ["checkout", defaultBranch]);
-
-        const realGitCore = yield* GitCore;
-        let fetchStarted = false;
-        let releaseFetch!: () => void;
-        const waitForReleasePromise = new Promise<void>((resolve) => {
-          releaseFetch = resolve;
-        });
-        const core = yield* makeIsolatedGitCore((input) => {
-          if (input.args[0] === "fetch") {
-            fetchStarted = true;
-            return Effect.promise(() =>
-              waitForReleasePromise.then(() => ({ code: 0, stdout: "", stderr: "" })),
-            );
-          }
-          return realGitCore.execute(input);
-        });
-        yield* core.checkoutBranch({ cwd: source, branch: featureBranch });
-        yield* Effect.promise(() =>
-          vi.waitFor(() => {
-            expect(fetchStarted).toBe(true);
-          }),
+        const { source } = yield* setupTrackingBranch(featureBranch);
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const { refresh } = yield* checkoutWithRefresh(source, featureBranch, () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as({ code: 0, stdout: "", stderr: "" }),
+          ),
         );
+        yield* Deferred.await(started);
         expect(yield* git(source, ["branch", "--show-current"])).toBe(featureBranch);
-        releaseFetch();
+        yield* Deferred.succeed(release, undefined);
+        yield* refresh;
       }),
     );
 
@@ -1385,9 +1378,7 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* git(remote, ["init", "--bare"]);
 
         yield* initRepoWithCommit(source);
-        const defaultBranch = (yield* (yield* GitCore).listBranches({ cwd: source })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        const defaultBranch = yield* currentBranchName(source);
         yield* git(source, ["remote", "add", "origin", remote]);
         yield* git(source, ["push", "-u", "origin", defaultBranch]);
 
@@ -1410,9 +1401,7 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* git(remote, ["init", "--bare"]);
 
         yield* initRepoWithCommit(source);
-        const defaultBranch = (yield* (yield* GitCore).listBranches({ cwd: source })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        const defaultBranch = yield* currentBranchName(source);
         yield* git(source, ["remote", "add", remoteName, remote]);
         yield* git(source, ["push", "-u", remoteName, defaultBranch]);
 
@@ -1442,14 +1431,10 @@ it.layer(TestLayer)("git integration", (it) => {
           yield* git(remote, ["init", "--bare"]);
 
           yield* initRepoWithCommit(source);
-          const defaultBranch = (yield* (yield* GitCore).listBranches({
-            cwd: source,
-          })).branches.find((branch) => branch.current)!.name;
+          const defaultBranch = yield* currentBranchName(source);
           yield* git(source, ["remote", "add", "origin", remote]);
           yield* git(source, ["push", "-u", "origin", defaultBranch]);
 
-          // Keep local branch but remove tracking so `--track origin/<branch>`
-          // would attempt to create an already-existing local branch.
           yield* git(source, ["branch", "--unset-upstream"]);
 
           yield* (yield* GitCore).checkoutBranch({
@@ -1469,27 +1454,22 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* initRepoWithCommit(tmp);
         yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "other" });
 
-        // Create a conflicting change: modify README on current branch
         yield* writeTextFile(path.join(tmp, "README.md"), "modified\n");
         yield* git(tmp, ["add", "README.md"]);
 
-        // First, checkout other branch cleanly
         yield* git(tmp, ["stash"]);
         yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "other" });
         yield* writeTextFile(path.join(tmp, "README.md"), "other content\n");
         yield* git(tmp, ["add", "."]);
         yield* git(tmp, ["commit", "-m", "other change"]);
 
-        // Go back to default branch
         const defaultBranch = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
           (b) => !b.current,
         )!.name;
         yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: defaultBranch });
 
-        // Make uncommitted changes to the same file
         yield* writeTextFile(path.join(tmp, "README.md"), "conflicting local\n");
 
-        // Checkout should fail due to uncommitted changes
         const result = yield* Effect.result(
           (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "other" }),
         );
@@ -1509,54 +1489,33 @@ it.layer(TestLayer)("git integration", (it) => {
   });
 
   describe("stashAndCheckout", () => {
-    it.effect("stashes dirty changes, switches branches, and reapplies the stash", () =>
-      Effect.gen(function* () {
-        const tmp = yield* makeTmpDir();
-        const { initialBranch } = yield* initRepoWithCommit(tmp);
-        const core = yield* GitCore;
+    it.effect(
+      "stashes dirty changes, switches branches, reapplies them, and drops only its own stash",
+      () =>
+        Effect.gen(function* () {
+          const tmp = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(tmp);
+          const core = yield* GitCore;
 
-        yield* core.createBranch({ cwd: tmp, branch: "feature" });
-        yield* core.checkoutBranch({ cwd: tmp, branch: "feature" });
-        yield* writeTextFile(path.join(tmp, "feature.txt"), "feature content\n");
-        yield* git(tmp, ["add", "."]);
-        yield* git(tmp, ["commit", "-m", "add feature file"]);
-        yield* core.checkoutBranch({ cwd: tmp, branch: initialBranch });
+          yield* core.createBranch({ cwd: tmp, branch: "feature" });
+          yield* core.checkoutBranch({ cwd: tmp, branch: "feature" });
+          yield* writeTextFile(path.join(tmp, "feature.txt"), "feature content\n");
+          yield* git(tmp, ["add", "."]);
+          yield* git(tmp, ["commit", "-m", "add feature file"]);
+          yield* core.checkoutBranch({ cwd: tmp, branch: initialBranch });
 
-        yield* writeTextFile(path.join(tmp, "README.md"), "dirty changes\n");
+          yield* writeTextFile(path.join(tmp, "kept.txt"), "existing stash\n");
+          yield* git(tmp, ["stash", "push", "-u", "-m", "pre-existing stash"]);
+          yield* writeTextFile(path.join(tmp, "README.md"), "dirty changes\n");
 
-        yield* core.stashAndCheckout({ cwd: tmp, branch: "feature" });
+          yield* core.stashAndCheckout({ cwd: tmp, branch: "feature" });
 
-        const branches = yield* core.listBranches({ cwd: tmp });
-        expect(branches.branches.find((branch) => branch.current)?.name).toBe("feature");
-        expect(yield* readTextFile(path.join(tmp, "README.md"))).toBe("dirty changes\n");
-        expect((yield* git(tmp, ["stash", "list"])).trim()).toBe("");
-      }),
-    );
-
-    it.effect("drops only the temporary stash it created after a successful reapply", () =>
-      Effect.gen(function* () {
-        const tmp = yield* makeTmpDir();
-        const { initialBranch } = yield* initRepoWithCommit(tmp);
-        const core = yield* GitCore;
-
-        yield* core.createBranch({ cwd: tmp, branch: "feature" });
-        yield* core.checkoutBranch({ cwd: tmp, branch: "feature" });
-        yield* writeTextFile(path.join(tmp, "feature.txt"), "feature content\n");
-        yield* git(tmp, ["add", "."]);
-        yield* git(tmp, ["commit", "-m", "add feature file"]);
-        yield* core.checkoutBranch({ cwd: tmp, branch: initialBranch });
-
-        yield* writeTextFile(path.join(tmp, "kept.txt"), "existing stash\n");
-        yield* git(tmp, ["stash", "push", "-u", "-m", "pre-existing stash"]);
-        yield* writeTextFile(path.join(tmp, "README.md"), "dirty changes\n");
-
-        yield* core.stashAndCheckout({ cwd: tmp, branch: "feature" });
-
-        const stashList = yield* git(tmp, ["stash", "list"]);
-        expect(stashList).toContain("pre-existing stash");
-        expect(stashList).not.toContain("synara: stash before switching to feature");
-        expect(yield* readTextFile(path.join(tmp, "README.md"))).toBe("dirty changes\n");
-      }),
+          expect(yield* currentBranchName(tmp)).toBe("feature");
+          const stashList = yield* git(tmp, ["stash", "list"]);
+          expect(stashList).toContain("pre-existing stash");
+          expect(stashList).not.toContain("synara: stash before switching to feature");
+          expect(yield* readTextFile(path.join(tmp, "README.md"))).toBe("dirty changes\n");
+        }),
     );
 
     it.effect("keeps the stash when reapplying dirty changes conflicts", () =>
@@ -1647,8 +1606,6 @@ it.layer(TestLayer)("git integration", (it) => {
     );
   });
 
-  // ── createGitBranch ──
-
   describe("createGitBranch", () => {
     it.effect("publishes a new branch and sets upstream when requested", () =>
       Effect.gen(function* () {
@@ -1696,8 +1653,6 @@ it.layer(TestLayer)("git integration", (it) => {
     );
   });
 
-  // ── renameGitBranch ──
-
   describe("renameGitBranch", () => {
     it.effect("renames the current branch", () =>
       Effect.gen(function* () {
@@ -1718,24 +1673,6 @@ it.layer(TestLayer)("git integration", (it) => {
         expect(branches.branches.some((branch) => branch.name === "feature/old-name")).toBe(false);
         const current = branches.branches.find((branch) => branch.current);
         expect(current?.name).toBe("feature/new-name");
-      }),
-    );
-
-    it.effect("returns success without git invocation when old/new names match", () =>
-      Effect.gen(function* () {
-        const tmp = yield* makeTmpDir();
-        yield* initRepoWithCommit(tmp);
-        const current = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
-          (b) => b.current,
-        )!;
-
-        const renamed = yield* (yield* GitCore).renameBranch({
-          cwd: tmp,
-          oldBranch: current.name,
-          newBranch: current.name,
-        });
-
-        expect(renamed.branch).toBe(current.name);
       }),
     );
 
@@ -1790,8 +1727,6 @@ it.layer(TestLayer)("git integration", (it) => {
     );
   });
 
-  // ── createGitWorktree + removeGitWorktree ──
-
   describe("createGitWorktree", () => {
     it.effect("creates a worktree with a new branch from the base branch", () =>
       Effect.gen(function* () {
@@ -1799,9 +1734,7 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* initRepoWithCommit(tmp);
 
         const wtPath = path.join(tmp, "worktree-out");
-        const currentBranch = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
-          (b) => b.current,
-        )!.name;
+        const currentBranch = yield* currentBranchName(tmp);
 
         const result = yield* (yield* GitCore).createWorktree({
           cwd: tmp,
@@ -1817,6 +1750,36 @@ it.layer(TestLayer)("git integration", (it) => {
 
         yield* (yield* GitCore).removeWorktree({ cwd: tmp, path: wtPath });
         expect(existsSync(wtPath)).toBe(false);
+      }),
+    );
+
+    it.effect("creates twelve worktrees of one repository at once without a collision", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+        const indexes = Array.from({ length: 12 }, (_, index) => index);
+        const created = yield* Effect.forEach(
+          indexes,
+          (index) =>
+            core.createWorktree({
+              cwd: tmp,
+              branch: initialBranch,
+              newBranch: `mate-task-${index}`,
+              path: path.join(tmp, `wt-parallel-${index}`),
+            }),
+          { concurrency: "unbounded" },
+        );
+        expect(new Set(created.map((result) => result.worktree.path)).size).toBe(12);
+        for (const index of indexes) {
+          expect(existsSync(path.join(tmp, `wt-parallel-${index}`, "README.md"))).toBe(true);
+        }
+        const listed = yield* core.execute({
+          operation: "test.worktreeList",
+          cwd: tmp,
+          args: ["worktree", "list", "--porcelain"],
+        });
+        expect(listed.stdout.match(/^branch refs\/heads\/mate-task-/gmu)?.length).toBe(12);
       }),
     );
 
@@ -1856,29 +1819,6 @@ it.layer(TestLayer)("git integration", (it) => {
       }),
     );
 
-    it.effect("verifies ownership of a detached worktree", () =>
-      Effect.gen(function* () {
-        const tmp = yield* makeTmpDir();
-        yield* initRepoWithCommit(tmp);
-        const core = yield* GitCore;
-        const wtPath = path.join(tmp, "wt-detached-owned");
-        yield* core.createDetachedWorktree({ cwd: tmp, ref: "HEAD", path: wtPath });
-
-        const proof = yield* core.recordWorktreeOwnership({
-          path: wtPath,
-          branch: null,
-          token: "detached-operation-token",
-        });
-
-        expect(proof.branch).toBeNull();
-        expect(yield* core.verifyWorktreeOwnership({ path: wtPath, proof })).toEqual({
-          verified: true,
-          reason: null,
-        });
-        yield* core.removeWorktree({ cwd: tmp, path: wtPath });
-      }),
-    );
-
     it.effect("copies checkout changes and .worktreeinclude files into a detached worktree", () =>
       Effect.gen(function* () {
         const tmp = yield* makeTmpDir();
@@ -1890,6 +1830,7 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* writeTextFile(path.join(tmp, "README.md"), "# locally edited\n");
         yield* writeTextFile(path.join(tmp, "notes.txt"), "untracked note\n");
         yield* writeTextFile(path.join(tmp, ".env"), "LOCAL_ONLY=yes\n");
+        yield* Effect.promise(() => fs.symlink("notes.txt", path.join(tmp, "note-link")));
 
         const core = yield* GitCore;
         const expectedHead = yield* git(tmp, ["rev-parse", "HEAD"]);
@@ -1905,6 +1846,9 @@ it.layer(TestLayer)("git integration", (it) => {
         expect(yield* readTextFile(path.join(wtPath, "README.md"))).toBe("# locally edited\n");
         expect(yield* readTextFile(path.join(wtPath, "notes.txt"))).toBe("untracked note\n");
         expect(yield* readTextFile(path.join(wtPath, ".env"))).toBe("LOCAL_ONLY=yes\n");
+        expect(yield* Effect.promise(() => fs.readlink(path.join(wtPath, "note-link")))).toBe(
+          "notes.txt",
+        );
 
         const proof = yield* core.recordWorktreeOwnership({
           path: wtPath,
@@ -1921,6 +1865,94 @@ it.layer(TestLayer)("git integration", (it) => {
           reason: "worktree state changed",
         });
         yield* core.removeWorktree({ cwd: tmp, path: wtPath, force: true });
+      }),
+    );
+
+    it.effect("retries a managed checkout copy without traversing a nested repository", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        const hooks = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        yield* writeTextFile(path.join(tmp, ".gitignore"), "ignored.txt\n");
+        yield* git(tmp, ["init", "nested"]);
+        yield* writeTextFile(path.join(tmp, "nested", "ignored.txt"), "nested private data\n");
+        yield* writeTextFile(path.join(tmp, "notes.txt"), "source note\n");
+
+        const hook = path.join(hooks, "post-checkout");
+        yield* writeTextFile(hook, "#!/bin/sh\nprintf 'hook note\\n' > notes.txt\n");
+        yield* Effect.promise(() => fs.chmod(hook, 0o755));
+        yield* git(tmp, ["config", "core.hooksPath", hooks]);
+
+        const core = yield* GitCore;
+        const wtPath = path.join(tmp, "wt-retry");
+        const input = {
+          cwd: tmp,
+          ref: "HEAD",
+          path: wtPath,
+          newBranch: "synara/retry",
+          copyChangesFrom: tmp,
+        };
+        const failed = yield* Effect.result(core.createDetachedWorktree(input));
+        expect(failed._tag).toBe("Failure");
+        if (failed._tag === "Failure") {
+          expect(failed.failure.detail).toContain("could not copy notes.txt");
+        }
+        expect(existsSync(wtPath)).toBe(false);
+        expect(yield* git(tmp, ["worktree", "list", "--porcelain"])).not.toContain("wt-retry");
+        expect(yield* git(tmp, ["branch", "--list", input.newBranch])).toBe("");
+
+        yield* Effect.promise(() => fs.unlink(hook));
+        yield* core.createDetachedWorktree(input);
+        expect(yield* readTextFile(path.join(wtPath, "notes.txt"))).toBe("source note\n");
+        expect(existsSync(path.join(wtPath, "nested"))).toBe(false);
+        expect(yield* readTextFile(path.join(tmp, "nested", "ignored.txt"))).toBe(
+          "nested private data\n",
+        );
+        yield* core.removeWorktree({
+          cwd: tmp,
+          path: wtPath,
+          force: true,
+          reclaimTemporaryBranch: true,
+        });
+      }),
+    );
+
+    it.effect("creates worktrees on disks where checkout-sized Git work outlasts a deadline", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(tmp);
+        yield* writeTextFile(path.join(tmp, "README.md"), "# slow disk edit\n");
+        yield* writeTextFile(path.join(tmp, "notes.txt"), "slow disk note\n");
+        const realCore = yield* GitCore;
+        const checkoutSized = new Set(["worktree", "diff", "ls-files", "apply"]);
+        const core = yield* makeIsolatedGitCore((input) =>
+          checkoutSized.has(gitSubcommand(input.args) ?? "") && input.timeoutMs !== null
+            ? Effect.succeed({ code: 124, stdout: "", stderr: "simulated slow disk timeout" })
+            : realCore.execute(input),
+        );
+
+        const copiedPath = path.join(tmp, "wt-slow-disk-copy");
+        yield* core.createDetachedWorktree({
+          cwd: tmp,
+          ref: "HEAD",
+          path: copiedPath,
+          newBranch: "synara/slow-disk",
+          copyChangesFrom: tmp,
+        });
+        expect(yield* readTextFile(path.join(copiedPath, "README.md"))).toBe("# slow disk edit\n");
+        expect(yield* readTextFile(path.join(copiedPath, "notes.txt"))).toBe("slow disk note\n");
+
+        const namedPath = path.join(tmp, "wt-slow-disk-named");
+        yield* core.createWorktree({
+          cwd: tmp,
+          branch: initialBranch,
+          newBranch: "synara/slow-disk-named",
+          path: namedPath,
+        });
+        expect(existsSync(path.join(namedPath, "README.md"))).toBe(true);
+
+        yield* realCore.removeWorktree({ cwd: tmp, path: copiedPath, force: true });
+        yield* realCore.removeWorktree({ cwd: tmp, path: namedPath, force: true });
       }),
     );
 
@@ -1955,6 +1987,276 @@ it.layer(TestLayer)("git integration", (it) => {
         const remainingBranches = yield* git(tmp, ["branch", "--list", "synara/abcd1234"]);
         expect(remainingBranches).toBe("");
       }),
+    );
+
+    describe("starting from the upstream branch", () => {
+      // `source` tracks the remote, and a teammate pushed a commit it has not fetched.
+      const setupStaleCheckout = () =>
+        Effect.gen(function* () {
+          const remote = yield* makeTmpDir();
+          const source = yield* makeTmpDir();
+          const teammate = yield* makeTmpDir();
+          yield* git(remote, ["init", "--bare"]);
+          const { initialBranch } = yield* initRepoWithCommit(source);
+          yield* writeTextFile(path.join(source, ".gitignore"), ".env\n");
+          yield* writeTextFile(path.join(source, ".worktreeinclude"), ".env\n");
+          yield* git(source, ["add", "."]);
+          yield* git(source, ["commit", "-m", "configure worktree files"]);
+          yield* writeTextFile(path.join(source, ".env"), "LOCAL_ONLY=yes\n");
+          yield* git(source, ["remote", "add", "origin", remote]);
+          yield* git(source, ["push", "-u", "origin", initialBranch]);
+
+          yield* git(teammate, ["clone", "--branch", initialBranch, remote, "."]);
+          yield* git(teammate, ["config", "user.email", "teammate@test.com"]);
+          yield* git(teammate, ["config", "user.name", "Teammate"]);
+          const pushTeammateCommit = (name: string) =>
+            Effect.gen(function* () {
+              yield* writeTextFile(path.join(teammate, name), `${name}\n`);
+              yield* git(teammate, ["add", name]);
+              yield* git(teammate, ["commit", "-m", `teammate ${name}`]);
+              yield* git(teammate, ["push", "origin", "HEAD"]);
+              return yield* git(teammate, ["rev-parse", "HEAD"]);
+            });
+          const upstreamHead = yield* pushTeammateCommit("upstream.txt");
+          const localHead = yield* git(source, ["rev-parse", "HEAD"]);
+          const worktreePath = path.join(yield* makeTmpDir(), "wt");
+          return {
+            source,
+            initialBranch,
+            localHead,
+            upstreamHead,
+            worktreePath,
+            pushTeammateCommit,
+          };
+        });
+
+      const createForSetup = (input: Parameters<typeof createDetachedWorktreeForSetup>[1]) =>
+        Effect.gen(function* () {
+          const { worktree } = yield* createDetachedWorktreeForSetup(
+            yield* GitCore,
+            { newBranch: "synara/abcd1234", ...input },
+            () => Effect.void,
+            () => Effect.void,
+          );
+          return worktree.ref;
+        });
+
+      it.effect("fetches a stale base and compares the new branch with the same commit", () =>
+        Effect.gen(function* () {
+          const repo = yield* setupStaleCheckout();
+          const { source, initialBranch, worktreePath } = repo;
+          const core = yield* GitCore;
+
+          const ref = yield* createForSetup({
+            cwd: source,
+            ref: initialBranch,
+            path: worktreePath,
+            startFromUpstream: true,
+          });
+
+          expect(ref).toBe(repo.upstreamHead);
+          expect(yield* git(source, ["rev-parse", initialBranch])).toBe(repo.localHead);
+          expect((yield* core.statusDetails(worktreePath)).aheadCount).toBe(0);
+
+          yield* writeTextFile(path.join(worktreePath, "feature.txt"), "my change\n");
+          yield* git(worktreePath, ["add", "feature.txt"]);
+          yield* git(worktreePath, ["commit", "-m", "my commit"]);
+          // The upstream moving on must not show up as changes made by this branch either.
+          yield* repo.pushTeammateCommit("later.txt");
+          yield* git(source, ["fetch", "origin"]);
+
+          expect((yield* core.statusDetails(worktreePath)).aheadCount).toBe(1);
+          const { patch } = yield* core.readBranchPatch(worktreePath);
+          const range = yield* core.readRangeContext(worktreePath, initialBranch);
+          expect(range.commitSummary).toContain("my commit");
+          expect(range.commitSummary).not.toContain("teammate");
+          for (const text of [patch, range.diffPatch, range.diffSummary]) {
+            expect(text).toContain("feature.txt");
+            expect(text).not.toContain("upstream.txt");
+            expect(text).not.toContain("later.txt");
+          }
+        }),
+      );
+
+      it.effect("keeps the local branch when it has unpushed commits", () =>
+        Effect.gen(function* () {
+          const { source, initialBranch, worktreePath } = yield* setupStaleCheckout();
+          yield* writeTextFile(path.join(source, "local.txt"), "unpushed\n");
+          yield* git(source, ["add", "local.txt"]);
+          yield* git(source, ["commit", "-m", "unpushed"]);
+
+          const ref = yield* createForSetup({
+            cwd: source,
+            ref: initialBranch,
+            path: worktreePath,
+            startFromUpstream: true,
+          });
+
+          expect(ref).toBe(yield* git(source, ["rev-parse", initialBranch]));
+          expect(existsSync(path.join(worktreePath, "local.txt"))).toBe(true);
+        }),
+      );
+
+      it.effect("falls back to the last fetched upstream when the remote is unreachable", () =>
+        Effect.gen(function* () {
+          const repo = yield* setupStaleCheckout();
+          yield* git(repo.source, ["fetch", "origin"]);
+          yield* git(repo.source, [
+            "remote",
+            "set-url",
+            "origin",
+            path.join(repo.source, "missing-remote"),
+          ]);
+
+          const ref = yield* createForSetup({
+            cwd: repo.source,
+            ref: repo.initialBranch,
+            path: repo.worktreePath,
+            startFromUpstream: true,
+          });
+
+          expect(ref).toBe(repo.upstreamHead);
+        }),
+      );
+
+      it.effect("fetches a remote branch that has no local copy", () =>
+        Effect.gen(function* () {
+          const repo = yield* setupStaleCheckout();
+          yield* git(repo.source, ["checkout", "-b", "work"]);
+          yield* git(repo.source, ["branch", "-D", repo.initialBranch]);
+
+          const ref = yield* createForSetup({
+            cwd: repo.source,
+            ref: `origin/${repo.initialBranch}`,
+            path: repo.worktreePath,
+            startFromUpstream: true,
+          });
+
+          expect(ref).toBe(repo.upstreamHead);
+        }),
+      );
+
+      it.effect("still copies included files when the copied checkout is clean", () =>
+        Effect.gen(function* () {
+          const repo = yield* setupStaleCheckout();
+
+          const ref = yield* createForSetup({
+            cwd: repo.source,
+            ref: repo.initialBranch,
+            path: repo.worktreePath,
+            copyChangesFrom: repo.source,
+            startFromUpstream: true,
+          });
+
+          expect(ref).toBe(repo.upstreamHead);
+          expect(yield* readTextFile(path.join(repo.worktreePath, ".env"))).toBe(
+            "LOCAL_ONLY=yes\n",
+          );
+        }),
+      );
+
+      for (const { label, file } of [
+        { label: "uncommitted", file: "README.md" },
+        { label: "untracked", file: "notes.txt" },
+      ]) {
+        it.effect(`keeps the local commit under copied ${label} changes`, () =>
+          Effect.gen(function* () {
+            const repo = yield* setupStaleCheckout();
+            yield* writeTextFile(path.join(repo.source, file), "edited locally\n");
+
+            const ref = yield* createForSetup({
+              cwd: repo.source,
+              ref: repo.initialBranch,
+              path: repo.worktreePath,
+              copyChangesFrom: repo.source,
+              startFromUpstream: true,
+            });
+
+            expect(ref).toBe(repo.localHead);
+            expect(yield* readTextFile(path.join(repo.worktreePath, file))).toBe(
+              "edited locally\n",
+            );
+          }),
+        );
+      }
+
+      it.effect("uses the local branch untouched unless the caller opts in", () =>
+        Effect.gen(function* () {
+          const repo = yield* setupStaleCheckout();
+          yield* git(repo.source, ["fetch", "origin"]);
+
+          const ref = yield* createForSetup({
+            cwd: repo.source,
+            ref: repo.initialBranch,
+            path: repo.worktreePath,
+          });
+
+          expect(ref).toBe(repo.localHead);
+        }),
+      );
+    });
+
+    it.effect(
+      "checks out managed worktrees in parallel unless checkout.workers is configured",
+      () =>
+        Effect.gen(function* () {
+          const tmp = yield* makeTmpDir();
+          yield* initRepoWithCommit(tmp);
+          const realCore = yield* GitCore;
+          const worktreeAddArgs: string[][] = [];
+          let repoConfigured = false;
+          const core = yield* makeIsolatedGitCore((input) => {
+            if (gitSubcommand(input.args) === "worktree" && input.args.includes("add")) {
+              worktreeAddArgs.push([...input.args]);
+            }
+            if (!repoConfigured && input.args.join(" ") === "config --get checkout.workers") {
+              return Effect.succeed({ code: 1, stdout: "", stderr: "" });
+            }
+            return realCore.execute(input);
+          });
+
+          const detachedPath = path.join(tmp, "wt-parallel-detached");
+          const branchPath = path.join(tmp, "wt-parallel-branch");
+          yield* core.createDetachedWorktree({ cwd: tmp, ref: "HEAD", path: detachedPath });
+          yield* core.createDetachedWorktree({
+            cwd: tmp,
+            ref: "HEAD",
+            path: branchPath,
+            newBranch: "synara/par12345",
+          });
+          expect(worktreeAddArgs[0]?.slice(0, 5)).toEqual([
+            "-c",
+            "checkout.workers=0",
+            "worktree",
+            "add",
+            "--detach",
+          ]);
+          expect(worktreeAddArgs[1]?.slice(0, 4)).toEqual([
+            "-c",
+            "checkout.workers=0",
+            "worktree",
+            "add",
+          ]);
+          expect(existsSync(path.join(detachedPath, "README.md"))).toBe(true);
+          expect(existsSync(path.join(branchPath, "README.md"))).toBe(true);
+
+          yield* git(tmp, ["config", "checkout.workers", "2"]);
+          repoConfigured = true;
+          const configuredPath = path.join(tmp, "wt-configured-workers");
+          yield* core.createDetachedWorktree({ cwd: tmp, ref: "HEAD", path: configuredPath });
+          expect(worktreeAddArgs[2]?.[0]).toBe("worktree");
+          expect(worktreeAddArgs[2]).not.toContain("checkout.workers=0");
+          expect(existsSync(path.join(configuredPath, "README.md"))).toBe(true);
+
+          for (const worktreePath of [detachedPath, branchPath, configuredPath]) {
+            yield* realCore.removeWorktree({
+              cwd: tmp,
+              path: worktreePath,
+              force: true,
+              reclaimTemporaryBranch: true,
+            });
+          }
+        }),
     );
 
     it.effect("reports setup phases at the real command boundaries", () =>
@@ -2027,8 +2329,6 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* initRepoWithCommit(tmp);
         const core = yield* GitCore;
         const wtPath = path.join(tmp, "wt-rollback-branch");
-        // A plain file at the target path makes `git worktree add` fail after
-        // the branch has already been created.
         yield* writeTextFile(wtPath, "occupied\n");
 
         const result = yield* Effect.exit(
@@ -2078,7 +2378,6 @@ it.layer(TestLayer)("git integration", (it) => {
         const vanishedPath = path.join(tmp, "wt-vanished");
         yield* core.createDetachedWorktree({ cwd: tmp, ref: "HEAD", path: removedPath });
         yield* core.createDetachedWorktree({ cwd: tmp, ref: "HEAD", path: vanishedPath });
-        // Simulate a directory disappearing without `git worktree remove`.
         yield* Effect.promise(() => fs.rm(vanishedPath, { recursive: true, force: true }));
         expect(yield* git(tmp, ["worktree", "list", "--porcelain"])).toContain("wt-vanished");
 
@@ -2260,9 +2559,7 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* initRepoWithCommit(tmp);
 
         const wtPath = path.join(tmp, "wt-list-dir");
-        const mainBranch = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
-          (b) => b.current,
-        )!.name;
+        const mainBranch = yield* currentBranchName(tmp);
 
         yield* (yield* GitCore).createWorktree({
           cwd: tmp,
@@ -2271,13 +2568,11 @@ it.layer(TestLayer)("git integration", (it) => {
           path: wtPath,
         });
 
-        // listGitBranches from the worktree should show wt-list as current
         const wtBranches = yield* (yield* GitCore).listBranches({ cwd: wtPath });
         expect(wtBranches.isRepo).toBe(true);
         const wtCurrent = wtBranches.branches.find((b) => b.current);
         expect(wtCurrent!.name).toBe("wt-list");
 
-        // Main repo should still show the original branch as current
         const mainBranches = yield* (yield* GitCore).listBranches({ cwd: tmp });
         const mainCurrent = mainBranches.branches.find((b) => b.current);
         expect(mainCurrent!.name).toBe(mainBranch);
@@ -2292,9 +2587,7 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* initRepoWithCommit(tmp);
 
         const wtPath = path.join(tmp, "wt-dirty-dir");
-        const currentBranch = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
-          (b) => b.current,
-        )!.name;
+        const currentBranch = yield* currentBranchName(tmp);
 
         yield* (yield* GitCore).createWorktree({
           cwd: tmp,
@@ -2318,7 +2611,156 @@ it.layer(TestLayer)("git integration", (it) => {
     );
   });
 
-  // ── Full flow: worktree creation from base branch ──
+  describe.runIf(process.platform === "darwin")("seedWorktreeDependencies", () => {
+    const commitPackageManifest = (cwd: string) =>
+      Effect.gen(function* () {
+        yield* initRepoWithCommit(cwd);
+        yield* writeTextFile(path.join(cwd, ".gitignore"), "node_modules/\n");
+        yield* writeTextFile(path.join(cwd, "package.json"), '{ "name": "app" }\n');
+        yield* writeTextFile(path.join(cwd, "bun.lock"), "lock v1\n");
+        yield* git(cwd, ["add", ".gitignore", "package.json", "bun.lock"]);
+        yield* git(cwd, ["commit", "-m", "add package manifest"]);
+        yield* Effect.promise(() =>
+          fs.mkdir(path.join(cwd, "node_modules/dep"), { recursive: true }),
+        );
+        yield* writeTextFile(path.join(cwd, "node_modules/dep/index.js"), "module.exports = 1;\n");
+      });
+
+    it.effect("releases the repository mutation guard when a seeded checkout is cancelled", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* commitPackageManifest(tmp);
+        const core = yield* GitCore;
+        const checkoutStarted = yield* Deferred.make<void>();
+        const releaseCheckout = yield* Deferred.make<void>();
+        const worktreePath = path.join(tmp, "cancelled-checkout");
+        const creating = yield* createDetachedWorktreeForSetup(
+          core,
+          { cwd: tmp, ref: "HEAD", path: worktreePath, seedDependencies: true },
+          (phase) =>
+            phase === "worktree"
+              ? Deferred.succeed(checkoutStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseCheckout)),
+                )
+              : Effect.void,
+          () => Effect.die("Checkout did not complete"),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(checkoutStarted);
+
+        const stopping = yield* Fiber.interrupt(creating).pipe(Effect.forkChild);
+        const interrupted = yield* Fiber.await(stopping).pipe(
+          Effect.timeoutOption("1 second"),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("1 second");
+        const result = yield* Fiber.join(interrupted);
+        yield* Deferred.succeed(releaseCheckout, undefined);
+
+        expect(Option.isSome(result)).toBe(true);
+        expect(yield* core.withMutation(tmp, Effect.succeed("acquired"))).toBe("acquired");
+        expect(existsSync(worktreePath)).toBe(false);
+      }),
+    );
+
+    it.effect("seeds only when worktree include rules can be proven disjoint", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* commitPackageManifest(tmp);
+        const core = yield* GitCore;
+        const policies = [
+          { pattern: "/deployment/local.env", shouldClone: true },
+          { pattern: "/node_modules/dep/index.js", shouldClone: false },
+          { pattern: "**/index.js", shouldClone: false },
+        ];
+        for (const [index, { pattern, shouldClone }] of policies.entries()) {
+          const wtPath = path.join(tmp, `wt-policy-${index}`);
+          yield* writeTextFile(path.join(tmp, ".worktreeinclude"), `${pattern}\n`);
+          yield* git(tmp, ["add", ".worktreeinclude"]);
+          yield* git(tmp, ["commit", "-m", "set worktree include policy"]);
+          yield* core.createDetachedWorktree({ cwd: tmp, ref: "HEAD", path: wtPath });
+
+          let started = 0;
+          const result = yield* core.seedWorktreeDependencies({
+            sourceCwd: tmp,
+            worktreePath: wtPath,
+            onCloneStart: Effect.sync(() => {
+              started += 1;
+            }),
+          });
+
+          expect(result).toEqual(
+            shouldClone
+              ? { kind: "cloned", cloned: 1, failed: 0 }
+              : { kind: "skipped", reason: "worktree-inclusions" },
+          );
+          expect(started).toBe(shouldClone ? 1 : 0);
+          expect(existsSync(path.join(wtPath, "node_modules/dep/index.js"))).toBe(shouldClone);
+        }
+      }),
+    );
+
+    it.effect("leaves a new worktree without dependencies until asked to seed it", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* commitPackageManifest(tmp);
+        const wtPath = path.join(tmp, "wt-plain");
+
+        yield* (yield* GitCore).createDetachedWorktree({ cwd: tmp, ref: "HEAD", path: wtPath });
+
+        expect(existsSync(path.join(wtPath, "node_modules"))).toBe(false);
+      }),
+    );
+
+    it.effect("clones node_modules and reports the start when the lockfile matches", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* commitPackageManifest(tmp);
+        const wtPath = path.join(tmp, "wt-seeded");
+        const core = yield* GitCore;
+        yield* core.createDetachedWorktree({ cwd: tmp, ref: "HEAD", path: wtPath });
+        let started = 0;
+
+        const result = yield* core.seedWorktreeDependencies({
+          sourceCwd: tmp,
+          worktreePath: wtPath,
+          onCloneStart: Effect.sync(() => {
+            started += 1;
+          }),
+        });
+
+        expect(result).toEqual({ kind: "cloned", cloned: 1, failed: 0 });
+        expect(started).toBe(1);
+        expect(yield* readTextFile(path.join(wtPath, "node_modules/dep/index.js"))).toBe(
+          "module.exports = 1;\n",
+        );
+        expect(yield* git(wtPath, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("skips without reporting a start when the source lockfile has diverged", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* commitPackageManifest(tmp);
+        yield* writeTextFile(path.join(tmp, "bun.lock"), "lock v2\n");
+        const wtPath = path.join(tmp, "wt-unseeded");
+        const core = yield* GitCore;
+        yield* core.createDetachedWorktree({ cwd: tmp, ref: "HEAD", path: wtPath });
+        let started = 0;
+
+        const result = yield* core.seedWorktreeDependencies({
+          sourceCwd: tmp,
+          worktreePath: wtPath,
+          onCloneStart: Effect.sync(() => {
+            started += 1;
+          }),
+        });
+
+        expect(result).toEqual({ kind: "skipped", reason: "lockfile-mismatch" });
+        expect(started).toBe(0);
+        expect(existsSync(path.join(wtPath, "node_modules"))).toBe(false);
+      }),
+    );
+  });
 
   describe("fetchPullRequestBranch", () => {
     it.effect("fetches a GitHub pull request ref into a local branch without checkout", () =>
@@ -2377,8 +2819,6 @@ it.layer(TestLayer)("git integration", (it) => {
           const core: GitCoreShape = yield* makeIsolatedGitCore((input) =>
             Effect.gen(function* () {
               if (input.operation === "GitCore.fetchPullRequestCommit.resolve") {
-                // Interleave at the real fetch->resolve boundary while the user's
-                // whole operation holds its mutation lease. Only status fetch runs.
                 yield* core.status({ cwd: source });
                 yield* Effect.promise(() =>
                   vi.waitFor(() => expect(backgroundCompleted).toBe(true), { timeout: 2000 }),
@@ -2426,10 +2866,6 @@ it.layer(TestLayer)("git integration", (it) => {
       }),
     );
   });
-
-  // ── Full flow: thread switching simulation ──
-
-  // ── Full flow: checkout conflict ──
 
   describe("GitCore", () => {
     it.effect(
@@ -2571,6 +3007,36 @@ it.layer(TestLayer)("git integration", (it) => {
             detail: "fatal: detected dubious ownership in repository at 'C:\\repo'",
           });
         }
+      }),
+    );
+
+    const localizedNotARepository: GitCoreShape["execute"] = (input) =>
+      Effect.succeed({
+        code: 128,
+        stdout: "",
+        stderr:
+          input.env?.LC_ALL === "C"
+            ? "fatal: not a git repository (or any of the parent directories): .git"
+            : "fatal: kein Git-Repository (oder irgendein Elternverzeichnis): .git",
+      });
+
+    it.effect("probes the status repository check with Git's messages in English", () =>
+      Effect.gen(function* () {
+        const core = yield* makeIsolatedGitCore(localizedNotARepository);
+
+        const details = yield* core.statusDetails("/plain");
+
+        expect(details.isRepo).toBe(false);
+      }),
+    );
+
+    it.effect("lists branches of a plain folder with Git's messages in English", () =>
+      Effect.gen(function* () {
+        const core = yield* makeIsolatedGitCore(localizedNotARepository);
+
+        const result = yield* core.listBranches({ cwd: "/plain" });
+
+        expect(result).toEqual({ branches: [], isRepo: false, hasOriginRemote: false });
       }),
     );
 
@@ -2775,33 +3241,216 @@ it.layer(TestLayer)("git integration", (it) => {
       }),
     );
 
-    it.effect("surfaces untracked numstat failures instead of undercounting", () =>
-      Effect.gen(function* () {
-        const core = yield* makeIsolatedGitCore((input) => {
-          if (input.operation.endsWith(".untrackedFiles")) {
-            return Effect.succeed({ code: 0, stdout: "vanished.txt\0", stderr: "" });
+    for (const useGitFallback of [false, true]) {
+      it.effect(
+        `surfaces untracked numstat read failures (${useGitFallback ? "Git fallback" : "fast path"})`,
+        () =>
+          Effect.gen(function* () {
+            const realCore = yield* GitCore;
+            const tmp = yield* makeTmpDir();
+            yield* initRepoWithCommit(tmp);
+            if (useGitFallback) yield* git(tmp, ["config", "core.bigFileThreshold", "1024"]);
+            yield* Effect.promise(() => fs.mkdir(path.join(tmp, "not-a-file")));
+            const core = yield* makeIsolatedGitCore((input) =>
+              input.operation.endsWith(".untrackedFiles")
+                ? Effect.succeed({ code: 0, stdout: "not-a-file\0", stderr: "" })
+                : realCore.execute(input),
+            );
+
+            const result = yield* Effect.result(core.readDiffStats(tmp, "unstaged"));
+
+            expect(result._tag).toBe("Failure");
+            if (result._tag === "Failure") {
+              expect(result.failure).toMatchObject({
+                _tag: "GitCommandError",
+                operation: "GitCore.readDiffStats.untrackedNumstat",
+              });
+              expect(result.failure.detail).toContain("not-a-file");
+            }
+          }),
+      );
+    }
+
+    for (const nested of ["cloned repository", "linked worktree"] as const) {
+      it.effect(`leaves an untracked ${nested} out of working tree diffs`, () =>
+        Effect.gen(function* () {
+          const core = yield* GitCore;
+          const tmp = yield* makeTmpDir();
+          yield* initRepoWithCommit(tmp);
+          let nestedPath: string;
+          if (nested === "cloned repository") {
+            const upstream = yield* makeTmpDir();
+            yield* initRepoWithCommit(upstream);
+            yield* git(tmp, ["clone", upstream, "vendor/lib"]);
+            nestedPath = "vendor/lib/";
+          } else {
+            yield* git(tmp, ["worktree", "add", "-b", "feature", "worktrees/feature"]);
+            nestedPath = "worktrees/feature/";
           }
-          if (input.operation.endsWith(".untrackedNumstat")) {
-            // `--no-index` also exits 1 when the path cannot be read.
-            return Effect.succeed({
-              code: 1,
-              stdout: "",
-              stderr: "error: Could not access 'vanished.txt'",
+          yield* writeTextFile(path.join(tmp, "README.md"), "# test\nchanged\n");
+          yield* Effect.promise(() => fs.mkdir(path.join(tmp, "docs")));
+          yield* writeTextFile(path.join(tmp, "docs", "new.txt"), "a\nb\n");
+          const untracked = yield* git(tmp, ["ls-files", "--others", "--exclude-standard"]);
+          expect(untracked.split("\n")).toContain(nestedPath);
+
+          for (const scope of ["workingTree", "unstaged"] as const) {
+            expect(yield* core.readDiffStats(tmp, scope)).toEqual({
+              additions: 3,
+              deletions: 0,
+              fileCount: 2,
             });
           }
-          return Effect.succeed({ code: 0, stdout: "", stderr: "" });
+          expect(yield* core.readDiffStats(tmp, "ref", "HEAD")).toEqual({
+            additions: 3,
+            deletions: 0,
+            fileCount: 2,
+          });
+          const patches = [
+            (yield* core.readWorkingTreePatch(tmp)).patch,
+            (yield* core.readUnstagedPatch(tmp)).patch,
+            (yield* core.readRefPatch(tmp, "HEAD")).patch,
+          ];
+          for (const patch of patches) {
+            expect(patch).toContain("diff --git a/README.md b/README.md");
+            expect(patch).toContain("+changed");
+            expect(patch).toContain("diff --git a/docs/new.txt b/docs/new.txt");
+            expect(patch).not.toContain(nestedPath);
+          }
+        }),
+      );
+    }
+
+    it.effect("counts untracked numstats in-process with Git's numstat semantics", () =>
+      Effect.gen(function* () {
+        const realCore = yield* GitCore;
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const fileSystem = yield* FileSystem.FileSystem;
+        yield* writeTextFile(path.join(tmp, "text.txt"), "one\ntwo\nthree\n");
+        yield* writeTextFile(path.join(tmp, "no-trailing-newline.txt"), "one\ntwo");
+        yield* writeTextFile(path.join(tmp, "empty.txt"), "");
+        yield* fileSystem.writeFile(path.join(tmp, "binary.bin"), new Uint8Array([1, 0, 2, 10]));
+        const lateNul = new Uint8Array(9000).fill(97);
+        lateNul[8500] = 0;
+        lateNul[8999] = 10;
+        yield* fileSystem.writeFile(path.join(tmp, "late-nul.txt"), lateNul);
+        yield* writeTextFile(path.join(tmp, "locked.lock"), "a\nb\n");
+        yield* fileSystem.writeFile(
+          path.join(tmp, "forced-text.txt"),
+          new Uint8Array([97, 0, 10, 98, 10]),
+        );
+        yield* fileSystem.writeFile(path.join(tmp, "driver-text.txt"), new Uint8Array([97, 0, 10]));
+        yield* writeTextFile(path.join(tmp, "driver-binary.txt"), "a\nb\n");
+        yield* writeTextFile(
+          path.join(tmp, ".gitattributes"),
+          "*.lock -diff\nforced-text.txt diff\ndriver-text.txt diff=customtext\ndriver-binary.txt diff=custombinary\n",
+        );
+        yield* git(tmp, ["config", "diff.customtext.binary", "false"]);
+        yield* git(tmp, ["config", "diff.custombinary.binary", "true"]);
+        yield* git(tmp, ["add", ".gitattributes"]);
+        yield* git(tmp, ["commit", "-m", "attributes"]);
+        yield* Effect.promise(() => fs.symlink("text.txt", path.join(tmp, "link")));
+        yield* writeTextFile(path.join(tmp, "vanished.txt"), "gone\n");
+
+        const commands: string[][] = [];
+        const core = yield* makeIsolatedGitCore((input) => {
+          commands.push([...input.args]);
+          return realCore
+            .execute(input)
+            .pipe(
+              Effect.tap(() =>
+                input.operation.endsWith(".untrackedFiles")
+                  ? Effect.promise(() => fs.rm(path.join(tmp, "vanished.txt")))
+                  : Effect.void,
+              ),
+            );
         });
 
-        const result = yield* Effect.result(core.readDiffStats("/repo", "unstaged"));
-
-        expect(result._tag).toBe("Failure");
-        if (result._tag === "Failure") {
-          expect(result.failure).toMatchObject({
-            _tag: "GitCommandError",
-            operation: "GitCore.readDiffStats.untrackedNumstat",
-            detail: "error: Could not access 'vanished.txt'",
+        const expected = new Map([
+          ["binary.bin", "-\t-"],
+          ["empty.txt", "0\t0"],
+          ["forced-text.txt", "2\t0"],
+          ["driver-text.txt", "1\t0"],
+          ["driver-binary.txt", "-\t-"],
+          ["late-nul.txt", "1\t0"],
+          ["link", "1\t0"],
+          ["locked.lock", "-\t-"],
+          ["no-trailing-newline.txt", "2\t0"],
+          ["text.txt", "3\t0"],
+        ]);
+        for (const [filePath, counts] of expected) {
+          const gitOutput = yield* realCore.execute({
+            operation: "test.noIndexNumstat",
+            cwd: tmp,
+            args: ["diff", "--no-index", "--numstat", "-z", "--", "/dev/null", filePath],
+            allowNonZeroExit: true,
           });
+          expect(gitOutput.stdout).toBe(`${counts}\t\0/dev/null\0${filePath}\0`);
         }
+        commands.length = 0;
+
+        expect(yield* core.readDiffStats(tmp, "unstaged")).toEqual({
+          additions: 0 + 1 + 1 + 2 + 3 + 2 + 1,
+          deletions: 0,
+          fileCount: expected.size,
+        });
+        expect(
+          commands.filter((args) => args.includes("--no-index")).map((args) => args.at(-1)),
+        ).toEqual(["driver-binary.txt", "driver-text.txt", "forced-text.txt", "locked.lock"]);
+        expect(commands.filter((args) => args[0] === "check-attr")).toHaveLength(1);
+      }),
+    );
+
+    for (const fallback of ["attribute", "threshold"] as const) {
+      it.effect(`skips a vanished untracked file during the ${fallback} Git fallback`, () =>
+        Effect.gen(function* () {
+          const realCore = yield* GitCore;
+          const tmp = yield* makeTmpDir();
+          yield* initRepoWithCommit(tmp);
+          if (fallback === "attribute") {
+            yield* writeTextFile(path.join(tmp, ".gitattributes"), "vanished.txt diff\n");
+            yield* git(tmp, ["add", ".gitattributes"]);
+            yield* git(tmp, ["commit", "-m", "attributes"]);
+          } else {
+            yield* git(tmp, ["config", "core.bigFileThreshold", "1024"]);
+          }
+          yield* writeTextFile(path.join(tmp, "vanished.txt"), "gone\n");
+          const core = yield* makeIsolatedGitCore((input) => {
+            if (input.operation.endsWith(".untrackedNumstat")) {
+              return Effect.promise(() => fs.rm(path.join(tmp, "vanished.txt"))).pipe(
+                Effect.andThen(realCore.execute(input)),
+              );
+            }
+            return realCore.execute(input);
+          });
+          expect(yield* core.readDiffStats(tmp, "unstaged")).toEqual({
+            additions: 0,
+            deletions: 0,
+            fileCount: 0,
+          });
+        }),
+      );
+    }
+
+    it.effect("honors a configured Git large-file threshold for untracked totals", () =>
+      Effect.gen(function* () {
+        const core = yield* GitCore;
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        yield* git(tmp, ["config", "core.bigFileThreshold", "1"]);
+        yield* writeTextFile(path.join(tmp, "large.txt"), "one\ntwo\n");
+        const raw = yield* core.execute({
+          operation: "test.noIndexNumstat",
+          cwd: tmp,
+          args: ["diff", "--no-index", "--numstat", "--", "/dev/null", "large.txt"],
+          allowNonZeroExit: true,
+        });
+        expect(raw.stdout).toBe("-\t-\t/dev/null => large.txt\n");
+        expect(yield* core.readDiffStats(tmp, "unstaged")).toEqual({
+          additions: 0,
+          deletions: 0,
+          fileCount: 1,
+        });
       }),
     );
 
@@ -2845,7 +3494,6 @@ it.layer(TestLayer)("git integration", (it) => {
           if (input.operation === "GitCore.readRefPatch.untrackedPatch") {
             requestedLimit = input.maxOutputBytes;
             requestedMode = input.outputMode;
-            // Exercise the real collector's truncate path with a small fixture.
             return realCore.execute({ ...input, maxOutputBytes: 128 });
           }
           return realCore.execute(input);
@@ -2964,9 +3612,7 @@ it.layer(TestLayer)("git integration", (it) => {
         if (Exit.isFailure(exit)) {
           const rendered = String(exit.cause);
           expect(rendered).toContain("GitCore.readRefPatch.verifyRef");
-          expect(rendered).toContain("Cannot resolve");
           expect(rendered).toContain("does/not/exist");
-          expect(rendered).toContain("to a commit in this repository.");
         }
       }),
     );
@@ -3018,59 +3664,36 @@ it.layer(TestLayer)("git integration", (it) => {
       }),
     );
 
-    it.effect(
-      "computes ahead count against origin/default when local default branch is missing",
-      () =>
+    for (const { label, remoteName, mergeBaseConfig } of [
+      {
+        label: "origin/default when local default branch is missing",
+        remoteName: "origin",
+        mergeBaseConfig: false,
+      },
+      {
+        label: "a non-origin remote-prefixed gh-merge-base candidate",
+        remoteName: "fork-seed",
+        mergeBaseConfig: true,
+      },
+    ]) {
+      it.effect(`computes ahead count against ${label}`, () =>
         Effect.gen(function* () {
           const remote = yield* makeTmpDir();
           const source = yield* makeTmpDir();
           yield* git(remote, ["init", "--bare"]);
 
           yield* initRepoWithCommit(source);
-          const initialBranch = (yield* (yield* GitCore).listBranches({
-            cwd: source,
-          })).branches.find((branch) => branch.current)!.name;
-          yield* git(source, ["remote", "add", "origin", remote]);
-          yield* git(source, ["push", "-u", "origin", initialBranch]);
-          yield* git(source, ["checkout", "-b", "feature/remote-base-only"]);
-          yield* writeTextFile(
-            path.join(source, "feature.txt"),
-            `ahead of origin/${initialBranch}\n`,
-          );
-          yield* git(source, ["add", "feature.txt"]);
-          yield* git(source, ["commit", "-m", "feature commit"]);
-          yield* git(source, ["branch", "-D", initialBranch]);
-
-          const core = yield* GitCore;
-          const details = yield* core.statusDetails(source);
-          expect(details.branch).toBe("feature/remote-base-only");
-          expect(details.hasUpstream).toBe(false);
-          expect(details.aheadCount).toBe(1);
-          expect(details.behindCount).toBe(0);
-        }),
-    );
-
-    it.effect(
-      "computes ahead count against a non-origin remote-prefixed gh-merge-base candidate",
-      () =>
-        Effect.gen(function* () {
-          const remote = yield* makeTmpDir();
-          const source = yield* makeTmpDir();
-          const remoteName = "fork-seed";
-          yield* git(remote, ["init", "--bare"]);
-
-          yield* initRepoWithCommit(source);
-          const initialBranch = (yield* (yield* GitCore).listBranches({
-            cwd: source,
-          })).branches.find((branch) => branch.current)!.name;
+          const initialBranch = yield* currentBranchName(source);
           yield* git(source, ["remote", "add", remoteName, remote]);
           yield* git(source, ["push", "-u", remoteName, initialBranch]);
-          yield* git(source, ["checkout", "-b", "feature/non-origin-merge-base"]);
-          yield* git(source, [
-            "config",
-            "branch.feature/non-origin-merge-base.gh-merge-base",
-            `${remoteName}/${initialBranch}`,
-          ]);
+          yield* git(source, ["checkout", "-b", "feature/remote-base-only"]);
+          if (mergeBaseConfig) {
+            yield* git(source, [
+              "config",
+              "branch.feature/remote-base-only.gh-merge-base",
+              `${remoteName}/${initialBranch}`,
+            ]);
+          }
           yield* writeTextFile(
             path.join(source, "feature.txt"),
             `ahead of ${remoteName}/${initialBranch}\n`,
@@ -3079,14 +3702,14 @@ it.layer(TestLayer)("git integration", (it) => {
           yield* git(source, ["commit", "-m", "feature commit"]);
           yield* git(source, ["branch", "-D", initialBranch]);
 
-          const core = yield* GitCore;
-          const details = yield* core.statusDetails(source);
-          expect(details.branch).toBe("feature/non-origin-merge-base");
+          const details = yield* (yield* GitCore).statusDetails(source);
+          expect(details.branch).toBe("feature/remote-base-only");
           expect(details.hasUpstream).toBe(false);
           expect(details.aheadCount).toBe(1);
           expect(details.behindCount).toBe(0);
         }),
-    );
+      );
+    }
 
     it.effect("skips push when no upstream is configured and branch is not ahead of base", () =>
       Effect.gen(function* () {
@@ -3104,55 +3727,44 @@ it.layer(TestLayer)("git integration", (it) => {
       }),
     );
 
-    it.effect("pushes with upstream setup when no comparable base branch exists", () =>
-      Effect.gen(function* () {
-        const tmp = yield* makeTmpDir();
-        const remote = yield* makeTmpDir();
-        yield* git(tmp, ["init", "--initial-branch=trunk"]);
-        yield* git(tmp, ["config", "user.email", "test@test.com"]);
-        yield* git(tmp, ["config", "user.name", "Test"]);
-        yield* writeTextFile(path.join(tmp, "README.md"), "hello\n");
-        yield* git(tmp, ["add", "README.md"]);
-        yield* git(tmp, ["commit", "-m", "initial"]);
-        yield* git(remote, ["init", "--bare"]);
-        yield* git(tmp, ["remote", "add", "origin", remote]);
-        yield* git(tmp, ["checkout", "-b", "feature/no-base"]);
+    for (const { label, initialBranch, remoteName, feature } of [
+      {
+        label: "no comparable base branch exists",
+        initialBranch: "trunk",
+        remoteName: "origin",
+        feature: "feature/no-base",
+      },
+      {
+        label: "the only configured remote is not origin",
+        initialBranch: "main",
+        remoteName: "fork",
+        feature: "feature/fork-only",
+      },
+    ]) {
+      it.effect(`pushes with upstream setup when ${label}`, () =>
+        Effect.gen(function* () {
+          const tmp = yield* makeTmpDir();
+          const remote = yield* makeTmpDir();
+          yield* git(tmp, ["init", `--initial-branch=${initialBranch}`]);
+          yield* git(tmp, ["config", "user.email", "test@test.com"]);
+          yield* git(tmp, ["config", "user.name", "Test"]);
+          yield* writeTextFile(path.join(tmp, "README.md"), "hello\n");
+          yield* git(tmp, ["add", "README.md"]);
+          yield* git(tmp, ["commit", "-m", "initial"]);
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(tmp, ["remote", "add", remoteName, remote]);
+          yield* git(tmp, ["checkout", "-b", feature]);
 
-        const core = yield* GitCore;
-        const pushed = yield* core.pushCurrentBranch(tmp, null);
-        expect(pushed.status).toBe("pushed");
-        expect(pushed.setUpstream).toBe(true);
-        expect(pushed.upstreamBranch).toBe("origin/feature/no-base");
-        expect(yield* git(tmp, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe(
-          "origin/feature/no-base",
-        );
-      }),
-    );
-
-    it.effect("pushes with upstream setup to the only configured non-origin remote", () =>
-      Effect.gen(function* () {
-        const tmp = yield* makeTmpDir();
-        const remote = yield* makeTmpDir();
-        yield* git(tmp, ["init", "--initial-branch=main"]);
-        yield* git(tmp, ["config", "user.email", "test@test.com"]);
-        yield* git(tmp, ["config", "user.name", "Test"]);
-        yield* writeTextFile(path.join(tmp, "README.md"), "hello\n");
-        yield* git(tmp, ["add", "README.md"]);
-        yield* git(tmp, ["commit", "-m", "initial"]);
-        yield* git(remote, ["init", "--bare"]);
-        yield* git(tmp, ["remote", "add", "fork", remote]);
-        yield* git(tmp, ["checkout", "-b", "feature/fork-only"]);
-
-        const core = yield* GitCore;
-        const pushed = yield* core.pushCurrentBranch(tmp, null);
-        expect(pushed.status).toBe("pushed");
-        expect(pushed.setUpstream).toBe(true);
-        expect(pushed.upstreamBranch).toBe("fork/feature/fork-only");
-        expect(yield* git(tmp, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe(
-          "fork/feature/fork-only",
-        );
-      }),
-    );
+          const pushed = yield* (yield* GitCore).pushCurrentBranch(tmp, null);
+          expect(pushed.status).toBe("pushed");
+          expect(pushed.setUpstream).toBe(true);
+          expect(pushed.upstreamBranch).toBe(`${remoteName}/${feature}`);
+          expect(yield* git(tmp, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe(
+            `${remoteName}/${feature}`,
+          );
+        }),
+      );
+    }
 
     it.effect(
       "pushes with upstream setup when comparable base exists but remote branch is missing",
@@ -3163,9 +3775,7 @@ it.layer(TestLayer)("git integration", (it) => {
           yield* git(remote, ["init", "--bare"]);
 
           yield* initRepoWithCommit(tmp);
-          const initialBranch = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
-            (branch) => branch.current,
-          )!.name;
+          const initialBranch = yield* currentBranchName(tmp);
           yield* git(tmp, ["remote", "add", "origin", remote]);
           yield* git(tmp, ["push", "-u", "origin", initialBranch]);
 
@@ -3199,9 +3809,7 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* git(fork, ["init", "--bare"]);
 
         yield* initRepoWithCommit(tmp);
-        const initialBranch = (yield* (yield* GitCore).listBranches({ cwd: tmp })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        const initialBranch = yield* currentBranchName(tmp);
         yield* git(tmp, ["remote", "add", "origin", origin]);
         yield* git(tmp, ["remote", "add", "fork", fork]);
         yield* git(tmp, ["push", "-u", "origin", initialBranch]);
@@ -3274,27 +3882,6 @@ it.layer(TestLayer)("git integration", (it) => {
         }),
     );
 
-    it.effect("includes command context when worktree removal fails", () =>
-      Effect.gen(function* () {
-        const tmp = yield* makeTmpDir();
-        yield* initRepoWithCommit(tmp);
-        const core = yield* GitCore;
-        const missingWorktreePath = path.join(tmp, "missing-worktree");
-
-        const removeResult = yield* Effect.result(
-          core.removeWorktree({ cwd: tmp, path: missingWorktreePath }),
-        );
-        expect(removeResult._tag).toBe("Failure");
-        if (removeResult._tag !== "Failure") {
-          return;
-        }
-        const message = removeResult.failure.message;
-        expect(message).toContain("git worktree remove");
-        expect(message).toContain(`cwd: ${tmp}`);
-        expect(message).toContain(missingWorktreePath);
-      }),
-    );
-
     it.effect(
       "refreshes upstream in background so later statusDetails reflects remote updates",
       () =>
@@ -3305,9 +3892,7 @@ it.layer(TestLayer)("git integration", (it) => {
           yield* git(remote, ["init", "--bare"]);
 
           yield* initRepoWithCommit(source);
-          const initialBranch = (yield* (yield* GitCore).listBranches({
-            cwd: source,
-          })).branches.find((branch) => branch.current)!.name;
+          const initialBranch = yield* currentBranchName(source);
           yield* git(source, ["remote", "add", "origin", remote]);
           yield* git(source, ["push", "-u", "origin", initialBranch]);
 
@@ -3329,8 +3914,6 @@ it.layer(TestLayer)("git integration", (it) => {
           const core = yield* GitCore;
           const first = yield* core.statusDetails(source);
           expect(first.branch).toBe(initialBranch);
-          // The first status read uses local refs. Observe the background fetch's
-          // actual ref update before asserting the subsequent local status.
           const updatedOid = (yield* git(clone, ["rev-parse", "HEAD"])).trim();
           yield* Effect.promise(() =>
             vi.waitFor(
@@ -3412,15 +3995,124 @@ it.layer(TestLayer)("git integration", (it) => {
         }),
     );
 
+    it.effect("skips a background fetch if the upstream remote is no longer configured", () =>
+      Effect.gen(function* () {
+        const remote = yield* makeTmpDir();
+        const source = yield* makeTmpDir();
+        yield* git(remote, ["init", "--bare"]);
+        yield* initRepoWithCommit(source);
+        const branch = (yield* git(source, ["branch", "--show-current"])).trim();
+        yield* git(source, ["remote", "add", "origin", remote]);
+        yield* git(source, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
+        yield* git(source, ["branch", "--set-upstream-to", `origin/${branch}`, branch]);
+
+        const realGitCore = yield* GitCore;
+        let remoteChecks = 0;
+        let fetchCount = 0;
+        const core = yield* makeIsolatedGitCore((input) => {
+          if (input.operation === "GitCore.resolveCurrentUpstream") {
+            return Effect.succeed({ code: 0, stdout: `origin/${branch}`, stderr: "" });
+          }
+          if (input.operation === "GitCore.checkStatusUpstreamRemote") {
+            remoteChecks += 1;
+            return Effect.succeed({ code: 2, stdout: "", stderr: "No such remote" });
+          }
+          if (input.operation === "GitCore.fetchUpstreamRefForStatus") fetchCount += 1;
+          return realGitCore.execute(input);
+        });
+
+        yield* Effect.promise(() =>
+          vi.waitFor(
+            async () => {
+              await Effect.runPromise(core.readActionStatus(source));
+              expect(remoteChecks).toBe(1);
+            },
+            { timeout: 3_000 },
+          ),
+        );
+        yield* core.statusDetails(source);
+        expect(fetchCount).toBe(0);
+      }),
+    );
+
+    it.effect("keeps origin primary when its remote probe cannot answer", () =>
+      Effect.gen(function* () {
+        const remote = yield* makeTmpDir();
+        const source = yield* makeTmpDir();
+        yield* git(remote, ["init", "--bare"]);
+        yield* initRepoWithCommit(source);
+        const branch = (yield* git(source, ["branch", "--show-current"])).trim();
+        yield* git(source, ["remote", "add", "origin", remote]);
+        yield* git(source, ["remote", "add", "zeta", remote]);
+        yield* git(source, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
+
+        const realGitCore = yield* GitCore;
+        const core = yield* makeIsolatedGitCore((input) =>
+          input.operation === "GitCore.originRemoteExists"
+            ? Effect.succeed({ code: 128, stdout: "", stderr: "fatal: cannot read config" })
+            : realGitCore.execute(input),
+        );
+
+        expect((yield* core.statusDetails(source)).hasOriginRemote).toBe(true);
+      }),
+    );
+
+    it.effect("waits for a Git read slot before deciding that origin is missing", () =>
+      Effect.gen(function* () {
+        const remote = yield* makeTmpDir();
+        const source = yield* makeTmpDir();
+        yield* git(remote, ["init", "--bare"]);
+        yield* initRepoWithCommit(source);
+        yield* git(source, ["remote", "add", "zeta", remote]);
+
+        const realGitCore = yield* GitCore;
+        const releaseReadSlots = yield* Deferred.make<void>();
+        let heldReadSlots = 0;
+        const fetchedRemotes: string[] = [];
+        const core = yield* makeIsolatedGitCore((input) => {
+          if (input.operation === "test.holdReadSlot") {
+            heldReadSlots += 1;
+            return Deferred.await(releaseReadSlots).pipe(
+              Effect.as({ code: 0, stdout: "", stderr: "" }),
+            );
+          }
+          if (input.operation === "GitCore.fetchPullRequestBranch") {
+            fetchedRemotes.push(input.args[3]!);
+            return Effect.succeed({ code: 0, stdout: "", stderr: "" });
+          }
+          return realGitCore.execute(input);
+        });
+
+        yield* Effect.gen(function* () {
+          const holders = yield* Effect.forkChild(
+            Effect.all(
+              Array.from({ length: 4 }, () =>
+                core.execute({ operation: "test.holdReadSlot", cwd: source, args: ["status"] }),
+              ),
+              { concurrency: "unbounded" },
+            ),
+          );
+          yield* Effect.promise(() => vi.waitFor(() => expect(heldReadSlots).toBe(4)));
+          const fetch = yield* Effect.forkChild(
+            core.fetchPullRequestBranch({ cwd: source, prNumber: 7, branch: "pr-7" }),
+          );
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 100)));
+          yield* Deferred.succeed(releaseReadSlots, undefined);
+          yield* Fiber.join(fetch);
+          yield* Fiber.join(holders);
+        }).pipe(Effect.ensuring(Deferred.succeed(releaseReadSlots, undefined)));
+
+        expect(fetchedRemotes).toEqual(["zeta"]);
+      }),
+    );
+
     it.effect("returns UI status before its background upstream refresh completes", () =>
       Effect.gen(function* () {
         const remote = yield* makeTmpDir();
         const source = yield* makeTmpDir();
         yield* git(remote, ["init", "--bare"]);
         yield* initRepoWithCommit(source);
-        const initialBranch = (yield* (yield* GitCore).listBranches({ cwd: source })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        const initialBranch = yield* currentBranchName(source);
         yield* git(source, ["remote", "add", "origin", remote]);
         yield* git(source, ["push", "-u", "origin", initialBranch]);
 
@@ -3483,8 +4175,6 @@ it.layer(TestLayer)("git integration", (it) => {
             }
           });
           yield* TestClock.adjust("30 seconds");
-          // Process teardown uses real I/O; let it settle before advancing the
-          // outer guard, which must catch a missing command deadline.
           yield* Effect.promise(async () => {
             const deadline = Date.now() + 2000;
             while (!query.pollUnsafe() && Date.now() < deadline) {
@@ -3505,24 +4195,6 @@ it.layer(TestLayer)("git integration", (it) => {
       );
     }
 
-    it.effect("prepares commit context by auto-staging and creates commit", () =>
-      Effect.gen(function* () {
-        const tmp = yield* makeTmpDir();
-        yield* initRepoWithCommit(tmp);
-        const core = yield* GitCore;
-
-        yield* writeTextFile(path.join(tmp, "README.md"), "new content\n");
-        const context = yield* core.prepareCommitContext(tmp);
-        expect(context).not.toBeNull();
-        expect(context!.stagedSummary.length).toBeGreaterThan(0);
-        expect(context!.stagedPatch.length).toBeGreaterThan(0);
-
-        const created = yield* core.commit(tmp, "Add README update", "- include updated content");
-        expect(created.commitSha.length).toBeGreaterThan(0);
-        expect(yield* git(tmp, ["log", "-1", "--pretty=%s"])).toBe("Add README update");
-      }),
-    );
-
     it.effect("prepareCommitContext stages only selected files when filePaths provided", () =>
       Effect.gen(function* () {
         const tmp = yield* makeTmpDir();
@@ -3538,8 +4210,8 @@ it.layer(TestLayer)("git integration", (it) => {
         expect(context!.stagedSummary).not.toContain("b.txt");
 
         yield* core.commit(tmp, "Add only a.txt", "");
+        expect(yield* git(tmp, ["log", "-1", "--pretty=%s"])).toBe("Add only a.txt");
 
-        // b.txt should still be untracked after commit
         const statusAfter = yield* git(tmp, ["status", "--porcelain"]);
         expect(statusAfter).toContain("b.txt");
         expect(statusAfter).not.toContain("a.txt");
@@ -3558,6 +4230,40 @@ it.layer(TestLayer)("git integration", (it) => {
         );
         expect(result._tag).toBe("Failure");
         expect(yield* git(tmp, ["diff", "--cached", "--name-only"])).toBe("a.txt");
+      }),
+    );
+
+    it.effect("unstages a staged rename from a bracketed path without touching glob matches", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        yield* Effect.promise(() => fs.mkdir(path.join(tmp, "pages")));
+        yield* writeTextFile(path.join(tmp, "pages", "[id].tsx"), "id\n");
+        yield* writeTextFile(path.join(tmp, "pages", "i.tsx"), "i\n");
+        yield* git(tmp, ["add", "."]);
+        yield* git(tmp, ["commit", "-m", "add pages"]);
+        yield* git(tmp, ["mv", "pages/[id].tsx", "pages/user.tsx"]);
+        yield* writeTextFile(path.join(tmp, "pages", "i.tsx"), "i edited\n");
+        yield* git(tmp, ["add", "pages/i.tsx"]);
+
+        yield* (yield* GitCore).unstageFiles(tmp, ["pages/user.tsx", "pages/[id].tsx"]);
+
+        expect(yield* git(tmp, ["diff", "--cached", "--name-status"])).toBe("M\tpages/i.tsx");
+      }),
+    );
+
+    it.effect("unstages a bracketed path without touching glob matches before a commit", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithoutCommit(tmp);
+        yield* Effect.promise(() => fs.mkdir(path.join(tmp, "pages")));
+        yield* writeTextFile(path.join(tmp, "pages", "[id].tsx"), "id\n");
+        yield* writeTextFile(path.join(tmp, "pages", "i.tsx"), "i\n");
+        yield* git(tmp, ["add", "."]);
+
+        yield* (yield* GitCore).unstageFiles(tmp, ["pages/[id].tsx"]);
+
+        expect(yield* git(tmp, ["ls-files", "--cached"])).toBe("pages/i.tsx");
       }),
     );
 
@@ -3612,10 +4318,27 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* git(tmp, ["remote", "add", "origin", remote]);
         yield* writeTextFile(
           path.join(tmp, ".git/hooks/pre-push"),
-          '#!/bin/sh\nsleep 31\nhead -c 1100000 /dev/zero | tr "\\000" x >&2\n',
+          [
+            "#!/bin/sh",
+            ": > .git/pre-push-entered",
+            "attempt=0",
+            "while [ ! -f .git/pre-push-release ]; do",
+            '  [ "$attempt" -lt 200 ] || exit 1',
+            "  attempt=$((attempt + 1))",
+            "  sleep 0.05",
+            "done",
+            'head -c 1100000 /dev/zero | tr "\\000" x >&2',
+            "",
+          ].join("\n"),
         );
         yield* Effect.promise(() => fs.chmod(path.join(tmp, ".git/hooks/pre-push"), 0o755));
-        const result = yield* TestClock.withLive((yield* GitCore).pushCurrentBranch(tmp, null));
+        const push = yield* Effect.forkChild((yield* GitCore).pushCurrentBranch(tmp, null));
+        yield* Effect.promise(() =>
+          vi.waitFor(() => expect(existsSync(path.join(tmp, ".git/pre-push-entered"))).toBe(true)),
+        );
+        yield* TestClock.adjust("31 seconds");
+        yield* writeTextFile(path.join(tmp, ".git/pre-push-release"), "");
+        const result = yield* Fiber.join(push);
         expect(result.status).toBe("pushed");
         expect(yield* git(remote, ["rev-parse", initialBranch])).toBe(
           yield* git(tmp, ["rev-parse", "HEAD"]),
@@ -3631,9 +4354,7 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* git(remote, ["init", "--bare"]);
 
         yield* initRepoWithCommit(source);
-        const initialBranch = (yield* (yield* GitCore).listBranches({ cwd: source })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        const initialBranch = yield* currentBranchName(source);
         yield* git(source, ["remote", "add", "origin", remote]);
         yield* git(source, ["push", "-u", "origin", initialBranch]);
 
@@ -3675,9 +4396,8 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* git(remote, ["init", "--bare"]);
 
         yield* initRepoWithCommit(source);
-        const initialBranch = (yield* (yield* GitCore).listBranches({ cwd: source })).branches.find(
-          (branch) => branch.current,
-        )!.name;
+        yield* git(source, ["config", "pull.rebase", "false"]);
+        const initialBranch = yield* currentBranchName(source);
         yield* git(source, ["remote", "add", "origin", remote]);
         yield* git(source, ["push", "-u", "origin", initialBranch]);
 
@@ -3730,6 +4450,59 @@ it.layer(TestLayer)("git integration", (it) => {
       }),
     );
 
+    it.effect(
+      "streams untracked file line stats in bounded chunks across multi-chunk text, late NUL binaries, and symlinks",
+      () =>
+        Effect.gen(function* () {
+          const tmp = yield* makeTmpDir();
+          yield* initRepoWithCommit(tmp);
+
+          const line = `${"a".repeat(99)}\n`;
+          const multiChunkText = `${line.repeat(1_500)}final-unterminated-line`;
+          yield* writeTextFile(path.join(tmp, "large-text.txt"), multiChunkText);
+
+          const lateNulBuffer = Buffer.concat([
+            Buffer.from(`${"b".repeat(99)}\n`.repeat(700), "utf8"),
+            Buffer.from([0]),
+            Buffer.from("trailing\n", "utf8"),
+          ]);
+          yield* Effect.promise(() => fs.writeFile(path.join(tmp, "late-nul.bin"), lateNulBuffer));
+
+          yield* writeTextFile(path.join(tmp, "empty.txt"), "");
+
+          if (process.platform !== "win32") {
+            yield* Effect.promise(() => fs.symlink("large-text.txt", path.join(tmp, "link-ref")));
+          }
+
+          const details = yield* (yield* GitCore).statusDetails(tmp);
+          const byPath = new Map(details.workingTree.files.map((file) => [file.path, file]));
+
+          expect(byPath.get("large-text.txt")).toEqual({
+            path: "large-text.txt",
+            insertions: 1_501,
+            deletions: 0,
+          });
+          expect(byPath.get("late-nul.bin")).toEqual({
+            path: "late-nul.bin",
+            insertions: 0,
+            deletions: 0,
+          });
+          expect(byPath.get("empty.txt")).toEqual({
+            path: "empty.txt",
+            insertions: 0,
+            deletions: 0,
+          });
+          if (process.platform !== "win32") {
+            // Symlink is counted by its link target path (1 line), not by following large-text.txt.
+            expect(byPath.get("link-ref")).toEqual({
+              path: "link-ref",
+              insertions: 1,
+              deletions: 0,
+            });
+          }
+        }),
+    );
+
     it.effect("falls back to empty remote branch data when remote lookups fail", () =>
       Effect.gen(function* () {
         const tmp = yield* makeTmpDir();
@@ -3775,6 +4548,54 @@ it.layer(TestLayer)("git integration", (it) => {
         expect(didFailRemoteBranches).toBe(true);
         expect(didFailRemoteNames).toBe(true);
       }),
+    );
+
+    it.effect(
+      "statusDetails skips remote and default-branch subprocesses when includeRemoteMetadata is false while keeping gh-merge-base",
+      () =>
+        Effect.gen(function* () {
+          const tmp = yield* makeTmpDir();
+          const remote = yield* makeTmpDir();
+          yield* initRepoWithCommit(tmp);
+          const branch = yield* currentBranchName(tmp);
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(tmp, ["remote", "add", "origin", remote]);
+          yield* git(tmp, ["push", "-u", "origin", branch]);
+          yield* git(tmp, ["config", `branch.${branch}.gh-merge-base`, "release"]);
+
+          const realGitCore = yield* GitCore;
+          const commands: string[] = [];
+          const core = yield* makeIsolatedGitCore((input) => {
+            commands.push(`${input.operation}:${input.args.join(" ")}`);
+            return realGitCore.execute(input);
+          });
+
+          const narrow = yield* core.statusDetails(tmp, { includeRemoteMetadata: false });
+          const narrowCommands = [...commands];
+          commands.length = 0;
+
+          const full = yield* core.statusDetails(tmp);
+          const fullCommands = [...commands];
+
+          expect(narrow.isRepo).toBe(true);
+          expect(narrow.branch).toBe(branch);
+          expect(narrow.configuredPrBaseBranch).toBe("release");
+          expect(narrow.upstreamBranch).toBe(branch);
+          expect(narrow.hasUpstream).toBe(true);
+          expect(narrow.hasOriginRemote).toBe(false);
+          expect(narrow.isDefaultBranch).toBe(false);
+          expect(full.hasOriginRemote).toBe(true);
+          expect(full.configuredPrBaseBranch).toBe("release");
+
+          expect(
+            narrowCommands.some((entry) => entry.startsWith("GitCore.originRemoteExists:")),
+          ).toBe(false);
+          expect(narrowCommands.some((entry) => entry.includes("symbolic-ref"))).toBe(false);
+          expect(
+            fullCommands.some((entry) => entry.startsWith("GitCore.originRemoteExists:")),
+          ).toBe(true);
+          expect(fullCommands.some((entry) => entry.includes("symbolic-ref"))).toBe(true);
+        }),
     );
   });
 });

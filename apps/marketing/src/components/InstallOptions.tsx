@@ -1,10 +1,3 @@
-// FILE: InstallOptions.tsx
-// Purpose: Renders the three platform download cards (macOS / Windows / Linux),
-//          detects the visitor's OS to highlight the recommended one, and lets
-//          Mac users switch between the Apple Silicon and Intel builds.
-// Layer: Client component
-// Depends on: src/lib/platform, src/lib/releases (ReleaseDownloads type), InstallerCount
-
 "use client";
 
 import { useState, useSyncExternalStore, type ReactNode } from "react";
@@ -14,15 +7,14 @@ import InstallerCount from "@/components/InstallerCount";
 import { detectCurrentOS, detectMacArch, type MacArch, type OS } from "@/lib/platform";
 import type { ReleaseDownloads } from "@/lib/releases";
 
+type CpuArch = "arm64" | "x64";
+
 const OS_LABEL: Record<Exclude<OS, "unknown">, string> = {
   mac: "macOS",
   windows: "Windows",
   linux: "Linux",
 };
 
-// Detection is a one-time, client-only browser read, so we expose it through
-// useSyncExternalStore (like DownloadButton) instead of a setState-in-effect.
-// Results are memoized at module scope so the WebGL probe runs at most once.
 const subscribe = () => () => {};
 
 let cachedOS: OS | undefined;
@@ -44,13 +36,14 @@ export default function InstallOptions({
   downloads: ReleaseDownloads;
   installerCount: number | null;
 }) {
-  // "unknown"/"arm64" during SSR + first client render, then the real values.
   const os = useSyncExternalStore<OS>(subscribe, getOSSnapshot, () => "unknown");
   const detectedArch = useSyncExternalStore(subscribe, getArchSnapshot, () => "arm64" as MacArch);
 
-  // User can override the detected Mac architecture via the toggle.
-  const [archOverride, setArchOverride] = useState<MacArch | null>(null);
+  const [archOverride, setArchOverride] = useState<CpuArch | null>(null);
   const arch = archOverride ?? detectedArch;
+  // Browsers do not expose the Linux CPU reliably, so the card starts on the
+  // Intel build and lets ARM users switch explicitly.
+  const [linuxArch, setLinuxArch] = useState<CpuArch>("x64");
 
   const macHref = arch === "arm64" ? downloads.mac.arm64 : downloads.mac.x64;
 
@@ -76,7 +69,12 @@ export default function InstallOptions({
           href={macHref}
           recommended={os === "mac"}
         >
-          <ArchToggle arch={arch} onChange={setArchOverride} />
+          <ArchToggle
+            value={arch}
+            onChange={setArchOverride}
+            options={MAC_ARCH_OPTIONS}
+            label="macOS chip"
+          />
         </PlatformCard>
 
         <PlatformCard
@@ -92,10 +90,17 @@ export default function InstallOptions({
           index={2}
           icon={<FaLinux className="size-6" aria-hidden="true" />}
           name="Linux"
-          subtitle=".AppImage · x86_64"
-          href={downloads.linux}
+          subtitle={`.AppImage · ${linuxArch === "arm64" ? "ARM64" : "x86_64"}`}
+          href={downloads.linux[linuxArch]}
           recommended={os === "linux"}
-        />
+        >
+          <ArchToggle
+            value={linuxArch}
+            onChange={setLinuxArch}
+            options={LINUX_ARCH_OPTIONS}
+            label="Linux architecture"
+          />
+        </PlatformCard>
       </div>
 
       <p className="mt-8 text-[12px] text-[var(--text-tertiary)]">
@@ -161,7 +166,6 @@ function PlatformCard({
       </h2>
       <p className="mt-1 text-[12px] text-[var(--text-tertiary)]">{subtitle}</p>
 
-      {/* Pinned to the bottom so every card's Download button lines up. */}
       <div className="mt-auto w-full pt-6">
         {children ? <div className="mb-3 flex justify-center">{children}</div> : null}
         <a
@@ -176,31 +180,46 @@ function PlatformCard({
   );
 }
 
-const ARCH_OPTIONS = [
+const MAC_ARCH_OPTIONS = [
   { value: "arm64", label: "Apple Silicon" },
   { value: "x64", label: "Intel" },
 ] as const;
 
-function ArchToggle({ arch, onChange }: { arch: MacArch; onChange: (arch: MacArch) => void }) {
-  const activeIndex = arch === "arm64" ? 0 : 1;
+const LINUX_ARCH_OPTIONS = [
+  { value: "x64", label: "x86_64" },
+  { value: "arm64", label: "ARM64" },
+] as const;
+
+function ArchToggle({
+  value,
+  onChange,
+  options,
+  label,
+}: {
+  value: CpuArch;
+  onChange: (arch: CpuArch) => void;
+  options: ReadonlyArray<{ value: CpuArch; label: string }>;
+  label: string;
+}) {
+  const activeIndex = options.findIndex((option) => option.value === value);
 
   return (
     <div
-      className="relative inline-grid grid-cols-2 rounded-full border border-[var(--divide)] p-0.5 text-[12px]"
+      className="relative inline-grid rounded-full border border-[var(--divide)] p-0.5 text-[12px]"
+      style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
       role="group"
-      aria-label="macOS chip"
+      aria-label={label}
     >
-      {/* Dark indicator that slides to the selected segment. */}
       <span
         aria-hidden="true"
         className="pointer-events-none absolute inset-y-0.5 left-0.5 rounded-full bg-[var(--btn-primary-bg)] transition-transform duration-300 ease-out"
         style={{
-          width: "calc((100% - 0.25rem) / 2)",
+          width: `calc((100% - 0.25rem) / ${options.length})`,
           transform: `translateX(${activeIndex * 100}%)`,
         }}
       />
-      {ARCH_OPTIONS.map((option) => {
-        const active = arch === option.value;
+      {options.map((option) => {
+        const active = value === option.value;
         return (
           <button
             key={option.value}

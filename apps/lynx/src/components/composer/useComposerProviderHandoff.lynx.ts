@@ -9,16 +9,18 @@ import { nativeProviderHandoffAvailable } from "../../app/threadHandoff.lynx";
 //   `app/providerHandoffSend.logic.ts` and upstream's `continueThreadHandoff`.
 // Layer: L3 orchestration (Lynx)
 
-import type { ModelSelection, ProviderKind, ThreadId } from "@synara/contracts";
+import type { ModelSelection, ThreadId } from "@synara/contracts";
+import {
+  createdAtAfterProviderHandoff,
+  turnNeedsProviderHandoff,
+} from "@synara-web/components/ChatView.logic";
 import { useStore } from "@synara-web/store";
 import { getThreadFromState } from "@synara-web/threadDerivation";
 import type { Thread } from "@synara-web/types";
 
 import {
   isProviderHandoffDisabled,
-  needsProviderHandoffForSend,
   resolveProviderHandoffSendRefusal,
-  resolveSendCreatedAtAfterProviderHandoff,
   type ProviderHandoffSendRefusal,
 } from "../../app/providerHandoffSend.logic";
 import { useThreadHandoff } from "../../generated/threadHandoff.generated";
@@ -37,8 +39,6 @@ export interface ComposerProviderHandoffSend {
 
 export function useComposerProviderHandoff(input: {
   readonly threadId: string;
-  /** Upstream's `boundProvider`; `null` for a thread that has not run yet. */
-  readonly boundProvider: ProviderKind | null;
 }): (modelSelection: ModelSelection) => ComposerProviderHandoffSend {
   const { continueThreadHandoff } = useThreadHandoff();
   return (modelSelection) => {
@@ -46,23 +46,21 @@ export function useComposerProviderHandoff(input: {
     const readThread = (): Thread | undefined =>
       getThreadFromState(useStore.getState(), input.threadId as ThreadId);
     const threadForSend = readThread();
-    const selectedProvider = modelSelection.provider;
-    const providerHandoffPendingForSend =
-      threadForSend !== undefined &&
-      input.boundProvider !== null &&
-      selectedProvider !== input.boundProvider;
     const needsProviderHandoff =
-      threadForSend !== undefined && needsProviderHandoffForSend(threadForSend, modelSelection);
+      threadForSend !== undefined &&
+      turnNeedsProviderHandoff({ thread: threadForSend, modelSelection });
     let handedOff = false;
     return {
-      refusal: resolveProviderHandoffSendRefusal({
-        providerHandoffPendingForSend,
-        handoffDisabled:
-          threadForSend === undefined ||
-          !nativeProviderHandoffAvailable(input.threadId) ||
-          isProviderHandoffDisabled(threadForSend),
-        selectedProvider,
-      }),
+      refusal: threadForSend
+        ? resolveProviderHandoffSendRefusal({
+            needsProviderHandoff,
+            handoffDisabled:
+              !nativeProviderHandoffAvailable(input.threadId) ||
+              isProviderHandoffDisabled(threadForSend),
+            threadProvider: threadForSend.modelSelection.provider,
+            target: modelSelection,
+          })
+        : null,
       handOff: async () => {
         if (!needsProviderHandoff || !threadForSend) return;
         // A send owns the thread and model captured before attachment/setup waits.
@@ -77,10 +75,9 @@ export function useComposerProviderHandoff(input: {
       resolveCreatedAt: () => {
         const messageCreatedAt = new Date().toISOString();
         return handedOff
-          ? resolveSendCreatedAtAfterProviderHandoff({
-              thread: readThread(),
-              messageCreatedAt,
-              nowMs: Date.now(),
+          ? createdAtAfterProviderHandoff({
+              activities: readThread()?.activities,
+              createdAt: messageCreatedAt,
             })
           : messageCreatedAt;
       },

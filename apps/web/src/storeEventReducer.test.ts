@@ -1,6 +1,3 @@
-// FILE: storeEventReducer.test.ts
-// Purpose: Exercises orchestration domain-event reduction and batching.
-
 import {
   ApprovalRequestId,
   CheckpointRef,
@@ -12,6 +9,7 @@ import {
   SpaceId,
   ThreadId,
   TurnId,
+  type OrchestrationEvent,
   type PendingClaudeCacheReview,
 } from "@synara/contracts";
 import { describe, expect, it, vi } from "vitest";
@@ -27,6 +25,7 @@ import type { AppState } from "./storeState";
 import {
   makeThread,
   makeDomainEvent,
+  makeUsageLimitRecovery,
   makeActivity,
   makeState,
   makeProject,
@@ -35,8 +34,55 @@ import {
   makeShellSnapshot,
   threadsOf,
 } from "./storeTestFixtures";
-import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE } from "./types";
+import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "./types";
 import { derivePendingApprovals, derivePendingUserInputs } from "./pendingInteractionDerivation";
+
+const makeLatestTurn = (
+  overrides: Partial<NonNullable<Thread["latestTurn"]>> = {},
+): NonNullable<Thread["latestTurn"]> => ({
+  turnId: TurnId.makeUnsafe("turn-1"),
+  state: "running",
+  requestedAt: "2026-02-27T00:01:00.000Z",
+  startedAt: "2026-02-27T00:01:05.000Z",
+  completedAt: null,
+  assistantMessageId: null,
+  ...overrides,
+});
+
+type SessionSetPayload = Extract<OrchestrationEvent, { type: "thread.session-set" }>["payload"];
+
+const makeSessionSetEvent = (
+  session: Partial<SessionSetPayload["session"]> &
+    Pick<SessionSetPayload["session"], "status" | "updatedAt">,
+  eventOverrides: Parameters<typeof makeDomainEvent>[2] = {},
+) => {
+  const threadId = ThreadId.makeUnsafe("thread-1");
+  return makeDomainEvent(
+    "thread.session-set",
+    {
+      threadId,
+      session: {
+        threadId,
+        providerName: "codex",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        lastError: null,
+        ...session,
+      },
+    },
+    eventOverrides,
+  );
+};
+
+const request = (id: string, createdAt: string) => ({
+  id: MessageId.makeUnsafe(id),
+  role: "user" as const,
+  text: id,
+  turnId: null,
+  createdAt,
+  streaming: false,
+  source: "native" as const,
+});
 
 describe("store event reducer", () => {
   it.each(["approval", "userInput"] as const)(
@@ -275,155 +321,48 @@ describe("store event reducer", () => {
     expect(threadsOf(next)[0]?.messages[0]?.startsNewTurn).toBe(true);
   });
 
-  it("updates thread error and marks the running latest turn failed from session-set events", () => {
-    const initialState = makeState(
-      makeThread({
-        latestTurn: {
-          turnId: TurnId.makeUnsafe("turn-running"),
-          state: "running",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
-          completedAt: null,
-          assistantMessageId: null,
-        },
-      }),
-    );
-
-    const next = applyOrchestrationEvents(initialState, [
-      makeDomainEvent("thread.session-set", {
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        session: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          status: "error",
-          providerName: "codex",
-          runtimeMode: "full-access",
-          activeTurnId: null,
-          lastError: "provider crashed",
-          updatedAt: "2026-02-27T00:02:00.000Z",
-        },
-      }),
-    ]);
-
-    expect(threadsOf(next)[0]?.error).toBe("provider crashed");
-    expect(threadsOf(next)[0]?.latestTurn).toMatchObject({
-      turnId: TurnId.makeUnsafe("turn-running"),
-      state: "error",
-      completedAt: "2026-02-27T00:02:00.000Z",
-    });
-  });
-
-  it("does not settle the running turn while an interrupted session still retains it", () => {
-    const initialState = makeState(
-      makeThread({
-        latestTurn: {
-          turnId: TurnId.makeUnsafe("turn-running"),
-          state: "running",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
-          completedAt: null,
-          assistantMessageId: null,
-        },
-      }),
-    );
-
-    const next = applyOrchestrationEvents(initialState, [
-      makeDomainEvent("thread.session-set", {
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        session: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          status: "interrupted",
-          providerName: "codex",
-          runtimeMode: "full-access",
-          activeTurnId: TurnId.makeUnsafe("turn-running"),
-          lastError: null,
-          updatedAt: "2026-02-27T00:02:00.000Z",
-        },
-      }),
-    ]);
-
-    expect(threadsOf(next)[0]?.latestTurn).toMatchObject({
-      turnId: TurnId.makeUnsafe("turn-running"),
-      state: "running",
-      completedAt: null,
-    });
-  });
-
   it.each([
-    { status: "ready", expectedState: "completed" },
-    { status: "interrupted", expectedState: "interrupted" },
-  ] as const)(
-    "settles the running latest turn when a session-set event leaves running ($status → $expectedState)",
-    ({ status, expectedState }) => {
-      const initialState = makeState(
-        makeThread({
-          latestTurn: {
-            turnId: TurnId.makeUnsafe("turn-running"),
-            state: "running",
-            requestedAt: "2026-02-27T00:01:00.000Z",
-            startedAt: "2026-02-27T00:01:05.000Z",
-            completedAt: null,
-            assistantMessageId: null,
-          },
-        }),
-      );
-
-      const next = applyOrchestrationEvents(initialState, [
-        makeDomainEvent("thread.session-set", {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          session: {
-            threadId: ThreadId.makeUnsafe("thread-1"),
-            status,
-            providerName: "codex",
-            runtimeMode: "full-access",
-            activeTurnId: null,
-            lastError: null,
-            updatedAt: "2026-02-27T00:02:00.000Z",
-          },
-        }),
-      ]);
-
-      expect(threadsOf(next)[0]?.latestTurn).toMatchObject({
-        turnId: TurnId.makeUnsafe("turn-running"),
-        state: expectedState,
-        completedAt: "2026-02-27T00:02:00.000Z",
-      });
+    {
+      name: "error settles the running turn and records the thread error",
+      session: { status: "error", lastError: "provider crashed" },
+      expectedTurn: { state: "error", completedAt: "2026-02-27T00:02:00.000Z" },
+      expectedError: "provider crashed",
     },
-  );
-
-  it("does not settle a running turn from a stale session-set that predates its start", () => {
-    const initialState = makeState(
-      makeThread({
-        latestTurn: {
-          turnId: TurnId.makeUnsafe("turn-running"),
-          state: "running",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
-          completedAt: null,
-          assistantMessageId: null,
-        },
-      }),
+    {
+      name: "ready settles the running turn as completed",
+      session: { status: "ready" },
+      expectedTurn: { state: "completed", completedAt: "2026-02-27T00:02:00.000Z" },
+    },
+    {
+      name: "interrupted without an active turn settles the running turn as interrupted",
+      session: { status: "interrupted" },
+      expectedTurn: { state: "interrupted", completedAt: "2026-02-27T00:02:00.000Z" },
+    },
+    {
+      name: "interrupted while the session still retains the turn does not settle it",
+      session: { status: "interrupted", activeTurnId: TurnId.makeUnsafe("turn-running") },
+      expectedTurn: { state: "running", completedAt: null },
+    },
+    {
+      name: "a stale ready session that predates the turn start does not settle it",
+      session: { status: "ready", updatedAt: "2026-02-27T00:01:00.000Z" },
+      expectedTurn: { state: "running", completedAt: null },
+    },
+  ] as const)("session-set: $name", ({ session, expectedTurn, ...rest }) => {
+    const next = applyOrchestrationEvents(
+      makeState(
+        makeThread({ latestTurn: makeLatestTurn({ turnId: TurnId.makeUnsafe("turn-running") }) }),
+      ),
+      [makeSessionSetEvent({ updatedAt: "2026-02-27T00:02:00.000Z", ...session })],
     );
-
-    const next = applyOrchestrationEvents(initialState, [
-      makeDomainEvent("thread.session-set", {
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        session: {
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          status: "ready",
-          providerName: "codex",
-          runtimeMode: "full-access",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: "2026-02-27T00:01:00.000Z",
-        },
-      }),
-    ]);
 
     expect(threadsOf(next)[0]?.latestTurn).toMatchObject({
       turnId: TurnId.makeUnsafe("turn-running"),
-      state: "running",
-      completedAt: null,
+      ...expectedTurn,
     });
+    if ("expectedError" in rest) {
+      expect(threadsOf(next)[0]?.error).toBe(rest.expectedError);
+    }
   });
 
   it("adds projects immediately from live project.created events", () => {
@@ -566,14 +505,10 @@ describe("store event reducer", () => {
           createdAt: "2026-02-27T00:01:00.000Z",
           updatedAt: "2026-02-27T00:01:00.000Z",
         },
-        latestTurn: {
+        latestTurn: makeLatestTurn({
           turnId: TurnId.makeUnsafe("turn-running"),
-          state: "running",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
-          completedAt: null,
           assistantMessageId: MessageId.makeUnsafe("assistant-running"),
-        },
+        }),
       }),
     );
 
@@ -603,19 +538,16 @@ describe("store event reducer", () => {
   it("keeps the latest turn running when interrupt is only requested", () => {
     const initialState = makeState(
       makeThread({
-        latestTurn: {
+        latestTurn: makeLatestTurn({
           turnId: TurnId.makeUnsafe("turn-running"),
-          state: "running",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
-          completedAt: null,
           assistantMessageId: MessageId.makeUnsafe("assistant-running"),
-        },
+        }),
       }),
     );
 
     const next = applyOrchestrationEvents(initialState, [
       makeDomainEvent("thread.turn-interrupt-requested", {
+        requestedBy: "user",
         threadId: ThreadId.makeUnsafe("thread-1"),
         turnId: TurnId.makeUnsafe("turn-running"),
         createdAt: "2026-02-27T00:02:00.000Z",
@@ -630,7 +562,26 @@ describe("store event reducer", () => {
       completedAt: null,
       assistantMessageId: MessageId.makeUnsafe("assistant-running"),
     });
+    expect(threadsOf(next)[0]?.activities).toMatchObject([
+      { kind: "turn.stop-requested", turnId: "turn-running", payload: { requestedBy: "user" } },
+    ]);
   });
+
+  it.each([undefined, "agent", "system"] as const)(
+    "keeps interrupt intent neutral without a user actor: %s",
+    (requestedBy) => {
+      const initialState = makeState(makeThread());
+      const next = applyOrchestrationEvents(initialState, [
+        makeDomainEvent("thread.turn-interrupt-requested", {
+          threadId: ThreadId.makeUnsafe("thread-1"),
+          turnId: TurnId.makeUnsafe("turn-running"),
+          ...(requestedBy ? { requestedBy } : {}),
+          createdAt: "2026-02-27T00:02:00.000Z",
+        }),
+      ]);
+      expect(threadsOf(next)[0]?.activities).toHaveLength(0);
+    },
+  );
 
   it("keeps pending proposed-plan linkage across live turn updates", () => {
     const sourceProposedPlan = {
@@ -665,41 +616,396 @@ describe("store event reducer", () => {
     expect(threadsOf(next)[0]?.latestTurn?.sourceProposedPlan).toEqual(sourceProposedPlan);
   });
 
-  it("does not adopt runtime/interaction modes from automation-dispatched turns", () => {
-    const initialState = makeState(makeThread({ runtimeMode: "approval-required" }));
+  it("keeps the turn running when a settled message arrives while the session runs it", () => {
+    const turnId = TurnId.makeUnsafe("turn-1");
+    const runningTurn = {
+      turnId,
+      state: "running" as const,
+      requestedAt: "2026-02-27T00:01:00.000Z",
+      startedAt: "2026-02-27T00:01:01.000Z",
+      completedAt: null,
+      assistantMessageId: null,
+    };
+    const next = applyOrchestrationEvents(
+      makeState(
+        makeThread({
+          latestTurn: runningTurn,
+          session: {
+            provider: "claudeAgent",
+            status: "running",
+            orchestrationStatus: "running",
+            activeTurnId: turnId,
+            createdAt: "2026-02-27T00:01:00.000Z",
+            updatedAt: "2026-02-27T00:01:01.000Z",
+          },
+        }),
+      ),
+      [
+        makeDomainEvent("thread.message-sent", {
+          threadId: ThreadId.makeUnsafe("thread-1"),
+          messageId: MessageId.makeUnsafe("assistant-preamble"),
+          role: "assistant",
+          text: "Launching two subagents.",
+          turnId,
+          streaming: false,
+          createdAt: "2026-02-27T00:01:02.000Z",
+          updatedAt: "2026-02-27T00:01:03.000Z",
+          attachments: [],
+          source: "native",
+        }),
+      ],
+    );
 
-    const next = applyOrchestrationEvents(initialState, [
-      makeDomainEvent("thread.turn-start-requested", {
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        messageId: MessageId.makeUnsafe("automation-message"),
-        runtimeMode: "full-access",
-        interactionMode: DEFAULT_INTERACTION_MODE,
-        dispatchMode: "queue",
-        dispatchOrigin: "automation",
-        createdAt: "2026-02-27T00:01:00.000Z",
-      }),
-    ]);
-
-    expect(threadsOf(next)[0]?.runtimeMode).toBe("approval-required");
+    expect(threadsOf(next)[0]?.latestTurn).toMatchObject({
+      turnId,
+      state: "running",
+      completedAt: null,
+      assistantMessageId: MessageId.makeUnsafe("assistant-preamble"),
+    });
   });
 
-  it("adopts runtime mode from user-dispatched turns", () => {
-    const initialState = makeState(makeThread({ runtimeMode: "approval-required" }));
-
-    const next = applyOrchestrationEvents(initialState, [
-      makeDomainEvent("thread.turn-start-requested", {
-        threadId: ThreadId.makeUnsafe("thread-1"),
-        messageId: MessageId.makeUnsafe("user-message"),
-        runtimeMode: "full-access",
-        interactionMode: DEFAULT_INTERACTION_MODE,
-        dispatchMode: "queue",
-        dispatchOrigin: "user",
-        createdAt: "2026-02-27T00:01:00.000Z",
+  it("binds a queued request to the turn the session starts for it", () => {
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const firstTurn = TurnId.makeUnsafe("turn-1");
+    const queuedTurn = TurnId.makeUnsafe("turn-2");
+    const queuedId = MessageId.makeUnsafe("queued-request");
+    const runningSession = (activeTurnId: TurnId, updatedAt: string) =>
+      makeSessionSetEvent({
+        status: "running",
+        providerName: "claudeAgent",
+        activeTurnId,
+        updatedAt,
+      });
+    const turnStartRequested = makeDomainEvent("thread.turn-start-requested", {
+      threadId,
+      messageId: queuedId,
+      runtimeMode: "full-access",
+      interactionMode: DEFAULT_INTERACTION_MODE,
+      dispatchMode: "queue",
+      createdAt: "2026-02-27T00:01:05.000Z",
+    });
+    const initial = makeState(
+      makeThread({
+        messages: [
+          {
+            id: MessageId.makeUnsafe("first-request"),
+            role: "user",
+            text: "Run the slow task",
+            turnId: firstTurn,
+            createdAt: "2026-02-27T00:01:00.000Z",
+            streaming: false,
+            source: "native",
+          },
+          {
+            id: queuedId,
+            role: "user",
+            text: "Then summarize",
+            turnId: null,
+            dispatchMode: "queue",
+            startsNewTurn: true,
+            createdAt: "2026-02-27T00:01:05.000Z",
+            streaming: false,
+            source: "native",
+          },
+        ],
+        latestTurn: {
+          turnId: firstTurn,
+          state: "running",
+          requestedAt: "2026-02-27T00:01:00.000Z",
+          startedAt: "2026-02-27T00:01:01.000Z",
+          completedAt: null,
+          assistantMessageId: null,
+        },
       }),
-    ]);
+    );
 
-    expect(threadsOf(next)[0]?.runtimeMode).toBe("full-access");
+    const stillFirstTurn = applyOrchestrationEvents(initial, [
+      turnStartRequested,
+      runningSession(firstTurn, "2026-02-27T00:01:06.000Z"),
+    ]);
+    expect(threadsOf(stillFirstTurn)[0]?.messages[1]?.turnId).toBeNull();
+    expect(threadsOf(stillFirstTurn)[0]?.pendingTurnStartMessageId).toBeNull();
+
+    const started = applyOrchestrationEvents(stillFirstTurn, [
+      turnStartRequested,
+      runningSession(queuedTurn, "2026-02-27T00:01:20.000Z"),
+    ]);
+    expect(threadsOf(started)[0]?.messages[1]?.turnId).toBe(queuedTurn);
+    expect(threadsOf(started)[0]?.pendingTurnStartMessageId).toBeNull();
+    expect(threadsOf(started)[0]?.latestTurn?.turnId).toBe(queuedTurn);
+
+    const shellFirst = applyOrchestrationEvents(
+      makeState({
+        ...threadsOf(stillFirstTurn)[0]!,
+        latestTurn: {
+          turnId: queuedTurn,
+          state: "running",
+          requestedAt: "2026-02-27T00:01:20.000Z",
+          startedAt: "2026-02-27T00:01:20.000Z",
+          completedAt: null,
+          assistantMessageId: null,
+        },
+      }),
+      [turnStartRequested, runningSession(queuedTurn, "2026-02-27T00:01:20.000Z")],
+    );
+    expect(threadsOf(shellFirst)[0]?.messages[1]?.turnId).toBe(queuedTurn);
   });
+
+  it("keeps held requests out of native compaction and resumes only the saved request", () => {
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const messageId = MessageId.makeUnsafe("held-request");
+    const compactionTurnId = TurnId.makeUnsafe("native-compaction");
+    const resumedTurnId = TurnId.makeUnsafe("resumed-request");
+    const createdAt = "2026-09-16T10:00:00.000Z";
+    const request = {
+      id: messageId,
+      role: "user" as const,
+      text: "Continue the saved task",
+      turnId: null,
+      streaming: false,
+      source: "native" as const,
+      createdAt,
+      updatedAt: createdAt,
+      attachments: [],
+    };
+    const messages = [request, { ...request, id: MessageId.makeUnsafe("later-request") }];
+    const review: PendingClaudeCacheReview = {
+      reviewId: "cache-review",
+      messageId,
+      sourceEventSequence: 10,
+      assessment: {
+        observedAt: createdAt,
+        contextTokens: 800_000,
+        state: "likely-expired",
+        source: "session-start",
+      },
+      status: "compacting",
+      compactionTurnId,
+      createdAt,
+    };
+    const running = (activeTurnId: TurnId, sequence: number) =>
+      makeSessionSetEvent(
+        { status: "running", providerName: "claudeAgent", activeTurnId, updatedAt: createdAt },
+        { sequence },
+      );
+
+    for (const reduce of [applyOrchestrationEvents, applyOrchestrationEventsHotPath]) {
+      let state = reduce(makeState(makeThread({ messages })), [
+        makeDomainEvent(
+          "thread.turn-start-requested",
+          {
+            threadId,
+            messageId,
+            runtimeMode: "full-access",
+            interactionMode: DEFAULT_INTERACTION_MODE,
+            dispatchMode: "queue",
+            createdAt,
+          },
+          { sequence: 10 },
+        ),
+        makeDomainEvent(
+          "thread.claude-cache-set",
+          { threadId, review, updatedAt: createdAt },
+          {
+            sequence: 11,
+          },
+        ),
+        running(compactionTurnId, 12),
+      ]);
+      expect(threadsOf(state)[0]?.messages.map((message) => message.turnId)).toEqual([null, null]);
+      expect(threadsOf(state)[0]?.pendingTurnStartMessageId).toBeNull();
+
+      const snapshot = makeReadModelThread({ messages, claudeCacheReview: review });
+      state = syncServerThreadDetailHotPath(state, { ...snapshot, title: "Compacting detail" }, 13);
+      state = applyShellEvent(state, {
+        kind: "thread-upserted",
+        thread: { ...snapshot, title: "Compacting shell" },
+        sequence: 14,
+      });
+      expect(threadsOf(state)[0]?.pendingTurnStartMessageId).toBeNull();
+
+      const pendingReview = { ...review, status: "pending" as const };
+      state = reduce(state, [
+        makeDomainEvent(
+          "thread.claude-cache-set",
+          { threadId, review: pendingReview, updatedAt: createdAt },
+          { sequence: 15 },
+        ),
+        makeDomainEvent(
+          "thread.claude-cache-response-requested",
+          { threadId, review: pendingReview, decision: "continue", createdAt },
+          { sequence: 16 },
+        ),
+        running(compactionTurnId, 17),
+      ]);
+      expect(threadsOf(state)[0]?.pendingTurnStartMessageId).toBe(messageId);
+      expect(threadsOf(state)[0]?.messages.map((message) => message.turnId)).toEqual([null, null]);
+      state = reduce(state, [running(resumedTurnId, 18)]);
+      expect(threadsOf(state)[0]?.messages.map((message) => message.turnId)).toEqual([
+        resumedTurnId,
+        null,
+      ]);
+      expect(threadsOf(state)[0]?.pendingTurnStartMessageId).toBeNull();
+    }
+  });
+
+  it("keeps cancelled requests unbound through warm and cold shell/detail hydration", () => {
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const messageId = MessageId.makeUnsafe("cancelled-request");
+    const createdAt = "2026-09-16T10:00:00.000Z";
+    const message = {
+      id: messageId,
+      role: "user" as const,
+      text: "Do not send this request",
+      turnId: null,
+      streaming: false,
+      source: "native" as const,
+      createdAt,
+      updatedAt: createdAt,
+      attachments: [],
+    };
+    const review: PendingClaudeCacheReview = {
+      reviewId: "cancelled-review",
+      messageId,
+      sourceEventSequence: 10,
+      assessment: {
+        observedAt: createdAt,
+        contextTokens: 800_000,
+        state: "likely-expired",
+        source: "session-start",
+      },
+      status: "pending",
+      createdAt,
+    };
+    const cancellations = [
+      makeDomainEvent(
+        "thread.claude-cache-response-requested",
+        { threadId, review, decision: "cancel", createdAt },
+        { sequence: 11 },
+      ),
+      makeDomainEvent("thread.session-stop-requested", { threadId, createdAt }, { sequence: 11 }),
+      makeDomainEvent(
+        "thread.archived",
+        { threadId, archivedAt: createdAt, updatedAt: createdAt },
+        { sequence: 11 },
+      ),
+    ];
+    for (const reduce of [applyOrchestrationEvents, applyOrchestrationEventsHotPath]) {
+      for (const cancellation of cancellations) {
+        for (const observedRequest of [false, true]) {
+          for (const coldReload of [false, true]) {
+            let state = reduce(
+              makeState(
+                makeThread({
+                  messages: [message],
+                  ...(observedRequest ? { pendingTurnStartMessageId: messageId } : {}),
+                }),
+              ),
+              [cancellation],
+            );
+            const snapshot = makeReadModelThread({ messages: [message], claudeCacheReview: null });
+            if (coldReload) state = makeState(makeThread({ messages: [] }));
+            state = applyShellEvent(state, {
+              kind: "thread-upserted",
+              thread: { ...snapshot, title: "After cancellation shell" },
+              sequence: 12,
+            });
+            state = syncServerThreadDetailHotPath(
+              state,
+              { ...snapshot, title: "After cancellation detail" },
+              13,
+            );
+            state = reduce(state, [
+              makeSessionSetEvent(
+                {
+                  status: "running",
+                  providerName: "claudeAgent",
+                  activeTurnId: TurnId.makeUnsafe("unrelated-turn"),
+                  updatedAt: createdAt,
+                },
+                { sequence: 14 },
+              ),
+            ]);
+            expect(threadsOf(state)[0]?.messages[0]?.turnId).toBeNull();
+            expect(threadsOf(state)[0]?.pendingTurnStartMessageId).toBe(
+              coldReload ? undefined : null,
+            );
+          }
+        }
+      }
+    }
+  });
+
+  it("waits for authoritative request links when the turn start request was not observed", () => {
+    const turnId = TurnId.makeUnsafe("turn-1");
+    const runningSession = makeSessionSetEvent({
+      status: "running",
+      providerName: "claudeAgent",
+      activeTurnId: turnId,
+      updatedAt: "2026-02-27T00:01:02.000Z",
+    });
+
+    const single = applyOrchestrationEvents(
+      makeState(makeThread({ messages: [request("first-send", "2026-02-27T00:01:00.000Z")] })),
+      [runningSession],
+    );
+    expect(threadsOf(single)[0]?.messages[0]?.turnId).toBeNull();
+    const linked = syncServerThreadDetailHotPath(
+      single,
+      makeReadModelThread({
+        messages: [
+          {
+            ...request("first-send", "2026-02-27T00:01:00.000Z"),
+            updatedAt: "2026-02-27T00:01:00.000Z",
+            turnId,
+          },
+        ],
+      }),
+      10,
+    );
+    expect(threadsOf(linked)[0]?.messages[0]?.turnId).toBe(turnId);
+
+    const ambiguous = applyOrchestrationEvents(
+      makeState(
+        makeThread({
+          messages: [
+            request("first", "2026-02-27T00:01:00.000Z"),
+            request("second", "2026-02-27T00:01:01.000Z"),
+          ],
+        }),
+      ),
+      [runningSession],
+    );
+    expect(threadsOf(ambiguous)[0]?.messages.map((message) => message.turnId)).toEqual([
+      null,
+      null,
+    ]);
+  });
+
+  it.each([
+    { dispatchOrigin: "automation", expectedRuntimeMode: "approval-required" },
+    { dispatchOrigin: "user", expectedRuntimeMode: "full-access" },
+  ] as const)(
+    "turn-start-requested from $dispatchOrigin dispatch ends with runtime mode $expectedRuntimeMode",
+    ({ dispatchOrigin, expectedRuntimeMode }) => {
+      const next = applyOrchestrationEvents(
+        makeState(makeThread({ runtimeMode: "approval-required" })),
+        [
+          makeDomainEvent("thread.turn-start-requested", {
+            threadId: ThreadId.makeUnsafe("thread-1"),
+            messageId: MessageId.makeUnsafe("dispatched-message"),
+            runtimeMode: "full-access",
+            interactionMode: DEFAULT_INTERACTION_MODE,
+            dispatchMode: "queue",
+            dispatchOrigin,
+            createdAt: "2026-02-27T00:01:00.000Z",
+          }),
+        ],
+      );
+
+      expect(threadsOf(next)[0]?.runtimeMode).toBe(expectedRuntimeMode);
+    },
+  );
 
   it("replaces streamed assistant text when a non-streaming completion diverges from the local prefix", () => {
     const assistantId = MessageId.makeUnsafe("assistant-message");
@@ -841,7 +1147,6 @@ describe("store event reducer", () => {
         ]);
         expect(message?.textSegments?.map((segment) => segment.sequence)).toEqual([10, 20, 40]);
         expect(message?.textSegments?.at(-1)?.endedAt).toBe("2026-02-27T00:01:33.000Z");
-        // Whatever renders the segments must render the whole final text.
         expect(message?.textSegments?.map((segment) => segment.text).join("")).toBe(message?.text);
       }
     });
@@ -947,6 +1252,47 @@ describe("store event reducer", () => {
       session: null,
       updatedAt: "2026-02-27T00:01:00.000Z",
     });
+  });
+
+  it("applies PR link lists and maps pre-link lastKnownPr events to one legacy link", () => {
+    const pullRequest = {
+      number: 12,
+      title: "Link PRs",
+      url: "https://github.com/acme/app/pull/12",
+      baseBranch: "main",
+      headBranch: "feat/links",
+      state: "open" as const,
+    };
+    const legacy = applyOrchestrationEvents(makeState(makeThread()), [
+      makeDomainEvent("thread.meta-updated", {
+        threadId: ThreadId.makeUnsafe("thread-1"),
+        lastKnownPr: pullRequest,
+        updatedAt: "2026-02-27T00:01:00.000Z",
+      }),
+    ]);
+    expect(threadsOf(legacy)[0]).toMatchObject({
+      lastKnownPr: pullRequest,
+      pullRequests: [{ pullRequest, source: "legacy", linkedAt: "2026-02-27T00:01:00.000Z" }],
+    });
+
+    const links = [
+      { pullRequest, source: "agent" as const, linkedAt: "2026-02-27T00:02:00.000Z" },
+      {
+        pullRequest: { ...pullRequest, number: 13, url: "https://github.com/acme/app/pull/13" },
+        source: "created" as const,
+        linkedAt: "2026-02-27T00:03:00.000Z",
+      },
+    ];
+    const linked = applyOrchestrationEvents(legacy, [
+      makeDomainEvent("thread.meta-updated", {
+        threadId: ThreadId.makeUnsafe("thread-1"),
+        pullRequests: links,
+        lastKnownPr: links[1]!.pullRequest,
+        updatedAt: "2026-02-27T00:03:00.000Z",
+      }),
+    ]);
+    expect(threadsOf(linked)[0]?.pullRequests).toEqual(links);
+    expect(threadsOf(linked)[0]?.lastKnownPr?.number).toBe(13);
   });
 
   it("keeps createBranchFlowCompleted sticky for stale thread.meta-updated payloads", () => {
@@ -1059,14 +1405,7 @@ describe("store event reducer", () => {
   it("updates turn diffs and latest turn immediately from live events", () => {
     const initialState = makeState(
       makeThread({
-        latestTurn: {
-          turnId: TurnId.makeUnsafe("turn-1"),
-          state: "running",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
-          completedAt: null,
-          assistantMessageId: null,
-        },
+        latestTurn: makeLatestTurn({}),
         pendingSourceProposedPlan: {
           threadId: ThreadId.makeUnsafe("thread-source"),
           planId: OrchestrationProposedPlanId.makeUnsafe("plan-source"),
@@ -1100,14 +1439,7 @@ describe("store event reducer", () => {
     const existingAssistantMessageId = MessageId.makeUnsafe("assistant-real");
     const initialState = makeState(
       makeThread({
-        latestTurn: {
-          turnId: TurnId.makeUnsafe("turn-1"),
-          state: "running",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
-          completedAt: null,
-          assistantMessageId: existingAssistantMessageId,
-        },
+        latestTurn: makeLatestTurn({ assistantMessageId: existingAssistantMessageId }),
       }),
     );
 
@@ -1130,14 +1462,7 @@ describe("store event reducer", () => {
   it("keeps an active turn running when an interim provider diff placeholder arrives", () => {
     const initialState = makeState(
       makeThread({
-        latestTurn: {
-          turnId: TurnId.makeUnsafe("turn-1"),
-          state: "running",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
-          completedAt: null,
-          assistantMessageId: null,
-        },
+        latestTurn: makeLatestTurn({}),
       }),
     );
 
@@ -1165,14 +1490,7 @@ describe("store event reducer", () => {
   it("keeps a settled turn intact when a late provider diff placeholder arrives", () => {
     const initialState = makeState(
       makeThread({
-        latestTurn: {
-          turnId: TurnId.makeUnsafe("turn-1"),
-          state: "completed",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
-          completedAt: "2026-02-27T00:01:30.000Z",
-          assistantMessageId: null,
-        },
+        latestTurn: makeLatestTurn({ state: "completed", completedAt: "2026-02-27T00:01:30.000Z" }),
       }),
     );
 
@@ -1196,18 +1514,52 @@ describe("store event reducer", () => {
     });
   });
 
+  it.each(["completed", "running"] as const)(
+    "keeps a %s turn's lifecycle when its checkpoint capture is missing",
+    (state) => {
+      const initialState = makeState(
+        makeThread({
+          latestTurn: {
+            turnId: TurnId.makeUnsafe("turn-woken"),
+            state,
+            requestedAt: "2026-02-27T00:01:00.000Z",
+            startedAt: "2026-02-27T00:01:00.000Z",
+            completedAt: state === "completed" ? "2026-02-27T00:01:30.000Z" : null,
+            assistantMessageId: null,
+          },
+        }),
+      );
+
+      const next = applyOrchestrationEvents(initialState, [
+        makeDomainEvent("thread.turn-diff-completed", {
+          threadId: ThreadId.makeUnsafe("thread-1"),
+          turnId: TurnId.makeUnsafe("turn-woken"),
+          completedAt: "2026-02-27T00:01:31.000Z",
+          status: "missing",
+          files: [],
+          checkpointRef: CheckpointRef.makeUnsafe("refs/synara/checkpoints/thread-1/turn/4"),
+          assistantMessageId: MessageId.makeUnsafe("assistant-woken"),
+          checkpointTurnCount: 4,
+        }),
+      ]);
+
+      expect(threadsOf(next)[0]?.latestTurn).toMatchObject({
+        state,
+        completedAt: state === "completed" ? "2026-02-27T00:01:30.000Z" : null,
+        assistantMessageId: MessageId.makeUnsafe("assistant-woken"),
+      });
+    },
+  );
+
   it("does not leak the previous turn's assistantMessageId into a null-id summary for a different turn", () => {
     const existingAssistantMessageId = MessageId.makeUnsafe("assistant-turn-1");
     const initialState = makeState(
       makeThread({
-        latestTurn: {
-          turnId: TurnId.makeUnsafe("turn-1"),
+        latestTurn: makeLatestTurn({
           state: "completed",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
           completedAt: "2026-02-27T00:01:30.000Z",
           assistantMessageId: existingAssistantMessageId,
-        },
+        }),
       }),
     );
 
@@ -1224,9 +1576,6 @@ describe("store event reducer", () => {
       }),
     ]);
 
-    // latestTurn is only replaced when turnIds match, so turn-1 stays intact
-    // and its real assistantMessageId is preserved (no bleed-through from the
-    // turn-2 null payload).
     expect(threadsOf(next)[0]?.latestTurn?.turnId).toBe(TurnId.makeUnsafe("turn-1"));
     expect(threadsOf(next)[0]?.latestTurn?.assistantMessageId).toBe(existingAssistantMessageId);
 
@@ -1263,14 +1612,12 @@ describe("store event reducer", () => {
   it("cleans thread state on revert and clears pending proposed plans", () => {
     const initialState = makeState(
       makeThread({
-        latestTurn: {
+        latestTurn: makeLatestTurn({
           turnId: TurnId.makeUnsafe("turn-2"),
           state: "completed",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
           completedAt: "2026-02-27T00:03:00.000Z",
           assistantMessageId: MessageId.makeUnsafe("assistant-2"),
-        },
+        }),
         pendingSourceProposedPlan: {
           threadId: ThreadId.makeUnsafe("thread-source"),
           planId: OrchestrationProposedPlanId.makeUnsafe("plan-source"),
@@ -1370,14 +1717,12 @@ describe("store event reducer", () => {
     const initialState = makeState(
       makeThread({
         latestHumanMessageAt: "2026-02-27T00:01:00.000Z",
-        latestTurn: {
+        latestTurn: makeLatestTurn({
           turnId: TurnId.makeUnsafe("turn-2"),
           state: "completed",
-          requestedAt: "2026-02-27T00:01:00.000Z",
-          startedAt: "2026-02-27T00:01:05.000Z",
           completedAt: "2026-02-27T00:03:00.000Z",
           assistantMessageId: MessageId.makeUnsafe("assistant-2"),
-        },
+        }),
         pendingSourceProposedPlan: {
           threadId: ThreadId.makeUnsafe("thread-source"),
           planId: OrchestrationProposedPlanId.makeUnsafe("plan-source"),
@@ -1536,6 +1881,63 @@ describe("store event reducer", () => {
       text: "streaming delta",
       streaming: true,
     });
+  });
+
+  it("clears the sidebar background count when a background task ends after its turn", () => {
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const activityEvent = (activity: ReturnType<typeof makeActivity>, sequence: number) =>
+      makeDomainEvent("thread.activity-appended", { threadId, activity }, { sequence });
+    const settledTurn = makeLatestTurn({
+      state: "completed",
+      requestedAt: "2026-02-27T00:00:00.000Z",
+      startedAt: "2026-02-27T00:00:00.000Z",
+      completedAt: "2026-02-27T00:01:00.000Z",
+    });
+    const backgrounded = applyOrchestrationEvents(
+      makeState(
+        makeThread({
+          latestTurn: settledTurn,
+          session: {
+            provider: "claudeAgent",
+            status: "ready",
+            orchestrationStatus: "ready",
+            createdAt: "2026-02-27T00:00:00.000Z",
+            updatedAt: "2026-02-27T00:01:00.000Z",
+          },
+        }),
+      ),
+      [
+        activityEvent(
+          makeActivity({
+            id: "moved-to-background",
+            kind: "runtime.warning",
+            turnId: "turn-1",
+            sequence: 1,
+            payload: {
+              nativeEventType: "background_tasks_changed",
+              data: { tasks: [{ task_id: "task-bg", task_type: "local_bash" }] },
+            },
+          }),
+          1,
+        ),
+      ],
+    );
+    expect(backgrounded.sidebarThreadSummaryById[threadId]?.pendingBackgroundWorkCount).toBe(1);
+
+    const settled = applyOrchestrationEventsHotPath(backgrounded, [
+      activityEvent(
+        makeActivity({
+          id: "task-bg-completed",
+          kind: "task.completed",
+          turnId: "turn-1",
+          sequence: 2,
+          payload: { taskId: "task-bg", status: "completed" },
+        }),
+        2,
+      ),
+    ]);
+
+    expect(settled.sidebarThreadSummaryById[threadId]?.pendingBackgroundWorkCount).toBe(0);
   });
 
   it("replaces duplicate live activities by id instead of appending duplicate ids", () => {
@@ -2193,17 +2595,10 @@ describe("store event reducer", () => {
     const next = applyOrchestrationEventsHotPath(
       initialState,
       [
-        makeDomainEvent("thread.session-set", {
-          threadId,
-          session: {
-            threadId,
-            status: "running",
-            providerName: "codex",
-            runtimeMode: "full-access",
-            activeTurnId: turnId,
-            lastError: null,
-            updatedAt: "2026-02-27T00:04:00.000Z",
-          },
+        makeSessionSetEvent({
+          status: "running",
+          activeTurnId: turnId,
+          updatedAt: "2026-02-27T00:04:00.000Z",
         }),
       ],
       { updateSidebarSummary: true },
@@ -2388,8 +2783,6 @@ describe("store event reducer", () => {
     ]);
 
     expect(threadsOf(next)[0]?.messages.at(-1)?.text).toBe("Hello world");
-    // Only the streamed message is rewritten; every untouched message keeps its identity so
-    // memoized message rows do not re-render on each delta.
     for (const id of olderIds) {
       expect(next.messageByThreadId?.[threadId]?.[id]).toBe(
         initialState.messageByThreadId?.[threadId]?.[id],
@@ -2398,9 +2791,43 @@ describe("store event reducer", () => {
     expect(next.messageByThreadId?.[threadId]?.[streamingId]).not.toBe(
       initialState.messageByThreadId?.[threadId]?.[streamingId],
     );
-    // The id order is unchanged by an in-place update, so the id list must not be rebuilt.
     expect(next.messageIdsByThreadId?.[threadId]).toBe(
       initialState.messageIdsByThreadId?.[threadId],
     );
   });
+});
+
+describe("usage-limit recovery metadata", () => {
+  it.each([applyOrchestrationEvents, applyOrchestrationEventsHotPath])(
+    "keeps host wait and cancellation in shell/detail state",
+    (reduce) => {
+      const threadId = ThreadId.makeUnsafe("thread-1");
+      const recovery = makeUsageLimitRecovery();
+      const armed = reduce(makeState(makeThread({})), [
+        makeDomainEvent(
+          "thread.meta-updated",
+          {
+            threadId,
+            usageLimitRecovery: recovery,
+            updatedAt: "2026-11-01T11:00:00.000Z",
+          },
+          { sequence: 10 },
+        ),
+      ]);
+      expect(threadsOf(armed)[0]?.usageLimitRecovery).toEqual(recovery);
+      const cancelled = reduce(armed, [
+        makeDomainEvent(
+          "thread.meta-updated",
+          {
+            threadId,
+            usageLimitRecovery: null,
+            updatedAt: "2026-11-01T11:01:00.000Z",
+          },
+          { sequence: 11 },
+        ),
+      ]);
+      expect(threadsOf(cancelled)[0]?.usageLimitRecovery).toBeNull();
+      expect(cancelled.threadShellById?.[threadId]?.usageLimitRecoverySequence).toBe(11);
+    },
+  );
 });

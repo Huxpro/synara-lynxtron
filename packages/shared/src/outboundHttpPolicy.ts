@@ -1,7 +1,3 @@
-// FILE: outboundHttpPolicy.ts
-// Purpose: Defines runtime-neutral outbound URL, address, redirect, and JSON safety policy.
-// Layer: Shared security policy used by server and desktop transports
-
 import * as Net from "node:net";
 
 export type OutboundPolicyErrorCode =
@@ -25,8 +21,7 @@ const blockedAddresses = new Net.BlockList();
 const ipv4MappedAddresses = new Net.BlockList();
 ipv4MappedAddresses.addSubnet("0.0.0.0", 0, "ipv4");
 
-// RFC 2544 benchmarking. Fake-ip DNS modes (Clash/Mihomo, Surge) answer lookups
-// with addresses from this range; the issuing proxy intercepts the connection.
+// RFC 2544 range: fake-ip DNS modes (Clash/Mihomo, Surge) answer lookups from it and the issuing proxy intercepts the connection.
 const benchmarkAddresses = new Net.BlockList();
 benchmarkAddresses.addSubnet("198.18.0.0", 15, "ipv4");
 
@@ -84,8 +79,12 @@ export function assertPublicIpAddress(address: string): void {
   }
 }
 
-export function assertExactLoopbackIpAddress(address: string): void {
-  if (address !== "127.0.0.1" && address.toLowerCase() !== "::1") {
+export function assertExactLoopbackIpAddress(address: string, allowIpv4Subnet = false): void {
+  if (
+    address !== "127.0.0.1" &&
+    address.toLowerCase() !== "::1" &&
+    !(allowIpv4Subnet && Net.isIP(address) === 4 && address.startsWith("127."))
+  ) {
     throw new OutboundPolicyError(
       "private-address",
       "Outbound loopback destination resolved to a non-loopback address.",
@@ -93,23 +92,23 @@ export function assertExactLoopbackIpAddress(address: string): void {
   }
 }
 
-/**
- * Whether an IPv4 address sits in the RFC 2544 benchmarking range
- * (198.18.0.0/15). It stays on the shared blocklist; callers pinned to
- * hard-coded origins can opt in per request because the only listener on these
- * addresses is the fake-ip proxy that issued them.
- */
+/** Stays on the shared blocklist; callers pinned to hard-coded origins can opt in per request since only the fake-ip proxy listens there. */
 export function isBenchmarkIpAddress(address: string): boolean {
   return Net.isIP(address) === 4 && benchmarkAddresses.check(address, "ipv4");
 }
 
-function isExactLoopbackHostname(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+function isExactLoopbackHostname(hostname: string, allowIpv4Subnet = false): boolean {
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]" ||
+    (allowIpv4Subnet && Net.isIP(hostname) === 4 && hostname.startsWith("127."))
+  );
 }
 
 export function normalizeOutboundOrigin(
   value: string | URL,
-  options: { readonly allowLoopbackHttp?: boolean } = {},
+  options: { readonly allowLoopbackHttp?: boolean | "ipv4-subnet" } = {},
 ): string {
   let url: URL;
   try {
@@ -119,9 +118,9 @@ export function normalizeOutboundOrigin(
   }
   const allowedProtocol =
     url.protocol === "https:" ||
-    (options.allowLoopbackHttp === true &&
+    (Boolean(options.allowLoopbackHttp) &&
       url.protocol === "http:" &&
-      isExactLoopbackHostname(url.hostname));
+      isExactLoopbackHostname(url.hostname, options.allowLoopbackHttp === "ipv4-subnet"));
   if (!allowedProtocol || url.username || url.password) {
     throw new OutboundPolicyError(
       "invalid-url",
@@ -134,7 +133,7 @@ export function normalizeOutboundOrigin(
 export function assertOutboundUrlAllowed(input: {
   readonly url: string | URL;
   readonly allowedOrigins: ReadonlySet<string> | ReadonlyArray<string>;
-  readonly allowLoopbackHttp?: boolean;
+  readonly allowLoopbackHttp?: boolean | "ipv4-subnet";
 }): URL {
   let url: URL;
   try {
@@ -142,7 +141,7 @@ export function assertOutboundUrlAllowed(input: {
   } catch {
     throw new OutboundPolicyError("invalid-url", "Outbound destination is not a valid URL.");
   }
-  const options = input.allowLoopbackHttp === true ? { allowLoopbackHttp: true } : {};
+  const options = { allowLoopbackHttp: input.allowLoopbackHttp ?? false };
   const origin = normalizeOutboundOrigin(url, options);
   const allowedOrigins = new Set(
     Array.from(input.allowedOrigins, (allowedOrigin) =>

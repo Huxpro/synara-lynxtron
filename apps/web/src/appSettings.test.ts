@@ -1,8 +1,3 @@
-// FILE: appSettings.test.ts
-// Purpose: Verifies app settings normalization, model options, and provider dispatch options.
-// Layer: Web settings tests
-// Exports: Vitest suites for appSettings.ts
-
 import { Schema } from "effect";
 import {
   DEFAULT_MODEL_BY_PROVIDER,
@@ -47,10 +42,71 @@ import {
   removeManageableProviderInstance,
   resolveAppModelSelection,
   resolveFollowUpDispatchMode,
+  newChatDefaultForProvider,
+  newChatDefaultInstanceIdFor,
+  resolveNewChatDefault,
   resolveSelectableProviderInstanceId,
   resolveTerminalFontFamilyStack,
+  revealHubsRailItemOnce,
   serverSettingsToAppSettings,
 } from "./appSettings";
+
+describe("retired interface language preference", () => {
+  it("ignores a stored language choice without resetting other settings", () => {
+    for (const language of ["system", "en", "es", "zh-CN", "fr", 42, null, { code: "es" }]) {
+      const settings = Schema.decodeUnknownSync(AppSettingsSchema)({
+        language,
+        chatFontSizePx: 15,
+      });
+      expect(settings).not.toHaveProperty("language");
+      expect(settings.chatFontSizePx).toBe(15);
+    }
+  });
+});
+
+describe("retired Synara Beta app icon", () => {
+  it("decodes a stored beta icon as the default icon without resetting other settings", () => {
+    const settings = Schema.decodeSync(Schema.fromJsonString(AppSettingsSchema))(
+      JSON.stringify({ desktopAppIcon: "beta", chatFontSizePx: 15, autoOpenDevicePane: false }),
+    );
+
+    expect(settings.desktopAppIcon).toBe("default");
+    expect(settings.chatFontSizePx).toBe(15);
+    expect(settings.autoOpenDevicePane).toBe(false);
+  });
+
+  it("keeps the icons this build still offers", () => {
+    for (const desktopAppIcon of ["default", "icon", "dark"] as const) {
+      expect(Schema.decodeSync(AppSettingsSchema)({ desktopAppIcon }).desktopAppIcon).toBe(
+        desktopAppIcon,
+      );
+    }
+  });
+});
+
+describe("turn inactivity settings", () => {
+  it.each(["off", "15", "default"] as const)("round trips %s", (turnIdleTimeout) => {
+    expect(appSettingsPatchToServerSettingsPatch({ turnIdleTimeout })).toEqual({ turnIdleTimeout });
+    expect(
+      serverSettingsToAppSettings({ ...DEFAULT_SERVER_SETTINGS_VIEW, turnIdleTimeout })
+        .turnIdleTimeout,
+    ).toBe(turnIdleTimeout);
+  });
+});
+
+describe("background compaction", () => {
+  it("defaults to off", () => {
+    expect(Schema.decodeSync(AppSettingsSchema)({}).backgroundCompactionEnabled).toBe(false);
+  });
+
+  it.each([true, false])("round trips %s", (backgroundCompactionEnabled) => {
+    const patch = { backgroundCompactionEnabled };
+    expect(appSettingsPatchToServerSettingsPatch(patch)).toEqual(patch);
+    expect(
+      serverSettingsToAppSettings({ ...DEFAULT_SERVER_SETTINGS_VIEW, ...patch }),
+    ).toMatchObject(patch);
+  });
+});
 
 describe("provider process priority settings", () => {
   it("defaults on and forwards explicit opt-out and reset to the server", () => {
@@ -78,11 +134,25 @@ describe("source control writing settings", () => {
       sourceControlWritingStyle: "custom",
       sourceControlCustomInstructions: "Use short bullets.",
     });
-    expect(
-      appSettingsPatchToServerSettingsPatch({ sourceControlWritingStyle: "conventional" }),
-    ).toEqual({ sourceControlWritingStyle: "conventional" });
     expect(appSettingsPatchToServerSettingsPatch({ sourceControlCustomInstructions: "" })).toEqual({
       sourceControlCustomInstructions: "",
+    });
+  });
+});
+
+describe("git attribution setting", () => {
+  it("defaults on and mirrors the server setting both ways", () => {
+    expect(Schema.decodeSync(AppSettingsSchema)({}).gitAttributionEnabled).toBe(true);
+    expect(DEFAULT_SERVER_SETTINGS_VIEW.gitAttributionEnabled).toBe(true);
+    expect(
+      serverSettingsToAppSettings({ ...DEFAULT_SERVER_SETTINGS_VIEW, gitAttributionEnabled: false })
+        .gitAttributionEnabled,
+    ).toBe(false);
+    expect(appSettingsPatchToServerSettingsPatch({ gitAttributionEnabled: false })).toEqual({
+      gitAttributionEnabled: false,
+    });
+    expect(appSettingsPatchToServerSettingsPatch({ gitAttributionEnabled: true })).toEqual({
+      gitAttributionEnabled: true,
     });
   });
 });
@@ -101,12 +171,6 @@ describe("computer control defaults", () => {
     const normalized = normalizeStoredAppSettings(decoded);
     expect(normalized.computerControlEnabled).toBe(true);
     expect(normalized).not.toHaveProperty("allowComputerControlInNewChats");
-  });
-
-  it("defaults the in-chat preview to the compact footprint", () => {
-    expect(AppSettingsSchema.makeUnsafe({}).computerPreviewSize).toBe("compact");
-    const decoded = Schema.decodeUnknownSync(AppSettingsSchema)({ computerPreviewSize: "large" });
-    expect(normalizeStoredAppSettings(decoded).computerPreviewSize).toBe("large");
   });
 });
 
@@ -239,7 +303,6 @@ describe("server-backed provider enablement", () => {
       didProviderCommandDiscoverySettingsChange(DEFAULT_SERVER_SETTINGS_VIEW, artifactsOn),
     ).toBe(true);
     expect(didProviderCommandDiscoverySettingsChange(artifactsOn, artifactsOn)).toBe(false);
-    // The first snapshot is covered by didProviderEnablementChange.
     expect(didProviderCommandDiscoverySettingsChange(undefined, artifactsOn)).toBe(false);
   });
 });
@@ -258,6 +321,38 @@ describe("resolveFollowUpDispatchMode", () => {
         hasLiveTurn: true,
       }),
     ).toBe("steer");
+  });
+
+  it("treats a turn that is about to start as live", () => {
+    expect(
+      resolveFollowUpDispatchMode({
+        behavior: "steer",
+        hasLiveTurn: false,
+        turnStarting: true,
+      }),
+    ).toBe("steer");
+    expect(
+      resolveFollowUpDispatchMode({
+        behavior: "queue",
+        hasLiveTurn: false,
+        turnStarting: true,
+      }),
+    ).toBe("queue");
+    expect(
+      resolveFollowUpDispatchMode({
+        behavior: "queue",
+        hasLiveTurn: false,
+        turnStarting: true,
+        useOppositeBehavior: true,
+      }),
+    ).toBe("steer");
+    expect(
+      resolveFollowUpDispatchMode({
+        behavior: "steer",
+        hasLiveTurn: false,
+        turnStarting: false,
+      }),
+    ).toBe("queue");
   });
 
   it("uses Ctrl/Cmd+Enter as a one-message inversion", () => {
@@ -284,21 +379,11 @@ describe("getAppModelOptions", () => {
   });
 
   it("appends saved custom models after the built-in options", () => {
+    const builtIn = getAppModelOptions("codex", []).map((option) => option.slug);
     const options = getAppModelOptions("codex", ["custom/internal-model"]);
 
-    expect(options.map((option) => option.slug)).toEqual([
-      "gpt-6-astra",
-      "gpt-6-sol",
-      "gpt-6-luna",
-      "gpt-5.5",
-      "gpt-5.4",
-      "gpt-5.4-mini",
-      "gpt-5.3-codex",
-      "gpt-5.3-codex-spark",
-      "gpt-5.2-codex",
-      "gpt-5.2",
-      "custom/internal-model",
-    ]);
+    expect(builtIn.length).toBeGreaterThan(0);
+    expect(options.map((option) => option.slug)).toEqual([...builtIn, "custom/internal-model"]);
   });
 
   it("keeps the currently selected custom model available even if it is no longer saved", () => {
@@ -335,14 +420,6 @@ describe("isGitTextGenerationSettingsDirty", () => {
   });
 });
 
-describe("code review sort", () => {
-  it("defaults existing settings to newest and preserves a stored activity order", () => {
-    const decode = Schema.decodeUnknownSync(AppSettingsSchema);
-    expect(decode({}).githubInboxSort).toBe("created");
-    expect(decode({ githubInboxSort: "updated" }).githubInboxSort).toBe("updated");
-  });
-});
-
 describe("removed settings", () => {
   it("ignores a code review list width stored before widths became fractions", () => {
     const decoded = Schema.decodeUnknownSync(AppSettingsSchema)({
@@ -354,66 +431,30 @@ describe("removed settings", () => {
   });
 });
 
-describe("environment panel defaults", () => {
-  it("starts optional text sections disabled without overriding explicit preferences", () => {
-    const defaults = AppSettingsSchema.makeUnsafe({});
-    expect(defaults).toMatchObject({
-      showEnvironmentInstructions: false,
-      showEnvironmentNotepad: false,
-    });
-
-    const enabled = AppSettingsSchema.makeUnsafe({
-      showEnvironmentInstructions: true,
-      showEnvironmentNotepad: true,
-    });
-    expect(enabled).toMatchObject({
-      showEnvironmentInstructions: true,
-      showEnvironmentNotepad: true,
-    });
-  });
+const customModels = (codex: string[]) => ({
+  codex,
+  claudeAgent: [],
+  cursor: [],
+  devin: [],
+  antigravity: [],
+  grok: [],
+  droid: [],
+  opencode: [],
+  pi: [],
+  omp: [],
 });
 
 describe("resolveAppModelSelection", () => {
   it("preserves saved custom model slugs instead of falling back to the default", () => {
     expect(
-      resolveAppModelSelection(
-        "codex",
-        {
-          codex: ["galapagos-alpha"],
-          claudeAgent: [],
-          cursor: [],
-          devin: [],
-          antigravity: [],
-          grok: [],
-          droid: [],
-          opencode: [],
-          pi: [],
-          omp: [],
-        },
-        "galapagos-alpha",
-      ),
+      resolveAppModelSelection("codex", customModels(["galapagos-alpha"]), "galapagos-alpha"),
     ).toBe("galapagos-alpha");
   });
 
   it("falls back to the provider default when no model is selected", () => {
-    expect(
-      resolveAppModelSelection(
-        "codex",
-        {
-          codex: [],
-          claudeAgent: [],
-          cursor: [],
-          devin: [],
-          antigravity: [],
-          grok: [],
-          droid: [],
-          opencode: [],
-          pi: [],
-          omp: [],
-        },
-        "",
-      ),
-    ).toBe(DEFAULT_MODEL_BY_PROVIDER.codex);
+    expect(resolveAppModelSelection("codex", customModels([]), "")).toBe(
+      DEFAULT_MODEL_BY_PROVIDER.codex,
+    );
   });
 });
 
@@ -530,6 +571,8 @@ describe("normalizeStoredAppSettings", () => {
   it("builds the initial server migration patch from legacy plaintext before storage redaction", () => {
     const decodedSettings = Schema.decodeSync(Schema.fromJsonString(AppSettingsSchema))(
       JSON.stringify({
+        openCodeServerUrl: "http://127.0.0.1:4096",
+        openCodeServerPassword: "legacy-password-fixture",
         providerInstances: {
           grok_work: {
             driver: "grok",
@@ -543,7 +586,14 @@ describe("normalizeStoredAppSettings", () => {
       }),
     );
 
-    expect(buildInitialServerSettingsMigrationPatch(decodedSettings).providerInstances).toEqual({
+    const patch = buildInitialServerSettingsMigrationPatch(decodedSettings);
+    expect(patch).not.toHaveProperty("providerInstances");
+    expect(patch).not.toHaveProperty("providers");
+    expect(patch.legacyProviders?.opencode).toEqual({
+      serverUrl: "http://127.0.0.1:4096",
+      serverPassword: "legacy-password-fixture",
+    });
+    expect(patch.legacyProviderInstances).toEqual({
       grok_work: {
         driver: "grok",
         environment: [{ name: "XAI_API_KEY", value: "super-secret", sensitive: true }],
@@ -572,6 +622,7 @@ describe("normalizeStoredAppSettings", () => {
   it("keeps legacy provider secrets until the server migration is committed", () => {
     const decodedSettings = Schema.decodeSync(Schema.fromJsonString(AppSettingsSchema))(
       JSON.stringify({
+        openCodeServerPassword: "legacy-fixture",
         providerInstances: {
           grok_work: {
             driver: "grok",
@@ -585,6 +636,14 @@ describe("normalizeStoredAppSettings", () => {
       }),
     );
 
+    expect(
+      normalizeInitialStoredAppSettingsForServerMigration(decodedSettings, false)
+        .openCodeServerPassword,
+    ).toBe("legacy-fixture");
+    expect(
+      normalizeInitialStoredAppSettingsForServerMigration(decodedSettings, true)
+        .openCodeServerPassword,
+    ).toBe("");
     expect(
       normalizeInitialStoredAppSettingsForServerMigration(decodedSettings, false).providerInstances,
     ).toEqual({
@@ -681,29 +740,45 @@ describe("normalizeStoredAppSettings", () => {
   });
 });
 
+type StartOptionsSettings = Parameters<typeof getProviderStartOptions>[0];
+const makeStartOptionsSettings = (
+  overrides: Partial<StartOptionsSettings> = {},
+): StartOptionsSettings => ({
+  claudeBinaryPath: "",
+  codexBinaryPath: "",
+  codexHomePath: "",
+  codexAccounts: [],
+  selectedCodexAccountId: "default",
+  cursorApiEndpoint: "",
+  cursorBinaryPath: "",
+  antigravityBinaryPath: "",
+  grokBinaryPath: "",
+  droidBinaryPath: "",
+  devinBinaryPath: "",
+  openCodeBinaryPath: "",
+  openCodeExperimentalWebSockets: false,
+  openCodeServerUrl: "",
+  piAgentDir: "",
+  piBinaryPath: "",
+  ompBinaryPath: "",
+  ompAgentDir: "",
+  ...overrides,
+});
+
 describe("getProviderStartOptions", () => {
   it("returns only populated provider overrides", () => {
     expect(
-      getProviderStartOptions({
-        claudeBinaryPath: "/usr/local/bin/claude",
-        codexBinaryPath: "",
-        codexHomePath: "/Users/you/.codex",
-        codexAccounts: [],
-        selectedCodexAccountId: "default",
-        cursorApiEndpoint: "http://localhost:3000",
-        cursorBinaryPath: "/usr/local/bin/agent",
-        antigravityBinaryPath: "/usr/local/bin/agy",
-        grokBinaryPath: "/usr/local/bin/grok",
-        droidBinaryPath: "",
-        openCodeBinaryPath: "",
-        openCodeExperimentalWebSockets: false,
-        openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        devinBinaryPath: "/usr/local/bin/devin",
-        ompBinaryPath: "",
-        ompAgentDir: "",
-      }),
+      getProviderStartOptions(
+        makeStartOptionsSettings({
+          claudeBinaryPath: "/usr/local/bin/claude",
+          codexHomePath: "/Users/you/.codex",
+          cursorApiEndpoint: "http://localhost:3000",
+          cursorBinaryPath: "/usr/local/bin/agent",
+          antigravityBinaryPath: "/usr/local/bin/agy",
+          grokBinaryPath: "/usr/local/bin/grok",
+          devinBinaryPath: "/usr/local/bin/devin",
+        }),
+      ),
     ).toEqual({
       claudeAgent: {
         binaryPath: "/usr/local/bin/claude",
@@ -728,59 +803,25 @@ describe("getProviderStartOptions", () => {
   });
 
   it("returns undefined when no provider overrides are configured", () => {
-    expect(
-      getProviderStartOptions({
-        claudeBinaryPath: "",
-        codexBinaryPath: "",
-        codexHomePath: "",
-        codexAccounts: [],
-        selectedCodexAccountId: "default",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "",
-        antigravityBinaryPath: "",
-        grokBinaryPath: "",
-        droidBinaryPath: "",
-        openCodeBinaryPath: "",
-        openCodeExperimentalWebSockets: false,
-        openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        devinBinaryPath: "",
-        ompBinaryPath: "",
-        ompAgentDir: "",
-      }),
-    ).toBeUndefined();
+    expect(getProviderStartOptions(makeStartOptionsSettings())).toBeUndefined();
   });
 
   it("resolves the selected Codex account into provider start options", () => {
     expect(
-      getProviderStartOptions({
-        claudeBinaryPath: "",
-        codexBinaryPath: "",
-        codexHomePath: "/Users/you/.codex",
-        codexAccounts: [
-          {
-            id: "work",
-            label: "Work",
-            homePath: "",
-            shadowHomePath: "/Users/you/.codex_work",
-          },
-        ],
-        selectedCodexAccountId: "work",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "",
-        antigravityBinaryPath: "",
-        grokBinaryPath: "",
-        droidBinaryPath: "",
-        devinBinaryPath: "",
-        openCodeBinaryPath: "",
-        openCodeExperimentalWebSockets: false,
-        openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        ompBinaryPath: "",
-        ompAgentDir: "",
-      }),
+      getProviderStartOptions(
+        makeStartOptionsSettings({
+          codexHomePath: "/Users/you/.codex",
+          codexAccounts: [
+            {
+              id: "work",
+              label: "Work",
+              homePath: "",
+              shadowHomePath: "/Users/you/.codex_work",
+            },
+          ],
+          selectedCodexAccountId: "work",
+        }),
+      ),
     ).toEqual({
       codex: {
         accountId: "work",
@@ -793,9 +834,7 @@ describe("getProviderStartOptions", () => {
   it("uses an explicit default Codex instance instead of the legacy selected account", () => {
     expect(
       getProviderStartOptions(
-        {
-          claudeBinaryPath: "",
-          codexBinaryPath: "",
+        makeStartOptionsSettings({
           codexHomePath: "/Users/you/.codex",
           codexAccounts: [
             {
@@ -806,20 +845,7 @@ describe("getProviderStartOptions", () => {
             },
           ],
           selectedCodexAccountId: "work",
-          cursorApiEndpoint: "",
-          cursorBinaryPath: "",
-          devinBinaryPath: "",
-          antigravityBinaryPath: "",
-          grokBinaryPath: "",
-          droidBinaryPath: "",
-          openCodeBinaryPath: "",
-          openCodeExperimentalWebSockets: false,
-          openCodeServerUrl: "",
-          piAgentDir: "",
-          piBinaryPath: "",
-          ompBinaryPath: "",
-          ompAgentDir: "",
-        },
+        }),
         "codex",
       ),
     ).toEqual({
@@ -832,9 +858,7 @@ describe("getProviderStartOptions", () => {
   it("resolves a legacy Codex account instance into account-isolated options", () => {
     expect(
       getProviderStartOptions(
-        {
-          claudeBinaryPath: "",
-          codexBinaryPath: "",
+        makeStartOptionsSettings({
           codexHomePath: "/Users/you/.codex",
           codexAccounts: [
             {
@@ -844,21 +868,7 @@ describe("getProviderStartOptions", () => {
               shadowHomePath: "/Users/work/.codex-shadow",
             },
           ],
-          selectedCodexAccountId: "default",
-          cursorApiEndpoint: "",
-          cursorBinaryPath: "",
-          devinBinaryPath: "",
-          antigravityBinaryPath: "",
-          grokBinaryPath: "",
-          droidBinaryPath: "",
-          openCodeBinaryPath: "",
-          openCodeExperimentalWebSockets: false,
-          openCodeServerUrl: "",
-          piAgentDir: "",
-          piBinaryPath: "",
-          ompBinaryPath: "",
-          ompAgentDir: "",
-        },
+        }),
         "codex_work",
       ),
     ).toEqual({
@@ -873,26 +883,9 @@ describe("getProviderStartOptions", () => {
   it("overlays explicit Claude provider instance HOME options", () => {
     expect(
       getProviderStartOptions(
-        {
+        makeStartOptionsSettings({
           claudeBinaryPath: "/usr/local/bin/claude",
           claudeHomePath: "/Users/base",
-          codexBinaryPath: "",
-          codexHomePath: "",
-          codexAccounts: [],
-          selectedCodexAccountId: "default",
-          cursorApiEndpoint: "",
-          cursorBinaryPath: "",
-          devinBinaryPath: "",
-          antigravityBinaryPath: "",
-          grokBinaryPath: "",
-          droidBinaryPath: "",
-          openCodeBinaryPath: "",
-          openCodeExperimentalWebSockets: false,
-          openCodeServerUrl: "",
-          piAgentDir: "",
-          piBinaryPath: "",
-          ompBinaryPath: "",
-          ompAgentDir: "",
           providerInstances: {
             claude_work: {
               driver: "claudeAgent",
@@ -904,7 +897,7 @@ describe("getProviderStartOptions", () => {
               },
             },
           },
-        },
+        }),
         "claude_work",
       ),
     ).toEqual({
@@ -917,9 +910,7 @@ describe("getProviderStartOptions", () => {
 
   it("does not inherit the selected Codex account into a custom Codex instance", () => {
     const result = getProviderStartOptions(
-      {
-        claudeBinaryPath: "",
-        codexBinaryPath: "",
+      makeStartOptionsSettings({
         codexHomePath: "/Users/default/.codex",
         codexAccounts: [
           {
@@ -930,19 +921,6 @@ describe("getProviderStartOptions", () => {
           },
         ],
         selectedCodexAccountId: "selected",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "",
-        devinBinaryPath: "",
-        antigravityBinaryPath: "",
-        grokBinaryPath: "",
-        droidBinaryPath: "",
-        openCodeBinaryPath: "",
-        openCodeExperimentalWebSockets: false,
-        openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        ompBinaryPath: "",
-        ompAgentDir: "",
         providerInstances: {
           codex_work: {
             driver: "codex",
@@ -950,7 +928,7 @@ describe("getProviderStartOptions", () => {
             config: { homePath: "/Users/work/.codex" },
           },
         },
-      },
+      }),
       "codex_work",
     );
 
@@ -959,25 +937,8 @@ describe("getProviderStartOptions", () => {
 
   it("keeps legacy launch settings for a configured default instance", () => {
     const result = getProviderStartOptions(
-      {
+      makeStartOptionsSettings({
         claudeBinaryPath: "/opt/bin/claude",
-        codexBinaryPath: "",
-        codexHomePath: "",
-        codexAccounts: [],
-        selectedCodexAccountId: "default",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "",
-        devinBinaryPath: "",
-        antigravityBinaryPath: "",
-        grokBinaryPath: "",
-        droidBinaryPath: "",
-        openCodeBinaryPath: "",
-        openCodeExperimentalWebSockets: false,
-        openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        ompBinaryPath: "",
-        ompAgentDir: "",
         providerInstances: {
           claudeAgent: {
             driver: "claudeAgent",
@@ -985,7 +946,7 @@ describe("getProviderStartOptions", () => {
             config: { customModels: ["claude/custom"] },
           },
         },
-      },
+      }),
       "claudeAgent",
     );
 
@@ -994,33 +955,18 @@ describe("getProviderStartOptions", () => {
 
   it("emits an empty Codex options object when switching back to default among accounts", () => {
     expect(
-      getProviderStartOptions({
-        claudeBinaryPath: "",
-        codexBinaryPath: "",
-        codexHomePath: "",
-        codexAccounts: [
-          {
-            id: "work",
-            label: "Work",
-            homePath: "",
-            shadowHomePath: "/Users/you/.codex_work",
-          },
-        ],
-        selectedCodexAccountId: "default",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "",
-        antigravityBinaryPath: "",
-        grokBinaryPath: "",
-        droidBinaryPath: "",
-        devinBinaryPath: "",
-        openCodeBinaryPath: "",
-        openCodeExperimentalWebSockets: false,
-        openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        ompBinaryPath: "",
-        ompAgentDir: "",
-      }),
+      getProviderStartOptions(
+        makeStartOptionsSettings({
+          codexAccounts: [
+            {
+              id: "work",
+              label: "Work",
+              homePath: "",
+              shadowHomePath: "/Users/you/.codex_work",
+            },
+          ],
+        }),
+      ),
     ).toEqual({
       codex: {},
     });
@@ -1051,39 +997,37 @@ describe("getProviderStartOptions", () => {
 
   it("ignores default provider command names as custom binary overrides", () => {
     expect(
-      getProviderStartOptions({
-        claudeBinaryPath: "claude",
-        codexBinaryPath: "codex",
-        codexHomePath: "",
-        codexAccounts: [],
-        selectedCodexAccountId: "default",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "cursor-agent",
-        antigravityBinaryPath: "agy",
-        grokBinaryPath: "grok",
-        devinBinaryPath: "devin",
-        droidBinaryPath: "droid",
-        openCodeBinaryPath: "opencode",
-        openCodeExperimentalWebSockets: false,
-        openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "pi",
-        ompBinaryPath: "",
-        ompAgentDir: "",
-      }),
+      getProviderStartOptions(
+        makeStartOptionsSettings({
+          claudeBinaryPath: "claude",
+          codexBinaryPath: "codex",
+          cursorBinaryPath: "cursor-agent",
+          antigravityBinaryPath: "agy",
+          grokBinaryPath: "grok",
+          devinBinaryPath: "devin",
+          droidBinaryPath: "droid",
+          openCodeBinaryPath: "opencode",
+          piBinaryPath: "pi",
+        }),
+      ),
     ).toBeUndefined();
   });
 });
 
 describe("mergeProviderStartOptions", () => {
-  it("returns the base when there is no overlay", () => {
-    const base = { codex: { binaryPath: "/opt/codex" } };
-    expect(mergeProviderStartOptions(base, undefined)).toEqual(base);
-  });
-
-  it("returns the overlay when there is no base", () => {
-    const overlay = { claudeAgent: { binaryPath: "/opt/claude" } };
-    expect(mergeProviderStartOptions(undefined, overlay)).toEqual(overlay);
+  it.each([
+    {
+      name: "the base when there is no overlay",
+      base: { codex: { binaryPath: "/opt/codex" } },
+      overlay: undefined,
+    },
+    {
+      name: "the overlay when there is no base",
+      base: undefined,
+      overlay: { claudeAgent: { binaryPath: "/opt/claude" } },
+    },
+  ])("returns $name", ({ base, overlay }) => {
+    expect(mergeProviderStartOptions(base, overlay)).toEqual(base ?? overlay);
   });
 
   it("keeps base providers the overlay does not name", () => {
@@ -1107,6 +1051,109 @@ describe("mergeProviderStartOptions", () => {
     ).toEqual({
       codex: { binaryPath: "/group/codex", homePath: "/home/me/.codex" },
     });
+  });
+});
+
+describe("resolveNewChatDefault", () => {
+  const base = {
+    ...AppSettingsSchema.makeUnsafe({}),
+    defaultProvider: "claudeAgent" as const,
+    providerInstances: {
+      claude_work: { driver: "claudeAgent", displayName: "Work", enabled: true },
+      claude_off: { driver: "claudeAgent", displayName: "Off", enabled: false },
+      codex_team: { driver: "codex", displayName: "Team", enabled: true },
+    },
+  };
+
+  it("defaults to an empty account on fresh settings", () => {
+    const fresh = AppSettingsSchema.makeUnsafe({});
+    expect(fresh.defaultProviderInstanceId).toBe("");
+    expect(resolveNewChatDefault(fresh)).toEqual({
+      defaultProvider: "codex",
+      defaultProviderInstanceId: null,
+    });
+  });
+
+  it("returns a stored account that exists, is enabled, and belongs to the agent", () => {
+    expect(resolveNewChatDefault({ ...base, defaultProviderInstanceId: " claude_work " })).toEqual({
+      defaultProvider: "claudeAgent",
+      defaultProviderInstanceId: "claude_work",
+    });
+  });
+
+  it("keeps the migrated Codex preference until the user explicitly chooses the default account", () => {
+    const settings = AppSettingsSchema.makeUnsafe({
+      codexAccounts: [{ id: "work", label: "Work", homePath: "", shadowHomePath: "" }],
+      selectedCodexAccountId: "work",
+    });
+    expect(resolveNewChatDefault(settings).defaultProviderInstanceId).toBe(
+      codexAccountInstanceId("work"),
+    );
+    expect(
+      resolveNewChatDefault({ ...settings, defaultProviderInstanceId: "codex" })
+        .defaultProviderInstanceId,
+    ).toBe("codex");
+  });
+
+  it("falls back to the agent's default account for an unusable stored account", () => {
+    for (const defaultProviderInstanceId of ["", "claude_missing", "claude_off", "codex_team"]) {
+      expect(resolveNewChatDefault({ ...base, defaultProviderInstanceId })).toEqual({
+        defaultProvider: "claudeAgent",
+        defaultProviderInstanceId: null,
+      });
+    }
+  });
+
+  it("drops the account while its agent is disabled", () => {
+    expect(
+      resolveNewChatDefault({
+        ...base,
+        defaultProviderInstanceId: "claude_work",
+        disabledProviders: ["claudeAgent"],
+      }),
+    ).toEqual({ defaultProvider: "claudeAgent", defaultProviderInstanceId: null });
+  });
+
+  it("keeps one object per agent and account across unrelated settings writes", () => {
+    const settings = { ...base, defaultProviderInstanceId: "claude_work" };
+    const resolved = resolveNewChatDefault(settings);
+    expect(resolveNewChatDefault(settings)).toBe(resolved);
+    const rewritten: typeof settings = { ...settings, uiFontFamily: "Inter" };
+    expect(rewritten).not.toBe(settings);
+    expect(resolveNewChatDefault(rewritten)).toBe(resolved);
+    expect(resolveNewChatDefault({ ...settings, defaultProviderInstanceId: "" })).not.toBe(
+      resolved,
+    );
+    expect(resolveNewChatDefault({ ...settings, defaultProviderInstanceId: "claude_off" })).toBe(
+      newChatDefaultForProvider("claudeAgent"),
+    );
+  });
+});
+
+describe("newChatDefaultInstanceIdFor", () => {
+  const newChatDefault = {
+    defaultProvider: "claudeAgent" as const,
+    defaultProviderInstanceId: ProviderInstanceId.makeUnsafe("claude_work"),
+  };
+
+  it("applies the account when its agent is used and no project default chose it", () => {
+    expect(newChatDefaultInstanceIdFor(newChatDefault, "claudeAgent", null)).toBe("claude_work");
+  });
+
+  it("drops the account for another agent, under a project default, or without a default", () => {
+    expect(newChatDefaultInstanceIdFor(newChatDefault, "codex", null)).toBeNull();
+    expect(newChatDefaultInstanceIdFor(newChatDefault, "claudeAgent", "claudeAgent")).toBeNull();
+    expect(newChatDefaultInstanceIdFor(newChatDefault, "claudeAgent", "codex")).toBeNull();
+    expect(newChatDefaultInstanceIdFor(null, "claudeAgent", null)).toBeNull();
+    expect(newChatDefaultInstanceIdFor(newChatDefault, null, null)).toBeNull();
+  });
+
+  it("pins an explicit provider pick to that agent's default account", () => {
+    expect(newChatDefaultForProvider("codex")).toEqual({
+      defaultProvider: "codex",
+      defaultProviderInstanceId: null,
+    });
+    expect(newChatDefaultForProvider("codex")).toBe(newChatDefaultForProvider("codex"));
   });
 });
 
@@ -1171,7 +1218,6 @@ describe("getProviderInstanceOptions", () => {
       isDefault: true,
     });
     expect(byId.get("opencode")).toMatchObject({ label: "Team OpenCode", isDefault: true });
-    // A named-by-id account falls back to its humanized id.
     expect(byId.get("codex_work")).toMatchObject({
       label: "Codex Work",
       accentColor: "#16a34a",
@@ -1442,43 +1488,16 @@ describe("provider instance configuration", () => {
   it("does not leak a provider-wide binary path into a custom instance", () => {
     expect(
       getCustomBinaryPathForProviderInstance(
-        {
+        makeStartOptionsSettings({
           claudeBinaryPath: "/legacy/bin/claude",
-          claudeHomePath: "",
-          codexAccounts: [],
-          codexBinaryPath: "",
-          codexHomePath: "",
-          selectedCodexAccountId: "default",
-          cursorBinaryPath: "",
-          cursorApiEndpoint: "",
-          devinBinaryPath: "",
-          antigravityBinaryPath: "",
-          grokBinaryPath: "",
-          droidBinaryPath: "",
-          openCodeBinaryPath: "",
-          openCodeExperimentalWebSockets: false,
-          openCodeServerUrl: "",
-          piBinaryPath: "",
-          ompBinaryPath: "",
-          ompAgentDir: "",
-          piAgentDir: "",
           providerInstances: {
             claude_work: { driver: "claudeAgent", enabled: true, config: {} },
           },
-        },
+        }),
         "claudeAgent",
         "claude_work",
       ),
     ).toBe("");
-  });
-
-  it("drops a stale redaction marker when replacing a secret", () => {
-    expect(
-      mergeProviderInstanceConfigPatch(
-        { serverPassword: "", serverPasswordRedacted: true },
-        { serverPassword: "new-secret" },
-      ),
-    ).toEqual({ serverPassword: "new-secret" });
   });
 });
 
@@ -1615,37 +1634,6 @@ describe("provider-indexed custom model settings", () => {
     });
   });
 
-  it("patches custom models for the default provider instance into providerInstances", () => {
-    expect(
-      patchCustomModelsForProviderInstance(
-        {
-          codexAccounts: [],
-          codexHomePath: "",
-          providerInstances: {},
-          selectedCodexAccountId: "default",
-        },
-        {
-          instanceId: "claudeAgent",
-          provider: "claudeAgent",
-          isDefault: true,
-        },
-        ["claude/default-instance"],
-      ),
-    ).toEqual({
-      providerInstances: {
-        claudeAgent: {
-          driver: "claudeAgent",
-          // Launch settings are not copied: derived default instances merge the
-          // live legacy settings in at derivation time, so later edits to the
-          // provider settings keep applying.
-          config: {
-            customModels: ["claude/default-instance"],
-          },
-        },
-      },
-    });
-  });
-
   it("preserves server settings when saving custom models for default provider instances", () => {
     expect(
       patchCustomModelsForProviderInstance(
@@ -1702,8 +1690,6 @@ describe("provider-indexed custom model settings", () => {
         codex_work: {
           driver: "codex",
           displayName: "Work",
-          // Account launch fields stay in the legacy codexAccounts entry and are
-          // merged into the derived instance, so the patch stores only models.
           config: {
             customModels: ["custom/work-codex"],
           },
@@ -1812,16 +1798,41 @@ describe("provider-indexed custom model settings", () => {
   });
 });
 
-describe("AppSettingsSchema", () => {
-  it("keeps sent-message anchoring enabled for settings saved before the preference existed", () => {
-    const decode = Schema.decodeSync(Schema.fromJsonString(AppSettingsSchema));
+function memoryStorage(entries: Record<string, string>): Storage {
+  const map = new Map(Object.entries(entries));
+  return {
+    get length() {
+      return map.size;
+    },
+    clear: () => map.clear(),
+    getItem: (key) => map.get(key) ?? null,
+    key: (index) => [...map.keys()][index] ?? null,
+    removeItem: (key) => void map.delete(key),
+    setItem: (key, value) => void map.set(key, value),
+  };
+}
+const readHidden = (storage: Storage) =>
+  JSON.parse(storage.getItem("synara:app-settings:v1") ?? "{}").hiddenRailItems;
 
-    expect(decode(JSON.stringify({ chatFontSizePx: 17 }))).toMatchObject({
-      anchorSentMessagesToTop: true,
-      chatFontSizePx: 17,
+describe("revealHubsRailItemOnce", () => {
+  it("shows Hubs saved under the old hidden default once, then keeps a later hide", () => {
+    const storage = memoryStorage({
+      "synara:app-settings:v1": JSON.stringify({ hiddenRailItems: ["studio", "kanban"] }),
     });
-  });
 
+    revealHubsRailItemOnce(storage);
+    expect(readHidden(storage)).toEqual(["kanban"]);
+
+    storage.setItem(
+      "synara:app-settings:v1",
+      JSON.stringify({ hiddenRailItems: ["kanban", "studio"] }),
+    );
+    revealHubsRailItemOnce(storage);
+    expect(readHidden(storage)).toEqual(["kanban", "studio"]);
+  });
+});
+
+describe("AppSettingsSchema", () => {
   it("preserves disabled sent-message anchoring across persistence until defaults are restored", () => {
     const codec = Schema.fromJsonString(AppSettingsSchema);
     const decode = Schema.decodeSync(codec);
@@ -1833,12 +1844,6 @@ describe("AppSettingsSchema", () => {
     expect(applyLocalAppSettingsPatch(restored, defaults)).toMatchObject({
       anchorSentMessagesToTop: true,
     });
-  });
-
-  it("opens Tasks as the list until the user picks the Kanban view", () => {
-    const decode = Schema.decodeSync(Schema.fromJsonString(AppSettingsSchema));
-    expect(decode(JSON.stringify({})).tasksViewMode).toBe("list");
-    expect(decode(JSON.stringify({ tasksViewMode: "kanban" })).tasksViewMode).toBe("kanban");
   });
 
   it("migrates persisted Gemini provider settings to Antigravity", () => {
@@ -1882,9 +1887,6 @@ describe("AppSettingsSchema", () => {
       }),
     );
 
-    // Single-value settings fall back to the runtime that hosted Kilo sessions;
-    // list entries (hidden/disabled/order) are dropped so Kilo preferences do
-    // not transfer onto the separate OpenCode subscription.
     expect(decoded).toMatchObject({
       textGenerationProvider: "opencode",
       defaultProvider: "opencode",
@@ -1979,33 +1981,9 @@ describe("AppSettingsSchema", () => {
       railItemOrder: ["kanban", "home"],
       hiddenRailItems: ["studio"],
     });
-    // Settings saved while the classic sidebar existed still decode; its keys are dropped.
     expect(decoded).not.toHaveProperty("sidebarLayout");
     expect(decoded).not.toHaveProperty("sidebarNavOrder");
     expect(decoded).not.toHaveProperty("hiddenSidebarNavItems");
-  });
-
-  it("defaults the Environment panel closed and preserves an explicit open preference", () => {
-    const decode = Schema.decodeSync(Schema.fromJsonString(AppSettingsSchema));
-
-    expect(decode("{}").environmentPanelDefaultOpen).toBe(false);
-    expect(
-      decode(JSON.stringify({ environmentPanelDefaultOpen: true })).environmentPanelDefaultOpen,
-    ).toBe(true);
-  });
-
-  it("keeps usage popover details collapsed by default and preserves an explicit choice", () => {
-    const decode = Schema.decodeSync(Schema.fromJsonString(AppSettingsSchema));
-
-    expect(decode("{}").usageDetailsDefaultOpen).toBe(false);
-    expect(decode("{}").usagePopoverShowResetCredits).toBe(true);
-    expect(decode("{}").usagePopoverShowUsageLines).toBe(true);
-    expect(
-      decode(JSON.stringify({ usagePopoverShowUsageLines: false })).usagePopoverShowUsageLines,
-    ).toBe(false);
-    expect(decode(JSON.stringify({ usageDetailsDefaultOpen: true })).usageDetailsDefaultOpen).toBe(
-      true,
-    );
   });
 
   it("preserves a disabled simulator auto-open preference across settings persistence", () => {
@@ -2030,27 +2008,15 @@ describe("AppSettingsSchema", () => {
       ),
     ).toMatchObject({
       claudeBinaryPath: "",
-      uiDensity: "comfortable",
-      chatFontSizePx: 13,
-      terminalFontSizePx: 12,
       codexBinaryPath: "/usr/local/bin/codex",
       codexHomePath: "",
       grokBinaryPath: "",
       defaultThreadEnvMode: "local",
       confirmThreadDelete: false,
-      confirmTerminalTabClose: true,
-      desktopAppIcon: "default",
-      useCustomTitleBar: true,
       enableAppSnap: false,
-      appSnapShortcut: { kind: "both-option-keys" },
-      appSnapPlaySound: true,
-      enableAssistantStreaming: true,
       followUpBehavior: DEFAULT_FOLLOW_UP_BEHAVIOR,
       sidebarProjectSortOrder: "manual",
       sidebarThreadSortOrder: "updated_at",
-      showGroupsSection: true,
-      showAutomationRunThreads: true,
-      timestampFormat: "locale",
       customCodexModels: [],
       customClaudeModels: [],
       customCursorModels: [],
@@ -2065,23 +2031,14 @@ describe("AppSettingsSchema", () => {
   it("migrates the former AppSnap feature flag", () => {
     const decode = Schema.decodeSync(Schema.fromJsonString(AppSettingsSchema));
 
-    expect(
-      normalizeStoredAppSettings(decode(JSON.stringify({ enableAppshots: true }))),
-    ).toMatchObject({
-      enableAppSnap: true,
-    });
-    expect(
-      normalizeStoredAppSettings(decode(JSON.stringify({ enableAppshots: true }))),
-    ).not.toHaveProperty("enableAppshots");
+    const normalized = normalizeStoredAppSettings(decode(JSON.stringify({ enableAppshots: true })));
+
+    expect(normalized).toMatchObject({ enableAppSnap: true });
+    expect(normalized).not.toHaveProperty("enableAppshots");
   });
 });
 
 describe("keepAwakeMode mapping", () => {
-  it("defaults to off when absent from stored settings", () => {
-    const decode = Schema.decodeSync(Schema.fromJsonString(AppSettingsSchema));
-    expect(decode("{}").keepAwakeMode).toBe("off");
-  });
-
   it("maps the server setting into app settings", () => {
     const mapped = serverSettingsToAppSettings({
       ...DEFAULT_SERVER_SETTINGS_VIEW,

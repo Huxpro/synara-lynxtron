@@ -1,12 +1,7 @@
-// FILE: chatReferences.test.ts
-// Purpose: Guards reference formatting and selection line-range math for chat references.
-// Layer: Web UI utility tests
-
 import { describe, expect, it } from "vitest";
 
 import {
   buildDiffSelectionReference,
-  buildWhyLinesPrompt,
   computeSelectionColumns,
   computeSelectionLineRange,
   formatChatFileReference,
@@ -86,15 +81,6 @@ describe("computeSelectionColumns", () => {
 
   it("ignores a trailing newline when computing the end column", () => {
     expect(computeSelectionColumns("", "hello\n")).toEqual({ startColumn: 1, endColumn: 5 });
-  });
-});
-
-describe("buildWhyLinesPrompt", () => {
-  it("asks about the selected line range", () => {
-    const prompt = buildWhyLinesPrompt({ path: "src/a.ts", startLine: 3, endLine: 9 });
-    expect(prompt).toContain("lines 3-9");
-    expect(prompt).toContain("@src/a.ts");
-    expect(prompt).toContain("git blame");
   });
 });
 

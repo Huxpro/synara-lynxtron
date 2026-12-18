@@ -1,11 +1,16 @@
 "use client";
 
 import { Autocomplete as AutocompletePrimitive } from "@base-ui/react/autocomplete";
+import { useTranslation } from "~/i18n";
 import { ChevronsUpDownIcon, XIcon } from "~/lib/icons";
 
 import { cn } from "~/lib/utils";
 import { Input } from "~/components/ui/input";
 import { ScrollArea } from "~/components/ui/scroll-area";
+import { inPortalContainer } from "./portalContainer";
+
+/** Opens in the trigger's own window (see portalContainer.tsx). */
+const AutocompleteContainedPortal = inPortalContainer(AutocompletePrimitive.Portal);
 
 const Autocomplete = AutocompletePrimitive.Root;
 
@@ -29,6 +34,7 @@ function AutocompleteInput({
   const showClear = showClearProp ?? false;
   const variant = variantProp ?? "default";
   const sizeValue = (size ?? "default") as "sm" | "default" | "lg" | number;
+  const { t } = useTranslation();
 
   return (
     <div className="relative not-has-[>*.w-full]:w-fit w-full text-foreground has-disabled:opacity-64">
@@ -46,8 +52,8 @@ function AutocompleteInput({
           startAddon &&
             "data-[size=sm]:*:data-[slot=autocomplete-input]:ps-[calc(--spacing(7.5)-1px)] *:data-[slot=autocomplete-input]:ps-[calc(--spacing(8.5)-1px)] sm:data-[size=sm]:*:data-[slot=autocomplete-input]:ps-[calc(--spacing(7)-1px)] sm:*:data-[slot=autocomplete-input]:ps-[calc(--spacing(8)-1px)]",
           sizeValue === "sm"
-            ? "has-[+[data-slot=autocomplete-trigger],+[data-slot=autocomplete-clear]]:*:data-[slot=autocomplete-input]:pe-6.5"
-            : "has-[+[data-slot=autocomplete-trigger],+[data-slot=autocomplete-clear]]:*:data-[slot=autocomplete-input]:pe-7",
+            ? "[&:has(+.autocomplete-end-control)_input]:pe-6.5"
+            : "[&:has(+.autocomplete-end-control)_input]:pe-7",
           className,
         )}
         data-slot="autocomplete-input"
@@ -56,8 +62,9 @@ function AutocompleteInput({
       />
       {showTrigger && (
         <AutocompleteTrigger
+          aria-label={t("settings:showSuggestions")}
           className={cn(
-            "-translate-y-1/2 absolute top-1/2 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-transparent opacity-80 outline-none transition-colors pointer-coarse:after:absolute pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 hover:opacity-100 has-[+[data-slot=autocomplete-clear]]:hidden sm:size-7 [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+            "autocomplete-end-control -translate-y-1/2 absolute top-1/2 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-transparent opacity-80 outline-none transition-colors pointer-coarse:after:absolute pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 hover:opacity-100 has-[+[data-slot=autocomplete-clear]]:hidden sm:size-7 [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4 [&_svg]:pointer-events-none [&_svg]:shrink-0",
             sizeValue === "sm" ? "end-0" : "end-0.5",
           )}
         >
@@ -68,8 +75,9 @@ function AutocompleteInput({
       )}
       {showClear && (
         <AutocompleteClear
+          aria-label={t("chat:clear")}
           className={cn(
-            "-translate-y-1/2 absolute top-1/2 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-transparent opacity-80 outline-none transition-colors pointer-coarse:after:absolute pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 hover:opacity-100 has-[+[data-slot=autocomplete-clear]]:hidden sm:size-7 [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+            "autocomplete-end-control -translate-y-1/2 absolute top-1/2 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-transparent opacity-80 outline-none transition-colors pointer-coarse:after:absolute pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 hover:opacity-100 has-[+[data-slot=autocomplete-clear]]:hidden sm:size-7 [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4 [&_svg]:pointer-events-none [&_svg]:shrink-0",
             sizeValue === "sm" ? "end-0" : "end-0.5",
           )}
         >
@@ -100,7 +108,7 @@ function AutocompletePopup({
   const sideOffset = sideOffsetProp ?? 4;
   const align = alignProp ?? "start";
   return (
-    <AutocompletePrimitive.Portal>
+    <AutocompleteContainedPortal>
       <AutocompletePrimitive.Positioner
         align={align}
         alignOffset={alignOffset}
@@ -125,11 +133,10 @@ function AutocompletePopup({
           </AutocompletePrimitive.Popup>
         </span>
       </AutocompletePrimitive.Positioner>
-    </AutocompletePrimitive.Portal>
+    </AutocompleteContainedPortal>
   );
 }
 
-// Match Input and Select sizing, including changes to the app typography setting.
 function AutocompleteItem({ className, children, ...props }: AutocompletePrimitive.Item.Props) {
   return (
     <AutocompletePrimitive.Item

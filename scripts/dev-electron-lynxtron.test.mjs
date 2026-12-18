@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 
 import {
   DEFAULT_DESKTOP_COMPARISON_OPTIONS,
+  COMPARISON_ACKNOWLEDGED_ANNOUNCEMENT_KEYS,
   COMPARISON_RENDERER_STORAGE_KEYS,
   comparisonDockOpenExpression,
   comparisonDockReadyExpression,
@@ -52,9 +53,17 @@ import {
   resolveDesktopComparisonPaths,
   writeComparisonRendererState,
 } from "./dev-electron-lynxtron.mjs";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { platform, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 describe("Electron and Lynxtron comparison launcher", () => {
   it("uses the canonical fixture seed and matched dimensions by default", () => {
@@ -152,8 +161,6 @@ describe("Electron and Lynxtron comparison launcher", () => {
         "250",
         "--terminal",
         "open",
-        "--appsnap",
-        "welcome",
         "--chat-font-size",
         "18",
         "--skip-build",
@@ -180,11 +187,11 @@ describe("Electron and Lynxtron comparison launcher", () => {
       systemAppearanceSequence: "light,dark,light",
       systemAppearanceIntervalMs: 250,
       terminal: "open",
-      appSnap: "welcome",
       chatFontSize: 18,
       skipLynxDevtool: true,
       skipBuild: true,
       regularApp: false,
+      onscreenWindows: false,
       messageFormats: false,
     });
   });
@@ -205,8 +212,9 @@ describe("Electron and Lynxtron comparison launcher", () => {
     expect(() => parseDesktopComparisonArgs(["--terminal", "maybe"])).toThrow(
       "--terminal requires open or closed.",
     );
-    expect(() => parseDesktopComparisonArgs(["--appsnap", "maybe"])).toThrow(
-      "--appsnap requires acknowledged or welcome.",
+    // Upstream v2.0.0 removed the AppSnap welcome; the option that chose its state went with it.
+    expect(() => parseDesktopComparisonArgs(["--appsnap", "welcome"])).toThrow(
+      "Unknown option: --appsnap",
     );
     expect(() => parseDesktopComparisonArgs(["--chat-font-size", "10"])).toThrow(
       "--chat-font-size requires an integer from 11 to 18.",
@@ -575,7 +583,6 @@ describe("Electron and Lynxtron comparison launcher", () => {
     const values = new Map([
       ["synara:theme", "light"],
       ["synara:app-settings:v1", '{"density":"compact"}'],
-      ["synara:appsnap-welcome:v1", '{"acknowledged":true}'],
       ["synara:terminal-state:v1", '{"state":{"terminal":true}}'],
       ["synara:right-dock-state:v1", '{"state":{"browser":true}}'],
       ["synara:composer-drafts:v1", "discard me"],
@@ -601,42 +608,13 @@ describe("Electron and Lynxtron comparison launcher", () => {
     expect(Object.fromEntries(values)).toEqual({
       "synara:theme": "dark",
       "synara:app-settings:v1":
-        '{"density":"compact","enableProviderUpdateChecks":false,"enableTaskCompletionToasts":false,"comparisonForwardCompatSentinel":"kept"}',
-      "synara:appsnap-welcome:v1": '{"acknowledged":true}',
+        '{"density":"compact","enableProviderUpdateChecks":false,"enableTaskCompletionToasts":false,"hiddenRailItems":[],"comparisonForwardCompatSentinel":"kept"}',
       "synara:terminal-state:v1": '{"state":{"terminal":true}}',
       "synara:right-dock-state:v1": '{"state":{"browser":true}}',
-      "synara:safari-access-onboarding:v1": '"later"',
+      "synara:product-analytics-announcement:v1": '{"acknowledged":true}',
+      "synara:notch-island-announcement:v1": '{"acknowledged":true}',
     });
     expect(reloadCount).toBe(1);
-
-    values.clear();
-    Function(
-      "localStorage",
-      "location",
-      comparisonRendererResetExpression("dark", "acknowledged", null, null, "/fixture/worktrees"),
-    )(localStorage, location);
-    expect(values.get("synara:project-import-announcement:v1")).toBe('["/fixture/worktrees"]');
-    // Upstream's feature tour sheet records seen installations the same way.
-    expect(values.get("synara:feature-tour:since-0.9.2:v1")).toBe('["/fixture/worktrees"]');
-  });
-
-  it("can explicitly retain the AppSnap welcome state for dialog comparison", () => {
-    const values = new Map([["synara:appsnap-welcome:v1", '{"acknowledged":true}']]);
-    const localStorage = {
-      clear: () => values.clear(),
-      getItem: (key) => values.get(key) ?? null,
-      removeItem: (key) => values.delete(key),
-      setItem: (key, value) => values.set(key, value),
-    };
-    const location = { reload() {} };
-
-    Function(
-      "localStorage",
-      "location",
-      comparisonRendererResetExpression("light", "welcome"),
-    )(localStorage, location);
-
-    expect(values.has("synara:appsnap-welcome:v1")).toBe(false);
   });
 
   it("seeds a canonical non-empty recent-view history for thread comparisons", () => {
@@ -652,7 +630,7 @@ describe("Electron and Lynxtron comparison launcher", () => {
     Function(
       "localStorage",
       "location",
-      comparisonRendererResetExpression("dark", "acknowledged", null, "thread-canonical"),
+      comparisonRendererResetExpression("dark", null, "thread-canonical"),
     )(localStorage, location);
 
     expect(JSON.parse(values.get("synara:recent-views:v1"))).toEqual({
@@ -681,7 +659,7 @@ describe("Electron and Lynxtron comparison launcher", () => {
     Function(
       "localStorage",
       "location",
-      comparisonRendererResetExpression("light", "acknowledged", 18),
+      comparisonRendererResetExpression("light", 18),
     )(localStorage, location);
 
     expect(JSON.parse(values.get("synara:app-settings:v1"))).toEqual({
@@ -689,6 +667,7 @@ describe("Electron and Lynxtron comparison launcher", () => {
       chatFontSizePx: 18,
       enableProviderUpdateChecks: false,
       enableTaskCompletionToasts: false,
+      hiddenRailItems: [],
       comparisonForwardCompatSentinel: "kept",
     });
   });
@@ -760,6 +739,8 @@ describe("Electron and Lynxtron comparison launcher", () => {
     expect(commands.electron.args).toContain("--disable-backgrounding-occluded-windows");
     expect(commands.electron.env.SYNARA_BACKGROUND_LAUNCH).toBe("1");
     expect(commands.lynx.env.SYNARA_BACKGROUND_LAUNCH).toBe("1");
+    expect(commands.electron.env.SYNARA_BACKGROUND_WINDOW_OFFSCREEN).toBe("1");
+    expect(commands.lynx.env.SYNARA_BACKGROUND_WINDOW_OFFSCREEN).toBe("1");
     expect(commands.electron.args).toContain(
       "--user-data-dir=/repo/.synara-desktop-comparison/electron-profile",
     );
@@ -769,6 +750,9 @@ describe("Electron and Lynxtron comparison launcher", () => {
       args: [
         "/repo/apps/lynx/dist/desktop",
         "synara://thread/lynx-landing-thread-1787298664226-1b47e02983941",
+        // A runtime that is stopped by signal must not ask to reopen its windows.
+        "-ApplePersistenceIgnoreState",
+        "YES",
       ],
       env: {
         NODE_ENV: "production",
@@ -1079,6 +1063,33 @@ describe("Electron and Lynxtron comparison launcher", () => {
     );
   });
 
+  it("seeds nothing for a tour, because upstream opens it only from Settings", () => {
+    // Upstream v2.0.0 dropped the seen-list the reset used to fill. If a storage key
+    // comes back here, the tour opens by itself again and the reset must mark it seen.
+    const store = readFileSync(
+      new URL("../apps/web/src/featureTour/store.ts", import.meta.url),
+      "utf8",
+    );
+    expect(store).not.toMatch(/STORAGE_KEY/);
+  });
+
+  it("acknowledges every one-time announcement upstream stores", () => {
+    const sourceRoot = fileURLToPath(new URL("../apps/web/src/", import.meta.url));
+    const keys = readdirSync(sourceRoot, { recursive: true })
+      .filter((name) => /\.tsx?$/.test(name) && !/\.(test|browser)\.tsx?$/.test(name))
+      .map((name) => readFileSync(join(sourceRoot, name), "utf8"))
+      .filter((source) => source.includes("acknowledged: Schema.Boolean"))
+      .flatMap((source) =>
+        [...source.matchAll(/"(synara:[a-z0-9-]+-(?:announcement|welcome):v\d+)"/g)].map(
+          (m) => m[1],
+        ),
+      );
+    expect(keys.length).toBeGreaterThan(0);
+    expect([...new Set(keys)].toSorted()).toEqual(
+      [...COMPARISON_ACKNOWLEDGED_ANNOUNCEMENT_KEYS].toSorted(),
+    );
+  });
+
   it("copies only canonical visual/settings state into the owned Lynx KV", () => {
     const root = mkdtempSync(join(tmpdir(), "synara-renderer-state-"));
     const paths = resolveDesktopComparisonPaths(root);
@@ -1086,18 +1097,13 @@ describe("Electron and Lynxtron comparison launcher", () => {
     expect(COMPARISON_RENDERER_STORAGE_KEYS).toEqual([
       "synara:theme",
       "synara:app-settings:v1",
-      "synara:appsnap-welcome:v1",
       "synara:terminal-state:v1",
       "synara:right-dock-state:v1",
       "synara:recent-views:v1",
-      "synara:safari-access-onboarding:v1",
-      "synara:project-import-announcement:v1",
-      "synara:feature-tour:since-0.9.2:v1",
     ]);
     writeComparisonRendererState(paths, {
       "synara:theme": "dark",
       "synara:app-settings:v1": '{"hiddenProviders":["kilo"]}',
-      "synara:appsnap-welcome:v1": '{"acknowledged":true}',
       "synara:terminal-state:v1": '{"state":{"terminalStateByThreadId":{}}}',
       "synara:right-dock-state:v1": '{"state":{"dockStateByThreadId":{}}}',
       "synara:recent-views:v1": undefined,
@@ -1108,7 +1114,6 @@ describe("Electron and Lynxtron comparison launcher", () => {
     expect(JSON.parse(readFileSync(paths.lynxKvState, "utf8"))).toEqual({
       "synara:theme": "dark",
       "synara:app-settings:v1": '{"hiddenProviders":["kilo"]}',
-      "synara:appsnap-welcome:v1": '{"acknowledged":true}',
       "synara:terminal-state:v1": '{"state":{"terminalStateByThreadId":{}}}',
       "synara:right-dock-state:v1": '{"state":{"dockStateByThreadId":{}}}',
     });

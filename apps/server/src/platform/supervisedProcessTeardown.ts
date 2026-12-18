@@ -1,7 +1,3 @@
-// FILE: supervisedProcessTeardown.ts
-// Purpose: Owns graceful, forced, and verified teardown for provider/runtime process trees.
-// Layer: Server platform runtime
-
 import { Effect } from "effect";
 import { didProcessFailToSpawn } from "@synara/shared/processRuntime";
 
@@ -16,8 +12,12 @@ import {
   type CapturedProcessTreeInspection,
   type ProcessTreeKiller,
   type TerminalKillSignal,
-} from "./processTreeController";
-import { createWindowsTeardownProcessSnapshotObserver } from "./windowsProcessSnapshot";
+} from "./processTreeController.ts";
+import {
+  createPreparedWindowsTeardownProcessSnapshotObserver,
+  createWindowsTeardownProcessSnapshotObserver,
+  type TeardownProcessChildrenSnapshotObserver,
+} from "./windowsProcessSnapshot.ts";
 
 const DEFAULT_TERM_GRACE_MS = 1_500;
 const DEFAULT_FORCE_EXIT_MS = 1_500;
@@ -28,12 +28,13 @@ const FINAL_PROOF_INSPECTION_MAX_MS = 250;
 
 export interface SupervisedProcessTeardownInput {
   readonly rootPid: number;
-  /** Must resolve only after the owned root process has emitted its terminal exit. */
   readonly rootExited: Promise<unknown>;
   readonly termGraceMs?: number;
   readonly forceExitMs?: number;
   readonly pollMs?: number;
   readonly inspectIntervalMs?: number;
+  /** Lets the root finish by itself: runs after its tree is captured and before anything is signalled. */
+  readonly requestExit?: () => Promise<void>;
 }
 
 export interface ProcessExitHandle {
@@ -52,21 +53,59 @@ export interface EffectProcessExitHandle {
 export interface SupervisedProcessTeardownResult {
   readonly escalated: boolean;
   readonly signalErrors: ReadonlyArray<Error>;
-  /** Only true when the initial descendant snapshot completed before root exit. */
   readonly capturedBeforeRootExit?: boolean;
 }
 
 export interface SupervisedProcessTeardownDependencies {
   readonly platform: NodeJS.Platform;
+  readonly windowsProcessSnapshotObserver: TeardownProcessChildrenSnapshotObserver;
   readonly processTreeKiller: ProcessTreeKiller;
   readonly captureProcessTree: (rootPid: number) => Promise<CapturedProcessTree>;
   readonly inspectProcessTree: (
     tree: CapturedProcessTree,
   ) => Promise<CapturedProcessTreeInspection>;
-  /** Fresh native liveness observation, taken after the descendant snapshot. */
   readonly isRootRunning: (rootPid: number) => Promise<boolean>;
   readonly now: () => number;
   readonly sleep: (milliseconds: number) => Promise<void>;
+}
+
+export interface ProviderProcessTeardownPreparationOptions {
+  readonly teardownProcessTree?: typeof teardownProviderProcessTree;
+  readonly createWindowsTeardownObserver?: () => TeardownProcessChildrenSnapshotObserver;
+}
+
+export function prepareProviderProcessTeardown(
+  options: ProviderProcessTeardownPreparationOptions = {},
+  preparationTimeoutMs?: number,
+): {
+  readonly teardownProcessTree: typeof teardownProviderProcessTree;
+  readonly waitUntilReady?: () => Promise<boolean>;
+  readonly dispose: () => void;
+} {
+  const windowsObserver =
+    process.platform === "win32" &&
+    (options.teardownProcessTree === undefined ||
+      options.createWindowsTeardownObserver !== undefined)
+      ? options.createWindowsTeardownObserver
+        ? options.createWindowsTeardownObserver()
+        : createPreparedWindowsTeardownProcessSnapshotObserver(
+            preparationTimeoutMs !== undefined ? { preparationTimeoutMs } : {},
+          )
+      : undefined;
+  const teardown = options.teardownProcessTree ?? teardownProviderProcessTree;
+  const waitUntilReady = windowsObserver?.waitUntilReady?.bind(windowsObserver);
+  let disposed = false;
+  return {
+    ...(waitUntilReady ? { waitUntilReady } : {}),
+    teardownProcessTree: windowsObserver
+      ? (input) => teardown(input, { windowsProcessSnapshotObserver: windowsObserver })
+      : teardown,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      windowsObserver?.dispose();
+    },
+  };
 }
 
 export class ProviderProcessExitUnprovenError extends Error {
@@ -80,6 +119,7 @@ export class ProviderProcessExitUnprovenError extends Error {
     readonly rootExited: boolean;
     readonly remainingDescendantPids: ReadonlyArray<number> | null;
     readonly captureComplete: boolean;
+    readonly captureError?: string | undefined;
   }) {
     const descendantDetail =
       input.remainingDescendantPids === null
@@ -87,9 +127,11 @@ export class ProviderProcessExitUnprovenError extends Error {
         : input.remainingDescendantPids.length > 0
           ? `descendants still running: ${input.remainingDescendantPids.join(", ")}`
           : "no captured descendants remain";
+    const captureDetail =
+      input.captureError === undefined ? "" : `; process snapshot failed: ${input.captureError}`;
     super(
       `Provider process tree ${input.rootPid} did not prove exit ` +
-        `(rootExited=${String(input.rootExited)}, captureComplete=${String(input.captureComplete)}; ${descendantDetail}).`,
+        `(rootExited=${String(input.rootExited)}, captureComplete=${String(input.captureComplete)}; ${descendantDetail}${captureDetail}).`,
     );
     this.name = "ProviderProcessExitUnprovenError";
     this.rootPid = input.rootPid;
@@ -120,9 +162,7 @@ export async function teardownChildProcessTree(
   teardownProcessTree: typeof teardownProviderProcessTree = teardownProviderProcessTree,
 ): Promise<SupervisedProcessTeardownResult> {
   if (process.pid === undefined) {
-    // A witnessed Node spawn error proves there was no process tree to retire.
-    // Missing cwd/executable must not become a second, permanent cleanup failure.
-    // Unknown PID-less handles still fail closed below.
+    // A witnessed spawn error means no process tree existed; a missing cwd or executable must not become a permanent cleanup failure.
     if (didProcessFailToSpawn(process)) return { escalated: false, signalErrors: [] };
     throw new Error("Cannot prove process exit because the spawned process has no PID.");
   }
@@ -142,11 +182,7 @@ export function teardownEffectProcessTree(
   });
 }
 
-/**
- * Force-stops an Effect child that owns its POSIX process group. Captured
- * descendants are killed first so a waiting shell can reap them before the
- * root/group is forced, then the captured identities are verified as gone.
- */
+/** Kill captured descendants first so a waiting shell can reap them, then force root/group, then verify the identities are gone. */
 export async function forceTeardownEffectProcessTree(
   process: EffectProcessExitHandle,
   forceExitMs = DEFAULT_FORCE_EXIT_MS,
@@ -178,7 +214,6 @@ export async function forceTeardownEffectProcessTree(
     rootExited = true;
   });
 
-  // A shell blocked in `wait` can now reap its killed child and exit itself.
   const reapDeadline = Date.now() + Math.min(100, forceExitMs);
   while (!rootExited && Date.now() < reapDeadline) {
     await new Promise<void>((resolve) => setTimeout(resolve, DEFAULT_POLL_MS));
@@ -220,13 +255,10 @@ export async function forceTeardownEffectProcessTree(
     rootExited,
     remainingDescendantPids: remainingDescendants?.map((descendant) => descendant.pid) ?? null,
     captureComplete: tree.captureComplete !== false,
+    captureError: tree.captureError,
   });
 }
 
-/**
- * Owns the complete process-tree stop sequence. Success means the exact root
- * emitted exit and every identity-matched descendant captured before TERM is gone.
- */
 export async function teardownProviderProcessTree(
   input: SupervisedProcessTeardownInput,
   dependencies: Partial<SupervisedProcessTeardownDependencies> = {},
@@ -244,7 +276,8 @@ export async function teardownProviderProcessTree(
     dependencies.captureProcessTree === undefined &&
     dependencies.inspectProcessTree === undefined &&
     dependencies.processTreeKiller === undefined
-      ? createWindowsTeardownProcessSnapshotObserver()
+      ? (dependencies.windowsProcessSnapshotObserver ??
+        createWindowsTeardownProcessSnapshotObserver())
       : null;
   const captureTree =
     dependencies.captureProcessTree ??
@@ -275,6 +308,7 @@ export async function teardownProviderProcessTree(
     }
     return inspectProcessTree(tree, {
       platform,
+      posixInspectionTimeoutMs: timeoutMs,
       ...(windowsObserver
         ? { captureWindowsChildren: () => windowsObserver.captureWithin(timeoutMs) }
         : {}),
@@ -297,9 +331,7 @@ export async function teardownProviderProcessTree(
 
   try {
     const tree = await captureTree(input.rootPid);
-    // PPID traversal after root exit can miss reparented descendants. Cleanup
-    // can still retire the observed tree, but callers must not treat that as
-    // proof that an interrupted provider command had no surviving side effects.
+    // PPID traversal after root exit can miss reparented descendants, so cleanup is no proof of no surviving side effects.
     // The exit promise alone is insufficient: native exit can precede its callback.
     const rootRunningAfterCapture =
       !rootExited &&
@@ -316,6 +348,7 @@ export async function teardownProviderProcessTree(
         })
       ).catch(() => false));
     const capturedBeforeRootExit = rootRunningAfterCapture && !rootExited;
+    await input.requestExit?.();
     const signalErrors: Error[] = [];
 
     const signal = (
@@ -394,9 +427,7 @@ export async function teardownProviderProcessTree(
     let forceTree = tree;
     let forceDescendantsVerified = false;
     if (platform === "win32" && rootExited && tree.captureComplete !== false) {
-      // When the Windows root is already gone, taskkill /T can no longer own
-      // traversal. Re-snapshot through CIM immediately before escalation and
-      // pass only descendants whose PID, command, and creation identity match.
+      // With the Windows root gone taskkill /T cannot own traversal; re-snapshot via CIM and pass only identity-matched descendants.
       const forceInspection = await inspectTree(
         tree,
         positiveDuration(input.forceExitMs, DEFAULT_FORCE_EXIT_MS),
@@ -408,15 +439,12 @@ export async function teardownProviderProcessTree(
         };
         forceDescendantsVerified = true;
       } else {
-        // The root PID may already have been reused and descendant identities
-        // are unknown. Do not target stale numeric PIDs; the proof step below
-        // will fail closed with ProviderProcessExitUnprovenError.
+        // The root PID may be reused and descendants unknown; do not target stale PIDs, the proof step fails closed.
         forceTree = { descendants: [], captureComplete: false };
       }
     }
 
-    // Once the root has exited, never signal its numeric PID again: it may have
-    // been reused. Force only descendants verified immediately before escalation.
+    // Once the root has exited never signal its numeric PID again, it may have been reused.
     signal("SIGKILL", !rootExited, forceTree, forceDescendantsVerified);
     const forced = await waitForExitProof(
       positiveDuration(input.forceExitMs, DEFAULT_FORCE_EXIT_MS),
@@ -429,8 +457,9 @@ export async function teardownProviderProcessTree(
       remainingDescendantPids:
         forced.remainingDescendants?.map((descendant) => descendant.pid) ?? null,
       captureComplete: tree.captureComplete !== false,
+      captureError: tree.captureError,
     });
   } finally {
-    windowsObserver?.dispose();
+    if (windowsObserver !== dependencies.windowsProcessSnapshotObserver) windowsObserver?.dispose();
   }
 }

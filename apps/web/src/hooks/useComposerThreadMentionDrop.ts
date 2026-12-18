@@ -1,9 +1,4 @@
-// FILE: useComposerThreadMentionDrop.ts
-// Purpose: Turn a thread row dropped on the composer into the same @mention the `@` menu inserts.
-// Layer: Web composer hook
-// Exports: useComposerThreadMentionDrop, canDropThreadMention
-
-import { useEffect, useState, type DragEvent } from "react";
+import { useState, type DragEvent } from "react";
 import { type ThreadId } from "@synara/contracts";
 
 import { isComposerDropzoneInternalDragTransition } from "./useComposerDropzone";
@@ -14,7 +9,6 @@ import {
   THREAD_MENTION_DROPZONE_ATTRIBUTE,
 } from "~/lib/threadDrag";
 
-// A chat cannot mention itself, so its own row must not light the composer up.
 export function canDropThreadMention(input: {
   readonly disabled: boolean;
   readonly currentThreadId: ThreadId | null;
@@ -69,9 +63,7 @@ export function useComposerThreadMentionDrop(input: {
     onDropThread(payload.threadId);
   };
 
-  useEffect(() => {
-    if (disabled) setIsThreadDragOverComposer(false);
-  }, [disabled]);
+  if (disabled && isThreadDragOverComposer) setIsThreadDragOverComposer(false);
 
   return {
     isThreadDragOverComposer,

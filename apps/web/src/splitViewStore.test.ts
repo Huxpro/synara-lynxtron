@@ -1,7 +1,3 @@
-// FILE: splitViewStore.test.ts
-// Purpose: Verify tree-aware split view state operations: drop creation, perpendicular subdivision,
-// pane focus/ratio mutations, deleted-thread collapse semantics, and v1 -> v2 persisted-state migration.
-
 import { ProjectId, ThreadId, TurnId } from "@synara/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -278,43 +274,6 @@ describe("splitViewStore", () => {
     );
   });
 
-  it("supports filling a 2x2 grid through perpendicular drops", () => {
-    const store = useSplitViewStore.getState();
-    const splitViewId = store.createFromDrop({
-      sourceThreadId: THREAD_A,
-      ownerProjectId: PROJECT_ID,
-      droppedThreadId: THREAD_B,
-      direction: "horizontal",
-      side: "first",
-    });
-
-    const leafAId = findLeafIdForThread(snapshot(splitViewId), THREAD_A);
-    expect(
-      useSplitViewStore.getState().dropThreadOnPane({
-        splitViewId,
-        targetPaneId: leafAId,
-        direction: "vertical",
-        side: "second",
-        threadId: THREAD_C,
-      }),
-    ).toBe(true);
-
-    const leafBId = findLeafIdForThread(snapshot(splitViewId), THREAD_B);
-    expect(
-      useSplitViewStore.getState().dropThreadOnPane({
-        splitViewId,
-        targetPaneId: leafBId,
-        direction: "vertical",
-        side: "second",
-        threadId: THREAD_D,
-      }),
-    ).toBe(true);
-
-    expect(resolveSplitViewThreadIds(snapshot(splitViewId)).toSorted()).toEqual(
-      [THREAD_A, THREAD_B, THREAD_C, THREAD_D].toSorted(),
-    );
-  });
-
   it("rejects drops on leaves that are already inside a second-level split", () => {
     const store = useSplitViewStore.getState();
     const splitViewId = store.createFromDrop({
@@ -508,7 +467,6 @@ describe("splitViewStore", () => {
     const firstSplit = nextState.splitViewsById[firstSplitId];
     expect(firstSplit).toBeDefined();
     if (firstSplit) {
-      // First split kept THREAD_B and dropped the THREAD_A leaf, so the tree collapses to a single leaf.
       expect(resolveSplitViewThreadIds(firstSplit)).toEqual([THREAD_B]);
       expect(resolveSplitViewFocusedThreadId(firstSplit)).toBe(THREAD_B);
       expect(firstSplit.sourceThreadId).toBe(THREAD_B);

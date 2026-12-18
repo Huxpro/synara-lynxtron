@@ -1,8 +1,3 @@
-// FILE: composerProviderRegistry.tsx
-// Purpose: Normalizes provider-specific composer state for display and dispatch.
-// Layer: Chat composer orchestration
-// Depends on: shared model helpers and runtime model discovery metadata.
-
 import {
   type ModelSlug,
   type ProviderKind,
@@ -69,11 +64,17 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
           ? rawEffort
           : undefined;
       const fastModeEnabled = caps.supportsFastMode && providerOptions?.fastMode === true;
+      const ultrafastRequested = providerOptions?.serviceTier === "ultrafast";
+      const speedOptions = ultrafastRequested
+        ? runtimeModel?.supportsUltrafastMode === true
+          ? { serviceTier: "ultrafast" as const }
+          : { fastMode: false }
+        : fastModeEnabled || providerOptions?.fastMode === false
+          ? { fastMode: fastModeEnabled }
+          : {};
       const nextOptions = {
         ...(reasoningEffort ? { reasoningEffort } : {}),
-        ...(fastModeEnabled || providerOptions?.fastMode === false
-          ? { fastMode: fastModeEnabled }
-          : {}),
+        ...speedOptions,
       };
       normalizedOptions = Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
       break;
@@ -81,7 +82,7 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
     case "claudeAgent": {
       const providerOptions = modelOptions?.claudeAgent;
       rawEffort = trimOrNull(providerOptions?.effort);
-      normalizedOptions = normalizeClaudeModelOptions(model, providerOptions);
+      normalizedOptions = normalizeClaudeModelOptions(model, providerOptions, caps);
       break;
     }
     case "cursor": {
@@ -93,7 +94,14 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
     case "antigravity": {
       const providerOptions = modelOptions?.antigravity;
       rawEffort = trimOrNull(providerOptions?.reasoningEffort);
-      normalizedOptions = normalizeAntigravityModelOptions(model, providerOptions, caps);
+      // Discovery owns the effort ladder. A saved Orchestrator option can name
+      // a planner and must reach the session even after the catalog changes.
+      normalizedOptions =
+        rawEffort &&
+        (runtimeModel?.supportedReasoningEfforts === undefined ||
+          model?.trim().toLowerCase() === "orchestrator")
+          ? { reasoningEffort: rawEffort }
+          : normalizeAntigravityModelOptions(model, providerOptions, caps);
       break;
     }
     case "grok": {
@@ -217,7 +225,10 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
                 effort: draftEffort,
                 ...(runtimeModel ? { runtimeModel } : {}),
               }) !== "unsupported"
-            : hasEffortLevel(caps, draftEffort))
+            : provider === "antigravity"
+              ? runtimeModel?.supportedReasoningEfforts === undefined ||
+                hasEffortLevel(caps, draftEffort)
+              : hasEffortLevel(caps, draftEffort))
         ? draftEffort
         : defaultEffort && hasEffortLevel(caps, defaultEffort)
           ? defaultEffort

@@ -1,12 +1,3 @@
-/**
- * FakeDeviceBackend - deterministic in-memory DeviceBackend for tests.
- *
- * Every observable effect is recorded and every clock is injectable, so manager
- * lifecycle tests, tool tests, and frame-transport tests can run identically on
- * any platform without Xcode, a simulator, or the native helper.
- *
- * @module device/FakeDeviceBackend
- */
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
@@ -26,11 +17,17 @@ import type {
 import {
   DeviceBackendError,
   type DeviceBackend,
+  type DeviceConfiguration,
   type DeviceFrameListener,
   type DeviceKeyEvent,
+  type DeviceLaunchOptions,
   type DeviceListOptions,
+  type DeviceLogQuery,
+  type DeviceLogResult,
   type DeviceStreamFrame,
   type DeviceSwipeGesture,
+  type DeviceTouchPhase,
+  type DeviceTypeTextOutcome,
 } from "./DeviceBackend.ts";
 
 export interface FakeDeviceSeed {
@@ -44,11 +41,36 @@ export type FakeDeviceCall =
   | { readonly kind: "boot"; readonly udid: string }
   | { readonly kind: "shutdown"; readonly udid: string }
   | { readonly kind: "install"; readonly udid: string; readonly appPath: string }
-  | { readonly kind: "launch"; readonly udid: string; readonly bundleId: string }
+  | {
+      readonly kind: "launch";
+      readonly udid: string;
+      readonly bundleId: string;
+      readonly options?: DeviceLaunchOptions;
+    }
   | { readonly kind: "openUrl"; readonly udid: string; readonly url: string }
-  | { readonly kind: "tap"; readonly udid: string; readonly x: number; readonly y: number }
+  | {
+      readonly kind: "tap";
+      readonly udid: string;
+      readonly x: number;
+      readonly y: number;
+      readonly holdMs?: number;
+    }
+  | {
+      readonly kind: "touch";
+      readonly udid: string;
+      readonly phase: DeviceTouchPhase;
+      readonly x: number;
+      readonly y: number;
+    }
   | { readonly kind: "swipe"; readonly udid: string; readonly gesture: DeviceSwipeGesture }
   | { readonly kind: "typeText"; readonly udid: string; readonly text: string }
+  | { readonly kind: "setFocusedValue"; readonly udid: string; readonly value: string }
+  | {
+      readonly kind: "configure";
+      readonly udid: string;
+      readonly configuration: DeviceConfiguration;
+    }
+  | { readonly kind: "readLogs"; readonly udid: string; readonly query: DeviceLogQuery }
   | { readonly kind: "keyEvent"; readonly udid: string; readonly event: DeviceKeyEvent }
   | { readonly kind: "pressButton"; readonly udid: string; readonly button: DeviceHardwareButton }
   | { readonly kind: "screenshot"; readonly udid: string }
@@ -64,7 +86,6 @@ export interface FakeDeviceBackendOptions {
   readonly now?: () => number;
 }
 
-/** iPhone 17 Pro geometry: the shape that exposed the pixel-vs-point bug. */
 export const DEFAULT_FAKE_GEOMETRY: DeviceGeometry = {
   pointWidth: 402,
   pointHeight: 874,
@@ -78,30 +99,23 @@ const DEFAULT_DEVICES: readonly FakeDeviceSeed[] = [
   { udid: "FAKE-0004", name: "iPhone Air", runtime: "iOS 26.0", state: "shutdown" },
 ];
 
-// A 1x1 transparent PNG; small enough to inline and valid enough that anything
-// decoding the bytes in a test gets a real image.
 const PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-/** Far enough below the 852pt screen to need several swipes to reach. */
 const FAKE_DEEP_ROW_START_Y = 2_400;
 
-/** The list's end: past this the deep row stops moving, however hard you swipe. */
 const FAKE_MAX_SCROLL_OFFSET = 2_000;
 
-/** Rows further down than this are not rendered yet, as UIKit virtualizes them. */
 const FAKE_VIRTUALIZATION_HORIZON = 1_600;
 
 export class FakeDeviceBackend implements DeviceBackend {
   readonly platform = "ios-simulator" as const;
 
   readonly calls: FakeDeviceCall[] = [];
-  /** Set by tests to make the next call of a given kind reject. */
   readonly failures = new Map<FakeDeviceCall["kind"], DeviceBackendError>();
   disposed = false;
 
   private availabilityValue: DeviceAvailability;
-  /** How far the fake list has been scrolled, in device points. */
   private scrollOffset = 0;
   private readonly now: () => number;
   private readonly devices = new Map<string, DeviceDescriptor>();
@@ -111,6 +125,9 @@ export class FakeDeviceBackend implements DeviceBackend {
   private readonly sequences = new Map<string, number>();
   private readonly installedBundles = new Map<string, string>();
   private readonly attachedGeometry = new Set<string>();
+  private animatingReads = 0;
+  private fieldValue = "";
+  usKeyboardLayout = true;
   private readonly recordings = new Map<
     string,
     { readonly path: string; readonly startedAt: string }
@@ -131,27 +148,23 @@ export class FakeDeviceBackend implements DeviceBackend {
     }
   }
 
-  // ── Test controls ──────────────────────────────────────────────────
-
   setAvailability(availability: DeviceAvailability): void {
     this.availabilityValue = availability;
+  }
+
+  animateFor(reads: number): void {
+    this.animatingReads = reads;
   }
 
   failNext(kind: FakeDeviceCall["kind"], error: DeviceBackendError): void {
     this.failures.set(kind, error);
   }
 
-  /** Mark a device booted without going through Synara, as Simulator.app would. */
   bootExternally(udid: string): void {
     const device = this.requireDevice(udid);
     this.devices.set(udid, { ...device, state: "booted", bootSource: "user" });
   }
 
-  /**
-   * Stop a device behind Synara's back, as `simctl shutdown` from a shell or a
-   * crashed runtime would. The manager gets no notification, which is exactly
-   * the case that used to leave a phantom holding a slot in the boot cap.
-   */
   shutdownExternally(udid: string): void {
     const device = this.requireDevice(udid);
     this.devices.set(udid, { ...device, state: "shutdown", bootSource: "user" });
@@ -162,7 +175,6 @@ export class FakeDeviceBackend implements DeviceBackend {
     return this.listeners.has(udid);
   }
 
-  /** Push one frame to whoever is attached; no-op when nobody is listening. */
   emitFrame(
     udid: string,
     frame: Partial<Omit<DeviceStreamFrame, "data">> & { readonly data?: Uint8Array } = {},
@@ -189,8 +201,6 @@ export class FakeDeviceBackend implements DeviceBackend {
       (call): call is Extract<FakeDeviceCall, { kind: K }> => call.kind === kind,
     );
   }
-
-  // ── DeviceBackend ──────────────────────────────────────────────────
 
   availability(): Promise<DeviceAvailability> {
     return Promise.resolve(this.availabilityValue);
@@ -235,8 +245,9 @@ export class FakeDeviceBackend implements DeviceBackend {
     udid: string,
     bundleId: string,
     _launchArguments?: readonly string[],
+    options?: DeviceLaunchOptions,
   ): Promise<DeviceLaunchAppResult> {
-    this.record({ kind: "launch", udid, bundleId });
+    this.record({ kind: "launch", udid, bundleId, ...(options ? { options } : {}) });
     this.requireBooted(udid);
     return { udid, bundleId, pid: 4_242 };
   }
@@ -246,29 +257,73 @@ export class FakeDeviceBackend implements DeviceBackend {
     this.requireBooted(udid);
   }
 
-  async tap(udid: string, x: number, y: number): Promise<void> {
-    this.record({ kind: "tap", udid, x, y });
+  async tap(
+    udid: string,
+    x: number,
+    y: number,
+    options: { readonly holdMs?: number } = {},
+  ): Promise<void> {
+    this.record({
+      kind: "tap",
+      udid,
+      x,
+      y,
+      ...(options.holdMs === undefined ? {} : { holdMs: options.holdMs }),
+    });
+    this.requireBooted(udid);
+  }
+
+  async touch(udid: string, phase: DeviceTouchPhase, x: number, y: number): Promise<void> {
+    this.record({ kind: "touch", udid, phase, x, y });
     this.requireBooted(udid);
   }
 
   async swipe(udid: string, gesture: DeviceSwipeGesture): Promise<void> {
     this.record({ kind: "swipe", udid, gesture });
     this.requireBooted(udid);
-    // Content follows the finger, so an upward swipe pulls lower rows up.
-    // Clamped at the list's end, which is what makes an unreachable target
-    // stop moving instead of scrolling forever.
     const delta = gesture.toY - gesture.fromY;
     this.scrollOffset = Math.max(0, Math.min(FAKE_MAX_SCROLL_OFFSET, this.scrollOffset - delta));
   }
 
-  /** Where the deep row currently sits, given how far the list has scrolled. */
   private deepRowY(): number {
     return FAKE_DEEP_ROW_START_Y - this.scrollOffset;
   }
 
-  async typeText(udid: string, text: string): Promise<void> {
+  async typeText(udid: string, text: string): Promise<DeviceTypeTextOutcome> {
     this.record({ kind: "typeText", udid, text });
     this.requireBooted(udid);
+    const typed = [...text].filter((character) => /^[\x20-\x7e\n\t]$/u.test(character));
+    this.fieldValue += typed.join("").replace(/\n/gu, "");
+    return { skipped: [...text].length - typed.length };
+  }
+
+  async setFocusedValue(udid: string, value: string): Promise<void> {
+    this.record({ kind: "setFocusedValue", udid, value });
+    this.requireBooted(udid);
+    this.fieldValue = value;
+  }
+
+  async usesUsKeyboardLayout(udid: string): Promise<boolean> {
+    this.requireBooted(udid);
+    return this.usKeyboardLayout;
+  }
+
+  async configure(udid: string, configuration: DeviceConfiguration): Promise<void> {
+    this.record({ kind: "configure", udid, configuration });
+    this.requireBooted(udid);
+  }
+
+  async readLogs(udid: string, query: DeviceLogQuery): Promise<DeviceLogResult> {
+    this.record({ kind: "readLogs", udid, query });
+    this.requireBooted(udid);
+    return {
+      bundleId: query.bundleId,
+      process: "FakeApp",
+      log: ["2026-10-14 01:00:00.000 E  FakeApp[1:1] request failed"],
+      console: ["hello from print"],
+      crashes: [],
+      omitted: 0,
+    };
   }
 
   async keyEvent(udid: string, event: DeviceKeyEvent): Promise<void> {
@@ -283,13 +338,15 @@ export class FakeDeviceBackend implements DeviceBackend {
 
   async screenshot(
     udid: string,
-    options: { readonly save?: boolean } = {},
-  ): Promise<DeviceScreenshotResult> {
+    options: {
+      readonly save?: boolean;
+      readonly resolution?: "pixels" | "points";
+      readonly proof?: boolean;
+    } = {},
+  ): Promise<DeviceScreenshotResult & { readonly proofBytesBase64?: string }> {
     this.record({ kind: "screenshot", udid });
     const device = this.requireBooted(udid);
     return {
-      // Mirrors the real backend: a saved shot reports where it landed, and it
-      // lands beside the recordings rather than anywhere else.
       ...(options.save === true ? { path: path.join(tmpdir(), `simulator-${udid}.png`) } : {}),
       udid,
       name: `${device.name}.png`,
@@ -298,6 +355,7 @@ export class FakeDeviceBackend implements DeviceBackend {
       height: 1,
       sizeBytes: Buffer.from(PNG_BASE64, "base64").byteLength,
       bytesBase64: PNG_BASE64,
+      ...(options.proof ? { proofBytesBase64: PNG_BASE64 } : {}),
       capturedAt: new Date(this.now()).toISOString(),
     };
   }
@@ -341,6 +399,8 @@ export class FakeDeviceBackend implements DeviceBackend {
   async describeUi(udid: string): Promise<DeviceDescribeUiResult> {
     this.record({ kind: "describeUi", udid });
     this.requireBooted(udid);
+    const animationFrame = this.animatingReads;
+    if (this.animatingReads > 0) this.animatingReads -= 1;
     return {
       udid,
       capturedAt: new Date(this.now()).toISOString(),
@@ -359,10 +419,36 @@ export class FakeDeviceBackend implements DeviceBackend {
             value: null,
             frame: { x: 24, y: 700, width: 345, height: 50 },
             activationPoint: { x: 196, y: 725 },
+            identifier: "continue-button",
+            enabled: true,
             children: [],
           },
-          // A switch row: its frame centre is dead space, so only the
-          // activation point toggles it. Mirrors real UIKit settings rows.
+          {
+            role: "TextField",
+            subrole: null,
+            label: "Email",
+            value: this.fieldValue.length > 0 ? this.fieldValue : "you@example.com",
+            frame: { x: 24, y: 300, width: 345, height: 44 },
+            activationPoint: null,
+            identifier: "email-field",
+            enabled: true,
+            focused: true,
+            placeholder: "you@example.com",
+            children: [],
+          },
+          ...(animationFrame > 0
+            ? [
+                {
+                  role: "StaticText",
+                  subrole: null,
+                  label: `Loading ${animationFrame}`,
+                  value: null,
+                  frame: { x: 24, y: 400, width: 345, height: 20 },
+                  activationPoint: null,
+                  children: [],
+                },
+              ]
+            : []),
           {
             role: "CheckBox",
             subrole: "Switch",
@@ -372,9 +458,6 @@ export class FakeDeviceBackend implements DeviceBackend {
             activationPoint: { x: 340, y: 222 },
             children: [],
           },
-          // Virtualized, like a real UIKit list: absent from the tree until
-          // scrolling brings it near, then rising with each further swipe.
-          // This is the shape that broke the first scroll implementation.
           ...(this.deepRowY() <= FAKE_VIRTUALIZATION_HORIZON
             ? [
                 {
@@ -394,23 +477,13 @@ export class FakeDeviceBackend implements DeviceBackend {
   }
 
   geometry(udid: string): DeviceGeometry | null {
-    // Mirrors the real backend: geometry only exists once something attached.
     return this.attachedGeometry.has(udid) ? DEFAULT_FAKE_GEOMETRY : null;
   }
 
-  /**
-   * Fail exactly the next attach. Models the real early-boot window where a
-   * device reports booted before it publishes a display, and the retry that
-   * follows it succeeds.
-   */
   failNextStream(message: string): void {
     this.nextStreamFailure = message;
   }
 
-  /**
-   * Fail every attach until cleared. Models a device that boots but never
-   * publishes a display, which is what the attach deadline exists for.
-   */
   failEveryStream(message: string): void {
     this.persistentStreamFailure = message;
   }
@@ -435,11 +508,27 @@ export class FakeDeviceBackend implements DeviceBackend {
     this.listeners.set(udid, onFrame);
   }
 
+  private readonly interruptionListeners = new Set<(udid: string, reason: string) => void>();
+
+  onStreamInterrupted(listener: (udid: string, reason: string) => void): () => void {
+    this.interruptionListeners.add(listener);
+    return () => {
+      this.interruptionListeners.delete(listener);
+    };
+  }
+
+  interruptStream(udid: string, reason = "device helper exited (code=null, signal=SIGKILL)"): void {
+    this.listeners.delete(udid);
+    for (const listener of this.interruptionListeners) listener(udid, reason);
+  }
+
   async detachStream(udid: string): Promise<void> {
     if (!this.listeners.has(udid)) return;
     this.record({ kind: "detachStream", udid });
     this.listeners.delete(udid);
   }
+
+  requestKeyframe?: (udid: string) => Promise<void>;
 
   async dispose(): Promise<void> {
     for (const udid of Array.from(this.recordings.keys())) {
@@ -448,8 +537,6 @@ export class FakeDeviceBackend implements DeviceBackend {
     this.disposed = true;
     this.listeners.clear();
   }
-
-  // ── Internals ──────────────────────────────────────────────────────
 
   private record(call: FakeDeviceCall): void {
     const failure = this.failures.get(call.kind);

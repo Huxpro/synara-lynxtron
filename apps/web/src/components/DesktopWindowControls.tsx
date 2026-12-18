@@ -1,45 +1,41 @@
 import { useEffect, useState, type ReactNode } from "react";
 
-import type { DesktopWindowState } from "@synara/contracts";
+import type { DesktopWindowButton, DesktopWindowState } from "@synara/contracts";
 
-import { useDesktopCustomTitleBarActive } from "~/hooks/useDesktopCustomTitleBar";
+import {
+  resolveDesktopWindowButtonLayout,
+  useDesktopCustomTitleBarState,
+} from "~/hooks/useDesktopCustomTitleBar";
 import { isElectron } from "~/env";
 import { Maximize2, Minimize2, MinusIcon, XIcon } from "~/lib/icons";
 import { cn, getNavigatorPlatform, isWindowsPlatform } from "~/lib/utils";
 
 import { CHAT_SURFACE_HEADER_HEIGHT_CLASS } from "./chat/chatHeaderControls";
 import { toastManager } from "./ui/toast";
+import { t, useTranslation } from "~/i18n";
 
 const DEFAULT_WINDOW_STATE: DesktopWindowState = {
   isMaximized: false,
   isFullscreen: false,
 };
 
-// Native Windows caption glyphs. These code points resolve in "Segoe Fluent Icons"
-// (Windows 11) and fall back to "Segoe MDL2 Assets" (Windows 10): minimize, maximize,
-// restore (overlapping squares), and close.
+// These code points resolve in "Segoe Fluent Icons" (Windows 11) and fall back to "Segoe MDL2 Assets" (Windows 10).
 const GLYPH_MINIMIZE = "\uE921";
 const GLYPH_MAXIMIZE = "\uE922";
 const GLYPH_RESTORE = "\uE923";
 const GLYPH_CLOSE = "\uE8BB";
 
-// Match the native Windows caption-button footprint: 46px wide, full top-bar
-// height (CHAT_SURFACE_HEADER_HEIGHT_CLASS), flat (no radius/border), glyph centered. These are deliberately plain
-// <button>s rather than the app's Button/Tooltip primitives — those inject a
-// rounded "chrome" variant, conflicting size overrides, and a base-ui trigger that
-// intercepts the click — so the chrome stays pixel-native and onClick routes
-// straight to the window-control IPC.
+// Plain <button>s, not Button/Tooltip: those inject a rounded chrome variant, size overrides and a base-ui trigger that intercepts the click.
 const CAPTION_BUTTON_CLASS =
-  "flex h-full w-[46px] shrink-0 items-center justify-center text-foreground/90 outline-none transition-colors duration-75 select-none hover:bg-foreground/[0.09] active:bg-foreground/[0.05] [-webkit-app-region:no-drag]";
+  "flex h-full w-[46px] shrink-0 items-center justify-center text-foreground outline-none transition-colors duration-75 select-none hover:bg-foreground/[0.09] active:bg-foreground/[0.05] [-webkit-app-region:no-drag]";
 
-// Windows close-button accent: red fill on hover with a white glyph.
 const CLOSE_BUTTON_CLASS = "hover:bg-[#c42b1c] hover:text-white active:bg-[#b9281b]";
 
 function reportWindowControlError(title: string, error: unknown): void {
   toastManager.add({
     type: "error",
     title,
-    description: error instanceof Error ? error.message : "Please try again.",
+    description: error instanceof Error ? error.message : t("common:pleaseTryAgain"),
   });
 }
 
@@ -64,8 +60,10 @@ function CaptionSvg({ children }: { children: ReactNode }) {
 }
 
 export function DesktopWindowControls({ className }: { className?: string }) {
+  const { t } = useTranslation();
+
   const [windowState, setWindowState] = useState<DesktopWindowState>(DEFAULT_WINDOW_STATE);
-  const customTitleBarActive = useDesktopCustomTitleBarActive();
+  const customTitleBar = useDesktopCustomTitleBarState();
   const platform = getNavigatorPlatform();
   const useWindowsGlyphs = isWindowsPlatform(platform);
   const controls = typeof window === "undefined" ? undefined : window.desktopBridge?.windowControls;
@@ -90,24 +88,20 @@ export function DesktopWindowControls({ className }: { className?: string }) {
     };
   }, [controls]);
 
-  if (!isElectron || !customTitleBarActive || !controls) {
+  if (!isElectron || !customTitleBar.active || !controls) {
     return null;
   }
 
   const { isMaximized } = windowState;
+  const layout = resolveDesktopWindowButtonLayout(customTitleBar);
 
-  return (
-    <div
-      className={cn(
-        "flex items-stretch [-webkit-app-region:no-drag]",
-        CHAT_SURFACE_HEADER_HEIGHT_CLASS,
-        className,
-      )}
-    >
+  const buttons: Record<DesktopWindowButton, ReactNode> = {
+    minimize: (
       <button
+        key="minimize"
         type="button"
-        aria-label="Minimize"
-        title="Minimize"
+        aria-label={t("common:app_minimize")}
+        title={t("common:app_minimize")}
         className={CAPTION_BUTTON_CLASS}
         onClick={() => {
           void controls.minimize().catch((error: unknown) => {
@@ -123,10 +117,13 @@ export function DesktopWindowControls({ className }: { className?: string }) {
           </CaptionSvg>
         )}
       </button>
+    ),
+    maximize: (
       <button
+        key="maximize"
         type="button"
-        aria-label={isMaximized ? "Restore" : "Maximize"}
-        title={isMaximized ? "Restore" : "Maximize"}
+        aria-label={isMaximized ? t("common:app_restore") : t("common:app_maximize")}
+        title={isMaximized ? t("common:app_restore") : t("common:app_maximize")}
         className={CAPTION_BUTTON_CLASS}
         onClick={() => {
           void controls
@@ -145,10 +142,13 @@ export function DesktopWindowControls({ className }: { className?: string }) {
           </CaptionSvg>
         )}
       </button>
+    ),
+    close: (
       <button
+        key="close"
         type="button"
-        aria-label="Close"
-        title="Close"
+        aria-label={t("common:app_close")}
+        title={t("common:app_close")}
         className={cn(CAPTION_BUTTON_CLASS, CLOSE_BUTTON_CLASS)}
         onClick={() => {
           void controls.close().catch((error: unknown) => {
@@ -164,6 +164,28 @@ export function DesktopWindowControls({ className }: { className?: string }) {
           </CaptionSvg>
         )}
       </button>
-    </div>
+    ),
+  };
+
+  const renderCluster = (side: "left" | "right", order: ReadonlyArray<DesktopWindowButton>) =>
+    order.length === 0 ? null : (
+      <div
+        data-window-controls-side={side}
+        className={cn(
+          "flex items-stretch [-webkit-app-region:no-drag]",
+          CHAT_SURFACE_HEADER_HEIGHT_CLASS,
+          className,
+          side === "left" ? "left-0" : "right-0",
+        )}
+      >
+        {order.map((button) => buttons[button])}
+      </div>
+    );
+
+  return (
+    <>
+      {renderCluster("left", layout.left)}
+      {renderCluster("right", layout.right)}
+    </>
   );
 }

@@ -1,19 +1,18 @@
-// FILE: runtimeModelCapabilities.ts
-// Purpose: Bridges runtime-discovered model metadata into composer capabilities without replacing static defaults wholesale.
-// Layer: Chat composer helpers
-// Exports: runtime model lookup and Codex capability overrides derived from provider discovery responses.
-
 import type {
   EffortOption,
   ModelCapabilities,
   ProviderKind,
   ProviderModelDescriptor,
+  ProviderOptionDescriptor,
 } from "@synara/contracts";
 import {
   getClaudeContextWindowSuffix,
   getDefaultEffort,
   getModelCapabilities,
+  isClaudeFloatingModelAlias,
   normalizeModelSlug,
+  resolveSelectableModel,
+  type SelectableModelOption,
   trimOrNull,
 } from "@synara/shared/model";
 import { normalizeCursorModelVariantBaseId } from "../../cursorModelVariants";
@@ -44,7 +43,19 @@ function runtimeEffortLabel(value: string): string {
   }
 }
 
-// Matches the selected model to its runtime descriptor after provider-specific normalization.
+export function matchesPersistedClaudeModel(
+  storedModel: string,
+  selectedModel: string,
+  modelOptions: ReadonlyArray<SelectableModelOption>,
+): boolean {
+  if (storedModel === selectedModel) return true;
+  if (!isClaudeFloatingModelAlias(storedModel)) return false;
+  const resolved =
+    resolveSelectableModel("claudeAgent", storedModel, modelOptions) ??
+    normalizeModelSlug(storedModel, "claudeAgent");
+  return resolved === selectedModel;
+}
+
 export function resolveRuntimeModelDescriptor(input: {
   provider: ProviderKind;
   model: string | null | undefined;
@@ -77,27 +88,46 @@ export function resolveRuntimeModelDescriptor(input: {
     return exactMatch;
   }
 
-  // The Claude picker hides context qualifiers and may replace an alias with
-  // a newer resolved id. Use the same projection to recover its metadata,
-  // while preserving exact matches and explicitly qualified selections above.
+  // The Claude picker hides context qualifiers and may swap an alias for a newer resolved id, so match with the same projection.
   return runtimeModels.find(
     (candidate) => normalizeClaudeModelOptionSlug(candidate) === normalizedModel,
   );
 }
 
-// Reuses static capability flags but lets runtime-discovered models override exposed effort menus.
+// Older hosts publish Claude effort descriptors without a default, so an unset effort would read as the first level.
+function withClaudeEffortDefault(
+  descriptors: ReadonlyArray<ProviderOptionDescriptor>,
+  defaultEffort: string | null,
+): ReadonlyArray<ProviderOptionDescriptor> {
+  if (!defaultEffort) return descriptors;
+  return descriptors.map((descriptor) =>
+    descriptor.type === "select" &&
+    descriptor.id === "effort" &&
+    !descriptor.options.some((option) => option.isDefault) &&
+    descriptor.options.some((option) => option.id === defaultEffort)
+      ? {
+          ...descriptor,
+          options: descriptor.options.map((option) =>
+            option.id === defaultEffort ? { ...option, isDefault: true as const } : option,
+          ),
+        }
+      : descriptor,
+  );
+}
+
 export function getRuntimeAwareModelCapabilities(input: {
   provider: ProviderKind;
   model: string | null | undefined;
   runtimeModel?: ProviderModelDescriptor | undefined;
 }): ModelCapabilities {
   const staticCapabilities = getModelCapabilities(input.provider, input.model);
-  // Runtime discovery is authoritative when available; the static table is only a startup fallback.
   const supportsFastMode =
-    (input.provider === "codex" || input.provider === "cursor" || input.provider === "devin") &&
-    input.runtimeModel
-      ? input.runtimeModel.supportsFastMode === true
-      : staticCapabilities.supportsFastMode;
+    input.provider === "claudeAgent"
+      ? (input.runtimeModel?.supportsFastMode ?? staticCapabilities.supportsFastMode)
+      : (input.provider === "codex" || input.provider === "cursor" || input.provider === "devin") &&
+          input.runtimeModel
+        ? input.runtimeModel.supportsFastMode === true
+        : staticCapabilities.supportsFastMode;
   const supportsThinkingToggle =
     input.runtimeModel?.supportsThinkingToggle ?? staticCapabilities.supportsThinkingToggle;
   const contextWindowOptions =
@@ -108,10 +138,15 @@ export function getRuntimeAwareModelCapabilities(input: {
     })) ?? staticCapabilities.contextWindowOptions;
   const optionDescriptors =
     input.runtimeModel?.optionDescriptors ?? staticCapabilities.optionDescriptors;
-  const runtimeEfforts = input.runtimeModel?.supportedReasoningEfforts;
-  // Providers with dynamic catalogs, including Droid, expose model-specific effort ladders here.
+  const runtimeEfforts =
+    input.provider === "claudeAgent"
+      ? input.runtimeModel?.supportedReasoningEfforts?.filter(
+          (effort) => effort.value !== "default",
+        )
+      : input.runtimeModel?.supportedReasoningEfforts;
   if (
-    (input.provider !== "codex" &&
+    (input.provider !== "claudeAgent" &&
+      input.provider !== "codex" &&
       input.provider !== "cursor" &&
       input.provider !== "antigravity" &&
       input.provider !== "grok" &&
@@ -121,7 +156,7 @@ export function getRuntimeAwareModelCapabilities(input: {
       input.provider !== "devin" &&
       input.provider !== "omp") ||
     !runtimeEfforts ||
-    runtimeEfforts.length === 0
+    (runtimeEfforts.length === 0 && input.provider !== "claudeAgent")
   ) {
     return {
       ...staticCapabilities,
@@ -133,8 +168,11 @@ export function getRuntimeAwareModelCapabilities(input: {
   }
 
   const staticDefaultEffort = getDefaultEffort(staticCapabilities);
+  const reportedDefaultEffort = trimOrNull(input.runtimeModel?.defaultReasoningEffort);
   const runtimeDefaultEffort =
-    trimOrNull(input.runtimeModel?.defaultReasoningEffort) ??
+    (input.provider === "claudeAgent" && reportedDefaultEffort === "default"
+      ? null
+      : reportedDefaultEffort) ??
     (staticDefaultEffort && runtimeEfforts.some((effort) => effort.value === staticDefaultEffort)
       ? staticDefaultEffort
       : null);
@@ -161,10 +199,24 @@ export function getRuntimeAwareModelCapabilities(input: {
 
   return {
     ...staticCapabilities,
-    ...(optionDescriptors ? { optionDescriptors } : {}),
+    ...(optionDescriptors
+      ? {
+          optionDescriptors:
+            input.provider === "claudeAgent"
+              ? withClaudeEffortDefault(optionDescriptors, runtimeDefaultEffort)
+              : optionDescriptors,
+        }
+      : {}),
     supportsFastMode,
     supportsThinkingToggle,
     contextWindowOptions,
     reasoningEffortLevels: runtimeOptions,
+    ...(input.provider === "claudeAgent"
+      ? {
+          promptInjectedEffortLevels: staticCapabilities.promptInjectedEffortLevels.filter(
+            (value) => runtimeOptions.some((option) => option.value === value),
+          ),
+        }
+      : {}),
   };
 }

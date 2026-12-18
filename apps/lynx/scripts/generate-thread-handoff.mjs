@@ -35,7 +35,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { generatedFileIsFresh, writeGeneratedFile } from "./format-generated.mjs";
 import {
-  EVENT_ROUTER_GLOBAL_PORTS,
+  WINDOW_TIMERS_PORT,
   EventRouterGenerationError,
   extractEventRouter,
 } from "./generate-event-router.mjs";
@@ -67,7 +67,7 @@ export function generateThreadHandoff({ sourceText, sourcePath = THREAD_HANDOFF_
     roots: THREAD_HANDOFF_ROOTS,
     rootKind: "function",
     // The outcome wait uses `window` timers; nothing else may reach a browser global.
-    globalPorts: { window: EVENT_ROUTER_GLOBAL_PORTS.window },
+    globalPorts: { window: WINDOW_TIMERS_PORT },
     generatorScript: SCRIPT_NAME,
   });
   for (const specifier of THREAD_HANDOFF_REPLACED_IMPORTS) {

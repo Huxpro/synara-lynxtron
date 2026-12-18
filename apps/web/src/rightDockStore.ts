@@ -1,8 +1,4 @@
-// FILE: rightDockStore.ts
-// Purpose: Persist the tabbed right-dock state (open panes + active tab) per host: a chat
-//          thread, or the GitHub inbox (GITHUB_INBOX_DOCK_HOST_ID).
-// Layer: UI state store
-// Exports: dock store hook, per-thread selector, and stable default snapshot.
+import { executionStorage } from "./lib/hosts/executionStorage";
 
 import type { ThreadId } from "@synara/contracts";
 import { create } from "zustand";
@@ -18,11 +14,13 @@ import {
   createDefaultRightDockState,
   movePaneInState,
   openPaneInState,
+  removePaneFromState,
   sanitizeRightDockStateByThreadId,
   setActivePaneInState,
   setDockOpenInState,
   setSidechatPaneThreadInState,
   toggleSingletonPaneInState,
+  toggleTerminalPaneInState,
   updatePaneInState,
 } from "./rightDockStore.logic";
 
@@ -38,7 +36,9 @@ interface RightDockStore {
     threadId: RightDockHostId,
     input: Omit<OpenPaneInput, "paneId"> & { paneId?: string },
   ) => void;
+  toggleTerminalPane: (threadId: RightDockHostId) => void;
   closePane: (threadId: RightDockHostId, paneId: string) => void;
+  removePane: (threadId: RightDockHostId, paneId: string) => void;
   movePane: (threadId: RightDockHostId, paneId: string, overPaneId: string) => void;
   setActivePane: (threadId: RightDockHostId, paneId: string) => void;
   setDockOpen: (threadId: RightDockHostId, open: boolean) => void;
@@ -63,60 +63,66 @@ interface RightDockStore {
   clearThreadDockState: (threadId: ThreadId) => void;
 }
 
-// Frozen shared snapshot: it is handed back from `selectRightDockState` for any
-// thread without persisted dock state, so it must stay a stable, immutable
-// reference (transitions always build new objects rather than mutating it).
+// Frozen shared fallback returned for every thread without persisted state, so it must stay a stable immutable reference.
 const DEFAULT_RIGHT_DOCK_STATE = createDefaultRightDockState();
 Object.freeze(DEFAULT_RIGHT_DOCK_STATE);
 Object.freeze(DEFAULT_RIGHT_DOCK_STATE.panes);
 
 function commit(
   set: (fn: (store: RightDockStore) => Partial<RightDockStore>) => void,
+  get: () => RightDockStore,
   threadId: RightDockHostId,
   transform: (state: RightDockThreadState) => RightDockThreadState,
 ): void {
-  set((store) => {
-    const previous = store.dockStateByThreadId[threadId] ?? DEFAULT_RIGHT_DOCK_STATE;
-    const next = transform(previous);
-    if (next === previous) {
-      return {};
-    }
-    return {
-      dockStateByThreadId: {
-        ...store.dockStateByThreadId,
-        [threadId]: next,
-      },
-    };
-  });
+  const previous = get().dockStateByThreadId[threadId] ?? DEFAULT_RIGHT_DOCK_STATE;
+  const next = transform(previous);
+  if (next === previous) {
+    return;
+  }
+  set((store) => ({
+    dockStateByThreadId: {
+      ...store.dockStateByThreadId,
+      [threadId]: next,
+    },
+  }));
 }
 
 export const useRightDockStore = create<RightDockStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       dockStateByThreadId: {},
       openPane: (threadId, input) =>
-        commit(set, threadId, (state) =>
+        commit(set, get, threadId, (state) =>
           openPaneInState(state, { ...input, paneId: input.paneId ?? randomUUID() }),
         ),
       toggleSingletonPane: (threadId, input) =>
-        commit(set, threadId, (state) =>
+        commit(set, get, threadId, (state) =>
           toggleSingletonPaneInState(state, { ...input, paneId: input.paneId ?? randomUUID() }),
         ),
+      toggleTerminalPane: (threadId) =>
+        commit(set, get, threadId, (state) =>
+          toggleTerminalPaneInState(state, { paneId: randomUUID() }),
+        ),
       closePane: (threadId, paneId) =>
-        commit(set, threadId, (state) => closePaneInState(state, paneId)),
+        commit(set, get, threadId, (state) => closePaneInState(state, paneId)),
+      removePane: (threadId, paneId) =>
+        commit(set, get, threadId, (state) => removePaneFromState(state, paneId)),
       movePane: (threadId, paneId, overPaneId) =>
-        commit(set, threadId, (state) => movePaneInState(state, paneId, overPaneId)),
+        commit(set, get, threadId, (state) => movePaneInState(state, paneId, overPaneId)),
       setActivePane: (threadId, paneId) =>
-        commit(set, threadId, (state) => setActivePaneInState(state, paneId)),
+        commit(set, get, threadId, (state) => setActivePaneInState(state, paneId)),
       setDockOpen: (threadId, open) =>
-        commit(set, threadId, (state) => setDockOpenInState(state, open)),
+        commit(set, get, threadId, (state) => setDockOpenInState(state, open)),
       updatePane: (threadId, paneId, patch) =>
-        commit(set, threadId, (state) => updatePaneInState(state, paneId, patch)),
+        commit(set, get, threadId, (state) => updatePaneInState(state, paneId, patch)),
       setSidechatPaneThread: (hostId, threadId) =>
-        commit(set, hostId, (state) =>
+        commit(set, get, hostId, (state) =>
           setSidechatPaneThreadInState(state, { paneId: randomUUID(), threadId }),
         ),
-      clearThreadDockState: (threadId) =>
+      clearThreadDockState: (threadId) => {
+        if (!Object.hasOwn(get().dockStateByThreadId, threadId)) {
+          return;
+        }
         set((store) => {
           if (!Object.hasOwn(store.dockStateByThreadId, threadId)) {
             return {};
@@ -124,13 +130,12 @@ export const useRightDockStore = create<RightDockStore>()(
           const next = { ...store.dockStateByThreadId };
           delete next[threadId];
           return { dockStateByThreadId: next };
-        }),
+        });
+      },
     }),
     {
       name: RIGHT_DOCK_STORAGE_KEY,
-      storage: createJSONStorage(() => localStorage),
-      // Validate persisted panes on rehydrate so a stale/unknown pane kind from
-      // an older app version can never crash the dock during render.
+      storage: createJSONStorage(() => executionStorage),
       merge: (persisted, current) => ({
         ...current,
         dockStateByThreadId: sanitizeRightDockStateByThreadId(
@@ -142,8 +147,6 @@ export const useRightDockStore = create<RightDockStore>()(
 );
 
 export function selectRightDockState(threadId: RightDockHostId | null) {
-  // Keep the fallback snapshot stable so React does not observe phantom store
-  // changes while mounting a thread that has no persisted dock state yet.
   return (store: RightDockStore) =>
     (threadId ? store.dockStateByThreadId[threadId] : undefined) ?? DEFAULT_RIGHT_DOCK_STATE;
 }

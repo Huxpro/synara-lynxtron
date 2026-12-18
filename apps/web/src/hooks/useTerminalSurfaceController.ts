@@ -1,5 +1,4 @@
-// Shared lifecycle and metadata for a single terminal panel.
-
+import { t } from "~/i18n";
 import { type ThreadId } from "@synara/contracts";
 import { type TerminalCliKind } from "@synara/shared/terminalThreads";
 import { useState } from "react";
@@ -9,9 +8,13 @@ import {
   resolveTerminalCloseTitle,
   shouldPromptForTerminalClose,
 } from "~/lib/terminalCloseConfirmation";
+import { dockTerminalThreadId } from "~/lib/dockTerminalScope";
+import { requestComposerFocus } from "~/composerFocusRequestStore";
 import { readNativeApi } from "~/nativeApi";
+import { selectRightDockState, useRightDockStore } from "~/rightDockStore";
 import { selectThreadTerminalState, useTerminalStateStore } from "~/terminalStateStore";
 import { disposeAndCloseTerminalSession } from "~/components/terminal/terminalSession";
+import { toastManager } from "~/components/ui/toast";
 
 type TerminalMetadata = { cliKind: TerminalCliKind | null; label: string };
 type TerminalActivity = {
@@ -104,4 +107,48 @@ export async function closeTerminalSurface(
   await disposeAndCloseTerminalSession({ api, threadId, terminalId, requireStructuredClose: true });
   store.closeTerminal(threadId, terminalId);
   return true;
+}
+
+// Dock terminal panes run under a synthetic scope (dockTerminalThreadId), so the host's terminalOpen/activeTerminalId cannot reach them.
+export function focusedDockTerminalPaneId(hostThreadId: ThreadId): string | null {
+  const activeElement = document.activeElement;
+  const paneId =
+    activeElement instanceof Element
+      ? (activeElement.closest("[data-dock-pane-id]")?.getAttribute("data-dock-pane-id") ?? null)
+      : null;
+  if (paneId === null) return null;
+  const pane = selectRightDockState(hostThreadId)(useRightDockStore.getState()).panes.find(
+    (candidate) => candidate.id === paneId,
+  );
+  return pane?.kind === "terminal" ? paneId : null;
+}
+
+export function toggleDockTerminalPane(hostThreadId: ThreadId): void {
+  useRightDockStore.getState().toggleTerminalPane(hostThreadId);
+  if (!selectRightDockState(hostThreadId)(useRightDockStore.getState()).open) {
+    requestComposerFocus(hostThreadId);
+  }
+}
+
+export async function closeDockTerminalPane(input: {
+  hostThreadId: ThreadId;
+  paneId: string;
+  confirmationEnabled: boolean;
+}): Promise<void> {
+  try {
+    const closed = await closeTerminalSurface(
+      dockTerminalThreadId(input.hostThreadId),
+      input.confirmationEnabled,
+      input.paneId,
+    );
+    if (closed) {
+      useRightDockStore.getState().closePane(input.hostThreadId, input.paneId);
+    }
+  } catch (error: unknown) {
+    toastManager.add({
+      type: "error",
+      title: t("chat:unableToCloseTerminal"),
+      description: error instanceof Error ? error.message : t("common:pleaseTryAgain"),
+    });
+  }
 }

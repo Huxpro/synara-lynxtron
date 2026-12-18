@@ -25,7 +25,10 @@ import {
   resolveAssistantMessageCopyState,
   resolveAssistantMessageDisplayText,
 } from "@synara-web/components/chat/MessagesTimeline.logic";
-import { chunkCollapsedTurnItems } from "@synara-web/components/chat/MessagesTimeline.logic";
+import {
+  chunkCollapsedTurnItems,
+  formatTurnHeaderLabel,
+} from "@synara-web/components/chat/MessagesTimeline.logic";
 import {
   classifyToolCallSummaryCategory,
   summarizeToolCallGroup,
@@ -922,7 +925,9 @@ function TranscriptMessage({
     >
       {hasCollapsedWork ? (
         <CollapsedWorkComposition
-          elapsed={row.collapsedWorkElapsed}
+          // Upstream v1.0.2 moved the elapsed time into the turn header; its
+          // wording is the disclosure's label.
+          {...(row.turnHeader ? { label: formatTurnHeaderLabel(row.turnHeader) } : {})}
           open={collapsedWorkOpen}
           onOpenChange={setCollapsedWorkOpen}
         >

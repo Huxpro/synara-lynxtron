@@ -369,12 +369,7 @@ async function reserveLoopbackPort(resources: TestResources): Promise<number> {
 async function listenHungLoopbackServer(
   resources: TestResources,
 ): Promise<{ readonly server: Http.Server; readonly origin: string }> {
-  const server = resources.trackServer(
-    Http.createServer((_request, _response) => {
-      // Intentionally never acknowledge: production request cancellation must
-      // release this socket when the child exits or the deadline is reached.
-    }),
-  );
+  const server = resources.trackServer(Http.createServer((_request, _response) => {}));
   await resources.withTimeout(
     new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -474,7 +469,6 @@ function makeIsolatedServerEnvironment(input: {
   return {
     ...environment,
     SYNARA_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
-    SYNARA_CLAUDE_KEEPALIVE: "0",
     SYNARA_DESKTOP_SHUTDOWN_TOKEN: input.shutdownToken,
     SYNARA_HOME: input.homeDir,
     SYNARA_HOST: "127.0.0.1",
@@ -547,19 +541,6 @@ async function buildRealServerEntrypoint(resources: TestResources): Promise<stri
 const describeWindows = process.platform === "win32" ? describe : describe.skip;
 
 describeWindows("Windows desktop backend shutdown integration", () => {
-  it("retains only the final raw diagnostic bytes before decoding", () => {
-    const tail = new BoundedByteTail();
-    const input = Buffer.alloc(MAX_CAPTURED_CHILD_OUTPUT_BYTES + 9);
-    for (let index = 0; index < input.byteLength; index += 1) {
-      input[index] = index % 251;
-    }
-
-    tail.append(input);
-
-    expect(tail.byteLength).toBe(MAX_CAPTURED_CHILD_OUTPUT_BYTES);
-    expect(tail.toBuffer()).toEqual(input.subarray(9));
-  });
-
   it("authenticates a real server, deduplicates shutdown, drains its runtime, and clears its finalizer artifact", async () => {
     const resources = new TestResources();
     try {

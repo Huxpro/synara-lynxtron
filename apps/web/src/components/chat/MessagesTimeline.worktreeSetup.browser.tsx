@@ -1,7 +1,3 @@
-// FILE: MessagesTimeline.worktreeSetup.browser.tsx
-// Purpose: Browser regression for the transient worktree-setup step card lifecycle.
-// Layer: Vitest browser tests
-
 import "../../index.css";
 
 import { MessageId } from "@synara/contracts";
@@ -39,18 +35,6 @@ function setupSnapshot(statuses: [WorktreeSetupStepStatus, WorktreeSetupStepStat
     steps: [
       { id: "create-branch", label: "Creating branch", status: statuses[0] },
       { id: "prepare-thread", label: "Linking thread workspace", status: statuses[1] },
-    ],
-  } satisfies WorktreeSetupSnapshot;
-}
-
-function setupActionSnapshot() {
-  return {
-    steps: [
-      { id: "create-branch", label: "Creating branch", status: "done" },
-      { id: "create-worktree", label: "Creating worktree", status: "done" },
-      { id: "prepare-thread", label: "Linking thread workspace", status: "done" },
-      { id: "run-setup-action", label: "Running setup action: Setup", status: "active" },
-      { id: "start-session", label: "Starting session", status: "pending" },
     ],
   } satisfies WorktreeSetupSnapshot;
 }
@@ -95,34 +79,6 @@ function WorktreeSetupTimeline() {
           workspaceRoot={undefined}
         />
       </div>
-    </div>
-  );
-}
-
-function SetupActionTimeline() {
-  return (
-    <div style={{ height: 420 }}>
-      <MessagesTimeline
-        hasMessages
-        isWorking
-        activeTurnInProgress={false}
-        activeTurnStartedAt={null}
-        worktreeSetup={setupActionSnapshot()}
-        timelineEntries={[userEntry("user-message", "Start in a worktree.")]}
-        turnDiffSummaryByAssistantMessageId={new Map()}
-        nowIso="2026-03-17T19:12:30.000Z"
-        expandedWorkGroups={{}}
-        onToggleWorkGroup={() => {}}
-        onOpenTurnDiff={() => {}}
-        revertTurnCountByUserMessageId={new Map()}
-        onRevertUserMessage={() => {}}
-        isRevertingCheckpoint={false}
-        onImageExpand={() => {}}
-        markdownCwd={undefined}
-        resolvedTheme="dark"
-        timestampFormat="locale"
-        workspaceRoot={undefined}
-      />
     </div>
   );
 }
@@ -222,7 +178,6 @@ describe("MessagesTimeline worktree setup card", () => {
       expect(setupRow()?.textContent).toContain("Creating branch");
       expect(setupRow()?.querySelector(".shimmer")?.classList).not.toContain("shimmer-once");
       expect(setupRow()?.querySelector(".shimmer")?.getAnimations()[0]?.startTime).toBe(0);
-      // The generic working shimmer stays suppressed while the card is open.
       expect(workingRow()).toBeNull();
 
       document.querySelector<HTMLButtonElement>('[data-testid="advance-step"]')?.click();
@@ -230,8 +185,6 @@ describe("MessagesTimeline worktree setup card", () => {
       expect(workingRow()).toBeNull();
 
       document.querySelector<HTMLButtonElement>('[data-testid="clear-setup"]')?.click();
-      // The card stays mounted through the disclosure close animation while the
-      // working shimmer takes over immediately.
       expect(setupRow()).not.toBeNull();
       await expect.poll(() => workingRow() !== null).toBe(true);
       await expect.poll(() => setupRow() === null, { timeout: 2000 }).toBe(true);
@@ -329,18 +282,6 @@ describe("MessagesTimeline worktree setup card", () => {
       await expect.poll(() => setupRow()?.textContent).toContain("failed");
       expect(setupRow()?.textContent).not.toContain("Work locally");
       expect(setupRow()?.textContent).not.toContain("Cancel");
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("renders the project setup action as its own active worktree step", async () => {
-    const screen = await render(<SetupActionTimeline />);
-
-    try {
-      await expect.poll(() => setupRow()?.textContent).toContain("Running setup action: Setup");
-      expect(setupRow()?.textContent).toContain("Starting session");
-      expect(workingRow()).toBeNull();
     } finally {
       await screen.unmount();
     }

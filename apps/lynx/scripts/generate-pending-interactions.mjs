@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { extractEventRouter, EVENT_ROUTER_GLOBAL_PORTS } from "./generate-event-router.mjs";
+import { extractEventRouter, WINDOW_TIMERS_PORT } from "./generate-event-router.mjs";
 import { applyPendingInteractionRefTypePort } from "./event-router-patches.mjs";
 import { generatedFileIsFresh, writeGeneratedFile } from "./format-generated.mjs";
 export const SOURCE = "apps/web/src/components/chat/useChatPendingInteractions.ts";
@@ -13,7 +13,7 @@ export function generatePendingInteractions(sourceText) {
     sourceText: patch.text,
     sourcePath: SOURCE,
     roots: ["useChatPendingInteractions"],
-    globalPorts: { window: EVENT_ROUTER_GLOBAL_PORTS.window },
+    globalPorts: { window: WINDOW_TIMERS_PORT },
     appliedPatches: patch.applied,
     generatorScript: "generate-pending-interactions.mjs",
   });

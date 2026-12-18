@@ -1,14 +1,19 @@
-// FILE: Sidebar.logic.ts
-// Purpose: Shared sidebar sorting and status helpers used by the thread list UI.
-// Exports: Sidebar row state derivation, add-project error helpers, sort utilities, and visibility helpers.
-
 import {
   MAX_PINNED_PROJECTS,
+  type ProjectAgentSummary,
   type ProjectId,
   type SpaceId,
   type ThreadId,
 } from "@synara/contracts";
-import { pluralize } from "@synara/shared/text";
+import { isGroupThreadRoute, isMateTaskThread } from "./SidebarGroupsSurface.logic";
+import { isSidechatThread } from "@synara/shared/sidechatThread";
+import { t } from "~/i18n";
+import {
+  collectArchivedWithThread,
+  collectSubagentDescendants,
+  collectThreadFamilyDescendants,
+  isAgentCreatedChildThread,
+} from "@synara/shared/threadHierarchy";
 import { resolveThreadEnvironmentMode } from "@synara/shared/threadEnvironment";
 import { isWorkspaceRootWithin, workspaceRootsEqual } from "@synara/shared/threadWorkspace";
 import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "../appSettings";
@@ -52,8 +57,7 @@ export const DEBUG_FEATURE_FLAGS_MENU_STORAGE_KEY = "synara:show-debug-feature-f
 export type SidebarNewThreadEnvMode = "local" | "worktree";
 export type SidebarView = "threads" | "groups";
 
-// Values persisted before the Groups rename still say "studio"; fold them into the
-// Groups view instead of dropping the user on an unknown surface.
+// Values persisted before the Groups rename still say "studio"; fold them into Groups.
 export function normalizeSidebarView(value: unknown): SidebarView {
   return value === "groups" || value === "studio" ? "groups" : "threads";
 }
@@ -70,37 +74,41 @@ export function isProjectsSidebarSurface(input: {
   return !input.isOnSettings && !input.isOnGroups;
 }
 
-/** Keep partial review counts visible without presenting them as exact. */
 export function resolvePullRequestReviewBadge(
   result: GitHubReviewRequestBadgeCount | undefined,
+  translate: typeof t = t,
 ): SidebarActionBadge | null {
   if (!result) return null;
   if (result.incomplete) {
     return result.count > 0
       ? {
           text: `${result.count}+`,
-          accessibleLabel: `At least ${result.count} ${pluralize(
-            result.count,
-            "pull request is",
-            "pull requests are",
-          )} waiting for your review`,
+          accessibleLabel: translate("workspace:reviewBadgeAtLeast", { count: result.count }),
         }
       : null;
   }
   return result.count > 0
     ? {
         text: String(result.count),
-        accessibleLabel: `${result.count} ${pluralize(
-          result.count,
-          "pull request is",
-          "pull requests are",
-        )} waiting for your review`,
+        accessibleLabel: translate("workspace:reviewBadge", { count: result.count }),
       }
     : null;
 }
 
-/** Stable repository-resolution input for PR caches. Sidebar-only presentation changes such as
- * expand/collapse and ordering do not invalidate; project roots/names do. */
+export function resolveAutomationCountBadge(
+  count: number | undefined,
+  translate: typeof t = t,
+): SidebarActionBadge | null {
+  if (count === undefined) return null;
+  return count > 0
+    ? {
+        text: String(count),
+        accessibleLabel: translate("workspace:automationBadge", { count }),
+      }
+    : null;
+}
+
+/** Stable input for PR caches: expand/collapse and ordering must not invalidate; project roots and names do. */
 export function pullRequestRepositoryConfigFingerprint(
   projects: ReadonlyArray<Pick<Project, "id" | "kind" | "cwd" | "name" | "remoteName">>,
 ): string {
@@ -112,12 +120,7 @@ export function pullRequestRepositoryConfigFingerprint(
   );
 }
 
-/**
- * Shared project roots can serve several threads, so their live Git status is environment state,
- * not thread ownership. Only a materialized worktree is thread-scoped: coding agents may checkout
- * or create a new branch there without going through Synara's branch picker, so its checked-out
- * branch is authoritative even when the persisted branch metadata is stale.
- */
+/** Agents may checkout or branch in a worktree without Synara's picker, so its checked-out branch beats stale metadata. */
 export function shouldUseLivePullRequestForSidebarThread(input: {
   readonly threadBranch: string | null;
   readonly liveBranch: string | null;
@@ -139,16 +142,12 @@ export function resolveSidebarThreadPullRequest<
   readonly livePullRequest: T | null;
   readonly persistedPullRequest: T | null;
 }): T | null {
-  // A shared local checkout can move because another thread is working in the same project root.
-  // Its live PR must never overwrite the durable PR explicitly associated with this thread.
+  // A shared checkout can move because another thread works in the same root; its live PR must not overwrite the thread's durable PR.
   if (!input.hasDedicatedWorktree) {
     return input.persistedPullRequest;
   }
 
-  // A settled (merged/closed) PR is the thread's outcome, not a claim about the current
-  // checkout, so it stays visible after the checkout moves on — e.g. switching back to
-  // main after merging must flip the badge to "merged", not drop it and let stale
-  // metadata elsewhere keep it "open".
+  // A settled (merged/closed) PR is the thread's outcome and stays visible after the checkout moves on, e.g. back to main.
   const settledPersistedPullRequest =
     input.persistedPullRequest !== null && input.persistedPullRequest.state !== "open"
       ? input.persistedPullRequest
@@ -184,15 +183,12 @@ type SidebarProject = {
   createdAt?: string | undefined;
   updatedAt?: string | undefined;
 };
-type SidebarThreadSortInput = {
+export type SidebarThreadSortInput = {
   createdAt: string;
   updatedAt?: string | undefined;
   latestUserMessageAt?: string | null | undefined;
   snoozeReminderAt?: string | null | undefined;
   messages?: ReadonlyArray<Pick<ChatMessage, "role" | "createdAt">> | undefined;
-  // Present on real thread summaries; lets finished-but-unseen threads float to
-  // the top of the sort (see sortThreadsForSidebar). Optional so minimal test
-  // fixtures and legacy shapes keep plain timestamp ordering.
   latestTurn?: Thread["latestTurn"] | undefined;
   lastVisitedAt?: Thread["lastVisitedAt"] | undefined;
   hasLiveTailWork?: boolean | undefined;
@@ -215,13 +211,6 @@ function differentDisplayValue(
   return existing !== null && normalized === existing ? null : normalized;
 }
 
-/**
- * Display label for the container a thread lives in: real projects show their
- * user-facing name, while project-less containers (home chats, studio) read as
- * the app itself. Single rule shared by the Activity rows, pinned-row
- * suffixes, and thread hover cards, so a chat's auto-generated slug folder
- * never leaks into the UI as a fake "project name".
- */
 export function resolveThreadProjectLabel(
   project: Pick<Project, "kind" | "name" | "folderName"> | null | undefined,
 ): string {
@@ -231,28 +220,13 @@ export function resolveThreadProjectLabel(
   return nonEmptyDisplayValue(project.name) ?? project.folderName;
 }
 
-/**
- * Primary label for a project row in the Threads sidebar.
- *
- * Always prefer the configured display name (`project.name`, which already
- * reflects `localName` when set). Do not render the underlying folder name as a
- * competing sibling: a previous shrink-0 muted suffix could crowd the display
- * name out of a narrow row and leave only a greyed-out folder label visible,
- * while the hover card correctly showed the configured name (#1000). Folder
- * identity stays in the project hover card path row.
- */
+/** Prefer the configured name: a muted shrink-0 folder suffix once crowded it out of a narrow row (#1000). */
 export function resolveSidebarProjectRowLabel(
   project: Pick<Project, "name" | "folderName">,
 ): string {
   return nonEmptyDisplayValue(project.name) ?? project.folderName;
 }
 
-/**
- * Accessible name for a sidebar thread row. The row renders a `role="button"`
- * div whose only other label comes from the truncated title span — an explicit
- * name keeps the control identifiable to assistive tech and automation even
- * when the visible text is clipped or carries status glyphs.
- */
 export function resolveThreadRowAriaLabel(thread: Pick<SidebarThreadSummary, "title">): string {
   const title = nonEmptyDisplayValue(thread.title);
   return title === null ? "Open thread" : `Open ${title}`;
@@ -266,8 +240,7 @@ export type SidebarThreadHoverMetadata = {
   worktreeName: string | null;
 };
 
-/** Prefer the branch captured from the active workspace. The associated worktree branch is a
- * durable handoff/recovery identity and can legitimately lag after an agent checks out a branch. */
+/** The associated worktree branch is a durable handoff identity that can lag after an agent checks out a branch. */
 export function resolveThreadDisplayBranch(
   thread: Pick<
     SidebarThreadSummary,
@@ -335,10 +308,204 @@ export function shouldShowDebugFeatureFlagsMenu(input: {
 export type SidebarProjectEntry = {
   kind: "thread";
   rowId: ThreadId;
-  rootRowId: ThreadId;
   thread: SidebarThreadSummary;
-  depth: number;
+  depth?: number;
+  childCount?: number;
+  childrenCollapsed?: boolean;
+  isLastChild?: boolean;
+  guideContinues?: readonly boolean[];
 };
+
+const isAgentCreatedChild = isAgentCreatedChildThread;
+
+export function groupSidebarThreadFamilies(
+  entries: readonly SidebarProjectEntry[],
+): SidebarProjectEntry[][] {
+  const families: SidebarProjectEntry[][] = [];
+  for (const entry of entries) {
+    const family = families.at(-1);
+    const isDescendantOfCurrentFamily = (entry.depth ?? 0) > 0;
+    if (family && isDescendantOfCurrentFamily) {
+      family.push(entry);
+    } else {
+      families.push([entry]);
+    }
+  }
+  return families;
+}
+
+export function groupAgentCreatedChildren(
+  threads: readonly SidebarThreadSummary[],
+): Map<ThreadId, SidebarThreadSummary[]> {
+  const children = new Map<ThreadId, SidebarThreadSummary[]>();
+  for (const thread of threads) {
+    if (!isAgentCreatedChild(thread) || !thread.sourceThreadId) {
+      continue;
+    }
+    const siblings = children.get(thread.sourceThreadId);
+    if (siblings) {
+      siblings.push(thread);
+    } else {
+      children.set(thread.sourceThreadId, [thread]);
+    }
+  }
+  return children;
+}
+
+export function collectAgentCreatedDescendants(
+  threadId: ThreadId,
+  childrenByParent: ReadonlyMap<ThreadId, readonly SidebarThreadSummary[]> | null,
+): SidebarThreadSummary[] {
+  const descendants: SidebarThreadSummary[] = [];
+  if (!childrenByParent) {
+    return descendants;
+  }
+  const seen = new Set<ThreadId>([threadId]);
+  const queue = [...(childrenByParent.get(threadId) ?? [])];
+  for (let index = 0; index < queue.length; index += 1) {
+    const thread = queue[index]!;
+    if (seen.has(thread.id)) {
+      continue;
+    }
+    seen.add(thread.id);
+    descendants.push(thread);
+    queue.push(...(childrenByParent.get(thread.id) ?? []));
+  }
+  return descendants;
+}
+
+export function nestAgentCreatedThreadEntries(
+  threads: readonly SidebarThreadSummary[],
+  collapsedParentIds: ReadonlySet<ThreadId>,
+  detachedIds: ReadonlySet<ThreadId> = new Set(),
+): SidebarProjectEntry[] {
+  const projectByThreadId = new Map(threads.map((thread) => [thread.id, thread.projectId]));
+  const childrenByParent = new Map<ThreadId, SidebarThreadSummary[]>();
+  const roots: SidebarThreadSummary[] = [];
+  for (const thread of threads) {
+    const parentId = thread.sourceThreadId;
+    if (
+      isAgentCreatedChild(thread) &&
+      parentId &&
+      projectByThreadId.get(parentId) === thread.projectId &&
+      !detachedIds.has(thread.id)
+    ) {
+      const siblings = childrenByParent.get(parentId);
+      if (siblings) {
+        siblings.push(thread);
+      } else {
+        childrenByParent.set(parentId, [thread]);
+      }
+    } else {
+      roots.push(thread);
+    }
+  }
+
+  const entries: SidebarProjectEntry[] = [];
+  const visited = new Set<ThreadId>();
+  const markHidden = (thread: SidebarThreadSummary) => {
+    if (visited.has(thread.id)) {
+      return;
+    }
+    visited.add(thread.id);
+    for (const child of childrenByParent.get(thread.id) ?? []) {
+      markHidden(child);
+    }
+  };
+  const visit = (
+    thread: SidebarThreadSummary,
+    depth: number,
+    guideContinues: readonly boolean[],
+    isLastChild: boolean,
+  ) => {
+    if (visited.has(thread.id)) {
+      return;
+    }
+    visited.add(thread.id);
+    const children = childrenByParent.get(thread.id) ?? [];
+    const collapsed = children.length > 0 && collapsedParentIds.has(thread.id);
+    const entry: SidebarProjectEntry = { kind: "thread", rowId: thread.id, thread, depth };
+    if (children.length > 0) {
+      entry.childCount = children.length;
+      entry.childrenCollapsed = collapsed;
+    }
+    if (depth > 0) {
+      entry.isLastChild = isLastChild;
+      entry.guideContinues = guideContinues;
+    }
+    entries.push(entry);
+    if (collapsed) {
+      for (const child of children) {
+        markHidden(child);
+      }
+      return;
+    }
+    const visible = children.filter((child) => !visited.has(child.id));
+    const childGuides = depth > 0 ? [...guideContinues, !isLastChild] : guideContinues;
+    visible.forEach((child, index) => {
+      visit(child, depth + 1, childGuides, index === visible.length - 1);
+    });
+  };
+  for (const root of roots) {
+    visit(root, 0, [], false);
+  }
+  for (const thread of threads) {
+    visit(thread, 0, [], false);
+  }
+  return entries;
+}
+
+export function agentCreatedAncestorIds(
+  threadId: ThreadId,
+  threads: readonly SidebarThreadSummary[],
+): ThreadId[] {
+  const byId = new Map(threads.map((thread) => [thread.id, thread]));
+  const ancestors: ThreadId[] = [];
+  const visitedAncestorIds = new Set<ThreadId>();
+  let current = byId.get(threadId);
+  while (current && isAgentCreatedChild(current) && current.sourceThreadId) {
+    const parentId = current.sourceThreadId;
+    if (parentId === threadId || visitedAncestorIds.has(parentId)) {
+      break;
+    }
+    visitedAncestorIds.add(parentId);
+    ancestors.push(parentId);
+    current = byId.get(parentId);
+  }
+  return ancestors;
+}
+
+export function collectNestedChildThreads(
+  threadId: ThreadId,
+  threads: readonly SidebarThreadSummary[],
+  detachedIds: ReadonlySet<ThreadId> = new Set(),
+): SidebarThreadSummary[] {
+  return collectThreadFamilyDescendants(
+    threads.filter((thread) => thread.archivedAt == null),
+    threadId,
+    (child, creator) => child.projectId === creator.projectId && !detachedIds.has(child.id),
+  ).filter(isAgentCreatedChild);
+}
+
+export function collectChildThreadsArchivedWith(
+  threadId: ThreadId,
+  threads: readonly SidebarThreadSummary[],
+): SidebarThreadSummary[] {
+  return collectArchivedWithThread(threads, threadId, true).filter(isAgentCreatedChild);
+}
+
+/** Archiving a creator takes its idle children along, so children must go first or they fail as already archived. */
+export function orderAgentCreatedChildrenFirst(
+  threadIds: readonly ThreadId[],
+  threads: readonly SidebarThreadSummary[],
+): ThreadId[] {
+  const depthById = new Map(
+    threadIds.map((threadId) => [threadId, agentCreatedAncestorIds(threadId, threads).length]),
+  );
+  return threadIds.toSorted(
+    (left, right) => (depthById.get(right) ?? 0) - (depthById.get(left) ?? 0),
+  );
+}
 
 export type SidebarThreadHoverAnchorScope = "pinned" | "chat" | "project" | "activity";
 
@@ -354,7 +521,6 @@ export type SidebarDerivedProjectData = {
   projectThreads: SidebarThreadSummary[];
   orderedProjectThreadIds: ThreadId[];
   visibleEntries: SidebarProjectEntry[];
-  /** Extra "Show more" pages currently applied, clamped to the real row count. */
   threadListExtraPages: number;
   canShowMoreThreads: boolean;
   canShowLessThreads: boolean;
@@ -378,25 +544,9 @@ export interface ThreadStatusPill {
   pulse: boolean;
   dismissible?: boolean;
   dismissalKey?: string;
-  /** Outstanding background tasks behind an "In Background" status. */
   backgroundTaskCount?: number;
 }
 
-/**
- * Which status — if any — a sidebar row shows in its trailing glyph slot.
- * Single owner of the visibility rule so the classic thread rows, the collapsed
- * project rows and the Activity rows can never disagree about when a spinner or
- * an unread-completion dot is on screen; only the surface-specific suppressions
- * are passed in.
- *
- * - `slotOccupied`: another affordance owns the slot right now (e.g. the thread
- *   jump shortcut label), so the status stays hidden until it clears.
- * - `isActive`: the row's thread is open, so a completion the user is already
- *   looking at is not advertised as unread.
- *
- * Every other status still asks something of the user (or is live work), so it
- * survives even on a dimmed/settled row.
- */
 export function resolveThreadStatusTrailingIndicator(input: {
   status: ThreadStatusPill | null;
   slotOccupied?: boolean;
@@ -411,6 +561,18 @@ export function resolveThreadStatusTrailingIndicator(input: {
   }
   return status;
 }
+
+export const THREAD_STATUS_LABEL_KEYS: Record<ThreadStatusPill["label"], string> = {
+  "Pending Approval": "workspace:pendingApproval",
+  "Awaiting Input": "workspace:awaitingInput",
+  "Plan Ready": "chat:planReady",
+  "In Background": "workspace:inBackground",
+  Reminder: "workspace:reminder",
+  Working: "workspace:status_working",
+  Connecting: "chat:composer_connecting",
+  "Preparing worktree": "workspace:composer_preparingWorktree",
+  Completed: "workspace:triageOutcome_completed",
+};
 
 const THREAD_STATUS_PRIORITY: Record<ThreadStatusPill["label"], number> = {
   "Pending Approval": 5,
@@ -469,7 +631,6 @@ export function hasUnseenCompletion(thread: Pick<Thread, "latestTurn" | "lastVis
   return completedAt > lastVisitedAt;
 }
 
-/** A chat that came back from snooze stays unread until it is opened after the reminder. */
 export function hasUnseenSnoozeReturn(thread: {
   snoozedUntil?: string | null | undefined;
   snoozeReminderAt?: string | null | undefined;
@@ -535,7 +696,6 @@ export function resolveSettingsBackTarget(input: {
   return { kind: "home" };
 }
 
-// Drops remembered "show more" paging for projects that are currently collapsed.
 export function pruneProjectThreadListPagingForCollapsedProjects<
   T extends Pick<Project, "cwd" | "expanded">,
 >(input: {
@@ -573,7 +733,6 @@ export function resolveThreadRowClassName(input: {
   isSelected: boolean;
   isSnoozeReminder?: boolean;
 }): string {
-  // The in-flow trailing cluster keeps metadata and shortcut hints clear of the title.
   const baseClassName = SIDEBAR_THREAD_ROW_BASE_CLASS_NAME;
 
   if (input.isSelected && input.isActive) {
@@ -596,9 +755,6 @@ export function resolveThreadRowClassName(input: {
   );
 }
 
-// Single definition of "this thread is actively doing work" shared by the
-// Working status pill and the sidebar sort, so a thread's position and its
-// pill never disagree.
 export function isThreadActivelyWorking(thread: {
   hasLiveTailWork?: boolean | undefined;
   session?: Thread["session"] | undefined;
@@ -621,9 +777,6 @@ export function resolveThreadStatusPill(input: {
   isPreparingWorktree?: boolean;
 }): ThreadStatusPill | null {
   const { thread } = input;
-  // A dead session can't receive approval/input answers anymore — drop the
-  // actionable pills instead of advertising a request nobody can fulfill.
-  // Mirrored by the kanban board's deriveKanbanColumn.
   const canAnswerPendingRequests = canSessionAnswerPendingRequests(thread.session);
   const hasPendingApprovals = input.hasPendingApprovals && canAnswerPendingRequests;
   const hasPendingUserInput = input.hasPendingUserInput && canAnswerPendingRequests;
@@ -781,10 +934,6 @@ export function findWorkspaceRootMatch<T>(
   return items.find((item) => workspaceRootsEqual(getWorkspaceRoot(item), targetWorkspaceRoot));
 }
 
-// Finds the item whose workspace root most specifically contains `targetPath`
-// (equal to it, or its closest ancestor). Used to attribute a dev server's cwd
-// to a project even when it runs from a monorepo subdirectory; the deepest root
-// wins so a nested project beats its parent.
 export function findDeepestWorkspaceRootMatch<T>(
   items: readonly T[],
   targetPath: string,
@@ -821,24 +970,8 @@ export async function runExclusiveProjectAddition<T>(
   }
 }
 
-export async function runProjectProvisionWithCancellationRecovery<T>(input: {
-  readonly signal: AbortSignal;
-  readonly provision: () => Promise<T>;
-  readonly recoverCommittedProject: () => Promise<boolean>;
-}): Promise<
-  { readonly status: "completed"; readonly result: T } | { readonly status: "recovered" }
-> {
-  try {
-    return { status: "completed", result: await input.provision() };
-  } catch (error) {
-    if (!input.signal.aborted || !(await input.recoverCommittedProject())) {
-      throw error;
-    }
-    return { status: "recovered" };
-  }
-}
+export { runProjectProvisionWithCancellationRecovery } from "../lib/githubProjectProvisioning";
 
-// Rechecks an existing local project against the server before the add flow decides to reuse it.
 export async function recoverExistingAddProjectTarget(input: {
   readonly existingProjectId: ProjectId | null | undefined;
   readonly workspaceRoot: string;
@@ -860,8 +993,6 @@ export async function recoverExistingAddProjectTarget(input: {
   return "create";
 }
 
-// Translates low-level add-project failures into a short explanation without
-// hiding the original error text that developers may need for diagnosis.
 export function describeAddProjectError(message: string): string | null {
   if (isDuplicateProjectCreateError(message)) {
     return "This usually means the folder is already linked to an existing project. On Windows, the same folder can arrive with a different path format, so it looks new even when it is not.";
@@ -877,13 +1008,8 @@ export function describeAddProjectError(message: string): string | null {
   return null;
 }
 
-// One "Show more" click reveals one extra page of rows; "Show less" hides one page again.
-// The requested page count is clamped to what the list can actually use, so stale persisted
-// values (or shrinking thread lists) self-heal instead of requiring dead "Show less" clicks.
 export type SidebarThreadListPaging = {
-  /** Requested pages clamped to what `totalCount` can actually consume. */
   effectiveExtraPages: number;
-  /** Row cap to render: `baseLimit + effectiveExtraPages * pageSize`. */
   previewLimit: number;
   canShowMore: boolean;
   canShowLess: boolean;
@@ -912,99 +1038,14 @@ export function resolveSidebarThreadListPaging(input: {
   };
 }
 
-export interface SidebarThreadTreeRow<
-  T extends Pick<SidebarThreadSummary, "id" | "parentThreadId">,
-> {
-  thread: T;
-  depth: number;
-  rootThreadId: T["id"];
-}
-
-function collectActiveThreadAncestorIds<
-  T extends Pick<SidebarThreadSummary, "id" | "parentThreadId">,
->(threadById: Map<T["id"], T>, forceVisibleThreadId: T["id"] | undefined): Set<T["id"]> {
-  const ancestorIds = new Set<T["id"]>();
-  let currentThreadId = forceVisibleThreadId;
-
-  while (currentThreadId) {
-    const parentThreadId = threadById.get(currentThreadId)?.parentThreadId ?? undefined;
-    if (!parentThreadId) {
-      break;
-    }
-    ancestorIds.add(parentThreadId);
-    currentThreadId = parentThreadId;
-  }
-
-  return ancestorIds;
-}
-
-// Build the project-local parent/child thread tree while preserving sort order from the input list.
-export function buildProjectThreadTree<
-  T extends Pick<SidebarThreadSummary, "id" | "parentThreadId">,
->(input: {
-  threads: readonly T[];
-  forceVisibleThreadId?: T["id"] | undefined;
-}): SidebarThreadTreeRow<T>[] {
-  const { forceVisibleThreadId, threads } = input;
-  const threadById = new Map(threads.map((thread) => [thread.id, thread] as const));
-  const childrenByParentId = new Map<T["id"], T[]>();
-  const roots: T[] = [];
-
-  for (const thread of threads) {
-    const parentThreadId = thread.parentThreadId ?? null;
-    if (!parentThreadId) {
-      roots.push(thread);
-      continue;
-    }
-    // Subagent threads are only reachable through their parent. When the parent
-    // is not in the list (archived or deleted), its subtree stays hidden instead
-    // of being promoted to top-level rows.
-    if (!threadById.has(parentThreadId)) {
-      continue;
-    }
-    const siblings = childrenByParentId.get(parentThreadId) ?? [];
-    siblings.push(thread);
-    childrenByParentId.set(parentThreadId, siblings);
-  }
-
-  const activeThreadAncestorIds = collectActiveThreadAncestorIds(threadById, forceVisibleThreadId);
-  const orderedRows: SidebarThreadTreeRow<T>[] = [];
-
-  const visit = (thread: T, depth: number, rootThreadId: T["id"]) => {
-    const childThreads = childrenByParentId.get(thread.id) ?? [];
-    const revealsActiveDescendant =
-      childThreads.length > 0 && activeThreadAncestorIds.has(thread.id);
-
-    orderedRows.push({
-      thread,
-      depth,
-      rootThreadId,
-    });
-
-    if (!revealsActiveDescendant) {
-      return;
-    }
-
-    for (const child of childThreads) {
-      visit(child, depth + 1, rootThreadId);
-    }
-  };
-
-  for (const root of roots) {
-    visit(root, 0, root.id);
-  }
-
-  return orderedRows;
-}
-
 export function getVisibleSidebarEntriesForPreview<
   T extends {
-    rowId: Thread["id"];
-    rootRowId: Thread["id"];
+    rowId: string;
+    depth?: number;
   },
 >(input: {
   entries: readonly T[];
-  activeEntryId: Thread["id"] | undefined;
+  activeEntryId: string | undefined;
   previewLimit: number;
 }): {
   hasHiddenEntries: boolean;
@@ -1030,28 +1071,23 @@ export function getVisibleSidebarEntriesForPreview<
     };
   }
 
-  const activeEntryIndex = entries.findIndex((entry) => entry.rowId === activeEntryId);
-  if (activeEntryIndex === -1) {
+  const activeIndex = entries.findIndex((entry) => entry.rowId === activeEntryId);
+  if (activeIndex < 0) {
     return {
       hasHiddenEntries: true,
       visibleEntries: previewEntries,
     };
   }
 
-  const activeEntry = entries[activeEntryIndex];
-  if (!activeEntry) {
-    return {
-      hasHiddenEntries: true,
-      visibleEntries: previewEntries,
-    };
-  }
-
-  const rootEntryIndex = entries.findIndex((entry) => entry.rowId === activeEntry.rootRowId);
-  const forcedVisibleEntries =
-    rootEntryIndex === -1 ? [activeEntry] : entries.slice(rootEntryIndex, activeEntryIndex + 1);
-
-  for (const entry of forcedVisibleEntries) {
-    visibleEntryIds.add(entry.rowId);
+  visibleEntryIds.add(activeEntryId);
+  let depth = entries[activeIndex]?.depth ?? 0;
+  for (let index = activeIndex - 1; index >= previewLimit && depth > 0; index -= 1) {
+    const entry = entries[index]!;
+    const candidateDepth = entry.depth ?? 0;
+    if (candidateDepth < depth) {
+      visibleEntryIds.add(entry.rowId);
+      depth = candidateDepth;
+    }
   }
 
   return {
@@ -1067,7 +1103,6 @@ export function getPinnedThreadsForSidebar<T extends Pick<Thread, "id">>(
   return getPinnedItems(threads, pinnedThreadIds);
 }
 
-// Resolve the visible pinned ids from server state, local legacy pins, and pending user clicks.
 export function derivePinnedThreadIdsForSidebar<T extends Pick<Thread, "id" | "isPinned">>(input: {
   readonly threads: readonly T[];
   readonly persistedPinnedThreadIds: readonly T["id"][];
@@ -1080,7 +1115,6 @@ export function derivePinnedThreadIdsForSidebar<T extends Pick<Thread, "id" | "i
   });
 }
 
-// Only the newest pin mutation may roll back optimistic state after rapid clicks.
 export function isLatestPinnedThreadMutation<T>(input: {
   readonly threadId: T;
   readonly requestVersion: number;
@@ -1127,40 +1161,24 @@ export function orderPinnedProjectsForSidebar<T extends Pick<Project, "id">>(
   return orderPinnedItemsFirst(projects, pinnedProjectIds);
 }
 
-// Hide globally pinned rows from the per-project lists so the sidebar doesn't duplicate chats.
-// Exception: a pinned parent whose children are in the list stays in the tree.
-// The pinned section renders flat rows only, and buildProjectThreadTree hides
-// children with a missing parent — hiding such a parent would make its
-// descendants unreachable anywhere in the sidebar.
-export function getUnpinnedThreadsForSidebar<
-  T extends Pick<Thread, "id"> & Partial<Pick<SidebarThreadSummary, "parentThreadId">>,
->(threads: readonly T[], pinnedThreadIds: readonly T["id"][]): T[] {
+export function getUnpinnedThreadsForSidebar<T extends Pick<Thread, "id">>(
+  threads: readonly T[],
+  pinnedThreadIds: readonly T["id"][],
+): T[] {
   if (pinnedThreadIds.length === 0) {
     return [...threads];
   }
 
-  const parentThreadIds = new Set<T["id"]>();
-  for (const thread of threads) {
-    const parentThreadId = thread.parentThreadId ?? null;
-    if (parentThreadId !== null) {
-      parentThreadIds.add(parentThreadId as T["id"]);
-    }
-  }
-
-  const hiddenThreadIds = new Set(
-    pinnedThreadIds.filter((threadId) => !parentThreadIds.has(threadId)),
-  );
+  const hiddenThreadIds = new Set(pinnedThreadIds);
   return threads.filter((thread) => !hiddenThreadIds.has(thread.id));
 }
 
-// Only prune persisted pins after the thread snapshot has hydrated.
 export function shouldPrunePinnedThreads(input: { threadsHydrated: boolean }): boolean {
   return input.threadsHydrated;
 }
 
 export type ProjectEmptyState = "loading" | "empty" | null;
 
-// Keep the initial shell bootstrap visually distinct from a genuinely empty project list.
 export function resolveProjectEmptyState(input: {
   readonly projectCount: number;
   readonly shouldShowProjectPathEntry: boolean;
@@ -1173,12 +1191,11 @@ export function resolveProjectEmptyState(input: {
   return input.threadsHydrated ? "empty" : "loading";
 }
 
-// Resolve the next sidebar-visible thread for keyboard cycling with wraparound.
-export function getNextVisibleSidebarThreadId(input: {
-  visibleThreadIds: readonly Thread["id"][];
-  activeThreadId: Thread["id"] | undefined;
+export function getNextVisibleSidebarThreadId<T extends string>(input: {
+  visibleThreadIds: readonly T[];
+  activeThreadId: T | undefined;
   direction: "forward" | "backward";
-}): Thread["id"] | null {
+}): T | null {
   const { activeThreadId, direction, visibleThreadIds } = input;
   if (visibleThreadIds.length === 0) {
     return null;
@@ -1289,10 +1306,6 @@ function getThreadSortTimestamp(
   return Math.max(reminderAt, getLatestUserMessageTimestamp(thread));
 }
 
-// A finished chat the user hasn't opened yet floats above the plain timestamp
-// order so it gets seen. Opening it (or dismissing its Completed pill, which
-// marks it visited) updates lastVisitedAt and the thread falls back into place.
-// A thread with live tail work isn't finished, so it stays in plain order.
 function isUnseenFinishedThread(thread: SidebarThreadSortInput): boolean {
   if (thread.hasLiveTailWork === true) {
     return false;
@@ -1306,10 +1319,6 @@ function isUnseenFinishedThread(thread: SidebarThreadSortInput): boolean {
   );
 }
 
-// Attention groups for the sidebar order: threads doing live work first so you
-// can watch what's going on, then finished-but-unseen ones so they get noticed,
-// then everything else by timestamp. Mirrors THREAD_STATUS_PRIORITY, where
-// Working/Connecting outrank Completed.
 function threadSortAttentionRank(thread: SidebarThreadSortInput): number {
   if (isThreadActivelyWorking(thread) || thread.session?.status === "connecting") {
     return 2;
@@ -1320,22 +1329,51 @@ function threadSortAttentionRank(thread: SidebarThreadSortInput): number {
   return 0;
 }
 
+export type SidebarThreadSortKey = {
+  readonly attentionRank: number;
+  readonly timestamp: number;
+};
+
+export type SidebarThreadSortOptions = {
+  readonly attentionFirst?: boolean | undefined;
+  readonly heldKeys?: ReadonlyMap<string, SidebarThreadSortKey> | undefined;
+};
+
+export function getSidebarThreadSortKey(
+  thread: SidebarThreadSortInput,
+  sortOrder: SidebarThreadSortOrder,
+  attentionFirst: boolean,
+): SidebarThreadSortKey {
+  return {
+    attentionRank:
+      attentionFirst && sortOrder !== "created_at" ? threadSortAttentionRank(thread) : 0,
+    timestamp: getThreadSortTimestamp(thread, sortOrder),
+  };
+}
+
 export function sortThreadsForSidebar<T extends { id: Thread["id"] } & SidebarThreadSortInput>(
   threads: readonly T[],
   sortOrder: SidebarThreadSortOrder,
+  options?: SidebarThreadSortOptions,
 ): T[] {
-  return threads.toSorted((left, right) => {
-    if (sortOrder !== "created_at") {
-      const byAttentionRank = threadSortAttentionRank(right) - threadSortAttentionRank(left);
+  const attentionFirst = options?.attentionFirst ?? true;
+  const heldKeys = options?.heldKeys;
+  return threads
+    .map((thread) => ({
+      thread,
+      key: heldKeys?.get(thread.id) ?? getSidebarThreadSortKey(thread, sortOrder, attentionFirst),
+    }))
+    .toSorted((left, right) => {
+      const byAttentionRank = right.key.attentionRank - left.key.attentionRank;
       if (byAttentionRank !== 0) return byAttentionRank;
-    }
-    const rightTimestamp = getThreadSortTimestamp(right, sortOrder);
-    const leftTimestamp = getThreadSortTimestamp(left, sortOrder);
-    const byTimestamp =
-      rightTimestamp === leftTimestamp ? 0 : rightTimestamp > leftTimestamp ? 1 : -1;
-    if (byTimestamp !== 0) return byTimestamp;
-    return right.id.localeCompare(left.id);
-  });
+      const rightTimestamp = right.key.timestamp;
+      const leftTimestamp = left.key.timestamp;
+      const byTimestamp =
+        rightTimestamp === leftTimestamp ? 0 : rightTimestamp > leftTimestamp ? 1 : -1;
+      if (byTimestamp !== 0) return byTimestamp;
+      return right.thread.id.localeCompare(left.thread.id);
+    })
+    .map((entry) => entry.thread);
 }
 
 export function getFallbackThreadIdAfterDelete<
@@ -1344,9 +1382,10 @@ export function getFallbackThreadIdAfterDelete<
   threads: readonly T[];
   deletedThreadId: T["id"];
   sortOrder: SidebarThreadSortOrder;
+  attentionFirst?: boolean;
   deletedThreadIds?: ReadonlySet<T["id"]>;
 }): T["id"] | null {
-  const { deletedThreadId, deletedThreadIds, sortOrder, threads } = input;
+  const { attentionFirst, deletedThreadId, deletedThreadIds, sortOrder, threads } = input;
   const deletedThread = threads.find((thread) => thread.id === deletedThreadId);
   if (!deletedThread) {
     return null;
@@ -1361,15 +1400,11 @@ export function getFallbackThreadIdAfterDelete<
           !deletedThreadIds?.has(thread.id),
       ),
       sortOrder,
+      { attentionFirst },
     )[0]?.id ?? null
   );
 }
 
-/**
- * Where focus goes after snoozing the open chat: the most recently visited
- * eligible chat, then the most recent human activity. Snoozed and archived
- * chats are skipped; null means the caller should open a new chat.
- */
 export function getFallbackThreadIdAfterSnooze<
   T extends {
     id: ThreadId;
@@ -1437,8 +1472,7 @@ export function sortProjectsForSidebar<
     threadsByProjectId.set(thread.projectId, existing);
   }
 
-  // Resolve each project's recency once; the comparator otherwise rescanned
-  // that project's threads on every comparison (O(P log P × threads)).
+  // Resolve each project's recency once; the comparator otherwise rescanned its threads on every comparison.
   const timestampByProjectId = new Map(
     projects.map(
       (project) =>
@@ -1470,8 +1504,7 @@ export function excludeHiddenProjectAgentCoordinatorThreads<T extends { readonly
   coordinatorThreadIds: ReadonlySet<string>,
 ): readonly T[] {
   if (coordinatorThreadIds.size === 0) {
-    // The input array is already the answer — copying it gave every caller a new
-    // reference each render, churning downstream memo deps in dev.
+    // Return the input as is; copying gave every caller a new reference each render and churned memo deps in dev.
     return threads;
   }
   return threads.filter(
@@ -1479,7 +1512,6 @@ export function excludeHiddenProjectAgentCoordinatorThreads<T extends { readonly
   );
 }
 
-// Groups thread summaries once so project-specific sidebar derivations can reuse the same slices.
 export function groupSidebarThreadsByProjectId(
   threads: readonly SidebarThreadSummary[],
 ): ReadonlyMap<ProjectId, SidebarThreadSummary[]> {
@@ -1496,27 +1528,108 @@ export function groupSidebarThreadsByProjectId(
 }
 
 export function partitionSidebarThreadsByProjectIds<
-  T extends Pick<SidebarThreadSummary, "projectId">,
+  T extends Pick<SidebarThreadSummary, "id" | "projectId">,
 >(
   threads: readonly T[],
   groupProjectIds: ReadonlySet<ProjectId>,
+  summariesByProjectId: ReadonlyMap<
+    ProjectId,
+    Pick<ProjectAgentSummary, "memberThreadIds">
+  > = new Map(),
+  mateProjectIds: ReadonlySet<ProjectId> | null = null,
 ): {
   readonly groupThreads: T[];
   readonly nonGroupThreads: T[];
+  readonly mateTaskThreadIds: ReadonlySet<ThreadId>;
 } {
   const groupThreads: T[] = [];
   const nonGroupThreads: T[] = [];
+  const mateTaskThreadIds = new Set<ThreadId>();
+  const knownMateIds = mateProjectIds ?? new Set<ProjectId>();
   for (const thread of threads) {
-    if (groupProjectIds.has(thread.projectId)) {
+    const membership = {
+      threadId: thread.id,
+      projectId: thread.projectId,
+      groupProjectIds,
+      summariesByProjectId,
+      mateProjectIds: knownMateIds,
+    };
+    if (isGroupThreadRoute(membership)) {
       groupThreads.push(thread);
-    } else {
-      nonGroupThreads.push(thread);
+      continue;
     }
+    nonGroupThreads.push(thread);
+    if (isMateTaskThread(membership)) mateTaskThreadIds.add(thread.id);
   }
-  return { groupThreads, nonGroupThreads };
+  return { groupThreads, nonGroupThreads, mateTaskThreadIds };
 }
 
-/** Classic thread sections share the active Space; container chats remain global. */
+/** Workers carry the linked repo's projectId and hub membership arrives with the summaries list, so until then treat chats as candidates. */
+export function mayBelongToGroup(input: {
+  readonly threadId: ThreadId;
+  readonly projectId: ProjectId;
+  readonly creationSource: SidebarThreadSummary["creationSource"];
+  readonly sourceThreadId: SidebarThreadSummary["sourceThreadId"];
+  readonly groupProjectIds: ReadonlySet<ProjectId>;
+  readonly summariesByProjectId: ReadonlyMap<
+    ProjectId,
+    Pick<ProjectAgentSummary, "memberThreadIds">
+  >;
+  readonly coordinatorThreadIds: ReadonlySet<string>;
+  readonly membersLoaded: boolean;
+}): boolean {
+  return (
+    (input.groupProjectIds.size > 0 && !input.membersLoaded) ||
+    // A coordinator's worker arrives before its index row and a closed Hub never sends it; its provenance already names the Hub.
+    (input.creationSource === "synara_mcp" &&
+      !!input.sourceThreadId &&
+      input.coordinatorThreadIds.has(input.sourceThreadId)) ||
+    isGroupThreadRoute({
+      threadId: input.threadId,
+      projectId: input.projectId,
+      groupProjectIds: input.groupProjectIds,
+      summariesByProjectId: input.summariesByProjectId,
+    })
+  );
+}
+
+export function canSnoozeSidebarThread(input: {
+  readonly thread: Pick<
+    SidebarThreadSummary,
+    | "id"
+    | "projectId"
+    | "creationSource"
+    | "sourceThreadId"
+    | "parentThreadId"
+    | "sidechatSourceThreadId"
+    | "sidechatContext"
+  >;
+  readonly groupProjectIds: ReadonlySet<ProjectId>;
+  readonly summariesByProjectId: ReadonlyMap<
+    ProjectId,
+    Pick<ProjectAgentSummary, "memberThreadIds">
+  >;
+  readonly coordinatorThreadIds: ReadonlySet<string>;
+  readonly membersLoaded: boolean;
+}): boolean {
+  const { thread } = input;
+  return (
+    !thread.parentThreadId &&
+    !mayBelongToGroup({
+      threadId: thread.id,
+      projectId: thread.projectId,
+      creationSource: thread.creationSource,
+      sourceThreadId: thread.sourceThreadId,
+      groupProjectIds: input.groupProjectIds,
+      summariesByProjectId: input.summariesByProjectId,
+      coordinatorThreadIds: input.coordinatorThreadIds,
+      membersLoaded: input.membersLoaded,
+    }) &&
+    !input.coordinatorThreadIds.has(thread.id) &&
+    !isSidechatThread(thread)
+  );
+}
+
 export function filterSidebarThreadsBySpace<
   T extends Pick<SidebarThreadSummary, "projectId">,
 >(input: {
@@ -1527,7 +1640,6 @@ export function filterSidebarThreadsBySpace<
 }): T[] {
   return input.threads.filter((thread) => {
     const project = input.projectById.get(thread.projectId);
-    // Preserve the sidebar's existing rows while their projects hydrate.
     return (
       project === undefined ||
       isThreadReachableFromSpace({ project, spaceId: input.spaceId, paths: input.paths })
@@ -1535,14 +1647,12 @@ export function filterSidebarThreadsBySpace<
   });
 }
 
-// A thread's projectId says where it runs; a group's member set says who it
-// belongs to. Threads the coordinator dispatches into a linked repo carry the
-// repo's projectId, so the projectId-keyed buckets alone would never surface
-// them under the group. Union each group's member ids into its bucket.
+// Threads a coordinator dispatches into a linked repo carry the repo's projectId, so union group member ids into the bucket.
 export function mergeGroupMemberThreadsIntoProjectBuckets(input: {
   readonly sortedSidebarThreadsByProjectId: ReadonlyMap<ProjectId, SidebarThreadSummary[]>;
   readonly threads: readonly SidebarThreadSummary[];
   readonly memberThreadIdsByProjectId: ReadonlyMap<ProjectId, ReadonlySet<ThreadId>>;
+  readonly includeSubagentDescendants?: boolean;
   readonly sortThreads: (
     threads: readonly SidebarThreadSummary[],
   ) => readonly SidebarThreadSummary[];
@@ -1559,7 +1669,15 @@ export function mergeGroupMemberThreadsIntoProjectBuckets(input: {
     const bucket = input.sortedSidebarThreadsByProjectId.get(projectId) ?? [];
     const knownIds = new Set(bucket.map((thread) => thread.id));
     const extras: SidebarThreadSummary[] = [];
-    for (const threadId of memberIds) {
+    const scopedIds = new Set(memberIds);
+    if (input.includeSubagentDescendants) {
+      for (const memberId of memberIds) {
+        for (const descendant of collectSubagentDescendants(input.threads, memberId)) {
+          scopedIds.add(descendant.id);
+        }
+      }
+    }
+    for (const threadId of scopedIds) {
       if (knownIds.has(threadId)) continue;
       const thread = threadById.get(threadId);
       if (thread) extras.push(thread);
@@ -1571,16 +1689,32 @@ export function mergeGroupMemberThreadsIntoProjectBuckets(input: {
   return merged ?? input.sortedSidebarThreadsByProjectId;
 }
 
-// Centralizes the expensive per-project row derivation so Sidebar.tsx can mostly orchestrate UI state.
+export function resolveSidebarRootThreadId(
+  threadId: ThreadId | null,
+  summaries: Readonly<Record<string, Pick<SidebarThreadSummary, "parentThreadId">>>,
+): ThreadId | null {
+  const visited = new Set<ThreadId>();
+  let current = threadId;
+  while (current !== null && summaries[current]?.parentThreadId) {
+    if (visited.has(current)) return threadId;
+    visited.add(current);
+    current = summaries[current]!.parentThreadId!;
+  }
+  return current;
+}
+
 export function deriveSidebarProjectData(input: {
   projects: readonly Pick<Project, "id" | "cwd" | "expanded">[];
   sortedSidebarThreadsByProjectId: ReadonlyMap<ProjectId, SidebarThreadSummary[]>;
+  statusThreadsByProjectId?: ReadonlyMap<ProjectId, SidebarThreadSummary[]>;
   pinnedThreadIds: readonly ThreadId[];
   threadListExtraPagesByProjectCwd: ReadonlyMap<string, number>;
   normalizeProjectCwd: (cwd: string) => string;
   activeSidebarThreadId: ThreadId | undefined;
   previewLimit: number;
   previewPageSize: number;
+  nestChildThreads?: boolean;
+  collapsedChildParentIds?: ReadonlySet<ThreadId>;
   resolveThreadStatus?: (
     thread: SidebarThreadSummary,
   ) => ReturnType<typeof resolveThreadStatusPill>;
@@ -1590,8 +1724,12 @@ export function deriveSidebarProjectData(input: {
   for (const project of input.projects) {
     const allProjectThreads = input.sortedSidebarThreadsByProjectId.get(project.id) ?? [];
     const projectThreads = getUnpinnedThreadsForSidebar(allProjectThreads, input.pinnedThreadIds);
+    const statusThreads = input.statusThreadsByProjectId?.get(project.id);
     const projectStatus = resolveProjectStatusIndicator(
-      allProjectThreads.map((thread) =>
+      (statusThreads
+        ? [...allProjectThreads, ...statusThreads.filter((thread) => thread.parentThreadId)]
+        : allProjectThreads
+      ).map((thread) =>
         input.resolveThreadStatus
           ? input.resolveThreadStatus(thread)
           : resolveThreadStatusPill({
@@ -1603,10 +1741,23 @@ export function deriveSidebarProjectData(input: {
     );
     const requestedExtraPages =
       input.threadListExtraPagesByProjectCwd.get(input.normalizeProjectCwd(project.cwd)) ?? 0;
-    const orderedProjectThreadIds = projectThreads.map((thread) => thread.id);
+    let orderedProjectThreadIds = projectThreads.map((thread) => thread.id);
+    let nestedEntries: SidebarProjectEntry[] | null = null;
+    if (input.nestChildThreads && project.expanded) {
+      const pinned = new Set(input.pinnedThreadIds);
+      const projectEntries = groupSidebarThreadFamilies(
+        nestAgentCreatedThreadEntries(
+          allProjectThreads,
+          input.collapsedChildParentIds ?? new Set(),
+          pinned,
+        ),
+      )
+        .filter(([root]) => root !== undefined && !pinned.has(root.rowId))
+        .flat();
+      orderedProjectThreadIds = projectEntries.map((entry) => entry.rowId);
+      nestedEntries = projectEntries;
+    }
 
-    // Collapsed folders should not build or render their full tree; large projects can
-    // contain hundreds of rows and folder toggles are on the sidebar hot path.
     if (!project.expanded) {
       const activeThread =
         input.activeSidebarThreadId === undefined
@@ -1619,9 +1770,7 @@ export function deriveSidebarProjectData(input: {
               {
                 kind: "thread" as const,
                 rowId: activeThread.id,
-                rootRowId: activeThread.id,
                 thread: activeThread,
-                depth: 0,
               },
             ];
 
@@ -1630,7 +1779,6 @@ export function deriveSidebarProjectData(input: {
         projectThreads,
         orderedProjectThreadIds,
         visibleEntries,
-        // The thread list is hidden while the folder is closed, so paging affordances are moot.
         threadListExtraPages: 0,
         canShowMoreThreads: false,
         canShowLessThreads: false,
@@ -1640,19 +1788,13 @@ export function deriveSidebarProjectData(input: {
       continue;
     }
 
-    const projectThreadTree = buildProjectThreadTree({
-      threads: projectThreads,
-      forceVisibleThreadId: input.activeSidebarThreadId,
-    });
-    const orderedEntries: SidebarProjectEntry[] = projectThreadTree.map(
-      ({ thread, depth, rootThreadId }) => ({
+    const orderedEntries: SidebarProjectEntry[] =
+      nestedEntries ??
+      projectThreads.map((thread) => ({
         kind: "thread",
         rowId: thread.id,
-        rootRowId: rootThreadId,
         thread,
-        depth,
-      }),
-    );
+      }));
 
     const activeEntry =
       input.activeSidebarThreadId === undefined
@@ -1676,8 +1818,7 @@ export function deriveSidebarProjectData(input: {
       orderedProjectThreadIds,
       visibleEntries: renderedEntries,
       threadListExtraPages: paging.effectiveExtraPages,
-      // The active-thread reveal can force rows beyond the page cap; only offer "Show more"
-      // while rows are genuinely hidden.
+      // The active-thread reveal can force rows past the page cap; only offer Show more while rows are genuinely hidden.
       canShowMoreThreads: paging.canShowMore && renderedEntries.length < orderedEntries.length,
       canShowLessThreads: paging.canShowLess,
       activeEntryId: activeEntry?.rowId ?? null,
@@ -1687,7 +1828,3 @@ export function deriveSidebarProjectData(input: {
 
   return byProjectId;
 }
-
-// PR-state presentation (label/color/glyph) moved to
-// ~/components/pullRequest/pullRequestStatePresentation so the sidebar badge, kanban chip,
-// and the pull request feature surfaces all share one mapping.

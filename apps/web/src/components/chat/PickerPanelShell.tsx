@@ -1,8 +1,3 @@
-// FILE: PickerPanelShell.tsx
-// Purpose: Share the visual shell used by combobox-style pickers in chat surfaces.
-// Layer: Chat picker UI
-// Depends on: shared input styling plus caller-provided content slots.
-
 import { useEffect, useRef, type ReactNode } from "react";
 import { SearchIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
@@ -19,8 +14,8 @@ import {
   PICKER_PANEL_PLAIN_SEARCH_ICON_CLASS_NAME,
   PICKER_PANEL_PLAIN_SEARCH_INPUT_CLASS_NAME,
 } from "./pickerPanelStyles";
+import { useTranslation } from "~/i18n";
 
-/** Keys a search field inside a menu must let through so list navigation keeps working. */
 export const MENU_NAVIGATION_KEYS = new Set([
   "ArrowDown",
   "ArrowUp",
@@ -44,14 +39,10 @@ export function PickerPanelShell(props: {
   widthClassName?: string;
   bleedParentPadding?: boolean;
   listMaxHeightClassName?: string;
-  /**
-   * `"plain"` is the dense picker panel: the search area drops all field chrome (no border,
-   * fill, ring, or shadow) down to a magnifier + placeholder over a single hairline divider,
-   * and the body loses its extra padding so the list chrome owns the 4px gutter on its own.
-   * `"default"` keeps the bordered search field used by the composer submenus.
-   */
   variant?: "default" | "plain";
 }) {
+  const { t } = useTranslation();
+
   const {
     searchPlaceholder: searchPlaceholderProp,
     query: queryProp,
@@ -66,7 +57,7 @@ export function PickerPanelShell(props: {
     listMaxHeightClassName,
     variant: variantProp,
   } = props;
-  const searchPlaceholder = searchPlaceholderProp ?? "Search";
+  const searchPlaceholder = searchPlaceholderProp ?? t("workspace:primaryActions_search");
   const query = queryProp ?? "";
   const stopSearchKeyPropagation = stopSearchKeyPropagationProp ?? false;
   const autoFocusSearch = autoFocusSearchProp ?? false;
@@ -151,7 +142,7 @@ export function PickerPanelSearchHeader(props: {
             isPlain
               ? PICKER_PANEL_PLAIN_SEARCH_INPUT_CLASS_NAME
               : cn(
-                  "rounded-md border-border/60 shadow-none before:hidden has-focus-visible:border-neutral-500/15 has-focus-visible:ring-0 [&_input]:font-sans",
+                  "rounded-md border-border shadow-none before:hidden has-focus-visible:border-neutral-500/15 has-focus-visible:ring-0 [&_input]:font-sans",
                   props.bleedParentPadding
                     ? COMPOSER_PICKER_SEARCH_INPUT_CLASS_NAME
                     : "bg-background",

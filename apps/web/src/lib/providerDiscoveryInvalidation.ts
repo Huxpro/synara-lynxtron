@@ -1,8 +1,3 @@
-// FILE: providerDiscoveryInvalidation.ts
-// Purpose: Keeps provider-discovery cache invalidation tied to meaningful provider changes.
-// Layer: Web UI provider discovery
-// Exports: providerModelDiscoveryInvalidationFingerprint
-
 import type { ServerProviderStatus } from "@synara/contracts";
 
 type ProviderModelDiscoveryFingerprintEntry = readonly [
@@ -14,6 +9,8 @@ type ProviderModelDiscoveryFingerprintEntry = readonly [
   authStatus: ServerProviderStatus["authStatus"],
   authType: string | null,
   authLabel: string | null,
+  accountEmail: string | null,
+  accountOrganization: string | null,
   version: string | null,
 ];
 
@@ -31,6 +28,8 @@ export function providerModelDiscoveryInvalidationFingerprint(
         provider.authStatus,
         provider.authType ?? null,
         provider.authLabel ?? null,
+        provider.accountEmail ?? null,
+        provider.accountOrganization ?? null,
         provider.version ?? null,
       ],
     )

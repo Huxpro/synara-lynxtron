@@ -5,6 +5,7 @@ import { parseAppSnapHelperMessage, type AppSnapHelperMessage } from "./appSnapM
 
 const RESPAWN_BASE_DELAY_MS = 1_000;
 const RESPAWN_MAX_DELAY_MS = 30_000;
+const LISTENER_START_TIMEOUT_MS = 10_000;
 const MAX_HELPER_STDERR_CHARS = 4_000;
 
 export type PhysicalComputerInput = Extract<AppSnapHelperMessage, { type: "physical-input" }>;
@@ -15,32 +16,13 @@ export interface ComputerInputMonitorState {
 
 export interface EscapeKillSwitchMonitorOptions {
   helperPath: string;
-  /**
-   * Called for every physical, unmodified Escape the armed helper observed.
-   * The callback owns all kill semantics — this class only transports the
-   * event and tracks which side of the arm gate the helper is on.
-   */
   onEscape: () => void;
   onPhysicalInput?: (event: PhysicalComputerInput) => void;
   onStateChange?: (state: ComputerInputMonitorState) => void;
   onError?: (message: string) => void;
-  /** Injectable for tests. */
   spawn?: typeof ChildProcess.spawn;
 }
 
-/**
- * Owns the dedicated `--escape-monitor` helper process for the desktop.
- *
- * The helper's listen-only event tap observes physical Escape keypresses and
- * reports them without consuming them. It only reports while armed, so this
- * class forwards `setArmed` (driven by the computer host's live driver
- * generation) as `arm`/`disarm` stdin lines. An unexpected helper exit is
- * retried with exponential backoff; the armed flag is replayed after every
- * respawn so a restarted helper resumes on the same side of the gate.
- *
- * Readiness is explicit: a missing grant, disabled tap or dead helper closes
- * native input admission until the listener is healthy again.
- */
 export class EscapeKillSwitchMonitor {
   #options: EscapeKillSwitchMonitorOptions;
   #spawn: typeof ChildProcess.spawn;
@@ -48,6 +30,7 @@ export class EscapeKillSwitchMonitor {
   #disposed = false;
   #armed = false;
   #restartTimer: NodeJS.Timeout | null = null;
+  #readinessTimer: NodeJS.Timeout | null = null;
   #consecutiveFailures = 0;
   #state: ComputerInputMonitorState = { ready: false, error: "input_monitor_starting" };
   #readinessWaiters = new Set<() => void>();
@@ -75,17 +58,13 @@ export class EscapeKillSwitchMonitor {
   }
 
   async activate(refreshGrantedAccess = false): Promise<void> {
-    // The short-lived permission helper may see a newly granted TCC entry
-    // before this process's cached preflight does. Replace only that denied
-    // listener after a fresh grant probe; an ordinary action never prompts.
+    // The short-lived permission helper can see a new TCC grant before this process's cached preflight; replace only the denied listener.
     if (refreshGrantedAccess && this.#state.error === "input-monitoring-required") {
       const child = this.#child;
       this.#child = null;
       try {
         child?.kill("SIGTERM");
-      } catch {
-        /* The old listener is already unavailable. */
-      }
+      } catch {}
     }
     this.setArmed(true);
     if (this.#state.ready || this.#state.error !== "input_monitor_starting") return;
@@ -112,8 +91,10 @@ export class EscapeKillSwitchMonitor {
         ready: false,
         error: armed ? "input_monitor_starting" : "input_monitor_idle",
       });
-    if (armed) this.#writeCommand("arm");
-    else {
+    if (armed) {
+      if (changed) this.#watchReadiness();
+      this.#writeCommand("arm");
+    } else {
       this.#writeCommand("disarm");
       if (this.#restartTimer) {
         clearTimeout(this.#restartTimer);
@@ -177,9 +158,35 @@ export class EscapeKillSwitchMonitor {
       if (!this.#disposed) this.#scheduleRestart();
     });
 
-    // A fresh helper starts disarmed; replay the armed side of the gate so a
-    // respawn does not silently widen the window where Escape is inert.
-    if (this.#armed) this.#writeCommand("arm");
+    if (this.#armed) {
+      this.#watchReadiness();
+      this.#writeCommand("arm");
+    }
+  }
+
+  #watchReadiness(): void {
+    if (this.#readinessTimer) clearTimeout(this.#readinessTimer);
+    const child = this.#child;
+    if (!child || !this.#armed || this.#disposed) return;
+    // A live process can stall before acknowledging arm; it must not leave control paused forever, and activation must not restart the deadline.
+    this.#readinessTimer = setTimeout(() => {
+      this.#readinessTimer = null;
+      if (
+        this.#child !== child ||
+        !this.#armed ||
+        this.#disposed ||
+        this.#state.error !== "input_monitor_starting"
+      )
+        return;
+      this.#child = null;
+      this.#setState({ ready: false, error: "input_monitor_unavailable" });
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+      this.#reportError("The Escape monitor helper did not acknowledge readiness; restarting.");
+      this.#scheduleRestart();
+    }, LISTENER_START_TIMEOUT_MS);
+    this.#readinessTimer.unref?.();
   }
 
   #handleMessage(message: AppSnapHelperMessage): void {
@@ -218,10 +225,7 @@ export class EscapeKillSwitchMonitor {
   #writeCommand(command: "arm" | "disarm"): void {
     try {
       this.#child?.stdin?.write(`${command}\n`);
-    } catch {
-      // The close handler owns recovery; a lost arm update is corrected on
-      // the next respawn because the armed flag is replayed.
-    }
+    } catch {}
   }
 
   #scheduleRestart(): void {
@@ -242,13 +246,15 @@ export class EscapeKillSwitchMonitor {
   #reportError(message: string): void {
     try {
       this.#options.onError?.(message);
-    } catch {
-      // Diagnostics must never take the monitor down.
-    }
+    } catch {}
   }
 
   #setState(state: ComputerInputMonitorState): void {
     if (this.#state.ready === state.ready && this.#state.error === state.error) return;
+    if (state.error !== "input_monitor_starting" && this.#readinessTimer) {
+      clearTimeout(this.#readinessTimer);
+      this.#readinessTimer = null;
+    }
     this.#state = state;
     this.#options.onStateChange?.(state);
     if (state.ready || state.error !== "input_monitor_starting") {

@@ -2,7 +2,6 @@ import {
   ExternalMcpCreateIntegrationInput,
   ExternalMcpPairInput,
   ExternalMcpRefreshPairingInput,
-  ExternalMcpUpdateIntegrationInput,
   ExternalMcpRevokeIntegrationInput,
 } from "@synara/contracts";
 import { Effect, Layer, Option, Schema, Semaphore } from "effect";
@@ -26,9 +25,7 @@ import {
 } from "./runtimeProof.ts";
 
 export const EXTERNAL_MCP_PATH = "/mcp/external";
-// A maximal 100k-character prompt still fits when every character needs JSON
-// escaping. Larger JSON-RPC batches receive 413 instead of consuming memory
-// without bound; only a small number of authenticated bodies may buffer at once.
+// A 100k-character prompt fits even when every character needs JSON escaping; larger batches get 413 so memory stays bounded.
 export const EXTERNAL_MCP_MAX_BODY_BYTES = 1024 * 1024;
 export const EXTERNAL_MCP_BODY_READ_TIMEOUT_MS = 10_000;
 const EXTERNAL_MCP_BODY_BUFFER_SLOTS = 4;
@@ -85,7 +82,6 @@ const decodeCreateIntegration = Schema.decodeUnknownEffect(ExternalMcpCreateInte
 const decodeRevokeIntegration = Schema.decodeUnknownEffect(ExternalMcpRevokeIntegrationInput);
 const decodePair = Schema.decodeUnknownEffect(ExternalMcpPairInput);
 const decodeRefreshPairing = Schema.decodeUnknownEffect(ExternalMcpRefreshPairingInput);
-const decodeUpdateIntegration = Schema.decodeUnknownEffect(ExternalMcpUpdateIntegrationInput);
 const decodeRuntimeChallenge = Schema.decodeUnknownEffect(
   Schema.Struct({
     nonce: Schema.String.check(Schema.isMinLength(24)).check(Schema.isMaxLength(128)),
@@ -291,20 +287,6 @@ const createIntegration = HttpRouter.add(
   }).pipe(Effect.catch((error) => Effect.succeed(managementError(error)))),
 );
 
-const updateIntegration = HttpRouter.add(
-  "POST",
-  "/api/mcp/external/integrations/update",
-  Effect.gen(function* () {
-    if (!(yield* localExternalMcpEnabled)) return disabledResponse();
-    yield* requireOwner(true);
-    const externalMcp = yield* ExternalMcpService;
-    const input = yield* decodeUpdateIntegration(yield* readManagementBody).pipe(
-      Effect.mapError(() => ({ message: "Invalid integration update.", status: 400 as const })),
-    );
-    return HttpServerResponse.jsonUnsafe(yield* externalMcp.updateIntegration(input));
-  }).pipe(Effect.catch((error) => Effect.succeed(managementError(error)))),
-);
-
 const revokeIntegration = HttpRouter.add(
   "POST",
   "/api/mcp/external/integrations/revoke",
@@ -375,7 +357,6 @@ export const externalMcpRouteLayer = Layer.mergeAll(
   externalMethodNotAllowed("DELETE"),
   listIntegrations,
   createIntegration,
-  updateIntegration,
   revokeIntegration,
   refreshPairing,
   runtimeChallenge,

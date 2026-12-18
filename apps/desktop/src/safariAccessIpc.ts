@@ -1,5 +1,6 @@
-import { basename, dirname } from "node:path";
-import type { DesktopSafariAccessInfo } from "@synara/contracts";
+import { open, readdir } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import type { DesktopSafariAccessInfo, DesktopSafariFullDiskAccess } from "@synara/contracts";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import { DESKTOP_IPC_CHANNELS } from "./ipcChannels";
 
@@ -11,6 +12,73 @@ interface SafariAccessOptions {
   isTrustedRenderer: (id: number) => boolean;
   openExternal: (url: string) => Promise<void>;
   showItemInFolder: (path: string) => void;
+  homeDir: string;
+  fileSystem?: SafariAccessFileSystem;
+}
+
+export interface SafariAccessFileSystem {
+  openAndClose: (path: string) => Promise<void>;
+  listDirectory: (path: string) => Promise<void>;
+}
+
+const PROBE_TIMEOUT_MS = 2_000;
+
+const nodeFileSystem: SafariAccessFileSystem = {
+  openAndClose: async (path) => {
+    const handle = await open(path, "r");
+    await handle.close();
+  },
+  listDirectory: async (path) => {
+    await readdir(path);
+  },
+};
+
+function errorCode(error: unknown): unknown {
+  return typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+}
+
+/** A plain stat succeeds without Full Disk Access, so open files; the Safari folder listing covers users without a cookie file. */
+export async function probeSafariFullDiskAccess(
+  homeDir: string,
+  fileSystem: SafariAccessFileSystem = nodeFileSystem,
+): Promise<DesktopSafariFullDiskAccess> {
+  const probes = [
+    () =>
+      fileSystem.openAndClose(
+        join(
+          homeDir,
+          "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+        ),
+      ),
+    () => fileSystem.openAndClose(join(homeDir, "Library/Cookies/Cookies.binarycookies")),
+    () => fileSystem.listDirectory(join(homeDir, "Library/Safari")),
+  ];
+  let expired = false;
+  const run = async (): Promise<DesktopSafariFullDiskAccess> => {
+    for (const probe of probes) {
+      if (expired) return "unknown";
+      try {
+        await probe();
+        return "granted";
+      } catch (error) {
+        const code = errorCode(error);
+        if (code === "EPERM" || code === "EACCES") return "denied";
+      }
+    }
+    return "unknown";
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<DesktopSafariFullDiskAccess>((resolve) => {
+    timer = setTimeout(() => {
+      expired = true;
+      resolve("unknown");
+    }, PROBE_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([run(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function getSafariAccessInfo(options: SafariAccessOptions): DesktopSafariAccessInfo {
@@ -38,7 +106,14 @@ export function registerSafariAccessIpc(ipcMain: IpcMain, options: SafariAccessO
     });
   };
   const info = getSafariAccessInfo(options);
-  handle(DESKTOP_IPC_CHANNELS.safariAccess.getInfo, () => info);
+  handle(DESKTOP_IPC_CHANNELS.safariAccess.getInfo, async () =>
+    info.supported
+      ? {
+          ...info,
+          fullDiskAccess: await probeSafariFullDiskAccess(options.homeDir, options.fileSystem),
+        }
+      : info,
+  );
   handle(DESKTOP_IPC_CHANNELS.safariAccess.openSettings, async () => {
     if (!info.supported) return false;
     const pane =

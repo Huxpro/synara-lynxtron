@@ -13,6 +13,8 @@ import type {
   SidebarProjectSortOrderValue,
   SidebarThreadSortOrderValue,
 } from "@synara-web/sidebarSortDefaults";
+import { t } from "~/i18n";
+import { hugeiconSvg } from "../lib/hugeicons.lynx";
 import { colorizeLynxSvg } from "../lib/themedSvg.lynx";
 import {
   Menu,
@@ -75,15 +77,26 @@ export function SidebarListSectionHeaderIconActionElement(props: {
   readonly elementId?: string;
   readonly icon: string;
   readonly label: string;
+  /** Stays in place and dimmed, so the header never shifts. */
+  readonly disabled?: boolean;
   readonly onActivate: () => void;
 }) {
   const interaction = useLynxInteractiveState({
     baseClassName: "SharedSidebarListSectionHeaderAction",
     accessibleLabel: props.label,
+    disabled: props.disabled ?? false,
     onActivate: props.onActivate,
   });
   return (
-    <view id={props.elementId} className={interaction.className} {...interaction.eventProps}>
+    <view
+      id={props.elementId}
+      className={
+        props.disabled
+          ? `${interaction.className} SharedSidebarListSectionHeaderAction--disabled`
+          : interaction.className
+      }
+      {...interaction.eventProps}
+    >
       <SidebarListSectionHeaderActionIcon content={props.icon} />
     </view>
   );
@@ -98,6 +111,21 @@ export function SidebarListSectionHeaderAddProjectElement(props: {
       elementId={props.elementId}
       icon={plusSvg}
       label="Add project"
+      onActivate={props.onActivate}
+    />
+  );
+}
+
+// Web SidebarMarkAllReadButton: stays in place, disabled, when nothing is unread.
+export function SidebarListSectionHeaderMarkAllReadElement(props: {
+  readonly disabled: boolean;
+  readonly onActivate: () => void;
+}) {
+  return (
+    <SidebarListSectionHeaderIconActionElement
+      icon={hugeiconSvg("MarkAllReadIcon")}
+      label={t("workspace:markAllAsRead")}
+      disabled={props.disabled}
       onActivate={props.onActivate}
     />
   );

@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "@rstest/core";
+import { t } from "~/i18n";
 import type { ThreadId } from "@synara/contracts";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -68,17 +69,20 @@ describe("open thread tab shortcuts, reorder and thread actions", () => {
 describe("open thread tab context menu", () => {
   it("lists upstream's rows, in upstream's order", () => {
     const table = /const CLOSE_TABS_MENU_ROWS[^=]*=\s*\[([\s\S]*?)\];/;
-    const rows = (text: string) =>
+    const rows = (text: string, field: "label" | "labelKey") =>
       Array.from(
-        (table.exec(text)?.[1] ?? "").matchAll(/scope: "(\w+)", label: "([^"]+)"/g),
-        ([, scope, label]) => `${scope}:${label}`,
+        (table.exec(text)?.[1] ?? "").matchAll(
+          new RegExp(`scope: "(\\w+)", ${field}: "([^"]+)"`, "g"),
+        ),
+        ([, scope, label]) => `${scope}:${field === "labelKey" ? t(label!) : label}`,
       );
-    expect(rows(upstream)).toEqual([
+    // Upstream labels the rows by message key (since v1.1.0); the English messages are ours.
+    expect(rows(upstream, "labelKey")).toEqual([
       "left:Close Tabs to the Left",
       "right:Close Tabs to the Right",
       "others:Close Other Tabs",
     ]);
-    expect(rows(source)).toEqual(rows(upstream));
+    expect(rows(source, "label")).toEqual(rows(upstream, "labelKey"));
   });
 
   it("offers only the scopes that have tabs in them", async () => {

@@ -16,7 +16,10 @@ import { Schema } from "effect";
 
 import { SplitPaneLayout } from "./SplitPaneLayout";
 import { ProviderIcon } from "../ProviderIcon";
+import { EnvironmentRow } from "./environment/EnvironmentRow";
 import { PanelStateMessage } from "./PanelStateMessage";
+import { SearchInput } from "../ui/search-input";
+import { MUTED_LABEL_TEXT_CLASS_NAME } from "~/surfaceStyles";
 import {
   ChatMountLoader,
   DeferredChatView,
@@ -26,12 +29,10 @@ import {
 } from "./ChatThreadSurfacePrimitives";
 import { FloatingBrowserPanel } from "./FloatingBrowserPanel";
 import { shouldRenderFloatingBrowserPanel } from "./floatingBrowserPanel.logic";
-import {
-  selectFloatingBrowserRequested,
-  useFloatingBrowserRequestStore,
-} from "./floatingBrowserRequestStore";
+import { useFloatingBrowserRequestStore } from "./floatingBrowserRequestStore";
 import { useBrowserPanelDesktopBridge } from "../../hooks/useBrowserPanelDesktopBridge";
 import { useHandleNewChat } from "../../hooks/useHandleNewChat";
+import { toggleDockTerminalPane } from "../../hooks/useTerminalSurfaceController";
 import type { ChatRightPanel } from "../../diffRouteSearch";
 import { stripDiffSearchParams } from "../../diffRouteSearch";
 import {
@@ -42,6 +43,9 @@ import {
 } from "../../lib/panelResize";
 import { splitViewPaneScopeId } from "../../lib/chatPaneScope";
 import { selectRightDockState, useRightDockStore } from "../../rightDockStore";
+import type { RightDockPaneKind } from "../../rightDockStore.logic";
+import { SubagentsDockPane } from "./SubagentsDockPane";
+import { BackgroundTasksDockPane } from "./BackgroundTasksDockPane";
 import { DockPaneHeader } from "./DockPaneHeader";
 import { resolveActiveSplitView } from "../../splitViewRoute";
 import { canSubdividePane, collectLeaves, findLeafPaneById } from "../../splitView.logic";
@@ -76,6 +80,7 @@ import {
 import { routeSplitBrowserPanelOpenRequest } from "./browserPanelOpenRequest";
 import { cn } from "~/lib/utils";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
+import { useTranslation } from "~/i18n";
 
 const SPLIT_PANE_PANEL_DEFAULT_WIDTH_PX = 22 * 16;
 const BROWSER_SPLIT_PANE_PANEL_DEFAULT_WIDTH_PX = 30 * 16;
@@ -84,8 +89,11 @@ const SINGLE_PANEL_MIN_WIDTH = 26 * 16;
 const BROWSER_PANEL_MIN_WIDTH = 21 * 16;
 const RIGHT_PANEL_SIDEBAR_WIDTH_STORAGE_KEY = "chat_right_panel_width";
 const DockTerminalPane = lazy(() => import("./DockTerminalPane"));
-// Split panes cannot reuse the desktop Sidebar primitive because it positions the panel
-// against the viewport. This embedded shell keeps side-panel content anchored to the pane.
+
+function isSplitDockOverlayPaneKind(kind: RightDockPaneKind): boolean {
+  return kind === "terminal" || kind === "subagents" || kind === "backgroundTasks";
+}
+// Split panes cannot reuse the desktop Sidebar primitive because it positions the panel against the viewport.
 function SplitPaneEmbeddedPanel(props: {
   splitViewId: SplitViewId;
   paneId: PaneId;
@@ -95,17 +103,30 @@ function SplitPaneEmbeddedPanel(props: {
   threadId: ThreadId | null;
   projectId: ProjectId | null;
   onClosePanel: () => void;
+  onOpenThread: (threadId: ThreadId) => void;
   panelState: Pick<SplitViewPanePanelState, "panel" | "diffTurnId" | "diffFilePath">;
   isFocused: boolean;
   onUpdatePanelState: (
     patch: Partial<Pick<SplitViewPanePanelState, "panel" | "diffTurnId" | "diffFilePath">>,
   ) => void;
 }) {
+  const { t } = useTranslation();
+
   const dockState = useRightDockStore(selectRightDockState(props.threadId));
   const terminalPane = dockState.open
     ? dockState.panes.find((pane) => pane.id === dockState.activePaneId && pane.kind === "terminal")
     : undefined;
-  const panel = terminalPane ? null : props.panel;
+  const subagentsPane = dockState.open
+    ? dockState.panes.find(
+        (pane) => pane.id === dockState.activePaneId && pane.kind === "subagents",
+      )
+    : undefined;
+  const backgroundTasksPane = dockState.open
+    ? dockState.panes.find(
+        (pane) => pane.id === dockState.activePaneId && pane.kind === "backgroundTasks",
+      )
+    : undefined;
+  const panel = terminalPane || subagentsPane || backgroundTasksPane ? null : props.panel;
   const wrapperRef = useRef<HTMLDivElement>(null);
   const panelWidthStorageKey =
     panel === "browser" ? "browser" : panel === "diff" ? "diff" : "panel";
@@ -115,9 +136,6 @@ function SplitPaneEmbeddedPanel(props: {
       ? BROWSER_SPLIT_PANE_PANEL_DEFAULT_WIDTH_PX
       : SPLIT_PANE_PANEL_DEFAULT_WIDTH_PX;
   const minPanelWidth = panel === "browser" ? BROWSER_PANEL_MIN_WIDTH : SINGLE_PANEL_MIN_WIDTH;
-  // Keyed by storageKey so switching panel/pane re-reads the persisted width by
-  // deriving during render instead of resetting from an effect. Resizes stamp the
-  // current key; a stale key re-reads localStorage for the new panel's value.
   const [panelWidthState, setPanelWidthState] = useState<{ key: string; value: number }>(() => ({
     key: storageKey,
     value: getLocalStorageItem(storageKey, Schema.Finite) ?? defaultPanelWidth,
@@ -181,7 +199,10 @@ function SplitPaneEmbeddedPanel(props: {
     });
   };
 
-  if ((!props.panelOpen && !terminalPane) || !props.threadId) {
+  if (
+    (!props.panelOpen && !terminalPane && !subagentsPane && !backgroundTasksPane) ||
+    !props.threadId
+  ) {
     return null;
   }
 
@@ -202,14 +223,36 @@ function SplitPaneEmbeddedPanel(props: {
         className="absolute inset-y-0 left-0 z-20 w-2 -translate-x-1/2 cursor-col-resize bg-transparent before:absolute before:inset-y-0 before:left-1/2 before:w-px before:-translate-x-1/2 before:bg-[var(--app-surface-divider)]"
         onPointerDown={startResize}
       />
-      {terminalPane ? (
+      {subagentsPane ? (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <DockPaneHeader
-            title="Terminal"
-            closeLabel="Hide terminal"
+            title={t("chat:subagents")}
+            closeLabel={t("chat:hideSubagents")}
             onClose={props.onClosePanel}
           />
-          <Suspense fallback={<PanelStateMessage>Loading terminal...</PanelStateMessage>}>
+          <SubagentsDockPane
+            hostThreadId={props.threadId}
+            splitViewId={props.splitViewId}
+            onOpenThread={props.onOpenThread}
+          />
+        </div>
+      ) : backgroundTasksPane ? (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <DockPaneHeader
+            title={t("chat:backgroundTasks")}
+            closeLabel={t("chat:hideBackgroundTasks")}
+            onClose={props.onClosePanel}
+          />
+          <BackgroundTasksDockPane hostThreadId={props.threadId} />
+        </div>
+      ) : terminalPane ? (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <DockPaneHeader
+            title={t("workspace:viewportPane_terminal")}
+            closeLabel={t("workspace:hideTerminal")}
+            onClose={props.onClosePanel}
+          />
+          <Suspense fallback={<PanelStateMessage>{t("chat:loadingTerminal")}</PanelStateMessage>}>
             <DockTerminalPane
               hostThreadId={props.threadId}
               paneId={terminalPane.id}
@@ -220,7 +263,7 @@ function SplitPaneEmbeddedPanel(props: {
           </Suspense>
         </div>
       ) : panel === "browser" ? (
-        <Suspense fallback={<PanelStateMessage>Loading browser...</PanelStateMessage>}>
+        <Suspense fallback={<PanelStateMessage>{t("computer:loadingBrowser")}</PanelStateMessage>}>
           <LazyBrowserPanel
             mode="sidebar"
             threadId={props.threadId}
@@ -253,51 +296,60 @@ function SplitPaneEmptyState(props: {
   excludedThreadIds: ReadonlySet<ThreadId>;
   onSelectThread: (threadId: ThreadId) => void;
 }) {
+  const { t } = useTranslation();
+  const [query, setQuery] = useState("");
+
+  const projectNameById = new Map(props.projects.map((project) => [project.id, project.name]));
+  const normalizedQuery = query.trim().toLowerCase();
+  const rows = props.threads
+    .map((thread) => ({
+      thread,
+      title: resolveThreadPickerTitle(thread.title),
+      projectName: projectNameById.get(thread.projectId) ?? "Project",
+    }))
+    .filter(
+      (row) =>
+        normalizedQuery.length === 0 ||
+        row.title.toLowerCase().includes(normalizedQuery) ||
+        row.projectName.toLowerCase().includes(normalizedQuery),
+    );
+
   return (
     <div
       className={cn(
         "flex min-h-0 min-w-0 flex-1 flex-col items-center px-6 pt-16",
         CHAT_BACKGROUND_CLASS_NAME,
       )}
+      role="presentation"
       onMouseDown={props.onFocus}
     >
-      <div className="w-full max-w-sm space-y-4">
-        <p className="text-center text-ui-lg font-medium text-foreground/70">Select a chat</p>
-        <div className="max-h-[60vh] space-y-1 overflow-y-auto">
-          {props.threads.map((thread) => {
-            const isUsed = props.excludedThreadIds.has(thread.id);
-            const projectName =
-              props.projects.find((p) => p.id === thread.projectId)?.name ?? "Project";
-            return (
-              <button
-                key={thread.id}
-                type="button"
-                disabled={isUsed}
-                className={cn(
-                  "flex w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors",
-                  isUsed
-                    ? "cursor-default border-border/30 opacity-35"
-                    : "border-[color:var(--color-border-light)] hover:bg-[var(--sidebar-accent)]",
-                )}
-                onClick={() => {
-                  if (!isUsed) props.onSelectThread(thread.id);
-                }}
-              >
-                <ProviderIcon
-                  provider={thread.modelSelection.provider}
-                  className="size-4 shrink-0"
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-ui-lg leading-snug font-medium text-foreground">
-                    {resolveThreadPickerTitle(thread.title)}
-                  </div>
-                  <div className="truncate text-ui leading-snug text-muted-foreground">
-                    {projectName}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
+      <div className="flex min-h-0 w-full max-w-sm flex-col gap-2 pb-6">
+        <SearchInput
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder={t("chat:selectAChat")}
+          aria-label={t("chat:selectAChat")}
+        />
+        <div className="flex min-h-0 flex-col gap-0.5 overflow-y-auto">
+          {rows.map(({ thread, title, projectName }) => (
+            <EnvironmentRow
+              key={thread.id}
+              icon={<ProviderIcon provider={thread.modelSelection.provider} className="size-4" />}
+              label={title}
+              trailing={
+                <span className={cn("max-w-32 truncate", MUTED_LABEL_TEXT_CLASS_NAME)}>
+                  {projectName}
+                </span>
+              }
+              disabled={props.excludedThreadIds.has(thread.id)}
+              onClick={() => props.onSelectThread(thread.id)}
+            />
+          ))}
+          {rows.length === 0 ? (
+            <PanelStateMessage density="compact" fill="flex" className="py-6">
+              {t("common:noResults")}
+            </PanelStateMessage>
+          ) : null}
         </div>
       </div>
     </div>
@@ -369,12 +421,8 @@ function SplitPaneSurface(props: {
         "group relative flex min-h-0 min-w-0 flex-1 [contain:layout_style_paint]",
         CHAT_BACKGROUND_CLASS_NAME,
       )}
-      // The focused pane is marked only by its composer's accent border (see index.css);
-      // unfocused panes stay undimmed so they never read as disabled.
       data-split-pane-focused={props.isFocused ? "true" : undefined}
     >
-      {/* Kept alive across the swap with SingleChatSurface, and keyed by pane rather than by
-          thread so replacing a pane's thread still reuses its chat. */}
       <KeptChatPane slotKey={paneScopeId} threadId={props.threadId}>
         <ChatPaneBody
           fileOpener={null}
@@ -413,6 +461,7 @@ function SplitPaneSurface(props: {
                     },
                   }
                 : {})}
+              onToggleDockTerminal={() => toggleDockTerminalPane(props.threadId!)}
               onToggleBrowser={props.onToggleBrowser}
               onOpenBrowserUrl={props.onOpenBrowserUrl}
               onOpenTurnDiff={props.onOpenTurnDiff}
@@ -450,6 +499,7 @@ function SplitPaneSurface(props: {
           props.splitView.ownerProjectId
         }
         onClosePanel={props.onClosePanel}
+        onOpenThread={props.onSelectThread}
         panelState={props.panelState}
         isFocused={props.isFocused}
         onUpdatePanelState={props.onUpdatePanelState}
@@ -458,9 +508,6 @@ function SplitPaneSurface(props: {
   );
 }
 
-// Module-level and shell-only: this surface only reads shell fields (title, projectId,
-// modelSelection, timestamps, sidechatSourceThreadId), so subscribing to full threads would
-// rebuild every thread's message/activity lists on each streaming flush for no benefit.
 const selectThreadShells = createThreadShellsSelector();
 
 export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadId: ThreadId }) {
@@ -502,7 +549,6 @@ export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadI
       return;
     }
 
-    // Single-leaf split views collapse back to the single chat surface.
     const leaves = collectLeaves(activeSplitView.root);
     if (leaves.length <= 1) {
       const onlyThreadId = leaves[0]?.threadId ?? null;
@@ -524,7 +570,6 @@ export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadI
       return;
     }
 
-    // If the route threadId targets a non-focused pane, switch focus to that pane.
     const focusedLeaf = findLeafPaneById(activeSplitView.root, activeSplitView.focusedPaneId);
     if (
       routePaneId &&
@@ -536,7 +581,6 @@ export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadI
       return;
     }
 
-    // Sync the route threadId with the focused leaf's thread.
     const normalizedFocusedThreadId = resolveSplitViewFocusedThreadId(activeSplitView);
     if (normalizedFocusedThreadId && props.routeThreadId !== normalizedFocusedThreadId) {
       void navigate({
@@ -608,7 +652,9 @@ export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadI
     const dock = selectRightDockState(leaf.threadId)(useRightDockStore.getState());
     const terminalOpen =
       dock.open &&
-      dock.panes.some((pane) => pane.id === dock.activePaneId && pane.kind === "terminal");
+      dock.panes.some(
+        (pane) => pane.id === dock.activePaneId && isSplitDockOverlayPaneKind(pane.kind),
+      );
     updatePanePanelState(
       paneId,
       resolveToggledChatPanelPatch(
@@ -660,7 +706,9 @@ export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadI
       const dock = selectRightDockState(leaf.threadId)(store);
       if (
         dock.open &&
-        dock.panes.some((pane) => pane.id === dock.activePaneId && pane.kind === "terminal")
+        dock.panes.some(
+          (pane) => pane.id === dock.activePaneId && isSplitDockOverlayPaneKind(pane.kind),
+        )
       ) {
         store.setDockOpen(leaf.threadId, false);
         return;
@@ -684,8 +732,7 @@ export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadI
       ? threads.find((thread) => thread.id === closingLeaf.threadId)
       : null;
 
-    // Returning to a source discards the entire split. Keep its tree intact until
-    // navigation commits, so publishing leftover leaves cannot race the exit.
+    // Keep the tree until navigation commits: returning to a source discards the split, and leftover leaves could race the exit.
     if (
       closingThread?.sidechatSourceThreadId ||
       (closingThread &&
@@ -716,9 +763,7 @@ export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadI
       return;
     }
 
-    // Closing one of two panes collapses to the survivor and discards the split. Keep the
-    // tree until navigation commits, because the store drops a split at once when its
-    // survivor already anchors another split, which would leave no chat to land on.
+    // Keep the tree until navigation commits: the store drops a split at once when the survivor anchors another, leaving no chat to land on.
     const remainingLeaves = collectLeaves(activeSplitView.root).filter(
       (leaf) => leaf.id !== paneId,
     );

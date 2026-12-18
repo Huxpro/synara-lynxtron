@@ -46,8 +46,6 @@ async function closeElectronApplication(application: ElectronApplication): Promi
     closeError = error;
   });
   if (!(await waitForSettlement(closing, 5_000))) {
-    // A failed browser command must not obscure its own assertion by leaving a
-    // wedged Electron process in Playwright teardown forever.
     application.process().kill("SIGKILL");
     await waitForSettlement(closing, 2_000);
   }
@@ -328,9 +326,6 @@ test("production MCP controls one persistent Electron page across visibility cha
           'await human.click(page.getByRole("link",{name:"Download fixture",exact:true})); return true;',
         ),
       ).rejects.toThrow(/BrowserDownloadApprovalRequired/);
-      // Give a broken block time to write the file before asserting it never
-      // appeared; an immediate check would pass a regression that downloads
-      // slightly late.
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(existsSync(join(home, "Downloads", "fixture-download.txt"))).toBe(false);
     });
@@ -385,7 +380,6 @@ test("production MCP controls one persistent Electron page across visibility cha
         mcp.call("browser_navigate", { tabId, url: "file:///etc/passwd" }),
       ).rejects.toThrow(/BrowserNavigationBlocked/);
       await mcp.call("browser_navigate", { tabId, url: site.appUrl });
-      // Locator clicks enforce actionability; human.click is a lower-level pointer operation.
       for (const name of ["Disabled action", "Covered action"]) {
         await expect(
           run(
@@ -650,14 +644,24 @@ test("production MCP controls one persistent Electron page across visibility cha
           expect(layerOrder.backgroundVisible).toBe(false);
           expect(layerOrder.backgroundBounds).toMatchObject({ x: 0, y: 0 });
           const viewport = (await read(
-            "({width:innerWidth,height:innerHeight,scale:devicePixelRatio})",
-          )) as { width: number; height: number; scale: number };
+            "({width:innerWidth,height:innerHeight,contentWidth:document.documentElement.scrollWidth,scale:devicePixelRatio})",
+          )) as { width: number; height: number; contentWidth: number; scale: number };
           expect(viewport).toMatchObject({ width: 1280, height: 800 });
+          const previousFocus = await electronApp.evaluate(({ BrowserWindow, webContents }) => ({
+            windowFocused: BrowserWindow.getAllWindows()[0]!.isFocused(),
+            contentsId: webContents.getFocusedWebContents()?.id ?? null,
+          }));
           await run(
-            'await human.click(page.getByRole("button",{name:"Commit agent action",exact:true})); return true;',
+            'await page.bringToFront(); await human.click(page.getByRole("button",{name:"Commit agent action",exact:true})); return true;',
             3000,
           );
           expect(await read("document.body.dataset.agentClicks")).toBe("1");
+          expect(
+            await electronApp.evaluate(({ BrowserWindow, webContents }) => ({
+              windowFocused: BrowserWindow.getAllWindows()[0]!.isFocused(),
+              contentsId: webContents.getFocusedWebContents()?.id ?? null,
+            })),
+          ).toEqual(previousFocus);
           const proof = await mcp.call("browser_screenshot", {
             kind: "proof",
             fullPage,
@@ -665,7 +669,7 @@ test("production MCP controls one persistent Electron page across visibility cha
           });
           expect(proof.content.some((block) => block.type === "image")).toBe(true);
           expect(proof.structuredContent.image).toMatchObject({
-            width: 1280 * viewport.scale,
+            width: (fullPage ? viewport.contentWidth : viewport.width) * viewport.scale,
             height: (fullPage ? 2600 : 800) * viewport.scale,
           });
           const pixels = await electronApp.evaluate(({ nativeImage }, artifactPath) => {
@@ -734,7 +738,7 @@ test("production MCP controls one persistent Electron page across visibility cha
         BrowserWindow.getAllWindows()[0]!.webContents.focus(),
       );
       await run(
-        'await page.getByLabel("Shared input",{exact:true}).fill("guest-only"); return true;',
+        'await page.bringToFront(); await page.getByLabel("Shared input",{exact:true}).fill("guest-only"); return true;',
       );
       await expect(composer).toHaveValue("HOST_SENTINEL");
       expect(await read('document.querySelector("input").value')).toBe("guest-only");
@@ -758,9 +762,17 @@ test("production MCP controls one persistent Electron page across visibility cha
         "return await page.snapshot({interactive:true});",
         'return Array.from(document.querySelectorAll("button"));',
         "await waitForTimeout(400);",
+        "await new Promise((resolve) => setTimeout(resolve, 400));",
       ]) {
         await expect(run(code)).rejects.toThrow("BrowserScriptApiUnavailable");
       }
+      await expect(
+        run("await new Promise((resolve) => setTimeout(resolve, 400));"),
+      ).rejects.toThrow("setTimeout is unavailable in browser_run");
+      const waitTimeout = await run(
+        'await page.getByText("Never rendered",{exact:true}).waitFor({timeout:300}); return true;',
+      ).catch((error: unknown) => error);
+      expect(String(waitTimeout)).toContain("locator.waitFor: Timeout 300ms exceeded.");
       expect(
         (await run('return await page.locator("#mode").innerText();')).structuredContent.value,
       ).toBe("Sign Up selected");
@@ -845,10 +857,145 @@ type FocusFixtureGlobals = typeof globalThis & {
   __synaraVisibleBrowserE2E: {
     browserManager: DesktopBrowserManager;
     threadId: ThreadId;
+    setPanelRevealEnabled(enabled: boolean): void;
     setPreviewEnabled(enabled: boolean): void;
     setSurface(surface: "native" | "renderer"): void;
   };
 };
+
+test("preserves composer keyboard ownership while hovering two background browsers", async () => {
+  const fixture = await launchVisibleBrowserFixture();
+  const { electronApp, site, pipePath, capability, threadId, workspaceRoot } = fixture;
+  try {
+    const page = await electronApp.firstWindow();
+    await expect(page.locator("html")).toHaveAttribute("data-shell-ready", "true");
+    const hostSession = await page.context().newCDPSession(page);
+    await hostSession.send("Emulation.setFocusEmulationEnabled", { enabled: false });
+    await electronApp.evaluate(() => {
+      (globalThis as FocusFixtureGlobals).__synaraVisibleBrowserE2E.setPanelRevealEnabled(false);
+    });
+    const mcp = createBrowserMcpHarness({ pipePath, capability, threadId, workspaceRoot });
+    await mcp.initialize();
+    const tabs: string[] = [];
+    const run = (tabId: string, code: string) =>
+      mcp.call("browser_run", { tabId, code, timeoutMs: 10_000, idempotencyKey: key() });
+    for (let index = 0; index < 2; index += 1) {
+      const opened = await mcp.call("browser_open", {
+        url: site.appUrl,
+        show: true,
+        reuse: false,
+      });
+      const tabId = String(opened.structuredContent.tabId);
+      tabs.push(tabId);
+      await run(
+        tabId,
+        `await page.evaluate(() => {
+        document.body.dataset.trustedMoves = '0';
+        document.addEventListener('mousemove', event => {
+          if (event.isTrusted) document.body.dataset.trustedMoves = String(Number(document.body.dataset.trustedMoves) + 1);
+        });
+      });`,
+      );
+    }
+    await electronApp.evaluate(async ({ app, BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0]!;
+      if (process.platform === "darwin") app.focus({ steal: true });
+      window.focus();
+      window.webContents.focus();
+      await window.webContents.executeJavaScript(`(() => {
+        const input = document.querySelector('#host-composer');
+        input.value = 'draft text'; input.focus(); input.setSelectionRange(3, 6);
+        document.body.dataset.hoverBlurs = '0';
+        window.addEventListener('blur', () => {
+          document.body.dataset.hoverBlurs = String(Number(document.body.dataset.hoverBlurs) + 1);
+        });
+      })()`);
+    });
+    await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(true);
+    for (const tabId of [...tabs, ...tabs]) {
+      await run(
+        tabId,
+        `for (let index = 0; index < 20; index += 1) {
+        await page.mouse.move(30 + index * 2, 100 + index);
+      }`,
+      );
+    }
+    expect(
+      await page.evaluate(() => {
+        const input = document.querySelector<HTMLInputElement>("#host-composer")!;
+        return {
+          blurs: Number(document.body.dataset.hoverBlurs),
+          focused: document.hasFocus() && document.activeElement === input,
+          value: input.value,
+          selection: [input.selectionStart, input.selectionEnd],
+        };
+      }),
+    ).toEqual({ blurs: 0, focused: true, value: "draft text", selection: [3, 6] });
+    if (process.platform === "darwin") {
+      await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.blur());
+      await expect
+        .poll(() =>
+          electronApp.evaluate(({ BrowserWindow }) =>
+            BrowserWindow.getAllWindows()[0]!.isFocused(),
+          ),
+        )
+        .toBe(false);
+      for (const tabId of tabs) {
+        const before = await run(
+          tabId,
+          `return await page.evaluate(() => Number(document.body.dataset.trustedMoves));`,
+        );
+        await run(
+          tabId,
+          `for (let index = 0; index < 5; index += 1) await page.mouse.move(400 + index * 2, 220 + index);`,
+        );
+        await expect
+          .poll(async () => {
+            const after = await run(
+              tabId,
+              `return await page.evaluate(() => Number(document.body.dataset.trustedMoves));`,
+            );
+            return Number(after.structuredContent.value);
+          })
+          .toBeGreaterThan(Number(before.structuredContent.value));
+        expect(
+          await electronApp.evaluate(({ BrowserWindow }) =>
+            BrowserWindow.getAllWindows()[0]!.isFocused(),
+          ),
+        ).toBe(false);
+      }
+    }
+
+    for (const [index, tabId] of tabs.entries()) {
+      // Electron queues native input before the background renderer observes it.
+      await expect
+        .poll(async () => {
+          const observed = await run(
+            tabId,
+            `return await page.evaluate(() => Number(document.body.dataset.trustedMoves));`,
+          );
+          return Number(observed.structuredContent.value);
+        })
+        .toBeGreaterThan(0);
+      const hovered = await run(
+        tabId,
+        `await page.getByRole('button', {name:'Reveal hover state',exact:true}).hover();
+        await page.locator('#hover-result').waitFor({state:'visible'});
+        return await page.evaluate(() => ({visibility:getComputedStyle(document.querySelector('#hover-result')).visibility,trusted:document.querySelector('#hover-result').dataset.trusted}));`,
+      );
+      expect(hovered.structuredContent.value).toEqual({ visibility: "visible", trusted: "true" });
+      const typed = await run(
+        tabId,
+        `await human.type(page.getByLabel('Shared input', {exact:true}), 'browser-${index}', {clear:true});
+        return await page.getByLabel('Shared input', {exact:true}).inputValue();`,
+      );
+      expect(typed.structuredContent.value).toBe(`browser-${index}`);
+    }
+    await expect(page.getByLabel("Host composer")).toHaveValue("draft text");
+  } finally {
+    await fixture.close();
+  }
+});
 
 test("preserves composer keyboard ownership during browser navigation", async () => {
   const fixture = await launchVisibleBrowserFixture();
@@ -911,9 +1058,6 @@ test("preserves composer keyboard ownership during browser navigation", async ()
         };
         const verifyTyping = async (label: string, native: boolean) => {
           await assertComposer(label, native);
-          // Synthetic dispatch, without focus(), click(), or locator typing. Native
-          // views route through the actual focus owner; webview reporting varies by OS,
-          // so that path requires host DOM focus before sending to its existing input.
           const recipient = native ? webContents.getFocusedWebContents()! : host;
           recipient.sendInputEvent({ type: "char", keyCode: "Z" });
           await waitFor(
@@ -959,8 +1103,6 @@ test("preserves composer keyboard ownership during browser navigation", async ()
         for (const surface of ["preview", "visible", "renderer"] as const) {
           if (surface === "visible") f.setPreviewEnabled(false);
           if (surface === "renderer") {
-            // Agent-owned tabs stay native. Use a separate human browser tab for
-            // the renderer path, as the existing MCP compatibility scenario does.
             const rendererState = manager.newTab({
               threadId: f.threadId,
               url: url("/focus?renderer-initial"),
@@ -1012,8 +1154,6 @@ test("preserves composer keyboard ownership during browser navigation", async ()
                   return;
                 }
                 if (operation === "delayed") {
-                  // The page navigates only after the initiating call has returned.
-                  // A separate page message releases the armed navigation, without focus.
                   await contents.executeJavaScript(
                     `window.addEventListener('message', () => location.assign(${JSON.stringify(target)}), {once:true}); true;`,
                   );
@@ -1040,7 +1180,6 @@ test("preserves composer keyboard ownership during browser navigation", async ()
                     : target,
             );
             await assertComposer(label, native);
-            // A second renderer round trip samples after the completed load.
             await host.executeJavaScript(
               "new Promise(resolve => requestAnimationFrame(() => resolve(true)))",
             );
@@ -1053,8 +1192,6 @@ test("preserves composer keyboard ownership during browser navigation", async ()
 
           if (surface === "preview") continue;
           await focusComposer(`${surface}/intentional input`, native);
-          // Deliberately transfer both native and DOM focus into the browser.
-          // The existing MCP scenario separately exercises trusted browser clicks.
           if (!native) await host.executeJavaScript("document.querySelector('webview').focus()");
           contents.focus();
           await contents.executeJavaScript(`(() => {
@@ -1073,9 +1210,6 @@ test("preserves composer keyboard ownership during browser navigation", async ()
           const attached = contents.debugger.isAttached();
           if (!attached) contents.debugger.attach("1.3");
           try {
-            // CDP text insertion exercises the existing focused input without
-            // platform-specific virtual key codes. Native ownership is asserted
-            // separately; the app smoke covers physical keyboard/IME delivery.
             await contents.debugger.sendCommand("Input.insertText", { text: "b" });
             await waitFor(
               async () =>
@@ -1119,7 +1253,9 @@ test("preserves composer keyboard ownership during browser navigation", async ()
           for (const popupKind of ["direct", "blank", "post"] as const) {
             const label = `${surface}/popup-${popupKind}`;
             await focusComposer(label, native);
-            const beforeIds = manager.getState({ threadId: f.threadId }).tabs.map((tab) => tab.id);
+            const beforeIds = new Set(
+              manager.getState({ threadId: f.threadId }).tabs.map((tab) => tab.id),
+            );
             const popupUrl = url("/focus-popup");
             await contents.executeJavaScript(
               popupKind === "post"
@@ -1131,12 +1267,12 @@ test("preserves composer keyboard ownership during browser navigation", async ()
               () =>
                 manager
                   .getState({ threadId: f.threadId })
-                  .tabs.some((tab) => !beforeIds.includes(tab.id)),
+                  .tabs.some((tab) => !beforeIds.has(tab.id)),
               "popup creation",
             );
             const childTab = manager
               .getState({ threadId: f.threadId })
-              .tabs.find((tab) => !beforeIds.includes(tab.id))!;
+              .tabs.find((tab) => !beforeIds.has(tab.id))!;
             await waitFor(
               () => manager.getState({ threadId: f.threadId }).activeTabId === childTab.id,
               "popup activation",

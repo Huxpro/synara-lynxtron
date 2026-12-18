@@ -2,6 +2,7 @@
 // Licensed under the Apache License Version 2.0 that can be found in the
 // LICENSE file in the root directory of this source tree.
 
+// oxlint-disable-next-line typescript/triple-slash-reference
 /// <reference path="./tsconfig.tools.json" />
 
 import { defineConfig } from "@rsbuild/core";
@@ -61,19 +62,17 @@ export default defineConfig({
         define: {
           "process.env.SYNARA_WS_URL": JSON.stringify(configuredSynaraWsUrl),
         },
-        entry: {
-          ...(buildHostInputProbe
-            ? {
-                "host-input-probe-host": "./src/main/web/host-input-probe-host.ts",
-              }
-            : {
-                "web-host": "./src/main/web/web-host.ts",
-                "nodejs-adapter-web": {
-                  import: "./src/main/web/nodejs_adapter_web.ts",
-                  html: false,
-                },
-              }),
-        },
+        entry: buildHostInputProbe
+          ? {
+              "host-input-probe-host": "./src/main/web/host-input-probe-host.ts",
+            }
+          : {
+              "web-host": "./src/main/web/web-host.ts",
+              "nodejs-adapter-web": {
+                import: "./src/main/web/nodejs_adapter_web.ts",
+                html: false,
+              },
+            },
       },
       output: {
         target: "web",

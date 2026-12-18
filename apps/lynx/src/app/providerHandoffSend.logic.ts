@@ -1,40 +1,27 @@
 // FILE: app/providerHandoffSend.logic.ts
 // Purpose: The decisions upstream makes inline when a message is sent with a
 //   provider other than the thread's own picked in the composer ("in-thread
-//   handoff on send"). Upstream keeps them in `ChatView.tsx` and
-//   `chat/useChatTurnExecution.ts`, inside the component and the send callback,
-//   so they are mirrored here statement by statement;
+//   handoff on send"). Upstream keeps these two in `ChatView.tsx`, inside the
+//   component, so they are mirrored here statement by statement;
 //   `plan/upstream-parallel-copies.json` lists each as a fragment and fails the
-//   build when upstream changes one. The handoff itself is upstream's
-//   `continueThreadHandoff` (`generated/threadHandoff.generated.ts`).
+//   build when upstream changes one. Whether a send needs a handoff and where
+//   its message lands afterwards are upstream's own exports
+//   (`turnNeedsProviderHandoff`, `createdAtAfterProviderHandoff`); the handoff
+//   itself is upstream's `continueThreadHandoff`
+//   (`generated/threadHandoff.generated.ts`).
 // Layer: L3 orchestration (Lynx), pure
 
 import { PROVIDER_DISPLAY_NAMES, type ModelSelection, type ProviderKind } from "@synara/contracts";
-import { threadHasProviderLockingActivity } from "@synara-web/components/ChatView.logic";
 import { canCreateThreadHandoff } from "@synara-web/lib/threadHandoff";
 import { derivePendingApprovals, derivePendingUserInputs } from "@synara-web/session-logic";
 import type { Thread } from "@synara-web/types";
 
 /**
- * `needsProviderHandoff` of `useChatTurnExecution.ts`: the thread already ran
- * on a provider and the send names another one. (Every Lynx thread is a server
- * thread and Lynx has no queued turns, upstream's other two conditions.)
- */
-export function needsProviderHandoffForSend(
-  thread: Pick<Thread, "messages" | "sidechatSourceThreadId" | "latestTurn" | "session"> &
-    Pick<Thread, "modelSelection">,
-  modelSelection: Pick<ModelSelection, "provider">,
-): boolean {
-  return (
-    threadHasProviderLockingActivity(thread) &&
-    modelSelection.provider !== thread.modelSelection.provider
-  );
-}
-
-/**
  * `handoffDisabled` of `ChatView.tsx` for a store thread: upstream's
  * `canCreateThreadHandoff` with the thread's own busy and pending state. (A
- * group coordinator, which upstream also excludes, has no Lynx surface.)
+ * group coordinator, which upstream also excludes, has no Lynx surface. Since
+ * v2.1.0 upstream's send gate reads `providerSwitchBlocked`, which is this value
+ * everywhere but a mate's chat; Lynx has no Mates.)
  */
 export function isProviderHandoffDisabled(
   thread: Pick<
@@ -61,38 +48,29 @@ export interface ProviderHandoffSendRefusal {
  * `canSendWithProviderHandoff` of `ChatView.tsx`: a send that would hand the
  * thread off is refused up front, before anything is dispatched, while the
  * thread cannot be handed off (a running turn, a pending approval or question).
- * `null` lets the send proceed.
+ * `null` lets the send proceed. Since v1.6.8 a handoff is also a switch to another
+ * account of the thread's own provider (`turnNeedsProviderHandoff`), named by its
+ * account label; the Lynx composer has no account list, so it passes none and the
+ * provider's name is shown.
  */
 export function resolveProviderHandoffSendRefusal(input: {
-  readonly providerHandoffPendingForSend: boolean;
+  readonly needsProviderHandoff: boolean;
   readonly handoffDisabled: boolean;
-  readonly selectedProvider: ProviderKind;
+  readonly threadProvider: ProviderKind;
+  readonly target: Pick<ModelSelection, "provider" | "instanceId">;
+  readonly targetAccountLabel?: string | undefined;
 }): ProviderHandoffSendRefusal | null {
-  if (!input.providerHandoffPendingForSend || !input.handoffDisabled) {
+  if (!input.handoffDisabled || !input.needsProviderHandoff) {
     return null;
   }
-  const targetName = PROVIDER_DISPLAY_NAMES[input.selectedProvider] ?? input.selectedProvider;
+  const providerName = PROVIDER_DISPLAY_NAMES[input.target.provider] ?? input.target.provider;
+  const targetName =
+    input.target.provider === input.threadProvider
+      ? (input.targetAccountLabel ?? providerName)
+      : providerName;
   return {
     title: `Cannot switch to ${targetName} yet`,
     description:
       "Wait for the current turn to finish and answer any pending request, then send again.",
   };
-}
-
-/**
- * The send's `createdAt` after a completed handoff (`useChatTurnExecution.ts`):
- * the message is positioned after the handoff row, including when the server
- * clock is ahead of this one.
- */
-export function resolveSendCreatedAtAfterProviderHandoff(input: {
-  readonly thread: Pick<Thread, "activities"> | undefined;
-  readonly messageCreatedAt: string;
-  readonly nowMs: number;
-}): string {
-  const handoffCreatedAt = input.thread?.activities.findLast(
-    (activity) => activity.kind === "provider.handoff",
-  )?.createdAt;
-  return new Date(
-    Math.max(input.nowMs, Date.parse(handoffCreatedAt ?? input.messageCreatedAt) + 1),
-  ).toISOString();
 }

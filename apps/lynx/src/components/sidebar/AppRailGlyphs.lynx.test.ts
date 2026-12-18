@@ -12,10 +12,13 @@ const upstreamRail = readFileSync(
 );
 const railSource = readFileSync(new URL("./AppRail.lynx.tsx", import.meta.url), "utf8");
 
-/** `{ id: [idle, active] }` from upstream's `RAIL_HUGEICON_GLYPHS` table. */
+/**
+ * `{ id: [idle, active] }` from upstream's `RAIL_SINGLE_GLYPHS` table (`RAIL_HUGEICON_GLYPHS`
+ * before v2.0.0). Mates is left out: its glyph is SynMate's own mark, and Lynx has no Mates.
+ */
 function upstreamHugeiconGlyphs(): Record<string, readonly [string, string]> {
-  const table = /const RAIL_HUGEICON_GLYPHS[^=]*=\s*\{([\s\S]*?)\n\};/.exec(upstreamRail)?.[1];
-  if (!table) throw new Error("RAIL_HUGEICON_GLYPHS not found in upstream's AppRail.tsx");
+  const table = /const RAIL_SINGLE_GLYPHS[^=]*=\s*\{([\s\S]*?)\n\};/.exec(upstreamRail)?.[1];
+  if (!table) throw new Error("RAIL_SINGLE_GLYPHS not found in upstream's AppRail.tsx");
   const glyphs: Record<string, readonly [string, string]> = {};
   for (const [, id, icon] of table.matchAll(/(\w+): sameGlyphs\((\w+)\)/g)) {
     glyphs[id!] = [icon!, icon!];
@@ -23,6 +26,8 @@ function upstreamHugeiconGlyphs(): Record<string, readonly [string, string]> {
   for (const [, id, idle, active] of table.matchAll(/(\w+): \{ idle: (\w+), active: (\w+) \}/g)) {
     glyphs[id!] = [idle!, active!];
   }
+  expect(glyphs.mates).toEqual(["MatesMarkIcon", "MatesMarkIcon"]);
+  delete glyphs.mates;
   return glyphs;
 }
 
@@ -54,10 +59,10 @@ describe("app rail glyphs", () => {
   it("draws them from upstream's paths, not the Tabler stand-ins", () => {
     expect(railSource).not.toContain('"../../lib/icons.lynx"');
     expect(railSource).not.toContain("PullRequestCompareIcon");
-    // Home07Icon's roof, and the solid hub: upstream's own drawings and options.
+    // Home07Icon's roof, and the hub's stroke glyph (upstream v1.0.4 dropped its solid
+    // active twin): upstream's own drawings and options.
     expect(HUGEICON_SVG.HomeIcon).toContain('stroke-width="1.5"');
     expect(HUGEICON_SVG.HomeIcon).toContain('viewBox="0 0 24 24"');
-    expect(HUGEICON_SVG.HubActiveIcon).toContain('fill="currentColor"');
     expect(HUGEICON_SVG.HubIcon).toContain('fill="none"');
     expect(hugeiconSvg("HomeIcon", 2)).toContain('stroke-width="2"');
     expect(hugeiconSvg("HomeIcon", 2)).not.toContain('stroke-width="1.5"');

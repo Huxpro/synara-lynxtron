@@ -207,7 +207,7 @@ function createLynxIcon(content: string): LynxIcon {
       <svg
         className={className}
         content={resolvedContent}
-        accessibility-element={accessibilityLabel ? true : false}
+        accessibility-element={Boolean(accessibilityLabel)}
         accessibility-label={accessibilityLabel}
         accessibility-trait={accessibilityLabel ? "image" : undefined}
         style={{

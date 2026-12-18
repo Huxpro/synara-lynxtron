@@ -1,12 +1,10 @@
-// Purpose: Scores sidebar palette results for actions, themes, projects, and chat threads.
-// Scoring stays local and deterministic so the palette can rank title hits above
-// message-content hits while still surfacing a useful snippet for chat matches.
-// Server message hits cover threads whose messages this client has not loaded.
 import type { ComponentType } from "react";
 
 import type { ProviderKind } from "@synara/contracts";
 import { basenameOfPath } from "../file-icons";
 import type { ProjectAppearance } from "../lib/projectAppearance";
+import type { WorkspaceSession } from "../lib/hosts/workspaceSessions";
+import { isSidebarThreadVisible } from "../storeSelectors";
 import type { ThemeMode, ThemeVariant } from "../theme/theme.logic";
 
 export interface SidebarSearchAction {
@@ -15,16 +13,10 @@ export interface SidebarSearchAction {
   description: string;
   keywords?: readonly string[];
   shortcutLabel?: string | null;
-  /** Context shown beside the command, such as the owning Settings section. */
   metaLabel?: string;
-  /** Dynamic actions (e.g. "Switch to <space>") execute this instead of a wired-up prop. */
   run?: () => void;
-  /** Overrides the id-keyed icon map for actions whose glyph is data (a space's icon). */
   icon?: ComponentType<{ className?: string }>;
-  /**
-   * Type-to-jump targets (one per space) only appear once the user types; listing them
-   * all in the empty palette would push threads and projects below the fold.
-   */
+  /** Type-to-jump targets only appear once the user types; listing them all in the empty palette would push threads and projects below the fold. */
   requiresQuery?: boolean;
 }
 
@@ -40,6 +32,12 @@ export interface SidebarSearchTheme {
   isActive: boolean;
 }
 
+export interface SidebarSearchHost {
+  environmentId: string;
+  name: string;
+  unavailable?: boolean;
+}
+
 export interface SidebarSearchProject {
   id: string;
   name: string;
@@ -51,6 +49,7 @@ export interface SidebarSearchProject {
   spaceName: string;
   createdAt?: string | undefined;
   updatedAt?: string | undefined;
+  host?: SidebarSearchHost;
 }
 
 export interface SidebarSearchProjectMatch {
@@ -68,12 +67,12 @@ export interface SidebarSearchThread {
   provider: ProviderKind;
   createdAt: string;
   updatedAt?: string | undefined;
+  host?: SidebarSearchHost;
   messages: readonly {
     text: string;
   }[];
 }
 
-/** Field-wise equality so a rebuilt search thread list can keep its previous identity. */
 export function areSidebarSearchThreadListsEqual(
   previous: readonly SidebarSearchThread[],
   next: readonly SidebarSearchThread[],
@@ -93,6 +92,9 @@ export function areSidebarSearchThreadListsEqual(
       left.provider !== right.provider ||
       left.createdAt !== right.createdAt ||
       left.updatedAt !== right.updatedAt ||
+      left.host?.environmentId !== right.host?.environmentId ||
+      left.host?.name !== right.host?.name ||
+      left.host?.unavailable !== right.host?.unavailable ||
       left.messages !== right.messages
     ) {
       return false;
@@ -101,7 +103,6 @@ export function areSidebarSearchThreadListsEqual(
   return true;
 }
 
-/** Server-side message hit for a thread whose messages may not be loaded on this client. */
 export interface SidebarSearchServerThreadMatch {
   excerpt: string;
   matchCount: number;
@@ -110,9 +111,68 @@ export interface SidebarSearchServerThreadMatch {
 export interface SidebarSearchThreadMatch {
   id: string;
   thread: SidebarSearchThread;
-  matchKind: "message" | "project" | "title";
+  matchKind: "message" | "project" | "title" | "host";
   snippet: string | null;
   messageMatchCount: number;
+}
+
+const EMPTY_REMOTE_MESSAGES: SidebarSearchThread["messages"] = [];
+
+export function workspaceSidebarSearch(sessions: readonly WorkspaceSession[]): {
+  projects: SidebarSearchProject[];
+  threads: SidebarSearchThread[];
+} {
+  const projects: SidebarSearchProject[] = [];
+  const threads: SidebarSearchThread[] = [];
+  for (const session of sessions) {
+    const host: SidebarSearchHost = {
+      environmentId: session.host.executionScope.environmentId,
+      name: session.host.hostName,
+      unavailable: session.summary?.state !== "open" || !session.navigation || !!session.error,
+    };
+    const projectById = new Map(
+      (session.summary?.projects ?? []).map((project) => [project.id, project]),
+    );
+    for (const project of projectById.values()) {
+      projects.push({
+        id: project.id,
+        name: project.name,
+        remoteName: project.name,
+        folderName: basenameOfPath(project.cwd),
+        localName: null,
+        appearance: project.appearance ?? null,
+        cwd: project.cwd,
+        spaceName: project.section === "projects" ? "" : "Global",
+        createdAt: project.createdAt,
+        updatedAt: project.updatedAt,
+        host,
+      });
+    }
+    for (const thread of session.summary?.threads ?? []) {
+      const project = projectById.get(thread.projectId);
+      if (
+        !project ||
+        thread.parentThreadId ||
+        thread.archivedAt != null ||
+        !isSidebarThreadVisible(thread)
+      )
+        continue;
+      threads.push({
+        id: thread.id,
+        title: thread.title,
+        projectId: thread.projectId,
+        projectName: project.name,
+        projectRemoteName: project.name,
+        spaceName: project.section === "projects" ? "" : "Global",
+        provider: thread.modelSelection.provider,
+        createdAt: thread.createdAt,
+        updatedAt: thread.updatedAt,
+        host,
+        messages: EMPTY_REMOTE_MESSAGES,
+      });
+    }
+  }
+  return { projects, threads };
 }
 
 function normalizeText(value: string): string {
@@ -274,6 +334,7 @@ function scoreProject(project: SidebarSearchProject, query: string): number | nu
   const cwd = normalizeText(project.cwd);
   const folder = normalizeText(project.folderName || basenameOfPath(project.cwd));
   const spaceName = normalizeText(project.spaceName);
+  const hostName = normalizeText(project.host?.name ?? "");
 
   if (name === query) return 150;
   if (remoteName === query) return 150;
@@ -287,6 +348,7 @@ function scoreProject(project: SidebarSearchProject, query: string): number | nu
   if (spaceName === query) return 90;
   if (cwd.includes(query)) return 70;
   if (spaceName.includes(query)) return 60;
+  if (hostName.includes(query)) return 55;
   return null;
 }
 
@@ -347,7 +409,7 @@ export function matchSidebarSearchProjects(
 
   return projects
     .map((project) => ({
-      id: `project:${project.id}`,
+      id: `project:${JSON.stringify([project.host?.environmentId ?? null, project.id])}`,
       project,
       score: scoreProject(project, normalizedQuery),
       recency: Date.parse(project.updatedAt ?? project.createdAt ?? "") || 0,
@@ -362,11 +424,7 @@ export function matchSidebarSearchProjects(
     .map(({ id, project }) => ({ id, project }));
 }
 
-/**
- * Indexes server hits by thread. While a newer query is still in flight, the
- * previous response only keeps hits whose excerpt matches the current query,
- * so stale results never surface a thread the current query does not match.
- */
+/** While a newer query is in flight, keep only previous hits whose excerpt matches the current query so stale results never surface. */
 export function buildSidebarSearchServerThreadMatches(
   result:
     | {
@@ -392,8 +450,7 @@ export function buildSidebarSearchServerThreadMatches(
   return serverMatches;
 }
 
-// A server hit matched every query token somewhere in the message; its excerpt
-// may not contain them all, so it still ranks as the weakest message match.
+// A server hit matched every token somewhere in the message but its excerpt may not, so it ranks as the weakest message match.
 const SERVER_MESSAGE_MATCH_SCORE = 132;
 
 function resolveMessageMatch(
@@ -430,7 +487,7 @@ export function matchSidebarSearchThreads(
   if (!normalizedQuery) {
     return threads
       .map((thread) => ({
-        id: `thread:${thread.id}`,
+        id: `thread:${JSON.stringify([thread.host?.environmentId ?? null, thread.id])}`,
         thread,
         matchKind: "title" as const,
         snippet: null,
@@ -454,11 +511,12 @@ export function matchSidebarSearchThreads(
       const projectName = normalizeText(thread.projectName);
       const projectRemoteName = normalizeText(thread.projectRemoteName);
       const spaceName = normalizeText(thread.spaceName);
+      const hostName = normalizeText(thread.host?.name ?? "");
       const messageMatch = resolveMessageMatch(
         thread,
         normalizedQuery,
         queryTokens,
-        serverMatches?.get(thread.id),
+        thread.host ? undefined : serverMatches?.get(thread.id),
       );
       let score: number | null = null;
       let matchKind: SidebarSearchThreadMatch["matchKind"] = "title";
@@ -492,10 +550,13 @@ export function matchSidebarSearchThreads(
       } else if (spaceName.includes(normalizedQuery)) {
         score = 55;
         matchKind = "project";
+      } else if (hostName.includes(normalizedQuery)) {
+        score = 50;
+        matchKind = "host";
       }
 
       return {
-        id: `thread:${thread.id}`,
+        id: `thread:${JSON.stringify([thread.host?.environmentId ?? null, thread.id])}`,
         thread,
         index,
         score,

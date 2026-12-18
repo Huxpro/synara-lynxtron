@@ -1,8 +1,3 @@
-// FILE: providerModelOptions.test.ts
-// Purpose: Verifies provider-aware model-name formatting for picker and composer labels.
-// Layer: Web unit tests
-// Depends on: providerModelOptions shared formatting helpers.
-
 import { MODEL_OPTIONS_BY_PROVIDER } from "@synara/contracts";
 import { describe, expect, it } from "vitest";
 import { getAppModelOptions } from "./appSettings";
@@ -11,6 +6,7 @@ import {
   buildModelSelection,
   buildNextProviderOptions,
   formatProviderModelOptionName,
+  getOmpModelSelectionIssue,
   groupProviderModelOptionsWithFavorites,
   mergeDynamicModelOptions,
   providerModelCostMultiplierLabel,
@@ -35,27 +31,42 @@ describe("Antigravity model options", () => {
   });
 });
 describe("OMP model options", () => {
-  it("builds an OMP model selection carrying a max thinking level", () => {
+  it("keeps a concrete role-era selection's thinking options and account identity", () => {
     expect(
-      buildModelSelection("omp", "anthropic/claude-sonnet-4", { thinkingLevel: "max" }),
+      buildModelSelection(
+        "omp",
+        "upstream/catalog-model",
+        { thinkingLevel: "high" },
+        {
+          instanceId: "omp_work",
+        },
+      ),
     ).toEqual({
       provider: "omp",
-      model: "anthropic/claude-sonnet-4",
-      options: { thinkingLevel: "max" },
+      instanceId: "omp_work",
+      model: "upstream/catalog-model",
+      options: { thinkingLevel: "high" },
     });
   });
 
-  it("builds an OMP model selection without options when none are provided", () => {
-    expect(buildModelSelection("omp", "anthropic/claude-sonnet-4")).toEqual({
-      provider: "omp",
-      model: "anthropic/claude-sonnet-4",
-    });
+  it("requires selection for obsolete role keys, not catalog or custom real selectors", () => {
+    expect(getOmpModelSelectionIssue(" role:smol ", [])).toContain("Choose an OMP model");
+    expect(
+      getOmpModelSelectionIssue("role:smol", [{ slug: "role:smol", isCustom: true }]),
+    ).toContain("Choose an OMP model");
+    expect(getOmpModelSelectionIssue("role:real-model", [{ slug: "role:real-model" }])).toBeNull();
+    for (const selector of [
+      "opaque-custom-selector",
+      "provider/router:max",
+      "provider/role:literal",
+      "@smol",
+      "pi/slow",
+    ]) {
+      expect(getOmpModelSelectionIssue(selector, [])).toBeNull();
+    }
   });
 
   it("strips the upstream provider prefix from OMP slugs in display names", () => {
-    // omp sits in the slug-prefix condition alongside pi/opencode/kilo, so the
-    // "anthropic/" prefix must be stripped; regressing omp out of that condition
-    // would leave the slash in the display name.
     const name = formatProviderModelOptionName({
       provider: "omp",
       slug: "anthropic/claude-sonnet-4",
@@ -335,7 +346,6 @@ describe("mergeDynamicModelOptions", () => {
     ]);
   });
 
-  // Claude Code 2.1.280's supportedModels() payload, captured from the live CLI.
   const LIVE_CLAUDE_DISCOVERY = [
     { slug: "default", resolvedModel: "claude-opus-5-5[1m]", name: "Default (recommended)" },
     { slug: "opus[1m]", resolvedModel: "claude-opus-5-5[1m]", name: "Opus (1M context)" },
@@ -368,7 +378,8 @@ describe("mergeDynamicModelOptions", () => {
       ),
     }).map((option) => ({ slug: option.slug, name: option.name }));
 
-    expect(options.slice(0, 5)).toEqual([
+    expect(options.slice(0, 6)).toEqual([
+      { slug: "claude-fable-5-2", name: "Claude Fable 5.2" },
       { slug: "claude-fable-5-1", name: "Claude Fable 5.1" },
       { slug: "claude-fable-5", name: "Claude Fable 5" },
       { slug: "claude-opus-6", name: "Claude Opus 6" },
@@ -376,6 +387,25 @@ describe("mergeDynamicModelOptions", () => {
       { slug: "claude-opus-5", name: "Claude Opus 5" },
     ]);
     expect(options).toHaveLength(MODEL_OPTIONS_BY_PROVIDER.claudeAgent.length + 1);
+  });
+
+  it("records the bare aliases Claude Code resolved to each model", () => {
+    const options = mergeDynamicModelOptions({
+      provider: "claudeAgent",
+      staticOptions: getAppModelOptions("claudeAgent", []),
+      dynamicModels: [
+        { slug: "claude-fable-5-3", resolvedModel: "claude-fable-5-3", name: "Fable 5.3" },
+        { slug: "fable", resolvedModel: "claude-fable-5-3", name: "Fable 5.3" },
+        { slug: "opus[1m]", resolvedModel: "claude-opus-5-5[1m]", name: "Opus (1M context)" },
+        { slug: "sonnet", resolvedModel: "claude-sonnet-5", name: "Sonnet" },
+      ],
+    });
+    const bySlug = new Map(options.map((option) => [option.slug, option]));
+
+    expect(bySlug.get("claude-fable-5-3")?.aliases).toEqual(["fable"]);
+    expect(bySlug.get("claude-sonnet-5")?.aliases).toEqual(["sonnet"]);
+    expect(bySlug.get("claude-opus-5-5")?.aliases).toBeUndefined();
+    expect(bySlug.get("claude-sonnet-5-5")?.aliases).toBeUndefined();
   });
 
   it("normalizes Devin family labels to canonical brand casing", () => {

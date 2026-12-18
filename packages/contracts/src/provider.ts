@@ -4,7 +4,9 @@ import {
   ApprovalRequestId,
   EventId,
   IsoDateTime,
+  ProjectId,
   ProviderItemId,
+  RuntimeTaskId,
   ThreadId,
   TurnId,
 } from "./baseSchemas";
@@ -44,11 +46,23 @@ export const ProviderSession = Schema.Struct({
   threadId: ThreadId,
   resumeCursor: Schema.optional(Schema.Unknown),
   activeTurnId: Schema.optional(TurnId),
+  /** Launch preference, even when the native CLI defers to its own configuration. */
+  backgroundCompactionEnabled: Schema.optional(Schema.Boolean),
+  supportsNativeTurnSteering: Schema.optional(Schema.Boolean),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   lastError: Schema.optional(TrimmedNonEmptyString),
 });
 export type ProviderSession = typeof ProviderSession.Type;
+
+export const ProviderTaskReconciliation = Schema.Struct({
+  interactionMode: Schema.optional(ProviderInteractionMode),
+  taskId: RuntimeTaskId,
+  turnId: Schema.optional(TurnId),
+  toolUseId: Schema.optional(TrimmedNonEmptyString),
+  parentAgentId: Schema.optional(TrimmedNonEmptyString),
+});
+export type ProviderTaskReconciliation = typeof ProviderTaskReconciliation.Type;
 
 export const ProviderSessionStartInput = Schema.Struct({
   threadId: ThreadId,
@@ -56,26 +70,15 @@ export const ProviderSessionStartInput = Schema.Struct({
   lifecycleGeneration: Schema.optional(TrimmedNonEmptyString),
   providerInstanceId: Schema.optional(ProviderInstanceId),
   cwd: Schema.optional(TrimmedNonEmptyString),
-  /**
-   * Extra folders of a multi-folder project the session may read and write besides `cwd`.
-   * Only providers that can grant them natively (Codex, Claude) receive this.
-   */
   additionalDirectories: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   modelSelection: Schema.optional(ModelSelection),
   resumeCursor: Schema.optional(Schema.Unknown),
+  pendingTaskReconciliations: Schema.optional(Schema.Array(ProviderTaskReconciliation)),
   forkSourceResumeCursor: Schema.optional(Schema.Unknown),
   approvalPolicy: Schema.optional(ProviderApprovalPolicy),
   sandboxMode: Schema.optional(ProviderSandboxMode),
   providerOptions: Schema.optional(ProviderStartOptions),
-  /** Explicit per-thread provisioning for the Linux computer MCP tools. */
   enableComputerControl: Schema.optional(Schema.Boolean),
-  /**
-   * Pre-approve the Synara group/gateway MCP tools (`mcp__synara__*`,
-   * `synara_*`) for this session even when the runtime mode would normally ask
-   * for approval. The gateway already authorizes them server-side; the
-   * interactive prompt only adds friction for trusted principals such as a
-   * group coordinator. File edits and shell commands still ask.
-   */
   autoApproveSynaraTools: Schema.optional(Schema.Boolean),
   runtimeMode: RuntimeMode,
 });
@@ -102,34 +105,17 @@ export const ProviderForkThreadInput = Schema.Struct({
   sourceThreadId: ThreadId,
   threadId: ThreadId,
   lifecycleGeneration: Schema.optional(TrimmedNonEmptyString),
-  /** External imports must pin a completed native transcript boundary. */
   requireCompletedSource: Schema.optional(Schema.Boolean),
-  /**
-   * Fork only the native history through the end of this source turn ("Fork
-   * from this turn"). Absent = the source's latest point. An adapter that
-   * cannot honor the boundary must not fork at the latest point instead; the
-   * caller then rebuilds the fork from its imported transcript.
-   */
+  /** An adapter that cannot honor the boundary must not fork at the latest point instead; the caller rebuilds from its transcript. */
   throughTurnId: Schema.optional(TurnId),
   providerInstanceId: Schema.optional(ProviderInstanceId),
   sourceResumeCursor: Schema.optional(Schema.Unknown),
   sourceCwd: Schema.optional(TrimmedNonEmptyString),
   cwd: Schema.optional(TrimmedNonEmptyString),
-  /** Extra folders of a multi-folder project; see `ProviderSessionStartInput`. */
   additionalDirectories: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   modelSelection: Schema.optional(ModelSelection),
   providerOptions: Schema.optional(ProviderStartOptions),
-  /**
-   * The computer-control fact a start would carry, so a fork leases the same
-   * gateway capabilities as its source instead of silently losing
-   * `computer:control` at the fork boundary.
-   */
   enableComputerControl: Schema.optional(Schema.Boolean),
-  /**
-   * Same hand-off as `enableComputerControl`: the gateway-approval fact a
-   * start would carry, so a fork leases the same pre-approved Synara tools as
-   * its source session.
-   */
   autoApproveSynaraTools: Schema.optional(Schema.Boolean),
   runtimeMode: RuntimeMode,
 });
@@ -196,6 +182,24 @@ export const ProviderCompactThreadInput = Schema.Struct({
   threadId: ThreadId,
 });
 export type ProviderCompactThreadInput = typeof ProviderCompactThreadInput.Type;
+
+export const ProviderPrewarmDraft = Schema.Struct({
+  projectId: ProjectId,
+  modelSelection: ModelSelection,
+  runtimeMode: RuntimeMode,
+});
+export type ProviderPrewarmDraft = typeof ProviderPrewarmDraft.Type;
+
+export const ProviderPrewarmThreadInput = Schema.Struct({
+  threadId: ThreadId,
+  draft: Schema.optional(Schema.NullOr(ProviderPrewarmDraft)),
+});
+export type ProviderPrewarmThreadInput = typeof ProviderPrewarmThreadInput.Type;
+
+export const ProviderPrewarmThreadResult = Schema.Struct({
+  started: Schema.Boolean,
+});
+export type ProviderPrewarmThreadResult = typeof ProviderPrewarmThreadResult.Type;
 
 export const ProviderRespondToRequestInput = Schema.Struct({
   threadId: ThreadId,

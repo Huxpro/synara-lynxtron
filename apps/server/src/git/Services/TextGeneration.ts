@@ -1,11 +1,3 @@
-/**
- * TextGeneration - Effect service contract for AI-generated Git content.
- *
- * Generates commit messages and pull request titles/bodies from repository
- * context prepared by Git services.
- *
- * @module TextGeneration
- */
 import { ServiceMap } from "effect";
 import type { Effect } from "effect";
 import type {
@@ -19,7 +11,6 @@ import type {
 
 import type { TextGenerationError } from "../Errors.ts";
 
-/** Server-owned writing preferences; repository examples are untrusted style references. */
 export interface SourceControlWritingPreferences {
   readonly style: SourceControlWritingStyle;
   readonly customInstructions: string;
@@ -34,20 +25,15 @@ export interface CommitMessageGenerationInput {
   stagedSummary: string;
   stagedPatch: string;
   codexHomePath?: string;
-  /** When true, the model also returns a semantic branch name for the change. */
   includeBranch?: boolean;
-  /** Model to use for generation. Uses the Git writing default if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
 export interface CommitMessageGenerationResult {
   subject: string;
   body: string;
-  /** Only present when `includeBranch` was set on the input. */
   branch?: string | undefined;
 }
 
@@ -59,14 +45,10 @@ export interface PrContentGenerationInput {
   commitSummary: string;
   diffSummary: string;
   diffPatch: string;
-  /** Optional repository pull request template to fill instead of the default body shape. */
   prTemplate?: string | undefined;
   codexHomePath?: string;
-  /** Model to use for generation. Uses the Git writing default if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -79,11 +61,8 @@ export interface DiffSummaryGenerationInput {
   cwd: string;
   patch: string;
   codexHomePath?: string;
-  /** Model to use for generation. Uses the Git writing default if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -95,11 +74,8 @@ export interface BranchNameGenerationInput {
   cwd: string;
   message: string;
   attachments?: ReadonlyArray<ChatAttachment> | undefined;
-  /** Model to use for generation. Uses the Git writing default if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -110,14 +86,11 @@ export interface BranchNameGenerationResult {
 export interface ThreadTitleGenerationInput {
   cwd: string;
   message: string;
-  /** Regenerate from durable conversation context instead of a single first-turn prompt. */
   context?: "conversation";
+  maxWords?: number;
   attachments?: ReadonlyArray<ChatAttachment> | undefined;
-  /** Model to use for generation. Uses the Git writing default if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -131,16 +104,26 @@ export interface ThreadRecapGenerationInput {
   newMaterial: string;
   currentState?: string | undefined;
   codexHomePath?: string;
-  /** Model to use for generation. Uses the Git writing default if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
 export interface ThreadRecapGenerationResult {
   recap: string;
+}
+
+export interface ComposerPredictionGenerationInput {
+  cwd: string;
+  conversation: string;
+  codexHomePath?: string;
+  model?: string;
+  modelSelection?: ModelSelection;
+  providerOptions?: ProviderStartOptions;
+}
+
+export interface ComposerPredictionGenerationResult {
+  suggestion: string | null;
 }
 
 export interface AutomationIntentGenerationInput {
@@ -149,11 +132,8 @@ export interface AutomationIntentGenerationInput {
   defaultMode?: AutomationMode;
   nowIso: string;
   codexHomePath?: string;
-  /** Model to use for generation. Uses the Git writing default if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -168,11 +148,8 @@ export interface AutomationCompletionEvaluationInput {
   runAssistantText: string;
   threadContext?: string | undefined;
   codexHomePath?: string;
-  /** Model to use for generation. Uses the Git writing default if not specified. */
   model?: string;
-  /** Optional provider-aware selection for providers that need more than a raw model slug. */
   modelSelection?: ModelSelection;
-  /** Optional provider startup overrides, such as custom binary paths or server URLs. */
   providerOptions?: ProviderStartOptions;
 }
 
@@ -203,6 +180,20 @@ export interface ProjectDigestGenerationResult {
   }>;
 }
 
+export interface MemoryNotesExtractionInput {
+  cwd: string;
+  messages: ReadonlyArray<string>;
+  memoryIndex: string;
+  codexHomePath?: string;
+  model?: string;
+  modelSelection?: ModelSelection;
+  providerOptions?: ProviderStartOptions;
+}
+
+export interface MemoryNotesExtractionResult {
+  notes: ReadonlyArray<{ title: string; note: string; quote: string }>;
+}
+
 export type TextGenerationOperation =
   | "generateCommitMessage"
   | "generatePrContent"
@@ -210,117 +201,82 @@ export type TextGenerationOperation =
   | "generateBranchName"
   | "generateThreadTitle"
   | "generateThreadRecap"
+  | "generateComposerPrediction"
   | "generateProjectDigest"
   | "generateAutomationIntent"
-  | "evaluateAutomationCompletion";
+  | "evaluateAutomationCompletion"
+  | "extractMemoryNotes";
 
-/**
- * TextGenerationShape - Service API for AI-generated Git and thread text.
- */
 export interface TextGenerationShape {
-  /**
-   * Generate a commit message from staged change context.
-   */
   readonly generateCommitMessage: (
     input: CommitMessageGenerationInput,
   ) => Effect.Effect<CommitMessageGenerationResult, TextGenerationError>;
 
-  /**
-   * Generate pull request title/body from branch and diff context.
-   */
   readonly generatePrContent: (
     input: PrContentGenerationInput,
   ) => Effect.Effect<PrContentGenerationResult, TextGenerationError>;
 
-  /**
-   * Generate a GitHub-style markdown summary for an existing diff patch.
-   */
   readonly generateDiffSummary: (
     input: DiffSummaryGenerationInput,
   ) => Effect.Effect<DiffSummaryGenerationResult, TextGenerationError>;
 
-  /**
-   * Generate a concise branch name from a user message.
-   */
   readonly generateBranchName: (
     input: BranchNameGenerationInput,
   ) => Effect.Effect<BranchNameGenerationResult, TextGenerationError>;
 
-  /**
-   * Generate a concise chat-thread title from the first user message.
-   */
   readonly generateThreadTitle: (
     input: ThreadTitleGenerationInput,
   ) => Effect.Effect<ThreadTitleGenerationResult, TextGenerationError>;
 
-  /**
-   * Generate a compact chat recap for the UI side panel.
-   */
   readonly generateThreadRecap: (
     input: ThreadRecapGenerationInput,
   ) => Effect.Effect<ThreadRecapGenerationResult, TextGenerationError>;
+
+  readonly generateComposerPrediction: (
+    input: ComposerPredictionGenerationInput,
+  ) => Effect.Effect<ComposerPredictionGenerationResult, TextGenerationError>;
   readonly generateProjectDigest: (
     input: ProjectDigestGenerationInput,
   ) => Effect.Effect<ProjectDigestGenerationResult, TextGenerationError>;
 
-  /**
-   * Convert a composer automation invocation into a structured creation intent.
-   */
   readonly generateAutomationIntent: (
     input: AutomationIntentGenerationInput,
   ) => Effect.Effect<AutomationIntentGenerationResult, TextGenerationError>;
 
-  /**
-   * Decide whether a completed heartbeat run satisfies its saved stop clause.
-   */
   readonly evaluateAutomationCompletion: (
     input: AutomationCompletionEvaluationInput,
   ) => Effect.Effect<AutomationCompletionEvaluationResult, TextGenerationError>;
+
+  readonly extractMemoryNotes: (
+    input: MemoryNotesExtractionInput,
+  ) => Effect.Effect<MemoryNotesExtractionResult, TextGenerationError>;
 }
 
-/**
- * CodexTextGeneration - Provider-specific Codex implementation for git text generation.
- */
 export class CodexTextGeneration extends ServiceMap.Service<
   CodexTextGeneration,
   TextGenerationShape
 >()("synara/git/Services/TextGeneration/CodexTextGeneration") {}
 
-/**
- * ClaudeTextGeneration - Provider-specific Claude implementation for git text generation.
- */
 export class ClaudeTextGeneration extends ServiceMap.Service<
   ClaudeTextGeneration,
   TextGenerationShape
 >()("synara/git/Services/TextGeneration/ClaudeTextGeneration") {}
 
-/**
- * OpenCodeTextGeneration - Provider-specific OpenCode implementation for git text generation.
- */
 export class OpenCodeTextGeneration extends ServiceMap.Service<
   OpenCodeTextGeneration,
   TextGenerationShape
 >()("synara/git/Services/TextGeneration/OpenCodeTextGeneration") {}
 
-/**
- * CursorTextGeneration - Provider-specific Cursor implementation for git text generation.
- */
 export class CursorTextGeneration extends ServiceMap.Service<
   CursorTextGeneration,
   TextGenerationShape
 >()("synara/git/Services/TextGeneration/CursorTextGeneration") {}
 
-/**
- * DroidTextGeneration - Provider-specific Droid implementation for git text generation.
- */
 export class DroidTextGeneration extends ServiceMap.Service<
   DroidTextGeneration,
   TextGenerationShape
 >()("synara/git/Services/TextGeneration/DroidTextGeneration") {}
 
-/**
- * TextGeneration - Service tag for commit and PR text generation.
- */
 export class TextGeneration extends ServiceMap.Service<TextGeneration, TextGenerationShape>()(
   "synara/git/Services/TextGeneration",
 ) {}

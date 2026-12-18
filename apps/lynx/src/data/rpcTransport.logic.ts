@@ -276,6 +276,9 @@ export function createRpcSocketManager(input: {
     return pending;
   };
 
+  // `extends unknown` keeps the Lynx transform, which parses this file as TSX, from reading
+  // `<A>` as a JSX tag.
+  // oxlint-disable-next-line typescript/no-unnecessary-type-constraint
   const requestOnSocket = <A extends unknown>(
     socket: RpcTransportSocket,
     tag: string,

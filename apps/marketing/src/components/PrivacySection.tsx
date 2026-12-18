@@ -1,8 +1,3 @@
-// FILE: PrivacySection.tsx
-// Purpose: Homepage trust block describing the local workspace boundary and
-//          the provider boundary without implying that provider sessions stay local.
-// Layer: Marketing UI section
-
 import Link from "next/link";
 import {
   LuArrowRight,
@@ -35,13 +30,13 @@ const pillars = [
     Icon: LuShieldCheck,
     title: "No Synara account is required",
     description:
-      "Install the desktop app and use the provider accounts already configured on your machine. Remote access remains an explicit, self-hosted capability.",
+      "Install the desktop app and use the provider accounts already configured on your machine. Optional account features and managed connections use our account services.",
   },
   {
     Icon: LuEyeOff,
-    title: "Anonymous analytics are opt-in",
+    title: "Analytics choices stay with each installation",
     description:
-      "Optional usage analytics are disabled by default and are designed not to include source code, prompts, or conversation history.",
+      "Product analytics exclude code, prompts and chats. Stable after 1.6.5, Remote from .18 and iPhone/iPad from build 139 default on with an off switch. Random analytics IDs are separate from login and billing. Only Remote sends crash diagnostics, under the same switch.",
   },
 ];
 

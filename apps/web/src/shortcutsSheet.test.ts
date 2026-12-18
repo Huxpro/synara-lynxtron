@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import { STATIC_KEYBINDING_COMMANDS } from "@synara/contracts";
 
-import { buildShortcutSheetSections, listShortcutEditorDefinitions } from "./shortcutsSheet";
+import {
+  buildShortcutSheetSections,
+  listShortcutEditorDefinitions,
+  shortcutSheetCommandLabel,
+} from "./shortcutsSheet";
 import type { ProjectScript } from "./types";
 
 const PROJECT_SCRIPTS: ProjectScript[] = [
@@ -27,6 +31,7 @@ describe("buildShortcutSheetSections", () => {
       ["thread.archive", "Archive thread", "⌥⇧⌘A"],
       ["thread.snooze", "Snooze thread", "⌥⇧⌘S"],
       ["thread.markUnread", "Mark thread unread", "⌥⇧⌘U"],
+      ["chat.attention.next", "Next chat needing attention", "⌥⌘A"],
     ] as const) {
       expect(entries.find((entry) => entry.command === command)).toMatchObject({
         label,
@@ -152,12 +157,48 @@ describe("buildShortcutSheetSections", () => {
       ),
     ).toBe(true);
     expect(
-      sections[0]?.entries.some(
-        (entry) => entry.id === "editor.file.save" && entry.label === "Save file",
+      sections.some((section) =>
+        section.entries.some(
+          (entry) => entry.id === "editor.file.save" && entry.label === "Save file",
+        ),
       ),
     ).toBe(true);
     expect(sections[1]?.title).toBe("In workspace mode");
     expect(sections[2]?.entries[0]?.shortcutLabel).toBe("⌘R");
+  });
+
+  it("groups the shipped code editor shortcuts in their own section", () => {
+    const sections = buildShortcutSheetSections({
+      keybindings: [],
+      projectScripts: [],
+      platform: "MacIntel",
+      context: { terminalFocus: false, terminalOpen: false, terminalWorkspaceOpen: false },
+    });
+
+    const editorSection = sections.find((section) => section.id === "code-editor");
+    expect(editorSection?.title).toBe("Code editor");
+    expect(
+      editorSection?.entries.map((entry) => [entry.command, entry.label, entry.shortcutLabel]),
+    ).toEqual([
+      ["editor.file.save", "Save file", "⌘S"],
+      ["editor.commands", "Editor commands", "F1"],
+      ["editor.rename", "Rename symbol", "F2"],
+      ["editor.goToDefinition", "Go to definition", "F12"],
+      ["editor.findReferences", "Find references", "⇧F12"],
+      ["editor.quickFix", "Quick fix", "⌘."],
+      ["editor.debug.start", "Start or continue debugging", "F5"],
+      ["editor.debug.stop", "Stop debugging", "⇧F5"],
+      ["editor.debug.toggleBreakpoint", "Toggle breakpoint", "F9"],
+      ["editor.debug.stepOver", "Step over", "F10"],
+      ["editor.debug.stepInto", "Step into", "F11"],
+      ["editor.debug.stepOut", "Step out", "⇧F11"],
+    ]);
+    expect(
+      sections
+        .filter((section) => section.id !== "code-editor")
+        .flatMap((section) => section.entries)
+        .some((entry) => editorSection?.entries.some((editor) => editor.id === entry.id)),
+    ).toBe(false);
   });
 
   it("separates macOS workspace tabs from thread jumps while the workspace is open", () => {
@@ -244,9 +285,18 @@ describe("buildShortcutSheetSections", () => {
   });
 });
 
+const build = (canvas: boolean, platform: string) =>
+  buildShortcutSheetSections({
+    keybindings: [],
+    projectScripts: [],
+    platform,
+    context: { terminalFocus: false, terminalOpen: false, terminalWorkspaceOpen: false },
+    canvas,
+  });
+
 describe("listShortcutEditorDefinitions", () => {
   it("shows a friendly label instead of the raw command id for every built-in command", () => {
-    const unlabeledCommands = listShortcutEditorDefinitions()
+    const unlabeledCommands = listShortcutEditorDefinitions({ quickChat: true })
       .filter(
         (definition) =>
           definition.label === definition.commands[0] ||
@@ -258,7 +308,9 @@ describe("listShortcutEditorDefinitions", () => {
   });
 
   it("lists every active built-in command exactly once", () => {
-    const listed = listShortcutEditorDefinitions().flatMap((definition) => definition.commands);
+    const listed = listShortcutEditorDefinitions({ quickChat: true }).flatMap(
+      (definition) => definition.commands,
+    );
 
     expect(listed.toSorted()).toEqual(
       STATIC_KEYBINDING_COMMANDS.filter(
@@ -268,14 +320,57 @@ describe("listShortcutEditorDefinitions", () => {
     expect(listed.some((command) => command.startsWith("terminal.split"))).toBe(false);
   });
 
+  it("lists the quick chat shortcut only where the desktop can register it", () => {
+    const commandsOf = (quickChat: boolean) =>
+      listShortcutEditorDefinitions({ quickChat }).flatMap((definition) => definition.commands);
+
+    expect(commandsOf(true)).toContain("quickChat.toggle");
+    expect(commandsOf(false)).not.toContain("quickChat.toggle");
+    expect(shortcutSheetCommandLabel("quickChat.toggle")).toBe("Quick chat");
+  });
+
   it("gives each numbered family one member per number key", () => {
     const families = listShortcutEditorDefinitions().filter((definition) => definition.members);
 
-    expect(families.map((family) => family.id)).toEqual(["thread.jump", "space.jump"]);
+    expect(families.map((family) => family.id)).toEqual([
+      "thread.jump",
+      "space.jump",
+      "threadTab.jump",
+    ]);
     for (const family of families) {
       expect(family.members?.map((member) => member.commands)).toEqual(
         family.commands.map((command) => [command]),
       );
     }
+  });
+
+  it("adds a Canvas section built from the canvas key rules, only when the canvas is on", () => {
+    expect(build(false, "MacIntel").some((section) => section.id === "canvas")).toBe(false);
+    expect(
+      buildShortcutSheetSections({
+        keybindings: [],
+        projectScripts: [],
+        platform: "MacIntel",
+        context: { terminalFocus: false, terminalOpen: false, terminalWorkspaceOpen: false },
+      }).some((section) => section.id === "canvas"),
+    ).toBe(false);
+
+    const mac = build(true, "MacIntel").find((section) => section.id === "canvas");
+    expect(mac).toMatchObject({ title: "Synara Design", tone: "muted" });
+    const macLabels = new Map(mac!.entries.map((entry) => [entry.label, entry.shortcutLabel]));
+    expect(macLabels.get("Strikethrough")).toBe("⇧⌘X");
+    expect(macLabels.get("Deselect")).toBe("⇧Esc");
+    expect(macLabels.get("Hug the content")).toBe("⌥⇧⌘R");
+    expect(macLabels.get("Distribute horizontally")).toBe("⌃⌥H");
+    expect(macLabels.get("Resize the selection")).toBe("⌘Right");
+    expect(mac!.entries.every((entry) => !entry.label.startsWith("workspace:"))).toBe(true);
+    expect(new Set(mac!.entries.map((entry) => entry.id)).size).toBe(mac!.entries.length);
+
+    const windows = build(true, "Win32").find((section) => section.id === "canvas")!;
+    const windowsLabels = new Map(
+      windows.entries.map((entry) => [entry.label, entry.shortcutLabel]),
+    );
+    expect(windowsLabels.get("Strikethrough")).toBe("Ctrl+Shift+X");
+    expect(windowsLabels.has("Distribute horizontally")).toBe(false);
   });
 });

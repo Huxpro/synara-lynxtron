@@ -6,5 +6,5 @@ export const USER_CONTEXT_SCOPE_ICONS = {
   comments: "ChatBubbleIcon",
   checks: "CircleAlertIcon",
   conflicts: "GitMergeConflictIcon",
-  everything: "HammerIcon",
+  everything: "ToolGroupMixedIcon",
 } as const;

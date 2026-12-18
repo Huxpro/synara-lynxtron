@@ -1,13 +1,12 @@
-// FILE: backendStartupBlock.ts
-// Purpose: Classifies expected backend startup blocks that need user action, not crash retries.
-
 import { StringDecoder } from "node:string_decoder";
 
 import {
   MIGRATION_DIVERGENCE_CONSENT_REQUIRED_PREFIX,
   MIGRATION_SCHEMA_TOO_NEW_BLOCK_PREFIX,
+  parseMigrationBackupSpaceStartupBlock,
   parseMigrationDivergenceConsentChallenge,
   parseMigrationSchemaTooNewStartupBlock,
+  type MigrationBackupSpaceStartupBlock,
   type MigrationDivergenceConsentChallenge,
   type MigrationSchemaTooNewStartupBlock,
 } from "@synara/shared/migrationRecovery";
@@ -40,23 +39,36 @@ export type BackendStartupBlock =
     }
   | {
       readonly kind: "migration-startup-block-invalid";
+    }
+  | {
+      readonly kind: "migration-backup-space";
+      readonly block: MigrationBackupSpaceStartupBlock;
     };
 
 export class BackendStartupBlockDetector {
   private output = "";
   private block: BackendStartupBlock | null = null;
+  private frozen: { readonly result: BackendStartupBlock | null } | null = null;
   private readonly decoders = {
     stdout: new StringDecoder("utf8"),
     stderr: new StringDecoder("utf8"),
   };
 
   push(chunk: unknown, source: "stdout" | "stderr" = "stdout"): void {
+    if (this.frozen) return;
     const text = Buffer.isBuffer(chunk) ? this.decoders[source].write(chunk) : String(chunk);
     this.append(text);
   }
 
   end(source: "stdout" | "stderr"): void {
+    if (this.frozen) return;
     this.append(this.decoders[source].end());
+  }
+
+  freeze(): void {
+    if (this.frozen) return;
+    this.frozen = { result: this.read() };
+    this.output = "";
   }
 
   private append(text: string): void {
@@ -92,6 +104,7 @@ export class BackendStartupBlockDetector {
   }
 
   read(): BackendStartupBlock | null {
+    if (this.frozen) return this.frozen.result;
     if (this.block?.kind === "migration-startup-block-invalid") return this.block;
     const divergenceChallenge = parseMigrationDivergenceConsentChallenge(this.output);
     if (divergenceChallenge) {
@@ -105,6 +118,8 @@ export class BackendStartupBlockDetector {
       return { kind: "migration-schema-too-new", block: schemaTooNewBlock };
     }
     if (this.block) return this.block;
+    const backupSpaceBlock = parseMigrationBackupSpaceStartupBlock(this.output);
+    if (backupSpaceBlock) return { kind: "migration-backup-space", block: backupSpaceBlock };
     return containsStructuredStartupBlock(this.output)
       ? { kind: "migration-startup-block-invalid" }
       : null;

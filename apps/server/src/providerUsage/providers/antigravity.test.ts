@@ -1,201 +1,221 @@
-// FILE: providerUsage/providers/antigravity.test.ts
-// Purpose: Covers Antigravity/agy OAuth files, Google refresh write-back, and Cloud Code quota.
-
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
-import nodePath from "node:path";
-
+import { defaultInstanceIdForProvider } from "@synara/shared/providerInstances";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { outboundHttp } from "@synara/shared/outboundHttp";
+import { runAntigravityHelperProcess } from "../../provider/antigravityCli";
+import { __resetProviderUsageCacheForTests, collectProviderUsageSnapshots } from "../index";
+import { antigravityUsageFetcher } from "./antigravity";
 
-import { antigravityUsageFetcher, parseAntigravityQuota } from "./antigravity";
+vi.mock("../../provider/antigravityCli", () => ({ runAntigravityHelperProcess: vi.fn() }));
 
-const NOW_MS = 1_780_000_000_000;
-const tempDirs: string[] = [];
+const run = vi.mocked(runAntigravityHelperProcess);
+const ctx = { homeDir: "/unused", env: {}, platform: process.platform, nowMs: 0 };
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
+const supportedVersion = { code: 0, stderr: "", stdout: "agy 1.1.11" };
+
+function nativeOutput(groups: unknown[], numTurns = 0) {
+  return JSON.stringify({
+    status: "SUCCESS",
+    num_turns: numTurns,
+    command: { name: "usage", data: { groups } },
   });
 }
 
-function stubOutboundFetch(
-  fetchMock: (url: string | URL | Request, init?: RequestInit) => Promise<Response>,
-): void {
-  vi.spyOn(outboundHttp, "request").mockImplementation(async (input) => {
-    const response = await fetchMock(input.url, {
-      ...(input.method === undefined ? {} : { method: input.method }),
-      headers: input.headers,
-      ...(input.body === undefined ? {} : { body: input.body }),
-    });
-    return {
-      status: response.status,
-      headers: response.headers,
-      body: new Uint8Array(await response.arrayBuffer()),
-      url: String(input.url),
-    };
-  });
-}
+const usageCommandVersion = { code: 0, stderr: "", stdout: "1.5.24" };
 
-function makeGeminiHome(relativePath: string, creds: Record<string, unknown>) {
-  const homeDir = mkdtempSync(nodePath.join(os.tmpdir(), "synara-agy-usage-"));
-  tempDirs.push(homeDir);
-  const credPath = nodePath.join(homeDir, ...relativePath.split("/"));
-  mkdirSync(nodePath.dirname(credPath), { recursive: true });
-  writeFileSync(credPath, JSON.stringify(creds), "utf8");
-  return { homeDir, credPath };
+function usageCommandOutput(groups: unknown[]) {
+  return JSON.stringify({
+    conversation_id: "",
+    status: "SUCCESS",
+    response: "",
+    command: { name: "usage", data: { groups } },
+  });
 }
 
 afterEach(() => {
-  vi.restoreAllMocks();
-  for (const dir of tempDirs.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  run.mockReset();
+  __resetProviderUsageCacheForTests();
 });
 
-describe("parseAntigravityQuota", () => {
-  it("collapses model buckets into Pro/Flash and prefers paidTier.name", () => {
-    const snapshot = parseAntigravityQuota({
-      loadAssist: {
-        paidTier: { name: "Google AI Pro" },
-        currentTier: { id: "free-tier" },
-        cloudaicompanionProject: "gen-lang-client-1",
-      },
-      quota: {
-        buckets: [
-          {
-            modelId: "gemini-2.5-pro",
-            remainingFraction: 0.4,
-            resetTime: "2026-09-01T00:00:00Z",
-          },
-          {
-            modelId: "gemini-2.5-pro-preview",
-            remainingFraction: 0.1,
-            resetTime: "2026-09-01T00:00:00Z",
-          },
-          {
-            modelId: "gemini-2.5-flash",
-            remainingFraction: 0.8,
-            resetTime: "2026-08-20T12:00:00Z",
-          },
-        ],
-      },
-      nowMs: NOW_MS,
-    });
-    expect(snapshot.planName).toBe("Google AI Pro");
-    expect(snapshot.limits.map((limit) => limit.window)).toEqual(["Pro", "Flash"]);
-    expect(snapshot.limits[0]?.usedPercent).toBe(90);
-    expect(snapshot.limits[1]?.usedPercent).toBe(20);
-  });
-});
-
-describe("antigravityUsageFetcher", () => {
-  it("returns needs-auth when no Gemini/agy credential is present", async () => {
-    const homeDir = mkdtempSync(nodePath.join(os.tmpdir(), "synara-agy-empty-"));
-    tempDirs.push(homeDir);
-    const snapshot = await antigravityUsageFetcher.fetch({
-      homeDir,
-      env: {},
-      platform: "linux",
-      nowMs: NOW_MS,
-    });
-    expect(snapshot.status).toBe("needs-auth");
-  });
-
-  it("reads the agy oauth token file and fetches Cloud Code quota", async () => {
-    const { homeDir } = makeGeminiHome(".gemini/antigravity-cli/antigravity-oauth-token", {
-      auth_method: "consumer",
-      token: {
-        access_token: "ya29-access",
-        refresh_token: "1//refresh",
-        expiry: new Date(NOW_MS + 3_600_000).toISOString(),
-      },
-    });
-    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const target = String(url);
-      const headers = init?.headers as Record<string, string>;
-      expect(headers.Authorization).toBe("Bearer ya29-access");
-      if (target.includes("loadCodeAssist")) {
-        return jsonResponse({
-          currentTier: { id: "standard-tier", name: "Paid" },
-          cloudaicompanionProject: "gen-lang-client-9",
-        });
-      }
-      if (target.includes("retrieveUserQuota")) {
-        expect(String(init?.body)).toContain("gen-lang-client-9");
-        return jsonResponse({
-          buckets: [{ modelId: "gemini-2.5-pro", remainingFraction: 0.75 }],
-        });
-      }
-      throw new Error(`unexpected url ${target}`);
-    });
-    stubOutboundFetch(fetchMock);
-
-    const snapshot = await antigravityUsageFetcher.fetch({
-      homeDir,
-      env: {},
-      platform: "linux",
-      nowMs: NOW_MS,
-    });
-
-    expect(snapshot.status).toBe("ok");
-    expect(snapshot.planName).toBe("Paid");
-    expect(snapshot.limits[0]).toMatchObject({ window: "Pro", usedPercent: 25 });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("refreshes an expired nested token and persists the rotation", async () => {
-    const { homeDir, credPath } = makeGeminiHome(
-      ".gemini/antigravity-cli/antigravity-oauth-token",
-      {
-        auth_method: "consumer",
-        token: {
-          access_token: "ya29-old",
-          refresh_token: "1//old-refresh",
-          expiry: new Date(NOW_MS - 60_000).toISOString(),
+describe("Antigravity live limits", () => {
+  it("renders the CLI buckets for Gemini, third-party models, and plan-specific groups", async () => {
+    run.mockResolvedValueOnce(supportedVersion).mockResolvedValueOnce({
+      code: 0,
+      stderr: "",
+      stdout: nativeOutput([
+        {
+          name: "Gemini Models",
+          buckets: [
+            {
+              id: "gemini-5h",
+              window: "5h",
+              remaining_fraction: 0,
+              reset_time: "2026-11-23T18:00:00Z",
+            },
+            { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.75 },
+          ],
         },
-      },
-    );
-    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const target = String(url);
-      if (target.includes("oauth2.googleapis.com/token")) {
-        const body = new URLSearchParams(String(init?.body));
-        expect(body.get("grant_type")).toBe("refresh_token");
-        expect(body.get("refresh_token")).toBe("1//old-refresh");
-        expect(body.get("client_secret")).toBeTruthy();
-        return jsonResponse({
-          access_token: "ya29-new",
-          refresh_token: "1//new-refresh",
-          expires_in: 3600,
-        });
-      }
-      const headers = init?.headers as Record<string, string>;
-      expect(headers.Authorization).toBe("Bearer ya29-new");
-      if (target.includes("loadCodeAssist")) {
-        return jsonResponse({ currentTier: { id: "free-tier" } });
-      }
-      if (target.includes("retrieveUserQuota")) {
-        return jsonResponse({ buckets: [] });
-      }
-      throw new Error(`unexpected url ${target}`);
-    });
-    stubOutboundFetch(fetchMock);
-
-    const snapshot = await antigravityUsageFetcher.fetch({
-      homeDir,
-      env: {},
-      platform: "linux",
-      nowMs: NOW_MS,
+        {
+          name: "Claude and GPT models",
+          buckets: [
+            { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+            { id: "3p-5h", window: "5h", remaining_fraction: 1, disabled: true },
+          ],
+        },
+        {
+          name: "Gemini 4 Argon",
+          buckets: [{ id: "gemini-argon-wtu-weekly", window: "weekly", remaining_fraction: 0.5 }],
+        },
+      ]),
     });
 
+    const snapshot = await antigravityUsageFetcher.fetch(ctx);
     expect(snapshot.status).toBe("ok");
-    expect(snapshot.planName).toBe("Free");
-    const saved = JSON.parse(readFileSync(credPath, "utf8")) as {
-      token: { access_token: string; refresh_token: string };
-    };
-    expect(saved.token.access_token).toBe("ya29-new");
-    expect(saved.token.refresh_token).toBe("1//new-refresh");
+    expect(snapshot.limits).toEqual([
+      {
+        window: "5h",
+        usedPercent: 100,
+        windowDurationMins: 300,
+        resetsAt: "2026-11-23T18:00:00.000Z",
+      },
+      { window: "Weekly", usedPercent: 25, windowDurationMins: 10_080 },
+      { window: "Claude and GPT models Weekly", usedPercent: 0 },
+      { window: "Gemini 4 Argon Weekly", usedPercent: 50 },
+    ]);
+  });
+
+  it("coalesces pending requests then reads the next native login state in the same profile", async () => {
+    const initial =
+      Promise.withResolvers<Awaited<ReturnType<typeof runAntigravityHelperProcess>>>();
+    run
+      .mockResolvedValueOnce(supportedVersion)
+      .mockReturnValueOnce(initial.promise)
+      .mockResolvedValueOnce(supportedVersion)
+      .mockResolvedValueOnce({
+        code: 1,
+        stderr: "Authentication required. Please visit the URL to log in",
+        stdout: "",
+      });
+    const selectedProfile = { ...ctx, instanceId: defaultInstanceIdForProvider("antigravity") };
+    const query = { provider: "antigravity" } as const;
+    const first = collectProviderUsageSnapshots(selectedProfile, query);
+    const concurrent = collectProviderUsageSnapshots(selectedProfile, query);
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+    initial.resolve({
+      code: 0,
+      stderr: "",
+      stdout: nativeOutput([
+        {
+          name: "Gemini Models",
+          buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 0.5 }],
+        },
+      ]),
+    });
+    const snapshots = await first;
+    expect(await concurrent).toEqual(snapshots);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(snapshots).toMatchObject([
+      { status: "ok", limits: [{ window: "5h", usedPercent: 50 }] },
+    ]);
+
+    const signedOut = await collectProviderUsageSnapshots(
+      { ...selectedProfile, nowMs: 1_000 },
+      query,
+    );
+    expect(run).toHaveBeenCalledTimes(4);
+    expect(signedOut).toMatchObject([{ status: "needs-auth", limits: [] }]);
+  });
+
+  it.each(["agy 1.1.10", "version unavailable"])(
+    "does not send /usage as a prompt when the version probe returns %s",
+    async (stdout) => {
+      run.mockResolvedValueOnce({ code: 0, stderr: "", stdout });
+
+      const snapshot = await antigravityUsageFetcher.fetch(ctx);
+
+      expect(snapshot.status).toBe("error");
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run.mock.calls[0]?.[1]).toEqual(["--version"]);
+    },
+  );
+
+  it.each([
+    {
+      name: "interactive authentication",
+      code: 1,
+      stdout: "",
+      stderr:
+        "Authentication required. Please visit the URL to log in:\nhttps://accounts.google.com/test",
+      status: "needs-auth",
+    },
+    {
+      name: "a successful report without subscription quotas",
+      code: 0,
+      stdout: nativeOutput([]),
+      stderr: "",
+      status: "ok",
+    },
+    {
+      name: "a process failure",
+      code: 1,
+      stdout: "",
+      stderr: "raw provider diagnostic",
+      status: "error",
+    },
+    { name: "a model turn", code: 0, stdout: nativeOutput([], 1), stderr: "", status: "error" },
+  ])("handles $name without leaking native output", async ({ status, ...result }) => {
+    run.mockResolvedValueOnce(supportedVersion).mockResolvedValueOnce(result);
+    const snapshot = await antigravityUsageFetcher.fetch(ctx);
+    expect(snapshot).toMatchObject({ status, limits: [] });
+    expect(snapshot.detail ?? "").not.toMatch(
+      /https:\/\/accounts\.google\.com|raw provider diagnostic/u,
+    );
+  });
+});
+
+describe("Antigravity live limits from `agy usage`", () => {
+  it("reads the quota with `agy usage --json` from 1.5.22 on", async () => {
+    run.mockResolvedValueOnce(usageCommandVersion).mockResolvedValueOnce({
+      code: 0,
+      stderr: "",
+      stdout: usageCommandOutput([
+        {
+          name: "Gemini Models",
+          buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: 0.25 }],
+        },
+      ]),
+    });
+
+    const snapshot = await antigravityUsageFetcher.fetch(ctx);
+
+    expect(run.mock.calls[1]?.[1]).toEqual(["usage", "--json"]);
+    expect(snapshot).toMatchObject({
+      status: "ok",
+      limits: [{ window: "Weekly", usedPercent: 75, windowDurationMins: 10_080 }],
+    });
+  });
+
+  it("reports a signed-out account as needing sign-in", async () => {
+    run.mockResolvedValueOnce(usageCommandVersion).mockResolvedValueOnce({
+      code: 1,
+      stdout: "",
+      stderr:
+        "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n",
+    });
+
+    expect(await antigravityUsageFetcher.fetch(ctx)).toMatchObject({
+      status: "needs-auth",
+      limits: [],
+    });
+  });
+
+  it("keeps `/usage` in print mode before 1.5.22", async () => {
+    run
+      .mockResolvedValueOnce({ code: 0, stderr: "", stdout: "1.5.21" })
+      .mockResolvedValueOnce({ code: 0, stderr: "", stdout: nativeOutput([]) });
+
+    const snapshot = await antigravityUsageFetcher.fetch(ctx);
+
+    expect(run.mock.calls[1]?.[1]?.slice(0, 2)).toEqual(["--print", "/usage"]);
+    expect(snapshot.status).toBe("ok");
   });
 });

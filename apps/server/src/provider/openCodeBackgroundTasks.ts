@@ -31,7 +31,7 @@ function toolOutputText(part: OpenCodeToolPart): string | undefined {
   return nonEmptyString(state?.output);
 }
 
-const DELEGATION_STARTED_REGEX = /Delegation started:\s*([A-Za-z0-9_.:-]+)/;
+const DELEGATION_STARTED_REGEX = /^\s*Delegation started:\s*([A-Za-z0-9_.:-]{1,120})\s*$/m;
 const DELEGATION_DESCRIPTION_MAX_LENGTH = 120;
 
 function firstLine(value: string | undefined): string | undefined {
@@ -47,31 +47,194 @@ function firstLine(value: string | undefined): string | undefined {
     : line;
 }
 
-export function detectOpenCodeBackgroundTaskStart(
-  part: OpenCodeToolPart,
-): OpenCodeBackgroundTaskStart | null {
-  const state = asRecord(part.state);
-  if (state?.status !== "completed") {
-    return null;
-  }
-  const toolName = typeof part.tool === "string" ? part.tool.trim().toLowerCase() : "";
-  const input = asRecord(state.input);
+const BACKGROUND_TASK_STATES = new Set([
+  "running",
+  "pending",
+  "queued",
+  "background",
+  "in_progress",
+  "in-progress",
+]);
 
-  if (toolName === "task") {
-    const metadata = asRecord(state.metadata) ?? asRecord(part.metadata);
-    if (metadata?.background !== true) {
+const MARKER_OUTPUT_MAX_LENGTH = 4_000;
+const DELEGATION_LINE_REGEX = /^Delegation started:\s*([A-Za-z0-9_.:-]{1,120})$/;
+const TASK_TAG_LINE_REGEX = /^<task\b([^>]*)>[\s\S]*$/;
+
+function singleLineOutput(text: string | undefined): string | undefined {
+  if (text === undefined || text.length > MARKER_OUTPUT_MAX_LENGTH) {
+    return undefined;
+  }
+  const lines = text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return lines.length === 1 ? lines[0] : undefined;
+}
+
+function standaloneTaskTag(line: string): { readonly id: string } | undefined {
+  const attributes = TASK_TAG_LINE_REGEX.exec(line)?.[1];
+  if (attributes === undefined) {
+    return undefined;
+  }
+  TAG_ID_REGEX.lastIndex = 0;
+  TAG_STATE_REGEX.lastIndex = 0;
+  const id = TAG_ID_REGEX.exec(attributes)?.[1];
+  const state = TAG_STATE_REGEX.exec(attributes)?.[1]?.toLowerCase();
+  return id !== undefined && state !== undefined && BACKGROUND_TASK_STATES.has(state)
+    ? { id }
+    : undefined;
+}
+
+function taskTag(text: string): { readonly id?: string; readonly state?: string } | undefined {
+  TASK_TAG_REGEX.lastIndex = 0;
+  const match = TASK_TAG_REGEX.exec(text);
+  if (!match) {
+    return undefined;
+  }
+  const attributes = match[1] ?? "";
+  TAG_ID_REGEX.lastIndex = 0;
+  TAG_STATE_REGEX.lastIndex = 0;
+  const id = TAG_ID_REGEX.exec(attributes)?.[1];
+  const state = TAG_STATE_REGEX.exec(attributes)?.[1]?.toLowerCase();
+  return {
+    ...(id !== undefined ? { id } : {}),
+    ...(state !== undefined ? { state } : {}),
+  };
+}
+
+export interface OpenCodeToolResultStartInput {
+  readonly tool?: string | undefined;
+  readonly input?: Record<string, unknown> | undefined;
+  readonly structured?: Record<string, unknown> | undefined;
+  readonly outputText?: string | undefined;
+  readonly title?: string | undefined;
+}
+
+export function detectOpenCodeBackgroundTaskStartFromToolResult(
+  result: OpenCodeToolResultStartInput,
+): OpenCodeBackgroundTaskStart | null {
+  const toolName = result.tool?.trim().toLowerCase();
+  const input = result.input;
+
+  if (toolName === undefined) {
+    // Only a marker that is the result's whole line counts, so a tool that greps docs cannot fabricate work; the id is a row key only.
+    const line = singleLineOutput(result.outputText);
+    if (line === undefined) {
       return null;
     }
-    const childSessionId = nonEmptyString(metadata.sessionId) ?? nonEmptyString(metadata.sessionID);
-    const taskId = nonEmptyString(metadata.jobId) ?? childSessionId;
-    if (!taskId) {
+    const tagged = standaloneTaskTag(line);
+    if (tagged !== undefined) {
+      return {
+        taskId: tagged.id,
+        childSessionId: null,
+        description: undefined,
+        subagentType: undefined,
+        source: "native-task",
+      };
+    }
+    const delegationId = DELEGATION_LINE_REGEX.exec(line)?.[1];
+    return delegationId === undefined
+      ? null
+      : {
+          taskId: delegationId,
+          childSessionId: null,
+          description: undefined,
+          subagentType: undefined,
+          source: "delegate-plugin",
+        };
+  }
+
+  if (toolName === "task" || toolName === "subagent") {
+    const structured = result.structured;
+    const tag = result.outputText !== undefined ? taskTag(result.outputText) : undefined;
+    const childSessionId =
+      nonEmptyString(structured?.sessionID) ??
+      nonEmptyString(structured?.sessionId) ??
+      nonEmptyString(structured?.session_id);
+    const status = (nonEmptyString(structured?.status) ?? tag?.state)?.toLowerCase();
+    const background =
+      structured?.background === true ||
+      (status !== undefined && BACKGROUND_TASK_STATES.has(status));
+    if (!background) {
+      return null;
+    }
+    const taskId = nonEmptyString(structured?.jobId) ?? childSessionId ?? tag?.id ?? undefined;
+    if (taskId === undefined) {
       return null;
     }
     return {
       taskId,
       childSessionId: childSessionId ?? null,
-      description: nonEmptyString(state.title) ?? nonEmptyString(input?.description),
-      subagentType: nonEmptyString(input?.subagent_type),
+      description:
+        nonEmptyString(structured?.description) ??
+        nonEmptyString(result.title) ??
+        nonEmptyString(input?.description),
+      subagentType:
+        nonEmptyString(input?.subagent_type) ??
+        nonEmptyString(input?.agent) ??
+        nonEmptyString(structured?.agent),
+      source: "native-task",
+    };
+  }
+
+  if (toolName === "delegate") {
+    const delegationId = result.outputText?.match(DELEGATION_STARTED_REGEX)?.[1];
+    if (!delegationId) {
+      return null;
+    }
+    return {
+      taskId: delegationId,
+      childSessionId: null,
+      description: firstLine(nonEmptyString(input?.prompt)),
+      subagentType: nonEmptyString(input?.agent),
+      source: "delegate-plugin",
+    };
+  }
+
+  return null;
+}
+
+export function detectOpenCodeBackgroundTaskStart(
+  part: OpenCodeToolPart,
+): OpenCodeBackgroundTaskStart | null {
+  const state = asRecord(part.state);
+  if (state?.status !== "completed" && state?.status !== "running") {
+    return null;
+  }
+  const toolName = typeof part.tool === "string" ? part.tool.trim().toLowerCase() : "";
+  const input = asRecord(state.input);
+
+  if (toolName === "task" || toolName === "subagent") {
+    const metadata = asRecord(state.metadata) ?? asRecord(part.metadata);
+    const outputText = toolOutputText(part);
+    const tag = outputText !== undefined ? taskTag(outputText) : undefined;
+    const childSessionId =
+      nonEmptyString(metadata?.sessionId) ?? nonEmptyString(metadata?.sessionID);
+    if (!childSessionId && tag?.id === undefined) {
+      return null;
+    }
+    // Only the task tag's open state proves the child outlived its call; a foreground subagent's part is also running.
+    const background =
+      metadata?.background === true
+        ? true
+        : metadata?.background === false
+          ? false
+          : tag?.state !== undefined && BACKGROUND_TASK_STATES.has(tag.state);
+    if (!background) {
+      return null;
+    }
+    const taskId = nonEmptyString(metadata?.jobId) ?? childSessionId ?? tag?.id ?? undefined;
+    if (taskId === undefined) {
+      return null;
+    }
+    return {
+      taskId,
+      childSessionId: childSessionId ?? null,
+      description:
+        nonEmptyString(state?.title) ??
+        nonEmptyString(metadata?.description) ??
+        nonEmptyString(input?.description),
+      subagentType: nonEmptyString(input?.subagent_type) ?? nonEmptyString(input?.agent),
       source: "native-task",
     };
   }
@@ -91,6 +254,63 @@ export function detectOpenCodeBackgroundTaskStart(
   }
 
   return null;
+}
+
+export interface OpenCodeBackgroundShellStart {
+  readonly taskId: string;
+  readonly command: string;
+}
+
+const BACKGROUND_SHELL_NOTICE =
+  /^Command moved to the background \(shell ID: ([A-Za-z0-9_.:-]+)\)\./i;
+
+function backgroundShellResult(
+  input: Record<string, unknown> | undefined,
+  metadata: Record<string, unknown> | undefined,
+  output: string,
+): OpenCodeBackgroundShellStart | null {
+  const notice = BACKGROUND_SHELL_NOTICE.exec(output.trimStart());
+  const status = nonEmptyString(metadata?.status)?.toLowerCase();
+  if (
+    typeof metadata?.exit === "number" ||
+    (status !== "running" && !(status === undefined && (metadata?.background === true || notice)))
+  ) {
+    return null;
+  }
+
+  const taskId =
+    nonEmptyString(metadata?.shellID) ?? nonEmptyString(metadata?.shellId) ?? notice?.[1];
+  const command = nonEmptyString(input?.command) ?? nonEmptyString(metadata?.command);
+  return taskId && command ? { taskId, command } : null;
+}
+
+function isOpenCodeShellTool(name: string | undefined) {
+  const normalized = name?.trim().toLowerCase();
+  return normalized === "bash" || normalized === "shell";
+}
+
+export function detectOpenCodeBackgroundShell(
+  part: OpenCodeToolPart,
+): OpenCodeBackgroundShellStart | null {
+  if (!isOpenCodeShellTool(part.tool) || part.state.status !== "completed") {
+    return null;
+  }
+  return backgroundShellResult(part.state.input, part.state.metadata, part.state.output);
+}
+
+export interface OpenCodeToolResultShellInput {
+  readonly tool?: string | undefined;
+  readonly input?: Record<string, unknown> | undefined;
+  readonly structured?: Record<string, unknown> | undefined;
+  readonly outputText?: string | undefined;
+}
+
+export function detectOpenCodeBackgroundShellFromToolResult(
+  result: OpenCodeToolResultShellInput,
+): OpenCodeBackgroundShellStart | null {
+  return isOpenCodeShellTool(result.tool)
+    ? backgroundShellResult(result.input, result.structured, result.outputText ?? "")
+    : null;
 }
 
 const TASK_TAG_REGEX = /<task\b([^>]*)>/gi;
@@ -129,8 +349,6 @@ function detectPluginSettlement(text: string): OpenCodeBackgroundTaskSettlement 
   if (!taskId) {
     return null;
   }
-  // A task-notification marks the end of a delegation; default to completed
-  // unless the body reads as a failure.
   const status = NOTIFICATION_FAILED_REGEX.test(body) ? "failed" : "completed";
   return { taskId, status, summary: undefined };
 }

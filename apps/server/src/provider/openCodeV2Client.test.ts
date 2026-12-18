@@ -1,7 +1,11 @@
 import { createOpencodeClient } from "@opencode-ai/sdk/v2";
 import type { FormInfo } from "@opencode/client";
 import { describe, expect, it } from "vitest";
-import { withOpenCodeV2Client, openCodeV2ExecutionOutcome } from "./openCodeV2Client.ts";
+import {
+  withOpenCodeV2Client,
+  openCodeV2ExecutionOutcome,
+  openCodeV2ShellSettlement,
+} from "./openCodeV2Client.ts";
 import type { NormalizedOpenCodeEvent } from "./openCodeV2Messages.ts";
 
 const json = (data: unknown) => Response.json(data);
@@ -40,12 +44,34 @@ const permission = {
   source: { type: "tool", messageID: "msg_step", id: "call_shell" },
 };
 
-function fixture() {
+function fixture(options?: {
+  coldProviders?: boolean;
+  external?: boolean;
+  registeredProviderIds?: readonly string[];
+  emptyModelsUntil?: number;
+  modelWaves?: ReadonlyArray<
+    ReadonlyArray<{
+      readonly providerID: string;
+      readonly variants: ReadonlyArray<string>;
+      readonly id?: string;
+      readonly enabled?: boolean;
+    }>
+  >;
+}) {
   const calls: Array<{ path: string; method: string; body: Record<string, unknown>; url: URL }> =
     [];
+  const activeProviderIds = () =>
+    (
+      options?.modelWaves?.[Math.min(modelListCalls, options.modelWaves.length) - 1] ?? [
+        { providerID: "local" },
+      ]
+    ).map((entry) => entry.providerID);
   let events: ReadableStreamDefaultController<Uint8Array> | undefined;
   let streamClosed = false;
   let outcome: "succeeded" | "failed" | "interrupted" | undefined;
+  let shell: { status: "running" | "exited" | "timeout" | "killed"; exit?: number } = {
+    status: "running",
+  };
   let authStatus = 200;
   let protocol: "v1" | "v2" = "v2";
   let repeatedCursor = false;
@@ -54,6 +80,9 @@ function fixture() {
   let failRevertCommit = false;
   let pendingMcp = false;
   let mcpReads = 0;
+  let modelsLoaded = false;
+  let modelListCalls = 0;
+  let registeredProviderIds = options?.registeredProviderIds;
   const emit = (type: string, data: unknown = {}) =>
     events!.enqueue(
       new TextEncoder().encode(
@@ -165,31 +194,62 @@ function fixture() {
             },
           ],
         });
-      if (url.pathname === "/api/provider")
+      if (url.pathname === "/api/provider") {
         return json({
           location: { directory },
-          data: [{ id: "local", name: "Local", activation: "enabled", package: "test" }],
+          data: (options?.coldProviders && !modelsLoaded
+            ? []
+            : (registeredProviderIds ?? activeProviderIds())
+          ).map((id) => ({
+            id,
+            name: id,
+            activation: "enabled",
+            package: "test",
+          })),
         });
+      }
       if (url.pathname === "/api/command")
         return json({
           location: { directory },
           data: [{ name: "review", template: "Review $ARGUMENTS" }],
         });
-      if (url.pathname === "/api/model")
+      if (url.pathname === "/api/model") {
+        modelListCalls += 1;
+        if (modelListCalls <= (options?.emptyModelsUntil ?? 0)) {
+          return json({ location: { directory }, data: [] });
+        }
+        modelsLoaded = true;
+        const waveIndex = Math.min(modelListCalls, options?.modelWaves?.length ?? 1) - 1;
+        const wave = options?.modelWaves?.[waveIndex] ?? [
+          { providerID: "local", variants: ["high"] },
+        ];
         return json({
           location: { directory },
-          data: [
-            {
-              id: "model",
-              modelID: "api-model",
-              providerID: "local",
-              name: "Model",
-              enabled: true,
-              capabilities: { tools: true, input: ["text"], output: ["text"] },
-              variants: [{ id: "high", settings: { reasoningEffort: "high" } }],
-              limit: { context: 1000, output: 100 },
-            },
-          ],
+          data: wave.map((entry) => ({
+            id: entry.id ?? "model",
+            modelID: `api-model-${entry.providerID}`,
+            providerID: entry.providerID,
+            name: entry.providerID,
+            enabled: entry.enabled ?? true,
+            capabilities: { tools: true, input: ["text"], output: ["text"] },
+            variants: entry.variants.map((id) => ({ id, settings: { reasoningEffort: id } })),
+            limit: { context: 1000, output: 100 },
+          })),
+        });
+      }
+      if (url.pathname === "/api/shell/sh_background")
+        return json({
+          location: { directory },
+          data: {
+            id: "sh_background",
+            command: "bun run release",
+            cwd: directory,
+            shell: "bash",
+            file: "/tmp/synara-shell.log",
+            metadata: {},
+            time: { started: 1, ...(shell.status !== "running" ? { completed: 2 } : {}) },
+            ...shell,
+          },
         });
       if (url.pathname === "/api/event")
         return new Response(
@@ -224,14 +284,23 @@ function fixture() {
     throwOnError: true as const,
   };
   return {
-    client: withOpenCodeV2Client(createOpencodeClient(base), base),
+    client: withOpenCodeV2Client(createOpencodeClient(base), {
+      ...base,
+      external: options?.external === true,
+    }),
     calls,
     emit,
+    set registeredProviderIds(ids: readonly string[]) {
+      registeredProviderIds = ids;
+    },
     get closed() {
       return streamClosed;
     },
     set outcome(value: typeof outcome) {
       outcome = value;
+    },
+    set shell(value: typeof shell) {
+      shell = value;
     },
     set authStatus(value: number) {
       authStatus = value;
@@ -259,6 +328,111 @@ function fixture() {
 }
 
 describe("OpenCode V2 client boundary", () => {
+  it("discovers Console providers populated by the first model lookup", async () => {
+    const server = fixture({ coldProviders: true });
+    const inventory = (await server.client.provider.list()).data!;
+
+    expect(inventory.connected).toEqual(["local"]);
+    expect(Object.keys(inventory.all[0]!.models)).toEqual(["model"]);
+  });
+
+  it("retries a cold model list so variants survive a fresh server", async () => {
+    const server = fixture({ emptyModelsUntil: 2 });
+    const inventory = (await server.client.provider.list()).data!;
+
+    expect(inventory.connected).toEqual(["local"]);
+    expect(inventory.all[0]!.models.model?.variants).toEqual({ high: {} });
+    expect(server.calls.filter((call) => call.path === "/api/model").length).toBeGreaterThanOrEqual(
+      3,
+    );
+  });
+
+  it("waits out the intermediate ambient provider wave before settling the catalog", async () => {
+    const server = fixture({
+      modelWaves: [
+        [{ providerID: "cloud", variants: ["high"], id: "ambient" }],
+        [{ providerID: "cloud", variants: ["high"], id: "ambient" }],
+        [{ providerID: "cloud", variants: ["high"], id: "ambient" }],
+        [{ providerID: "cloud", variants: ["high"], id: "ambient" }],
+        [{ providerID: "acme", variants: ["none", "low"], id: "configured" }],
+      ],
+    });
+    const inventory = (await server.client.provider.list()).data!;
+
+    expect(inventory.connected).toEqual(["acme"]);
+    expect(inventory.all.map((provider) => provider.id)).toEqual(["acme"]);
+    expect(inventory.all[0]!.models.configured?.variants).toEqual({ none: {}, low: {} });
+  });
+
+  it("keeps polling when variants change under an existing provider", async () => {
+    const server = fixture({
+      modelWaves: [
+        ...Array.from({ length: 6 }, () => [{ providerID: "acme", variants: [] }]),
+        [{ providerID: "acme", variants: ["low"] }],
+        [{ providerID: "acme", variants: ["low", "high"] }],
+      ],
+    });
+
+    const inventory = (await server.client.provider.list()).data!;
+
+    expect(inventory.all[0]?.models.model?.variants).toEqual({ low: {}, high: {} });
+  });
+
+  it("reads a healthy external catalog without a startup wait", async () => {
+    const server = fixture({ external: true });
+    const data = await server.client.provider.list(undefined, {
+      signal: AbortSignal.timeout(1_000),
+    });
+
+    expect(data.data?.all[0]?.models.model?.variants).toEqual({ high: {} });
+  });
+
+  it("accepts explicitly disabled external models as an authoritative empty catalog", async () => {
+    const server = fixture({
+      external: true,
+      registeredProviderIds: ["local"],
+      modelWaves: [[{ providerID: "local", variants: [], enabled: false }]],
+    });
+
+    const { data } = await server.client.provider.list(undefined, {
+      signal: AbortSignal.timeout(1_000),
+    });
+
+    expect(data).toMatchObject({ connected: [], all: [{ id: "local", models: {} }] });
+    expect(data).not.toHaveProperty("modelCatalogUnsettled");
+  });
+
+  it.each([false, true])(
+    "marks an unregistered enabled model unsettled with a prior catalog: %s",
+    async (priorCatalog) => {
+      const server = fixture({ external: priorCatalog, registeredProviderIds: ["local"] });
+      if (priorCatalog) {
+        const { data } = await server.client.provider.list();
+        expect(data?.connected).toEqual(["local"]);
+      }
+
+      server.registeredProviderIds = [];
+      const { data } = await server.client.provider.list();
+
+      expect(data).toHaveProperty("modelCatalogUnsettled", true);
+    },
+  );
+
+  it("polls an external catalog when a registered provider has no models yet", async () => {
+    const ambient = { providerID: "ambient", variants: [] };
+    const server = fixture({
+      external: true,
+      registeredProviderIds: ["ambient", "acme"],
+      modelWaves: [[ambient], [ambient], [ambient, { providerID: "acme", variants: ["high"] }]],
+    });
+
+    const inventory = (await server.client.provider.list()).data!;
+
+    expect(
+      inventory.all.find((provider) => provider.id === "acme")?.models.model?.variants,
+    ).toEqual({ high: {} });
+  });
+
   it("keeps child session pagination scoped to its parent", async () => {
     const server = fixture();
     server.pagedChildren = true;
@@ -426,6 +600,31 @@ describe("OpenCode V2 client boundary", () => {
     await expect(server.client.session.messages({ sessionID: session.id })).rejects.toThrow(
       "repeated message cursor",
     );
+  });
+
+  it("reads a recovered shell's terminal state from the server record", async () => {
+    const server = fixture();
+    // Establishes the V2 protocol; the shell lookup is V2-only.
+    await server.client.session.promptAsync({
+      sessionID: session.id,
+      parts: [{ type: "text", text: "Hello" }],
+    });
+    const read = () =>
+      openCodeV2ShellSettlement(server.client, "sh_background", new AbortController().signal);
+
+    expect(await read()).toBeUndefined();
+    server.shell = { status: "exited", exit: 0 };
+    expect(await read()).toEqual({ status: "completed" });
+    server.shell = { status: "exited", exit: 2 };
+    expect(await read()).toEqual({ status: "failed", summary: "Exit code: 2" });
+    server.shell = { status: "killed" };
+    expect(await read()).toEqual({ status: "stopped" });
+    server.shell = { status: "timeout" };
+    expect(await read()).toEqual({ status: "failed" });
+    const requests = server.calls.filter((call) => call.path === "/api/shell/sh_background");
+    expect(requests).toHaveLength(5);
+    expect(requests[0]?.method).toBe("GET");
+    expect(requests[0]?.url.searchParams.get("location[directory]")).toBe(directory);
   });
 
   it("subscribes before work, preserves per-step text and tool IDs, and closes an aborted SSE reader", async () => {

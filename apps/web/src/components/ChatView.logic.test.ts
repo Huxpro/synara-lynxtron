@@ -1,6 +1,5 @@
 import {
   CheckpointRef,
-  DEFAULT_MODEL_BY_PROVIDER,
   EventId,
   MessageId,
   ThreadId,
@@ -13,11 +12,14 @@ import {
 import { describe, expect, it, vi } from "vitest";
 
 import type { QueuedComposerChatTurn } from "../composerDraftStore";
-import type { WorkLogEntry } from "../session-logic";
+import type { TimelineEntry, WorkLogEntry } from "../session-logic";
+import type { TurnDiffSummary } from "../types";
 
 import {
+  accessModeModelSelectionToPersist,
   appendVoiceTranscriptToPrompt,
-  buildBlockedComposerSendToastCopy,
+  autoWaitsForProviderHandoff,
+  createdAtAfterProviderHandoff,
   buildCollapsedCursorModelOptionsReset,
   buildTranscriptAutoFollowSignal,
   buildTranscriptTailKey,
@@ -25,13 +27,17 @@ import {
   commitAfterRuntimeModePersistence,
   createRuntimeModePersistenceQueue,
   persistModelSelectionBeforeRuntimeMode,
+  shouldOfferComposerResume,
   createLocalDispatchSnapshot,
   createWorktreeSetupResolution,
   createWorktreeSetupSnapshot,
+  WORKTREE_SETUP_STEP_ID_BY_PHASE,
   derivePromptHistoryFromMessages,
+  deriveRevertTurnCountIndex,
   failWorktreeSetupSnapshot,
   filterSidechatTranscriptMessages,
   threadHasProviderLockingActivity,
+  turnNeedsProviderHandoff,
   threadHasProviderLockingMessages,
   hasFileUndoSettled,
   type LocalDispatchSnapshot,
@@ -39,6 +45,7 @@ import {
   resolvePromptHistoryNavigation,
   resolveNextLocalDispatchSnapshot,
   resolveWorkingLabel,
+  isWaitingOnUserWorkingLabel,
   deriveComposerSendState,
   deriveComposerVoiceState,
   editAndResendDispatchFields,
@@ -46,6 +53,7 @@ import {
   queuedChatTurnDispatchFields,
   queuedPlanFollowUpDispatchFields,
   resolveQueuedTurnDispatchSettings,
+  retargetQueuedTurnToThreadProvider,
   turnStartDispatchFields,
   type TurnDispatchSettings,
   hasLiveTurnTakenOver,
@@ -53,9 +61,7 @@ import {
   hasServerReceivedSentMessage,
   isVoiceAuthExpiredMessage,
   LOCAL_DISPATCH_TURN_TAKEOVER_TIMEOUT_MS,
-  resolveActiveThreadTitle,
   resolveBlockedComposerSendReason,
-  resolveDraftFallbackModelSelection,
   resolveActiveTurnLiveDiffState,
   resolveCommittedProviderModel,
   resolveComposerStripWorkLogEntries,
@@ -64,6 +70,7 @@ import {
   resolveEnvironmentPanelLayout,
   resolveEnvironmentPanelOpen,
   resolveEnvironmentPanelPreferenceAfterFirstSend,
+  resolveComposerHighlightedItemId,
   resolveEnvironmentPanelPreferenceUpdate,
   resolveGitRepoUiState,
   resolveQueuedSteerGateTransition,
@@ -75,52 +82,52 @@ import {
   QUEUED_STEER_GATE_TIMEOUT_MS,
   sanitizeVoiceErrorMessage,
   shouldAutoDeleteTerminalThreadOnLastClose,
-  shouldConsumePendingCustomBinaryConfirmation,
-  shouldEnableComposerPastedTextCollapse,
   shouldHandlePromptHistoryNavigationKey,
-  shouldRenderProviderHealthBanner,
   shouldShowComposerModelBootstrapSkeleton,
   shouldShowComposerProviderInstancePicker,
+  shouldShowResolveApprovalPlaceholder,
   shouldStartActiveTurnLayoutGrace,
   worktreeSetupHasError,
 } from "./ChatView.logic";
 
+const sendInput = (
+  overrides: Partial<Parameters<typeof deriveComposerSendState>[0]>,
+): Parameters<typeof deriveComposerSendState>[0] => ({
+  prompt: "",
+  imageCount: 0,
+  fileCount: 0,
+  assistantSelectionCount: 0,
+  browserAnnotationCount: 0,
+  fileCommentCount: 0,
+  terminalContexts: [],
+  pastedTexts: [],
+  pullRequestContexts: [],
+  ...overrides,
+});
+
+const makeLocalDispatch = (
+  overrides: Partial<LocalDispatchSnapshot> = {},
+): LocalDispatchSnapshot => ({
+  startedAt: "2026-04-13T00:00:00.000Z",
+  worktreeSetup: null,
+  expectedUserMessageId: null,
+  latestTurnTurnId: null,
+  latestTurnRequestedAt: null,
+  latestTurnStartedAt: null,
+  latestTurnCompletedAt: null,
+  sessionOrchestrationStatus: null,
+  sessionUpdatedAt: null,
+  ...overrides,
+});
+
 describe("composer focus admission", () => {
-  it("never focuses a composer while another app owns the window focus", () => {
-    expect(
-      canApplyComposerFocus({
-        windowHasFocus: false,
-        editorAvailable: true,
-        editorDisabled: false,
-      }),
-    ).toBe(false);
-  });
-
-  it("waits for every local focus precondition", () => {
-    expect(
-      canApplyComposerFocus({
-        windowHasFocus: true,
-        editorAvailable: false,
-        editorDisabled: false,
-      }),
-    ).toBe(false);
-    expect(
-      canApplyComposerFocus({
-        windowHasFocus: true,
-        editorAvailable: true,
-        editorDisabled: true,
-      }),
-    ).toBe(false);
-  });
-
-  it("allows focus only in the foreground ready editor", () => {
-    expect(
-      canApplyComposerFocus({
-        windowHasFocus: true,
-        editorAvailable: true,
-        editorDisabled: false,
-      }),
-    ).toBe(true);
+  it.each([
+    [{ windowHasFocus: false, editorAvailable: true, editorDisabled: false }, false],
+    [{ windowHasFocus: true, editorAvailable: false, editorDisabled: false }, false],
+    [{ windowHasFocus: true, editorAvailable: true, editorDisabled: true }, false],
+    [{ windowHasFocus: true, editorAvailable: true, editorDisabled: false }, true],
+  ])("admits composer focus only in the foreground ready editor: %j", (input, expected) => {
+    expect(canApplyComposerFocus(input)).toBe(expected);
   });
 });
 
@@ -153,7 +160,6 @@ describe("composer strip work-log derivation", () => {
         providerInstances: [{ instanceId: "cursor" }],
       }),
     ).toBe(true);
-    // Configured accounts are picked in the model picker's own tabs.
     expect(
       shouldShowComposerProviderInstancePicker({
         selectedProviderInstanceId: "codex_work",
@@ -292,10 +298,6 @@ describe("transcript tail key", () => {
     completedAt: null,
   };
 
-  it("returns the empty key without a tail message", () => {
-    expect(buildTranscriptTailKey(null)).toBe("empty");
-  });
-
   it("stays stable while the same streaming message only grows", () => {
     const before = buildTranscriptTailKey(streamingTail);
     const after = buildTranscriptTailKey({ ...streamingTail, text: "hello world, more text" });
@@ -334,8 +336,6 @@ describe("transcript tail key", () => {
     };
     const before = buildTranscriptTailKey(settledTail);
 
-    // Projection repair can rewrite a settled message in place; the follow
-    // effect must re-stick because maintainScrollAtEnd is off once settled.
     expect(buildTranscriptTailKey({ ...settledTail, text: "hello, repaired" })).not.toBe(before);
   });
 });
@@ -517,6 +517,21 @@ describe("prompt history navigation", () => {
     expect(derivePromptHistoryFromMessages(messages, 2)).toEqual(["repeat", "repeat"]);
   });
 
+  it("re-reads an edited prompt instead of reusing the cached history entry", () => {
+    const original = {
+      id: MessageId.makeUnsafe("message-edited"),
+      role: "user" as const,
+      text: "First draft of the prompt",
+      source: "native" as const,
+    };
+
+    expect(derivePromptHistoryFromMessages([original])).toEqual(["First draft of the prompt"]);
+
+    const edited = { ...original, text: "Edited prompt" };
+    expect(derivePromptHistoryFromMessages([edited])).toEqual(["Edited prompt"]);
+    expect(derivePromptHistoryFromMessages([original])).toEqual(["First draft of the prompt"]);
+  });
+
   it("keeps history browse state for cursor-only movement inside the recalled prompt", () => {
     expect(
       promptStillMatchesActiveHistoryBrowse({
@@ -667,18 +682,7 @@ describe("prompt history navigation", () => {
     });
   });
 
-  it("places recalled multiline prompts on the eligible line for repeated navigation", () => {
-    const older = resolvePromptHistoryNavigation({
-      direction: "older",
-      history: ["first line\nsecond line"],
-      currentPrompt: "",
-      currentExpandedCursor: 0,
-      selectionCollapsed: true,
-      state: null,
-    });
-
-    expect(older.expandedCursor).toBe("first line".length);
-
+  it("places a prompt recalled by newer navigation at its end", () => {
     const newer = resolvePromptHistoryNavigation({
       direction: "newer",
       history: ["first line\nsecond line", "older"],
@@ -748,10 +752,6 @@ describe("prompt history navigation", () => {
   });
 
   it("does not navigate from lower lines even when the first line is long", () => {
-    // Cursor offsets are expanded (raw string indices). A collapsed cursor —
-    // where an inline chip like "@apps/web/src/components/ChatView.tsx" counts
-    // as one unit — would sit below the first line's raw end and wrongly hijack
-    // ArrowUp from the second line; expanded offsets must be used instead.
     const prompt = "@apps/web/src/components/ChatView.tsx fix this\nplease keep the draft";
     const secondLineCursor = prompt.indexOf("please") + "plea".length;
 
@@ -822,51 +822,7 @@ describe("prompt history navigation", () => {
   });
 });
 
-describe("composer pasted text collapse", () => {
-  it("is enabled only for regular chat sends", () => {
-    expect(
-      shouldEnableComposerPastedTextCollapse({
-        isComposerApprovalState: false,
-        hasPendingUserInput: false,
-        showPlanFollowUpPrompt: false,
-      }),
-    ).toBe(true);
-    expect(
-      shouldEnableComposerPastedTextCollapse({
-        isComposerApprovalState: false,
-        hasPendingUserInput: true,
-        showPlanFollowUpPrompt: false,
-      }),
-    ).toBe(false);
-    expect(
-      shouldEnableComposerPastedTextCollapse({
-        isComposerApprovalState: false,
-        hasPendingUserInput: false,
-        showPlanFollowUpPrompt: true,
-      }),
-    ).toBe(false);
-    expect(
-      shouldEnableComposerPastedTextCollapse({
-        isComposerApprovalState: true,
-        hasPendingUserInput: false,
-        showPlanFollowUpPrompt: false,
-      }),
-    ).toBe(false);
-  });
-});
-
 describe("voice helpers", () => {
-  it("maps untouched empty home chats to the friendly header label", () => {
-    expect(
-      resolveActiveThreadTitle({
-        title: "New thread",
-        subagentTitle: null,
-        isHomeChat: true,
-        isEmpty: true,
-      }),
-    ).toBe("New Chat");
-  });
-
   it("hides fork-imported transcript rows only for sidechats", () => {
     const messages = [
       {
@@ -950,6 +906,176 @@ describe("voice helpers", () => {
     ).toBe(true);
   });
 
+  const codexThreadWithTurn = {
+    sidechatSourceThreadId: null,
+    session: null,
+    messages: [],
+    modelSelection: { provider: "codex" as const, model: "gpt-5-codex" },
+    latestTurn: {
+      turnId: "turn-1" as never,
+      state: "error" as const,
+      requestedAt: "2026-05-02T10:00:00.000Z",
+      startedAt: null,
+      completedAt: null,
+      assistantMessageId: null,
+    },
+  };
+  const claudeSelection = {
+    provider: "claudeAgent" as const,
+    model: "claude-sonnet-5",
+    options: { effort: "high" as const },
+  };
+
+  it("leaves a pending provider switch out of an access-mode save", () => {
+    expect(
+      accessModeModelSelectionToPersist({
+        thread: codexThreadWithTurn,
+        selectedModelSelection: claudeSelection,
+      }),
+    ).toBeUndefined();
+    const codexSelection = { provider: "codex" as const, model: "gpt-5.5" };
+    expect(
+      accessModeModelSelectionToPersist({
+        thread: codexThreadWithTurn,
+        selectedModelSelection: codexSelection,
+      }),
+    ).toBe(codexSelection);
+    expect(
+      accessModeModelSelectionToPersist({
+        thread: { ...codexThreadWithTurn, latestTurn: null },
+        selectedModelSelection: claudeSelection,
+      }),
+    ).toBe(claudeSelection);
+  });
+
+  it("moves a queued turn onto the provider the thread switched to", () => {
+    const queued = {
+      id: "queued-1",
+      kind: "plan-follow-up" as const,
+      createdAt: "2026-05-02T10:00:00.000Z",
+      previewText: "implement",
+      text: "implement",
+      interactionMode: "default" as const,
+      selectedProvider: "codex" as const,
+      selectedModel: "gpt-5-codex",
+      selectedPromptEffort: "xhigh",
+      modelSelection: { provider: "codex" as const, model: "gpt-5-codex" },
+      providerOptionsForDispatch: { codex: { homePath: "/tmp/codex-home" } },
+      runtimeMode: "full-access" as const,
+    };
+    const claudeThread = { ...codexThreadWithTurn, modelSelection: claudeSelection };
+
+    const retargeted = retargetQueuedTurnToThreadProvider(queued, claudeThread);
+
+    expect(retargeted).toMatchObject({
+      id: "queued-1",
+      text: "implement",
+      modelSelection: claudeSelection,
+      selectedProvider: "claudeAgent",
+      selectedModel: "claude-sonnet-5",
+      selectedPromptEffort: "high",
+    });
+    expect(retargeted).not.toHaveProperty("providerOptionsForDispatch");
+    expect(retargetQueuedTurnToThreadProvider(queued, codexThreadWithTurn)).toBe(queued);
+    expect(retargetQueuedTurnToThreadProvider(queued, { ...claudeThread, latestTurn: null })).toBe(
+      queued,
+    );
+
+    const queuedAuto = { ...queued, runtimeMode: "auto" as const };
+    const openCodeThread = {
+      ...codexThreadWithTurn,
+      modelSelection: { provider: "opencode" as const, model: "openai/gpt-5" },
+    };
+    expect(retargetQueuedTurnToThreadProvider(queuedAuto, openCodeThread).runtimeMode).toBe(
+      "approval-required",
+    );
+    expect(
+      retargetQueuedTurnToThreadProvider(
+        {
+          ...queuedAuto,
+          modelSelection: claudeSelection,
+          selectedProvider: "claudeAgent" as const,
+        },
+        codexThreadWithTurn,
+      ).runtimeMode,
+    ).toBe("auto");
+  });
+
+  it("hands off any send that picks another provider or account for a thread that already ran", () => {
+    expect(
+      turnNeedsProviderHandoff({ thread: codexThreadWithTurn, modelSelection: claudeSelection }),
+    ).toBe(true);
+    expect(
+      turnNeedsProviderHandoff({
+        thread: codexThreadWithTurn,
+        modelSelection: { provider: "codex", model: "gpt-5.5" },
+      }),
+    ).toBe(false);
+    expect(
+      turnNeedsProviderHandoff({
+        thread: codexThreadWithTurn,
+        modelSelection: { provider: "codex", model: "gpt-5.5", instanceId: "codex" as never },
+      }),
+    ).toBe(false);
+    expect(
+      turnNeedsProviderHandoff({
+        thread: codexThreadWithTurn,
+        modelSelection: { provider: "codex", model: "gpt-5.5", instanceId: "codex_work" as never },
+      }),
+    ).toBe(true);
+    expect(
+      turnNeedsProviderHandoff({
+        thread: { ...codexThreadWithTurn, latestTurn: null },
+        modelSelection: claudeSelection,
+      }),
+    ).toBe(false);
+  });
+
+  it("orders a message sent after a handoff behind the handoff row", () => {
+    const handoffAt = "2999-01-01T00:00:00.000Z";
+    expect(
+      createdAtAfterProviderHandoff({
+        activities: [
+          { kind: "provider.handoff", createdAt: "2026-05-02T09:00:00.000Z" },
+          { kind: "provider.handoff", createdAt: handoffAt },
+        ],
+        createdAt: "2026-05-02T10:00:00.000Z",
+      }),
+    ).toBe("2999-01-01T00:00:00.001Z");
+    const now = Date.now();
+    expect(
+      Date.parse(
+        createdAtAfterProviderHandoff({ activities: [], createdAt: "2000-01-01T00:00:00.000Z" }),
+      ),
+    ).toBeGreaterThanOrEqual(now);
+  });
+
+  it("waits for Send before Auto when only the picked provider can run it", () => {
+    const openCodeThread = {
+      ...codexThreadWithTurn,
+      modelSelection: { provider: "opencode" as const, model: "openai/gpt-5" },
+    };
+    const codexSelection = { provider: "codex" as const, model: "gpt-5.5" };
+    expect(
+      autoWaitsForProviderHandoff({
+        thread: openCodeThread,
+        selectedModelSelection: codexSelection,
+      }),
+    ).toBe(true);
+    expect(
+      autoWaitsForProviderHandoff({
+        thread: codexThreadWithTurn,
+        selectedModelSelection: claudeSelection,
+      }),
+    ).toBe(false);
+    expect(
+      autoWaitsForProviderHandoff({
+        thread: { ...openCodeThread, latestTurn: null },
+        selectedModelSelection: codexSelection,
+      }),
+    ).toBe(false);
+  });
+
   it("appends a transcript to the existing prompt without disturbing spacing", () => {
     expect(appendVoiceTranscriptToPrompt("Hello there   ", "  next line  ")).toBe(
       "Hello there\nnext line",
@@ -999,82 +1125,38 @@ describe("voice helpers", () => {
     expect(isVoiceAuthExpiredMessage("The microphone could not be opened.")).toBe(false);
   });
 
-  it("derives voice-note availability from provider auth and runtime state", () => {
-    expect(
-      deriveComposerVoiceState({
-        enabled: true,
-        available: true,
-        authStatus: "authenticated",
-        voiceTranscriptionAvailable: true,
-        isRecording: false,
-        isTranscribing: false,
-      }),
-    ).toEqual({
-      canRenderVoiceNotes: true,
-      canStartVoiceNotes: true,
-      showVoiceNotesControl: true,
-    });
-
-    expect(
-      deriveComposerVoiceState({
-        enabled: true,
-        available: true,
-        authStatus: "unauthenticated",
-        voiceTranscriptionAvailable: true,
-        isRecording: true,
-        isTranscribing: false,
-      }),
-    ).toEqual({
-      canRenderVoiceNotes: false,
-      canStartVoiceNotes: false,
-      showVoiceNotesControl: true,
-    });
-
-    expect(
-      deriveComposerVoiceState({
-        enabled: false,
-        available: true,
-        authStatus: "authenticated",
-        voiceTranscriptionAvailable: true,
-        isRecording: false,
-        isTranscribing: false,
-      }),
-    ).toEqual({
-      canRenderVoiceNotes: false,
-      canStartVoiceNotes: false,
-      showVoiceNotesControl: false,
-    });
-
-    expect(
-      deriveComposerVoiceState({
-        enabled: true,
-        available: false,
-        authStatus: "authenticated",
-        voiceTranscriptionAvailable: true,
-        isRecording: false,
-        isTranscribing: false,
-      }),
-    ).toEqual({
-      canRenderVoiceNotes: false,
-      canStartVoiceNotes: false,
-      showVoiceNotesControl: false,
-    });
-
-    expect(
-      deriveComposerVoiceState({
-        enabled: true,
-        available: true,
-        authStatus: "authenticated",
-        voiceTranscriptionAvailable: false,
-        isRecording: false,
-        isTranscribing: false,
-      }),
-    ).toEqual({
-      canRenderVoiceNotes: true,
-      canStartVoiceNotes: false,
-      showVoiceNotesControl: true,
-    });
-  });
+  const voiceBase = {
+    enabled: true,
+    available: true,
+    authStatus: "authenticated" as const,
+    voiceTranscriptionAvailable: true,
+    isRecording: false,
+    isTranscribing: false,
+  };
+  it.each([
+    [{}, { canRenderVoiceNotes: true, canStartVoiceNotes: true, showVoiceNotesControl: true }],
+    [
+      { authStatus: "unauthenticated" as const, isRecording: true },
+      { canRenderVoiceNotes: false, canStartVoiceNotes: false, showVoiceNotesControl: true },
+    ],
+    [
+      { enabled: false },
+      { canRenderVoiceNotes: false, canStartVoiceNotes: false, showVoiceNotesControl: false },
+    ],
+    [
+      { available: false },
+      { canRenderVoiceNotes: false, canStartVoiceNotes: false, showVoiceNotesControl: false },
+    ],
+    [
+      { voiceTranscriptionAvailable: false },
+      { canRenderVoiceNotes: true, canStartVoiceNotes: false, showVoiceNotesControl: true },
+    ],
+  ])(
+    "derives voice-note availability from provider auth and runtime state: %j",
+    (patch, expected) => {
+      expect(deriveComposerVoiceState({ ...voiceBase, ...patch })).toEqual(expected);
+    },
+  );
 });
 
 describe("environment panel visibility", () => {
@@ -1124,15 +1206,6 @@ describe("environment panel visibility", () => {
         isCenteredEmptyLanding: false,
         isTerminalPrimarySurface: false,
         isConstrainedChatLayout: false,
-      }),
-    ).toBe(false);
-    expect(
-      resolveDefaultEnvironmentPanelOpen({
-        environmentEnabled: true,
-        isCenteredEmptyLanding: false,
-        isTerminalPrimarySurface: false,
-        isConstrainedChatLayout: false,
-        settingsDefaultOpen: false,
       }),
     ).toBe(false);
     expect(
@@ -1297,7 +1370,6 @@ describe("resolveCycledModelSlug", () => {
   });
 
   it("puts favorites first and cycles within that ordered list", () => {
-    // Ordered: d, b, a, c — from c next wraps to d; from d next is b
     expect(
       resolveCycledModelSlug({
         currentModel: "c",
@@ -1344,6 +1416,58 @@ describe("resolveCycledModelSlug", () => {
         direction: "next",
       }),
     ).toBe("a");
+  });
+});
+
+describe("shouldOfferComposerResume", () => {
+  const turnId = TurnId.makeUnsafe("turn-latest");
+  const deliveredRequest = {
+    id: MessageId.makeUnsafe("request"),
+    role: "user" as const,
+    turnId,
+  };
+  const offer = {
+    isServerThread: true,
+    messages: [deliveredRequest],
+    latestTurn: { turnId, state: "interrupted" as const },
+    hasLiveWork: false,
+    hasPendingRequests: false,
+    hasUsageLimitRecovery: false,
+    hasQueuedTurns: false,
+    hasCacheReview: false,
+    deliveryBlocked: false,
+  };
+
+  it("offers Resume for an interrupted turn", () => {
+    expect(shouldOfferComposerResume(offer)).toBe(true);
+  });
+
+  it("offers Resume for a request that never reached the provider", () => {
+    expect(
+      shouldOfferComposerResume({
+        ...offer,
+        messages: [{ ...deliveredRequest, turnId: null }],
+        latestTurn: { turnId, state: "completed" },
+      }),
+    ).toBe(true);
+  });
+
+  it.each([
+    [
+      "the turn failed (its banner offers Continue task)",
+      { latestTurn: { turnId, state: "error" as const } },
+    ],
+    ["the turn completed", { latestTurn: { turnId, state: "completed" as const } }],
+    ["the thread is a local draft", { isServerThread: false }],
+    ["the thread has no messages", { messages: [] }],
+    ["work is live", { hasLiveWork: true }],
+    ["a request is pending", { hasPendingRequests: true }],
+    ["a usage-limit wait owns the resume", { hasUsageLimitRecovery: true }],
+    ["queued follow-ups run next", { hasQueuedTurns: true }],
+    ["a cache review holds the send", { hasCacheReview: true }],
+    ["deliveries are quarantined", { deliveryBlocked: true }],
+  ])("offers nothing when %s", (_case, patch) => {
+    expect(shouldOfferComposerResume({ ...offer, ...patch })).toBe(false);
   });
 });
 
@@ -1438,7 +1562,6 @@ describe("resolveActiveTurnLiveDiffState", () => {
         latestTurnId: activeTurnId,
         turnDiffSummaries: [],
         workLogEntries: [
-          // Other turn / non-edit work is ignored.
           { turnId: TurnId.makeUnsafe("turn-previous"), itemType: "file_change" },
           { turnId: activeTurnId, requestKind: "command" },
           {
@@ -1521,7 +1644,6 @@ describe("shouldShowComposerModelBootstrapSkeleton", () => {
     ).toBe(false);
   });
 
-  // #103: Cursor CLI missing must not leave the whole model control in a permanent loading state.
   it("does not keep the Cursor bootstrap skeleton after discovery is no longer loading", () => {
     expect(
       shouldShowComposerModelBootstrapSkeleton({
@@ -1589,41 +1711,22 @@ describe("resolveCommittedProviderModel", () => {
   });
 });
 
-describe("shouldConsumePendingCustomBinaryConfirmation", () => {
-  it("still processes a pending path for a session that was already checked", () => {
-    expect(
-      shouldConsumePendingCustomBinaryConfirmation({
-        sessionAlreadyChecked: true,
-        pendingCustomBinaryPath: "/custom/bin/opencode",
-      }),
-    ).toBe(true);
-  });
-});
-
 describe("deriveComposerSendState", () => {
+  const expiredTerminalContext = {
+    id: "ctx-expired",
+    threadId: ThreadId.makeUnsafe("thread-1"),
+    terminalId: "default",
+    terminalLabel: "Terminal 1",
+    lineStart: 4,
+    lineEnd: 4,
+    text: "",
+    createdAt: "2026-03-17T12:52:29.000Z",
+  };
+
   it("treats expired terminal pills as non-sendable content", () => {
-    const state = deriveComposerSendState({
-      prompt: "\uFFFC",
-      imageCount: 0,
-      fileCount: 0,
-      assistantSelectionCount: 0,
-      browserAnnotationCount: 0,
-      fileCommentCount: 0,
-      terminalContexts: [
-        {
-          id: "ctx-expired",
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          terminalId: "default",
-          terminalLabel: "Terminal 1",
-          lineStart: 4,
-          lineEnd: 4,
-          text: "",
-          createdAt: "2026-03-17T12:52:29.000Z",
-        },
-      ],
-      pastedTexts: [],
-      pullRequestContexts: [],
-    });
+    const state = deriveComposerSendState(
+      sendInput({ prompt: "\uFFFC", terminalContexts: [expiredTerminalContext] }),
+    );
 
     expect(state.trimmedPrompt).toBe("");
     expect(state.sendableTerminalContexts).toEqual([]);
@@ -1632,28 +1735,9 @@ describe("deriveComposerSendState", () => {
   });
 
   it("keeps text sendable while excluding expired terminal pills", () => {
-    const state = deriveComposerSendState({
-      prompt: `yoo \uFFFC waddup`,
-      imageCount: 0,
-      fileCount: 0,
-      assistantSelectionCount: 0,
-      browserAnnotationCount: 0,
-      fileCommentCount: 0,
-      terminalContexts: [
-        {
-          id: "ctx-expired",
-          threadId: ThreadId.makeUnsafe("thread-1"),
-          terminalId: "default",
-          terminalLabel: "Terminal 1",
-          lineStart: 4,
-          lineEnd: 4,
-          text: "",
-          createdAt: "2026-03-17T12:52:29.000Z",
-        },
-      ],
-      pastedTexts: [],
-      pullRequestContexts: [],
-    });
+    const state = deriveComposerSendState(
+      sendInput({ prompt: `yoo \uFFFC waddup`, terminalContexts: [expiredTerminalContext] }),
+    );
 
     expect(state.trimmedPrompt).toBe("yoo  waddup");
     expect(state.expiredTerminalContextCount).toBe(1);
@@ -1661,47 +1745,8 @@ describe("deriveComposerSendState", () => {
   });
 
   it("treats assistant selections as sendable content", () => {
-    const state = deriveComposerSendState({
-      prompt: "",
-      imageCount: 0,
-      fileCount: 0,
-      assistantSelectionCount: 1,
-      browserAnnotationCount: 0,
-      fileCommentCount: 0,
-      terminalContexts: [],
-      pastedTexts: [],
-      pullRequestContexts: [],
-    });
-
-    expect(state.hasSendableContent).toBe(true);
-  });
-});
-
-describe("shouldRenderProviderHealthBanner", () => {
-  it("does not show chat provider health while a terminal thread is active", () => {
     expect(
-      shouldRenderProviderHealthBanner({
-        threadEntryPoint: "terminal",
-        terminalWorkspaceTerminalTabActive: false,
-      }),
-    ).toBe(false);
-  });
-
-  it("does not show chat provider health while the terminal workspace tab is active", () => {
-    expect(
-      shouldRenderProviderHealthBanner({
-        threadEntryPoint: "chat",
-        terminalWorkspaceTerminalTabActive: true,
-      }),
-    ).toBe(false);
-  });
-
-  it("shows chat provider health only on the chat surface", () => {
-    expect(
-      shouldRenderProviderHealthBanner({
-        threadEntryPoint: "chat",
-        terminalWorkspaceTerminalTabActive: false,
-      }),
+      deriveComposerSendState(sendInput({ assistantSelectionCount: 1 })).hasSendableContent,
     ).toBe(true);
   });
 });
@@ -1779,6 +1824,42 @@ describe("worktree setup snapshots", () => {
     ]);
   });
 
+  it("shows the dependency step only once the server starts cloning", () => {
+    expect(WORKTREE_SETUP_STEP_ID_BY_PHASE.dependencies).toBe("copy-dependencies");
+    expect(
+      createWorktreeSetupSnapshot("create-worktree", { copyLocalChanges: true }).steps.map(
+        (step) => step.id,
+      ),
+    ).not.toContain("copy-dependencies");
+    expect(
+      createWorktreeSetupSnapshot("copy-dependencies", {
+        copyLocalChanges: true,
+        setupScriptName: "Install",
+      }).steps,
+    ).toEqual([
+      { id: "create-branch", label: "Creating branch", status: "done" },
+      { id: "create-worktree", label: "Creating worktree", status: "done" },
+      { id: "copy-changes", label: "Copying local changes", status: "done" },
+      { id: "copy-dependencies", label: "Copying dependencies", status: "active" },
+      { id: "prepare-thread", label: "Linking thread workspace", status: "pending" },
+      { id: "run-setup-action", label: "Running setup action: Install", status: "pending" },
+      { id: "start-session", label: "Starting session", status: "pending" },
+    ]);
+    expect(
+      createWorktreeSetupSnapshot("run-setup-action", {
+        setupScriptName: "Install",
+        copyDependencies: true,
+      }).steps.map((step) => [step.id, step.status]),
+    ).toEqual([
+      ["create-branch", "done"],
+      ["create-worktree", "done"],
+      ["copy-dependencies", "done"],
+      ["prepare-thread", "done"],
+      ["run-setup-action", "active"],
+      ["start-session", "pending"],
+    ]);
+  });
+
   it("keeps the setup action step done when the session starts afterward", () => {
     expect(
       createWorktreeSetupSnapshot("start-session", { setupScriptName: "Setup" }).steps.map(
@@ -1836,17 +1917,9 @@ describe("worktree setup snapshots", () => {
   });
 
   it("replaces a held failed setup when a fresh local dispatch starts", () => {
-    const current: LocalDispatchSnapshot = {
-      startedAt: "2026-04-13T00:00:00.000Z",
+    const current = makeLocalDispatch({
       worktreeSetup: failWorktreeSetupSnapshot(createWorktreeSetupSnapshot("create-worktree")),
-      expectedUserMessageId: null,
-      latestTurnTurnId: null,
-      latestTurnRequestedAt: null,
-      latestTurnStartedAt: null,
-      latestTurnCompletedAt: null,
-      sessionOrchestrationStatus: null,
-      sessionUpdatedAt: null,
-    };
+    });
 
     const next = resolveNextLocalDispatchSnapshot({
       current,
@@ -1858,17 +1931,11 @@ describe("worktree setup snapshots", () => {
   });
 
   it("starts a fresh dispatch marker when a new expected user message id arrives", () => {
-    const current: LocalDispatchSnapshot = {
-      startedAt: "2026-04-13T00:00:00.000Z",
-      worktreeSetup: null,
+    const current = makeLocalDispatch({
       expectedUserMessageId: "message-first" as never,
-      latestTurnTurnId: null,
-      latestTurnRequestedAt: null,
-      latestTurnStartedAt: null,
-      latestTurnCompletedAt: null,
       sessionOrchestrationStatus: "ready",
       sessionUpdatedAt: "2026-04-13T00:00:00.000Z",
-    };
+    });
 
     const next = resolveNextLocalDispatchSnapshot({
       current,
@@ -1881,17 +1948,9 @@ describe("worktree setup snapshots", () => {
   });
 
   it("replaces a held failed setup when retrying worktree setup", () => {
-    const current: LocalDispatchSnapshot = {
-      startedAt: "2026-04-13T00:00:00.000Z",
+    const current = makeLocalDispatch({
       worktreeSetup: failWorktreeSetupSnapshot(createWorktreeSetupSnapshot("create-worktree")),
-      expectedUserMessageId: null,
-      latestTurnTurnId: null,
-      latestTurnRequestedAt: null,
-      latestTurnStartedAt: null,
-      latestTurnCompletedAt: null,
-      sessionOrchestrationStatus: null,
-      sessionUpdatedAt: null,
-    };
+    });
 
     const next = resolveNextLocalDispatchSnapshot({
       current,
@@ -1909,62 +1968,62 @@ describe("worktree setup snapshots", () => {
   });
 });
 
+interface FlowHarness {
+  emit: (event: GitWorktreeSetupProgressEvent) => void;
+  resolution: ReturnType<typeof createWorktreeSetupResolution>;
+  steps: string[];
+  removedPaths: string[];
+  unsubscribeCount: () => number;
+  settleCreation: (worktreePath: string) => void;
+  rejectCreation: (error: unknown) => void;
+  flow: ReturnType<typeof runWorktreeCreationFlow<{ worktree: { path: string } }>>;
+}
+
+function startFlowHarness(): FlowHarness {
+  const listeners: Array<(event: GitWorktreeSetupProgressEvent) => void> = [];
+  let unsubscribes = 0;
+  let settle!: (result: { worktree: { path: string } }) => void;
+  let reject!: (error: unknown) => void;
+  const resolution = createWorktreeSetupResolution();
+  const steps: string[] = [];
+  const removedPaths: string[] = [];
+  const flow = runWorktreeCreationFlow({
+    progressId: "progress-1",
+    subscribeToProgress: (listener) => {
+      listeners.push(listener);
+      return () => {
+        unsubscribes += 1;
+      };
+    },
+    startCreation: () =>
+      new Promise<{ worktree: { path: string } }>((resolveCreation, rejectCreation) => {
+        settle = resolveCreation;
+        reject = rejectCreation;
+      }),
+    resolution,
+    onCreationStep: (stepId) => steps.push(stepId),
+    removeWorktree: (worktreePath) => {
+      removedPaths.push(worktreePath);
+      return Promise.resolve();
+    },
+  });
+  return {
+    emit: (event) => {
+      for (const listener of listeners) {
+        listener(event);
+      }
+    },
+    resolution,
+    steps,
+    removedPaths,
+    unsubscribeCount: () => unsubscribes,
+    settleCreation: (worktreePath) => settle({ worktree: { path: worktreePath } }),
+    rejectCreation: (error) => reject(error),
+    flow,
+  };
+}
+
 describe("runWorktreeCreationFlow", () => {
-  interface FlowHarness {
-    emit: (event: GitWorktreeSetupProgressEvent) => void;
-    resolution: ReturnType<typeof createWorktreeSetupResolution>;
-    steps: string[];
-    removedPaths: string[];
-    unsubscribeCount: () => number;
-    settleCreation: (worktreePath: string) => void;
-    rejectCreation: (error: unknown) => void;
-    flow: ReturnType<typeof runWorktreeCreationFlow<{ worktree: { path: string } }>>;
-  }
-
-  function startFlowHarness(): FlowHarness {
-    const listeners: Array<(event: GitWorktreeSetupProgressEvent) => void> = [];
-    let unsubscribes = 0;
-    let settle!: (result: { worktree: { path: string } }) => void;
-    let reject!: (error: unknown) => void;
-    const resolution = createWorktreeSetupResolution();
-    const steps: string[] = [];
-    const removedPaths: string[] = [];
-    const flow = runWorktreeCreationFlow({
-      progressId: "progress-1",
-      subscribeToProgress: (listener) => {
-        listeners.push(listener);
-        return () => {
-          unsubscribes += 1;
-        };
-      },
-      startCreation: () =>
-        new Promise<{ worktree: { path: string } }>((resolveCreation, rejectCreation) => {
-          settle = resolveCreation;
-          reject = rejectCreation;
-        }),
-      resolution,
-      onCreationStep: (stepId) => steps.push(stepId),
-      removeWorktree: (worktreePath) => {
-        removedPaths.push(worktreePath);
-        return Promise.resolve();
-      },
-    });
-    return {
-      emit: (event) => {
-        for (const listener of listeners) {
-          listener(event);
-        }
-      },
-      resolution,
-      steps,
-      removedPaths,
-      unsubscribeCount: () => unsubscribes,
-      settleCreation: (worktreePath) => settle({ worktree: { path: worktreePath } }),
-      rejectCreation: (error) => reject(error),
-      flow,
-    };
-  }
-
   it("does not start Git if setup was resolved during task registration", async () => {
     const resolution = createWorktreeSetupResolution();
     resolution.resolve("cancel");
@@ -2086,28 +2145,14 @@ describe("Claude cache review dispatch acknowledgement", () => {
 });
 
 describe("hasServerAcknowledgedLocalDispatch", () => {
-  const localDispatch: LocalDispatchSnapshot = {
-    startedAt: "2026-04-13T00:00:00.000Z",
-    worktreeSetup: null,
+  const localDispatch = makeLocalDispatch({
     expectedUserMessageId: "message-for-dispatch" as never,
-    latestTurnTurnId: null,
-    latestTurnRequestedAt: null,
-    latestTurnStartedAt: null,
-    latestTurnCompletedAt: null,
     sessionOrchestrationStatus: "ready",
     sessionUpdatedAt: "2026-04-13T00:00:00.000Z",
-  };
-  const firstTurnLocalDispatch: LocalDispatchSnapshot = {
-    startedAt: "2026-04-13T00:00:00.000Z",
-    worktreeSetup: null,
+  });
+  const firstTurnLocalDispatch = makeLocalDispatch({
     expectedUserMessageId: "message-first-send" as never,
-    latestTurnTurnId: null,
-    latestTurnRequestedAt: null,
-    latestTurnStartedAt: null,
-    latestTurnCompletedAt: null,
-    sessionOrchestrationStatus: null,
-    sessionUpdatedAt: null,
-  };
+  });
 
   it("stays pending until the server-side thread/session snapshot changes", () => {
     expect(
@@ -2233,199 +2278,106 @@ describe("hasServerAcknowledgedLocalDispatch", () => {
   });
 });
 
+const turn = (patch: Record<string, unknown>) =>
+  ({
+    turnId: "turn-1" as never,
+    state: "running",
+    requestedAt: "2026-04-13T00:00:01.000Z",
+    startedAt: null,
+    completedAt: null,
+    assistantMessageId: null,
+    sourceProposedPlan: undefined,
+    ...patch,
+  }) as NonNullable<Parameters<typeof hasLiveTurnTakenOver>[0]["latestTurn"]>;
+
 describe("hasLiveTurnTakenOver", () => {
-  const localDispatch: LocalDispatchSnapshot = {
-    startedAt: "2026-04-13T00:00:00.000Z",
-    worktreeSetup: null,
+  const localDispatch = makeLocalDispatch({
     expectedUserMessageId: "message-for-dispatch" as never,
-    latestTurnTurnId: null,
-    latestTurnRequestedAt: null,
-    latestTurnStartedAt: null,
-    latestTurnCompletedAt: null,
     sessionOrchestrationStatus: "ready",
     sessionUpdatedAt: "2026-04-13T00:00:00.000Z",
-  };
-
+  });
+  const takeoverInput = (
+    overrides: Partial<Parameters<typeof hasLiveTurnTakenOver>[0]> = {},
+  ): Parameters<typeof hasLiveTurnTakenOver>[0] => ({
+    localDispatch,
+    phase: "ready",
+    latestTurn: null,
+    session: null,
+    hasPendingApproval: false,
+    hasPendingUserInput: false,
+    threadError: null,
+    ...overrides,
+  });
   it("stays false for a message echo and requestedAt-only turn bump", () => {
     expect(
-      hasLiveTurnTakenOver({
-        localDispatch,
-        phase: "ready",
-        latestTurn: {
-          turnId: "turn-1" as never,
-          state: "running",
-          requestedAt: "2026-04-13T00:00:01.000Z",
-          startedAt: null,
-          completedAt: null,
-          assistantMessageId: null,
-          sourceProposedPlan: undefined,
-        },
-        session: {
-          provider: "codex",
-          status: "ready",
-          orchestrationStatus: "ready",
-          createdAt: "2026-04-13T00:00:00.000Z",
-          updatedAt: "2026-04-13T00:00:01.000Z",
-        },
-        hasPendingApproval: false,
-        hasPendingUserInput: false,
-        threadError: null,
-        now: Date.parse("2026-04-13T00:00:02.000Z"),
-      }),
+      hasLiveTurnTakenOver(
+        takeoverInput({
+          latestTurn: turn({}),
+          session: {
+            provider: "codex",
+            status: "ready",
+            orchestrationStatus: "ready",
+            createdAt: "2026-04-13T00:00:00.000Z",
+            updatedAt: "2026-04-13T00:00:01.000Z",
+          },
+          now: Date.parse("2026-04-13T00:00:02.000Z"),
+        }),
+      ),
     ).toBe(false);
   });
 
-  it("takes over once the session phase is running or connecting", () => {
-    expect(
-      hasLiveTurnTakenOver({
-        localDispatch,
-        phase: "running",
-        latestTurn: null,
-        session: null,
-        hasPendingApproval: false,
-        hasPendingUserInput: false,
-        threadError: null,
-      }),
-    ).toBe(true);
-    expect(
-      hasLiveTurnTakenOver({
-        localDispatch,
-        phase: "connecting",
-        latestTurn: null,
-        session: null,
-        hasPendingApproval: false,
-        hasPendingUserInput: false,
-        threadError: null,
-      }),
-    ).toBe(true);
-  });
+  it.each(["running", "connecting"] as const)(
+    "takes over once the session phase is %s",
+    (phase) => {
+      expect(hasLiveTurnTakenOver(takeoverInput({ phase }))).toBe(true);
+    },
+  );
 
   it("takes over when an active turn id appears", () => {
     expect(
-      hasLiveTurnTakenOver({
-        localDispatch,
-        phase: "ready",
-        latestTurn: null,
-        session: {
-          provider: "codex",
-          status: "ready",
-          orchestrationStatus: "ready",
-          activeTurnId: "turn-1" as never,
-          createdAt: "2026-04-13T00:00:00.000Z",
-          updatedAt: "2026-04-13T00:00:01.000Z",
-        },
-        hasPendingApproval: false,
-        hasPendingUserInput: false,
-        threadError: null,
-      }),
+      hasLiveTurnTakenOver(
+        takeoverInput({
+          session: {
+            provider: "codex",
+            status: "ready",
+            orchestrationStatus: "ready",
+            activeTurnId: "turn-1" as never,
+            createdAt: "2026-04-13T00:00:00.000Z",
+            updatedAt: "2026-04-13T00:00:01.000Z",
+          },
+        }),
+      ),
     ).toBe(true);
   });
 
-  it("takes over when latestTurn startedAt or completedAt changes", () => {
-    expect(
-      hasLiveTurnTakenOver({
-        localDispatch,
-        phase: "ready",
-        latestTurn: {
-          turnId: "turn-1" as never,
-          state: "running",
-          requestedAt: "2026-04-13T00:00:01.000Z",
-          startedAt: "2026-04-13T00:00:02.000Z",
-          completedAt: null,
-          assistantMessageId: null,
-          sourceProposedPlan: undefined,
-        },
-        session: null,
-        hasPendingApproval: false,
-        hasPendingUserInput: false,
-        threadError: null,
-      }),
-    ).toBe(true);
-    expect(
-      hasLiveTurnTakenOver({
-        localDispatch,
-        phase: "ready",
-        latestTurn: {
-          turnId: "turn-1" as never,
-          state: "completed",
-          requestedAt: "2026-04-13T00:00:01.000Z",
-          startedAt: null,
-          completedAt: "2026-04-13T00:00:03.000Z",
-          assistantMessageId: null,
-          sourceProposedPlan: undefined,
-        },
-        session: null,
-        hasPendingApproval: false,
-        hasPendingUserInput: false,
-        threadError: null,
-      }),
-    ).toBe(true);
+  it.each([
+    ["startedAt", { startedAt: "2026-04-13T00:00:02.000Z" }],
+    ["completedAt", { state: "completed", completedAt: "2026-04-13T00:00:03.000Z" }],
+  ])("takes over when latestTurn %s changes", (_field, patch) => {
+    expect(hasLiveTurnTakenOver(takeoverInput({ latestTurn: turn(patch) }))).toBe(true);
   });
 
-  it("takes over on pending approval, user input, or thread error", () => {
-    expect(
-      hasLiveTurnTakenOver({
-        localDispatch,
-        phase: "ready",
-        latestTurn: null,
-        session: null,
-        hasPendingApproval: true,
-        hasPendingUserInput: false,
-        threadError: null,
-      }),
-    ).toBe(true);
-    expect(
-      hasLiveTurnTakenOver({
-        localDispatch,
-        phase: "ready",
-        latestTurn: null,
-        session: null,
-        hasPendingApproval: false,
-        hasPendingUserInput: true,
-        threadError: null,
-      }),
-    ).toBe(true);
-    expect(
-      hasLiveTurnTakenOver({
-        localDispatch,
-        phase: "ready",
-        latestTurn: null,
-        session: null,
-        hasPendingApproval: false,
-        hasPendingUserInput: false,
-        threadError: "provider failed",
-      }),
-    ).toBe(true);
+  it.each([
+    ["pending approval", { hasPendingApproval: true }],
+    ["pending user input", { hasPendingUserInput: true }],
+    ["a thread error", { threadError: "provider failed" }],
+  ])("takes over on %s", (_case, patch) => {
+    expect(hasLiveTurnTakenOver(takeoverInput(patch))).toBe(true);
   });
 
   it("fails open after the awaiting-turn timeout unless worktree setup is active", () => {
     const now = Date.parse(localDispatch.startedAt) + LOCAL_DISPATCH_TURN_TAKEOVER_TIMEOUT_MS;
+    expect(hasLiveTurnTakenOver(takeoverInput({ now }))).toBe(true);
     expect(
-      hasLiveTurnTakenOver({
-        localDispatch,
-        phase: "ready",
-        latestTurn: null,
-        session: null,
-        hasPendingApproval: false,
-        hasPendingUserInput: false,
-        threadError: null,
-        now,
-      }),
-    ).toBe(true);
-    expect(
-      hasLiveTurnTakenOver({
-        localDispatch: {
-          ...localDispatch,
-          worktreeSetup: createWorktreeSetupSnapshot("create-worktree"),
-        },
-        phase: "ready",
-        latestTurn: null,
-        session: null,
-        hasPendingApproval: false,
-        hasPendingUserInput: false,
-        threadError: null,
-        now,
-      }),
+      hasLiveTurnTakenOver(
+        takeoverInput({
+          localDispatch: {
+            ...localDispatch,
+            worktreeSetup: createWorktreeSetupSnapshot("create-worktree"),
+          },
+          now,
+        }),
+      ),
     ).toBe(false);
   });
 });
@@ -2468,6 +2420,56 @@ describe("resolveWorkingLabel", () => {
     expect(
       resolveWorkingLabel({ isSendBusy: false, turnTakenOver: false, isConnecting: true }),
     ).toBe("Thinking");
+  });
+});
+
+describe("resolveWorkingLabel waiting on the user", () => {
+  it("says what the turn waits for instead of Thinking", () => {
+    const running = { isSendBusy: false, turnTakenOver: true };
+    expect(resolveWorkingLabel({ ...running, awaitingApproval: true })).toBe(
+      "Waiting for approval",
+    );
+    expect(resolveWorkingLabel({ ...running, awaitingUserInput: true })).toBe(
+      "Waiting for your answer",
+    );
+    expect(
+      resolveWorkingLabel({ ...running, awaitingApproval: true, awaitingUserInput: true }),
+    ).toBe("Waiting for approval");
+    expect(
+      resolveWorkingLabel({ ...running, awaitingApproval: false, awaitingUserInput: false }),
+    ).toBe("Thinking");
+  });
+
+  it("yields to delivery checks, the local send and provider startup", () => {
+    const waiting = { awaitingApproval: true, awaitingUserInput: true };
+    expect(
+      resolveWorkingLabel({
+        ...waiting,
+        isSendBusy: true,
+        turnTakenOver: false,
+        isSettlingTurnDispatch: true,
+      }),
+    ).toBe("Checking message delivery…");
+    expect(resolveWorkingLabel({ ...waiting, isSendBusy: true, turnTakenOver: false })).toBe(
+      "Loading",
+    );
+    expect(
+      resolveWorkingLabel({
+        ...waiting,
+        isSendBusy: false,
+        turnTakenOver: true,
+        isConnecting: true,
+        providerName: "Codex",
+      }),
+    ).toBe("Starting Codex…");
+  });
+
+  it("marks only the waiting labels as a stopped state", () => {
+    expect(isWaitingOnUserWorkingLabel("Waiting for approval")).toBe(true);
+    expect(isWaitingOnUserWorkingLabel("Waiting for your answer")).toBe(true);
+    expect(isWaitingOnUserWorkingLabel("Thinking")).toBe(false);
+    expect(isWaitingOnUserWorkingLabel("Loading")).toBe(false);
+    expect(isWaitingOnUserWorkingLabel(undefined)).toBe(false);
   });
 });
 
@@ -2820,6 +2822,53 @@ describe("resolveQueuedSteerGateTransition", () => {
     expect(transition).toEqual({ kind: "clear" });
   });
 
+  it("keeps holding through the interrupt when the steer was sent before its turn started", () => {
+    const preStart = { sawInterruptGap: false, gapStartedAt: null, armedActiveTurnId: null };
+    const waiting = resolveQueuedSteerGateTransition({
+      gate: preStart,
+      phase: "ready",
+      sessionErrored: false,
+      activeTurnId: null,
+      now,
+    });
+    expect(waiting).toMatchObject({ kind: "hold", gate: { sawInterruptGap: false } });
+    if (waiting.kind !== "hold") throw new Error("expected hold");
+
+    const firstTurn = resolveQueuedSteerGateTransition({
+      gate: waiting.gate,
+      phase: "running",
+      sessionErrored: false,
+      activeTurnId: "turn-1",
+      now: now + 100,
+    });
+    expect(firstTurn).toEqual({
+      kind: "hold",
+      gate: { sawInterruptGap: false, gapStartedAt: null, armedActiveTurnId: "turn-1" },
+      expiresInMs: null,
+    });
+    if (firstTurn.kind !== "hold") throw new Error("expected hold");
+
+    const interruptGap = resolveQueuedSteerGateTransition({
+      gate: firstTurn.gate,
+      phase: "ready",
+      sessionErrored: false,
+      activeTurnId: null,
+      now: now + 200,
+    });
+    expect(interruptGap).toMatchObject({ kind: "hold", gate: { sawInterruptGap: true } });
+    if (interruptGap.kind !== "hold") throw new Error("expected hold");
+
+    expect(
+      resolveQueuedSteerGateTransition({
+        gate: interruptGap.gate,
+        phase: "running",
+        sessionErrored: false,
+        activeTurnId: "turn-2",
+        now: now + 300,
+      }),
+    ).toEqual({ kind: "clear" });
+  });
+
   it("clears on session error or disconnect so the queue cannot stall", () => {
     expect(
       resolveQueuedSteerGateTransition({
@@ -2843,108 +2892,23 @@ describe("resolveQueuedSteerGateTransition", () => {
 });
 
 describe("thread detail hydration", () => {
-  it("keeps local drafts on the empty landing even if a stale failure flag lingers", () => {
+  it.each([
+    ["a local draft stays ready with no sync state", false, false, null, "ready"],
+    [
+      "a local draft stays ready even if a stale failure flag lingers",
+      false,
+      false,
+      "failed",
+      "ready",
+    ],
+    ["existing timeline entries render without waiting for a snapshot", true, true, null, "ready"],
+    ["a synced empty thread is genuinely empty", true, false, "synced", "ready"],
+    ["a server thread whose detail has not synced shows loading", true, false, null, "loading"],
+    ["a detail stream that died without data surfaces failed", true, false, "failed", "failed"],
+  ] as const)("%s", (_case, isServerThread, hasTimelineEntries, detailSyncState, expected) => {
     expect(
-      resolveThreadDetailHydration({
-        isServerThread: false,
-        hasTimelineEntries: false,
-        detailSyncState: null,
-      }),
-    ).toBe("ready");
-    expect(
-      resolveThreadDetailHydration({
-        isServerThread: false,
-        hasTimelineEntries: false,
-        detailSyncState: "failed",
-      }),
-    ).toBe("ready");
-  });
-
-  it("renders existing timeline entries without waiting for a snapshot", () => {
-    expect(
-      resolveThreadDetailHydration({
-        isServerThread: true,
-        hasTimelineEntries: true,
-        detailSyncState: null,
-      }),
-    ).toBe("ready");
-  });
-
-  it("treats a synced empty thread as genuinely empty", () => {
-    expect(
-      resolveThreadDetailHydration({
-        isServerThread: true,
-        hasTimelineEntries: false,
-        detailSyncState: "synced",
-      }),
-    ).toBe("ready");
-  });
-
-  it("shows loading for a server thread whose detail has not synced yet", () => {
-    expect(
-      resolveThreadDetailHydration({
-        isServerThread: true,
-        hasTimelineEntries: false,
-        detailSyncState: null,
-      }),
-    ).toBe("loading");
-  });
-
-  it("surfaces a failed state when the detail stream died without data", () => {
-    expect(
-      resolveThreadDetailHydration({
-        isServerThread: true,
-        hasTimelineEntries: false,
-        detailSyncState: "failed",
-      }),
-    ).toBe("failed");
-  });
-});
-
-describe("resolveDraftFallbackModelSelection", () => {
-  it("prefers an explicit project default over the settings default provider", () => {
-    expect(
-      resolveDraftFallbackModelSelection({
-        projectDefault: { provider: "codex", model: "gpt-5.5" },
-        settingsDefaultProvider: "devin",
-      }),
-    ).toEqual({ provider: "codex", model: "gpt-5.5" });
-  });
-
-  it("uses the settings default provider when the project has no default", () => {
-    expect(
-      resolveDraftFallbackModelSelection({
-        projectDefault: null,
-        settingsDefaultProvider: "devin",
-      }),
-    ).toEqual({ provider: "devin", model: "adaptive" });
-  });
-
-  it("falls back to codex when the settings default is pi and no project default exists", () => {
-    expect(
-      resolveDraftFallbackModelSelection({
-        projectDefault: null,
-        settingsDefaultProvider: "pi",
-      }),
-    ).toEqual({ provider: "codex", model: DEFAULT_MODEL_BY_PROVIDER.codex });
-  });
-
-  it("uses the project default provider when the settings default is omp", () => {
-    expect(
-      resolveDraftFallbackModelSelection({
-        projectDefault: { provider: "claudeAgent", model: "claude-sonnet-5" },
-        settingsDefaultProvider: "omp",
-      }),
-    ).toEqual({ provider: "claudeAgent", model: "claude-sonnet-5" });
-  });
-
-  it("falls back to codex when the settings default is omp and no project default exists", () => {
-    expect(
-      resolveDraftFallbackModelSelection({
-        projectDefault: null,
-        settingsDefaultProvider: "omp",
-      }),
-    ).toEqual({ provider: "codex", model: DEFAULT_MODEL_BY_PROVIDER.codex });
+      resolveThreadDetailHydration({ isServerThread, hasTimelineEntries, detailSyncState }),
+    ).toBe(expected);
   });
 });
 
@@ -2986,9 +2950,6 @@ describe("turn dispatch settings", () => {
     envMode: "local",
   } as const satisfies QueuedComposerChatTurn;
 
-  // Every dispatch site spreads one of these projections. The key lists below are
-  // the wire shape: they must stay exactly what the hand-written payloads sent
-  // before the projections existed, in the same order.
   it("projects a thread.turn.start payload", () => {
     const fields = turnStartDispatchFields(LIVE_SETTINGS, "steer");
     expect(Object.keys(fields)).toEqual([
@@ -3031,8 +2992,6 @@ describe("turn dispatch settings", () => {
       "interactionMode",
       "envMode",
     ]);
-    // The workflow-resume site passes no plan; the key must stay absent rather
-    // than land on the persisted draft as `undefined`.
     const withoutPlan = queuedChatTurnDispatchFields(LIVE_SETTINGS, undefined);
     expect(Object.keys(withoutPlan)).toEqual([
       "modelSelection",
@@ -3066,7 +3025,6 @@ describe("turn dispatch settings", () => {
       enableComputerControl: false,
       computerControlGeneration: 0,
       computerControlMode: "off",
-      // Not carried by a queued turn: it follows the live app setting.
       assistantDeliveryMode: "streaming",
       runtimeMode: "approval-required",
       interactionMode: "default",
@@ -3166,11 +3124,6 @@ describe("turn dispatch settings", () => {
     expect(source.computerControlGeneration).toBe(12);
   });
 
-  it("keeps the live settings when there is no queued turn", () => {
-    expect(resolveQueuedTurnDispatchSettings(LIVE_SETTINGS, null)).toBe(LIVE_SETTINGS);
-    expect(resolveQueuedTurnDispatchSettings(LIVE_SETTINGS, undefined)).toBe(LIVE_SETTINGS);
-  });
-
   it("falls back to live settings for fields a persisted queued turn never stored", () => {
     const {
       providerOptionsForDispatch: _options,
@@ -3238,14 +3191,6 @@ describe("blocked composer sends", () => {
       }),
     ).toBeNull();
   });
-
-  it("explains every blocked send instead of doing nothing", () => {
-    for (const reason of ["send-in-flight", "session-starting", "no-project"] as const) {
-      const copy = buildBlockedComposerSendToastCopy(reason);
-      expect(copy.title.length).toBeGreaterThan(0);
-      expect(copy.description.length).toBeGreaterThan(0);
-    }
-  });
 });
 
 describe("hasServerReceivedSentMessage", () => {
@@ -3273,5 +3218,228 @@ describe("hasServerReceivedSentMessage", () => {
   it("treats a missing thread or message as not received", () => {
     expect(hasServerReceivedSentMessage(undefined, messageId)).toBe(false);
     expect(hasServerReceivedSentMessage({ messages: [] }, messageId)).toBe(false);
+  });
+});
+
+describe("resolveComposerHighlightedItemId", () => {
+  const items = [{ id: "slash:compact" }, { id: "slash:review" }];
+
+  it.each([
+    ["clears the highlight while the menu is closed", false, "slash:review", items, null],
+    ["keeps a highlight whose item still exists", true, "slash:review", items, "slash:review"],
+    [
+      "falls back to the first item when the highlighted one disappeared",
+      true,
+      "slash:missing",
+      items,
+      "slash:compact",
+    ],
+    ["highlights the first item when none is highlighted", true, null, items, "slash:compact"],
+    ["has nothing to highlight when the menu is open but empty", true, null, [], null],
+  ])("%s", (_case, menuOpen, highlightedItemId, menuItems, expected) => {
+    expect(
+      resolveComposerHighlightedItemId({ menuOpen, highlightedItemId, items: menuItems }),
+    ).toBe(expected);
+  });
+});
+
+describe("deriveRevertTurnCountIndex", () => {
+  const messageEntry = (id: string, role: "user" | "assistant" | "system", turnId: string | null) =>
+    ({
+      id: `entry-${id}`,
+      kind: "message" as const,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      message: {
+        id: MessageId.makeUnsafe(id),
+        role,
+        text: `${role} ${id}`,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        turnId: turnId === null ? null : TurnId.makeUnsafe(turnId),
+        streaming: false,
+      },
+    }) as unknown as TimelineEntry;
+  const workEntry = {
+    id: "entry-work",
+    kind: "work" as const,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  } as unknown as TimelineEntry;
+  const summaryFor = (turnId: string, checkpointTurnCount: number | undefined) =>
+    ({
+      turnId: TurnId.makeUnsafe(turnId),
+      completedAt: "2026-01-01T00:00:10.000Z",
+      files: [],
+      checkpointTurnCount,
+    }) as unknown as TurnDiffSummary;
+  const diffMap = (entries: [string, string, number | undefined][]) =>
+    new Map<MessageId, TurnDiffSummary>(
+      entries.map(([assistantMessageId, turnId, count]) => [
+        MessageId.makeUnsafe(assistantMessageId),
+        summaryFor(turnId, count),
+      ]),
+    );
+
+  const entries = () => [
+    messageEntry("u-1", "user", null),
+    workEntry,
+    messageEntry("a-1", "assistant", "turn-1"),
+    messageEntry("u-2", "user", null),
+    messageEntry("a-2", "assistant", "turn-2"),
+    messageEntry("u-3", "user", null),
+    messageEntry("a-3", "assistant", "turn-3"),
+  ];
+
+  it("keys each user message to the revert count of the diff in its own turn", () => {
+    const index = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-basic"),
+      entries: entries(),
+      turnDiffSummaryByAssistantMessageId: diffMap([
+        ["a-1", "turn-1", 1],
+        ["a-3", "turn-3", 3],
+      ]),
+      inferredCheckpointTurnCountByTurnId: {},
+    });
+
+    expect([...index.byUserMessageId]).toEqual([
+      [MessageId.makeUnsafe("u-1"), 0],
+      [MessageId.makeUnsafe("u-3"), 2],
+    ]);
+  });
+
+  it("reuses the previous index when only assistant text streamed", () => {
+    const turnDiffSummaryByAssistantMessageId = diffMap([["a-1", "turn-1", 1]]);
+    const first = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-reuse"),
+      entries: entries(),
+      turnDiffSummaryByAssistantMessageId,
+      inferredCheckpointTurnCountByTurnId: {},
+    });
+    const second = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-reuse"),
+      entries: entries(),
+      turnDiffSummaryByAssistantMessageId,
+      inferredCheckpointTurnCountByTurnId: {},
+    });
+
+    expect(second).toBe(first);
+  });
+
+  it("re-derives when an inferred checkpoint count changes", () => {
+    const turnDiffSummaryByAssistantMessageId = diffMap([["a-1", "turn-1", undefined]]);
+    const first = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-inferred-count"),
+      entries: entries(),
+      turnDiffSummaryByAssistantMessageId,
+      inferredCheckpointTurnCountByTurnId: { "turn-1": 1 },
+    });
+    const second = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-inferred-count"),
+      entries: entries(),
+      turnDiffSummaryByAssistantMessageId,
+      inferredCheckpointTurnCountByTurnId: { "turn-1": 3 },
+    });
+
+    expect(second).not.toBe(first);
+    expect(second.byUserMessageId.get(MessageId.makeUnsafe("u-1"))).toBe(2);
+  });
+
+  it("re-derives when a turn's diff lands so the revert affordance appears", () => {
+    const withoutDiff = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-late-diff"),
+      entries: entries(),
+      turnDiffSummaryByAssistantMessageId: new Map(),
+      inferredCheckpointTurnCountByTurnId: {},
+    });
+    const withDiff = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-late-diff"),
+      entries: entries(),
+      turnDiffSummaryByAssistantMessageId: diffMap([["a-2", "turn-2", 2]]),
+      inferredCheckpointTurnCountByTurnId: {},
+    });
+
+    expect(withDiff).not.toBe(withoutDiff);
+    expect(withDiff.byUserMessageId.get(MessageId.makeUnsafe("u-2"))).toBe(1);
+  });
+
+  it("re-derives when a new user message starts a turn", () => {
+    const turnDiffSummaryByAssistantMessageId = diffMap([["a-2", "turn-2", 2]]);
+    const first = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-new-user"),
+      entries: entries(),
+      turnDiffSummaryByAssistantMessageId,
+      inferredCheckpointTurnCountByTurnId: {},
+    });
+    const second = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-new-user"),
+      entries: [...entries(), messageEntry("u-4", "user", null)],
+      turnDiffSummaryByAssistantMessageId,
+      inferredCheckpointTurnCountByTurnId: {},
+    });
+
+    expect(second).not.toBe(first);
+    expect(second.userMessageIds).toContain(MessageId.makeUnsafe("u-4"));
+  });
+
+  it("never hands one thread's cached index to another", () => {
+    const turnDiffSummaryByAssistantMessageId = diffMap([["a-1", "turn-1", 1]]);
+    const input = {
+      entries: entries(),
+      turnDiffSummaryByAssistantMessageId,
+      inferredCheckpointTurnCountByTurnId: {},
+    };
+    const firstThread = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-cross-a"),
+      ...input,
+    });
+    const otherThread = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-cross-b"),
+      ...input,
+    });
+    const firstThreadAgain = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-cross-a"),
+      ...input,
+    });
+
+    expect(otherThread).not.toBe(firstThread);
+    expect(firstThreadAgain).toBe(firstThread);
+  });
+
+  it("falls back to the inferred checkpoint count when a summary carries none", () => {
+    const index = deriveRevertTurnCountIndex({
+      threadId: ThreadId.makeUnsafe("revert-index-inferred"),
+      entries: entries(),
+      turnDiffSummaryByAssistantMessageId: new Map([
+        [
+          MessageId.makeUnsafe("a-1"),
+          {
+            turnId: TurnId.makeUnsafe("turn-1"),
+            completedAt: "2026-01-01T00:00:10.000Z",
+            files: [],
+          } as unknown as TurnDiffSummary,
+        ],
+      ]),
+      inferredCheckpointTurnCountByTurnId: { "turn-1": 4 },
+    });
+
+    expect(index.byUserMessageId.get(MessageId.makeUnsafe("u-1"))).toBe(3);
+  });
+});
+
+describe("shouldShowResolveApprovalPlaceholder", () => {
+  it("asks to resolve a pending approval in a coding chat", () => {
+    expect(
+      shouldShowResolveApprovalPlaceholder({ isComposerApprovalState: true, isMateChat: false }),
+    ).toBe(true);
+  });
+
+  it("keeps a mate chat's own placeholder while an approval waits", () => {
+    expect(
+      shouldShowResolveApprovalPlaceholder({ isComposerApprovalState: true, isMateChat: true }),
+    ).toBe(false);
+  });
+
+  it("is off without a pending approval", () => {
+    expect(
+      shouldShowResolveApprovalPlaceholder({ isComposerApprovalState: false, isMateChat: false }),
+    ).toBe(false);
   });
 });

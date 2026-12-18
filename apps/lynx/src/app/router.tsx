@@ -23,6 +23,7 @@ import {
 } from "@lynx-js/react";
 import type { InputRef } from "@lynx-js/lynx-ui";
 import { useQuery } from "@tanstack/react-query";
+import { gitStatusQueryOptions } from "@synara-web/lib/gitReactQuery";
 import type {
   GitReadWorkingTreeDiffResult,
   ProviderKind,
@@ -171,6 +172,7 @@ import {
   storeEditorViewState,
 } from "./editorViewState.lynx";
 import { sleepOnHost } from "../platform/timer";
+import { EmptyChatBackdrop } from "./EmptyChatBackdrop.lynx";
 import { EmptyThreadContextTray } from "./EmptyThreadContextTray.lynx";
 import { ThreadTerminal } from "./ThreadTerminal.lynx";
 import { DockTerminalPane } from "./DockTerminalPane.lynx";
@@ -232,7 +234,6 @@ import { resolveResponsiveSidebarOpen } from "./sidebarVisibility.logic";
 import { AppNotificationStack } from "./AppNotificationStack.lynx";
 import { ComponentsLabPageLynx } from "./ComponentsLabPage.lynx";
 import { AppSnapCoordinator } from "./AppSnapCoordinator.lynx";
-import { AppSnapWelcomeDialogLynx } from "./AppSnapWelcomeDialog.lynx";
 import { EditorRailTabs } from "./EditorRailTabs.lynx";
 import { OpenThreadTabStrip } from "./OpenThreadTabStrip.lynx";
 import { SponsorLandingBanner } from "./SponsorLandingBanner.lynx";
@@ -474,6 +475,10 @@ function ThreadsLandingPage(props: {
     : null;
   const environmentProject = selectedProject ?? landingBootstrap?.homeProject ?? null;
   const environmentVisible = environmentOpen && environmentProject !== null;
+  // Upstream's tray names the checkout's current branch until another one is picked.
+  const { data: selectedProjectGitStatus } = useQuery(
+    gitStatusQueryOptions(selectedProject?.workspaceRoot || null, selectedProject !== null),
+  );
   useEffect(() => {
     if (!envModeTouchedRef.current && landingBootstrap?.generalSettings.defaultThreadEnvMode) {
       setEnvMode(landingBootstrap.generalSettings.defaultThreadEnvMode);
@@ -555,6 +560,11 @@ function ThreadsLandingPage(props: {
             centered in the space above it, so starting a chat keeps the composer where it
             lives for the rest of the conversation. */}
         <view className="ThreadsLandingBody">
+          <EmptyChatBackdrop
+            paneHeight={props.viewportHeight}
+            paneWidth={dockLayout.mainWidth}
+            resolvedTheme={props.resolvedTheme}
+          />
           <view className="ThreadsLandingHero">
             <SponsorLandingBanner />
             <CenteredEmptyLanding projectName={routePresentation.projectName} />
@@ -566,6 +576,7 @@ function ThreadsLandingPage(props: {
                 onOpenProviderSettings={() => history.push("/settings/providers")}
                 containerKind={props.containerKind}
                 branch={branch}
+                currentBranch={selectedProjectGitStatus?.branch ?? null}
                 envMode={envMode}
                 initialModelProvider={initialModelProvider}
                 initialProjectId={selectedProjectId}
@@ -2869,9 +2880,6 @@ export function SliceRouter({
       onOpenThread={(threadId) => history.push(`/thread/${threadId}`)}
     />
   );
-  const appSnapWelcomeDialog = (
-    <AppSnapWelcomeDialogLynx onOpenSettings={() => history.push("/settings/appsnap")} />
-  );
   const [explorerQuery, setExplorerQuery] = useState(initialExplorerQuery);
   const [explorerSelectedPath, setExplorerSelectedPath] = useState<string | null>(
     initialExplorerPath,
@@ -3474,6 +3482,7 @@ export function SliceRouter({
         <AppShellFrame key="product-route-shell" sidebar={sidebar}>
           <view className={`AppMain AppMain--sidebar-${panelOpen ? "open" : "closed"}`}>
             {page}
+            <view className="AppMainInsetFrame" user-interaction-enabled={false} />
           </view>
         </AppShellFrame>
       )}
@@ -3492,7 +3501,6 @@ export function SliceRouter({
         />
       ) : null}
       {appSnapCoordinator}
-      {appSnapWelcomeDialog}
       {appNotifications}
       <ToastHost
         activeThreadId={

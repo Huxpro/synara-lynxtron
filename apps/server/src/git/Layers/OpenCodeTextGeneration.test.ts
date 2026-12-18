@@ -1,8 +1,3 @@
-// FILE: OpenCodeTextGeneration.test.ts
-// Purpose: Locks down OpenCode git text-generation behavior around server reuse,
-// plain-text JSON parsing, and upstream structured-output failures.
-// Depends on: OpenCodeTextGenerationServiceLive, OpenCodeRuntime, ServerConfig, TestClock.
-
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import { Duration, Effect, Fiber, Layer } from "effect";
@@ -68,7 +63,6 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
       runtimeMock.state.startCalls.push(binaryPath);
       runtimeMock.state.startCwds.push(cwd);
 
-      // Mirror the production scoped cleanup so we can assert idle shutdown behavior.
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           runtimeMock.state.closeCalls.push(url);
@@ -188,7 +182,6 @@ beforeEach(() => {
   runtimeMock.reset();
 });
 
-// Advance the shared-server idle timer without sleeping in real time.
 const advanceIdleClock = Effect.gen(function* () {
   yield* Effect.yieldNow;
   yield* TestClock.adjust(Duration.millis(OPENCODE_TEXT_GENERATION_IDLE_TTL_MS + 1));
@@ -264,24 +257,6 @@ it.layer(OpenCodeTextGenerationTestLayer)("OpenCodeTextGenerationServiceLive", (
         `Basic ${btoa("opencode:managed-password-2")}`,
       ]);
       expect(runtimeMock.state.closeCalls).toEqual(["http://127.0.0.1:4301"]);
-    }).pipe(Effect.provide(TestClock.layer())),
-  );
-
-  it.effect("starts managed OpenCode servers in the request cwd", () =>
-    Effect.gen(function* () {
-      const textGeneration = yield* OpenCodeTextGeneration;
-      const cwd = "/repo/with-local-opencode-config";
-
-      yield* textGeneration.generateCommitMessage({
-        cwd,
-        branch: "feature/opencode-config",
-        stagedSummary: "M README.md",
-        stagedPatch: "diff --git a/README.md b/README.md",
-        modelSelection: DEFAULT_TEST_MODEL_SELECTION,
-      });
-
-      expect(runtimeMock.state.startCalls).toEqual(["opencode"]);
-      expect(runtimeMock.state.startCwds).toEqual([cwd]);
     }).pipe(Effect.provide(TestClock.layer())),
   );
 

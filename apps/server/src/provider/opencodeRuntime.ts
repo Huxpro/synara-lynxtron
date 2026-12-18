@@ -1,8 +1,3 @@
-// FILE: opencodeRuntime.ts
-// Purpose: Starts OpenCode-compatible local servers and adapts their SDK/CLI data.
-// Layer: Provider runtime utility
-// Exports: OpenCodeRuntime, OpenCodeRuntimeLive, model/auth parsers, SDK helpers
-
 import { createHash } from "node:crypto";
 import { resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,19 +9,19 @@ import type {
   ProviderInteractionMode,
   RuntimeMode,
 } from "@synara/contracts";
-import {
-  type ConsoleState,
-  createOpencodeClient,
-  type Agent,
-  type FilePartInput,
-  type OpencodeClient,
-  type PermissionRuleset,
-  type ProviderListResponse,
-  type QuestionAnswer,
-  type QuestionRequest,
+import type {
+  ConsoleState,
+  Agent,
+  FilePartInput,
+  OpencodeClient,
+  PermissionRuleset,
+  ProviderListResponse,
+  QuestionAnswer,
+  QuestionRequest,
 } from "@opencode-ai/sdk/v2";
 import {
   Cause,
+  Clock,
   Data,
   Deferred,
   Effect,
@@ -55,12 +50,13 @@ import { buildProviderProcessEnv } from "./providerProcessEnv.ts";
 import { readOpenCodeAuthFileUtf8 } from "./openCodeAuthPaths.ts";
 import {
   teardownEffectProcessTree,
-  teardownProviderProcessTree,
+  prepareProviderProcessTeardown,
+  type ProviderProcessTeardownPreparationOptions,
 } from "./supervisedProcessTeardown.ts";
 import { isWindowsShellCommandMissingResult } from "../shell-command-detection.ts";
 import { parseOpenCodeReasoningOptions } from "./openCodeReasoningOptions.ts";
 import { detectOpenCodeProtocol } from "./openCodeProtocol.ts";
-import { openCodeV2CredentialProviderIDs, withOpenCodeV2Client } from "./openCodeV2Client.ts";
+import { isOpenCodeV2Client, withOpenCodeV2Client } from "./openCodeV2Client.ts";
 
 const DEFAULT_OPENCODE_SERVER_TIMEOUT_MS = 20_000;
 const DEFAULT_HOSTNAME = "127.0.0.1";
@@ -103,16 +99,18 @@ export const KILO_CLI_SPEC: OpenCodeCompatibleCliSpec = {
 export interface OpenCodeServerProcess {
   readonly url: string;
   readonly exitCode: Effect.Effect<number, never>;
-  /** Password assigned to a managed OpenCode server, when HTTP auth is enabled. */
   readonly serverPassword?: string;
+  readonly teardownCapturedBeforeRootExit?: () => boolean;
 }
+
+export type OpenCodePoolEntryState = "serving" | "stopped" | "root-stopped" | "stop-unproven";
 
 export interface OpenCodeServerConnection {
   readonly url: string;
   readonly exitCode: Effect.Effect<number, never> | null;
   readonly external: boolean;
-  /** Password assigned to a managed OpenCode server, when HTTP auth is enabled. */
   readonly serverPassword?: string;
+  readonly poolEntryState?: Effect.Effect<OpenCodePoolEntryState>;
 }
 
 interface PooledOpenCodeServer {
@@ -121,6 +119,8 @@ interface PooledOpenCodeServer {
   readonly scope: Scope.Closeable;
   readonly closeOnRelease: boolean;
   refCount: number;
+  state: OpenCodePoolEntryState;
+  teardownFailure: Cause.Cause<never> | null;
   idleCloseFiber: Fiber.Fiber<void, never> | null;
   exitWatchFiber: Fiber.Fiber<void, never> | null;
 }
@@ -137,16 +137,27 @@ export class OpenCodeRuntimeError extends Data.TaggedError(OPENCODE_RUNTIME_ERRO
 
 export function openCodeRuntimeErrorDetail(cause: unknown): string {
   if (OpenCodeRuntimeError.is(cause)) return cause.detail;
-  if (cause instanceof Error && cause.message.trim().length > 0) return cause.message.trim();
+  if (cause instanceof Error) {
+    const message = typeof cause.message === "string" ? cause.message.trim() : "";
+    if (message) return message;
+    const tag = (cause as { _tag?: unknown })._tag;
+    const name = typeof tag === "string" && tag ? tag : cause.name;
+    if (name === "TimeoutError" || name === "TimeoutException") {
+      return "the provider did not respond before the request timed out";
+    }
+    if (!("response" in cause || "error" in cause || "data" in cause || "body" in cause)) {
+      return name && name !== "Error"
+        ? name
+        : "the provider request failed without an error message";
+    }
+  }
   if (cause && typeof cause === "object") {
     const anyCause = cause as Record<string, unknown>;
     const status = (anyCause.response as { status?: number } | undefined)?.status;
     const body = anyCause.error ?? anyCause.data ?? anyCause.body;
     try {
       return `status=${status ?? "?"} body=${JSON.stringify(body ?? cause)}`;
-    } catch {
-      // ignore stringify failure
-    }
+    } catch {}
   }
   return String(cause);
 }
@@ -174,7 +185,7 @@ export interface OpenCodeCommandResult {
 }
 
 export interface OpenCodeInventory {
-  readonly providerList: ProviderListResponse;
+  readonly providerList: ProviderListResponse & { readonly modelCatalogUnsettled?: true };
   readonly agents: ReadonlyArray<Agent>;
   readonly consoleState: ConsoleState | null;
 }
@@ -239,11 +250,6 @@ export interface OpenCodeRuntimeShape {
     readonly instanceId?: string;
     readonly homeDir?: string;
     readonly isolationRootDir?: string;
-    /**
-     * Makes a managed server private to one owner and closes it immediately
-     * when that owner's scope ends. Required before installing per-thread MCP
-     * credentials into process-scoped configuration.
-     */
     readonly poolIsolationKey?: string;
   }) => Effect.Effect<OpenCodeServerConnection, OpenCodeRuntimeError, Scope.Scope>;
   readonly runOpenCodeCommand: (input: {
@@ -259,6 +265,7 @@ export interface OpenCodeRuntimeShape {
   readonly createOpenCodeSdkClient: (input: {
     readonly baseUrl: string;
     readonly directory: string;
+    readonly external?: boolean;
     readonly cliSpec?: OpenCodeCompatibleCliSpec;
     readonly serverPassword?: string;
   }) => OpencodeClient;
@@ -276,6 +283,7 @@ export interface OpenCodeRuntimeShape {
   }) => Effect.Effect<ReadonlyArray<OpenCodeCliModelDescriptor>, OpenCodeRuntimeError>;
   readonly loadOpenCodeCredentialProviderIDs: (
     client: OpencodeClient,
+    providerList: ProviderListResponse,
     cliSpec?: OpenCodeCompatibleCliSpec,
   ) => Effect.Effect<ReadonlyArray<string>, never>;
 }
@@ -299,7 +307,6 @@ function formatCommandPart(value: string): string {
   return /^[A-Za-z0-9_./:=@+-]+$/.test(value) ? value : JSON.stringify(value);
 }
 
-// Startup output is user-visible on failures, so keep diagnostics while masking likely secrets.
 function redactStartupOutput(value: string): string {
   return value
     .replace(
@@ -716,9 +723,7 @@ export function parseOpenCodeCliModelsOutput(
       if (block) {
         try {
           descriptor = parseOpenCodeCliModelJson(JSON.parse(block.json), candidate, parsedSlug);
-        } catch {
-          // Keep the slug-derived fallback descriptor when the JSON block cannot be parsed.
-        }
+        } catch {}
         index = block.nextIndex;
       }
     }
@@ -811,9 +816,7 @@ export function buildOpenCodePermissionRules(
   interactionMode: ProviderInteractionMode = "default",
 ): PermissionRuleset {
   if (interactionMode === "plan") {
-    // OpenCode evaluates the last matching rule. Start closed, then allow only
-    // read-only planning tools. This also blocks custom/MCP tools and future
-    // mutating tools that a short denylist would accidentally leave enabled.
+    // OpenCode evaluates the last matching rule: start closed, allow only read-only tools so MCP and future mutating tools stay blocked.
     return [
       { permission: "*", pattern: "*", action: "deny" },
       { permission: "read", pattern: "*", action: "allow" },
@@ -925,8 +928,7 @@ const collectStreamAsString = <E>(stream: Stream.Stream<Uint8Array, E>): Effect.
     (acc, chunk) => acc + new TextDecoder().decode(chunk),
   );
 
-export interface OpenCodeRuntimeLiveOptions {
-  readonly teardownProcessTree?: typeof teardownProviderProcessTree;
+export interface OpenCodeRuntimeLiveOptions extends ProviderProcessTeardownPreparationOptions {
   readonly netService?: NetServiceShape;
   readonly fetchImpl?: (url: string | URL | Request, init?: RequestInit) => Promise<Response>;
 }
@@ -1021,8 +1023,6 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           ));
         const timeoutMs = input.timeoutMs ?? DEFAULT_OPENCODE_SERVER_TIMEOUT_MS;
         const args = ["serve", "--hostname", hostname, "--port", String(port)];
-        // Protect managed servers that support the environment-based auth contract.
-        // Keep the credential with the process so every SDK client can authenticate.
         const configuredServerPassword = process.env.OPENCODE_SERVER_PASSWORD;
         const serverPassword =
           configuredServerPassword && configuredServerPassword.length > 0
@@ -1054,13 +1054,69 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         // V2 gives this name precedence over the legacy variable, including an
         // inherited value from another OpenCode instance.
         childEnv.OPENCODE_PASSWORD = serverPassword;
-        const child = yield* spawnProviderProcess(spawner, expandHomePath(input.binaryPath), args, {
-          env: childEnv,
-          ...(input.cwd ? { cwd: expandHomePath(input.cwd) } : {}),
-          detached: false,
-          killSignal: "SIGKILL",
-          forceKillAfter: "1500 millis",
-        }).pipe(
+        const preparationStartedAt = yield* Clock.currentTimeMillis;
+        let teardownCapturedBeforeRootExit = false;
+        const preparedTeardown = yield* Effect.acquireRelease(
+          Effect.sync(() => prepareProviderProcessTeardown(options, timeoutMs)),
+          (prepared) => Effect.sync(() => prepared.dispose()),
+        ).pipe(Effect.provideService(Scope.Scope, runtimeScope));
+        const waitUntilReady = preparedTeardown.waitUntilReady;
+        let remainingStartupTimeoutMs = timeoutMs;
+        if (waitUntilReady) {
+          const ready = yield* Effect.tryPromise({
+            try: () => waitUntilReady(),
+            catch: (cause) =>
+              new OpenCodeRuntimeError({
+                operation: "startOpenCodeServerProcess",
+                detail: `Failed to prepare the Windows process observer before spawning ${cliSpec.displayName}: ${openCodeRuntimeErrorDetail(cause)}`,
+                cause,
+              }),
+          }).pipe(Effect.timeoutOption(timeoutMs));
+          remainingStartupTimeoutMs =
+            timeoutMs - ((yield* Clock.currentTimeMillis) - preparationStartedAt);
+          if (Option.isNone(ready) || !ready.value || remainingStartupTimeoutMs <= 0) {
+            return yield* new OpenCodeRuntimeError({
+              operation: "startOpenCodeServerProcess",
+              detail: `The Windows process observer did not become ready within the ${timeoutMs}ms startup budget; ${cliSpec.displayName} was not spawned.`,
+            });
+          }
+        }
+        const child = yield* spawnProviderProcess(
+          {
+            spawn: (command) =>
+              Effect.acquireRelease(spawner.spawn(command), (child) =>
+                Effect.tryPromise({
+                  try: async () => {
+                    try {
+                      const result = await teardownEffectProcessTree(
+                        child,
+                        preparedTeardown.teardownProcessTree,
+                      );
+                      teardownCapturedBeforeRootExit = result.capturedBeforeRootExit === true;
+                      return result;
+                    } finally {
+                      preparedTeardown.dispose();
+                    }
+                  },
+                  catch: (cause) =>
+                    new OpenCodeRuntimeError({
+                      operation: "stopOpenCodeServerProcess",
+                      detail: `Failed to prove ${cliSpec.displayName} server process-tree exit: ${openCodeRuntimeErrorDetail(cause)}`,
+                      cause,
+                    }),
+                }).pipe(Effect.asVoid, Effect.orDie),
+              ),
+          },
+          expandHomePath(input.binaryPath),
+          args,
+          {
+            env: childEnv,
+            ...(input.cwd ? { cwd: expandHomePath(input.cwd) } : {}),
+            detached: false,
+            killSignal: "SIGKILL",
+            forceKillAfter: "1500 millis",
+          },
+        ).pipe(
           Effect.provideService(Scope.Scope, runtimeScope),
           Effect.mapError((cause) => {
             const detail = openCodeRuntimeErrorDetail(cause);
@@ -1070,22 +1126,6 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               cause,
             });
           }),
-        );
-        yield* Scope.addFinalizer(
-          runtimeScope,
-          Effect.tryPromise({
-            try: () =>
-              teardownEffectProcessTree(
-                child,
-                options?.teardownProcessTree ?? teardownProviderProcessTree,
-              ),
-            catch: (cause) =>
-              new OpenCodeRuntimeError({
-                operation: "stopOpenCodeServerProcess",
-                detail: `Failed to prove ${cliSpec.displayName} server process-tree exit: ${openCodeRuntimeErrorDetail(cause)}`,
-                cause,
-              }),
-          }).pipe(Effect.asVoid, Effect.orDie),
         );
 
         const stdoutRef = yield* Ref.make("");
@@ -1153,7 +1193,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         );
 
         const readyExit = yield* Effect.exit(
-          Deferred.await(readyDeferred).pipe(Effect.timeoutOption(timeoutMs)),
+          Deferred.await(readyDeferred).pipe(Effect.timeoutOption(remainingStartupTimeoutMs)),
         );
 
         yield* Fiber.interrupt(stdoutFiber).pipe(Effect.ignore);
@@ -1275,6 +1315,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             Effect.map(Number),
             Effect.orElseSucceed(() => 0),
           ),
+          teardownCapturedBeforeRootExit: () => teardownCapturedBeforeRootExit,
         } satisfies OpenCodeServerProcess;
       });
 
@@ -1296,11 +1337,35 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       yield* cancelPooledServerIdleClose(pooledServer);
     });
 
+    const closePooledServerScope = (pooledServer: PooledOpenCodeServer) =>
+      Scope.close(pooledServer.scope, Exit.void).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            pooledServer.state =
+              pooledServer.server.teardownCapturedBeforeRootExit?.() === true
+                ? "stopped"
+                : "root-stopped";
+          }),
+        ),
+        Effect.tapCause((cause) =>
+          Effect.gen(function* () {
+            pooledServer.state = "stop-unproven";
+            pooledServer.teardownFailure = cause;
+            const failure = Cause.squash(cause);
+            yield* Effect.logWarning(
+              "OpenCode server pool entry closed without process-exit proof",
+              {
+                cause: OpenCodeRuntimeError.is(failure) ? failure.detail : Cause.pretty(cause),
+              },
+            );
+          }),
+        ),
+        Effect.ensuring(detachPooledServer(pooledServer)),
+      );
+
     const closePooledServer = Effect.fn("closePooledServer")(function* (
       pooledServer: PooledOpenCodeServer,
     ) {
-      // Keep the pool entry authoritative while scope finalization proves the server tree exited.
-      // Acquirers serialize on pooledServerMutex and cannot observe a replacement before proof.
       yield* cancelPooledServerIdleClose(pooledServer);
 
       const exitWatchFiber = pooledServer.exitWatchFiber;
@@ -1309,8 +1374,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         yield* Fiber.interrupt(exitWatchFiber).pipe(Effect.ignore);
       }
 
-      yield* Scope.close(pooledServer.scope, Exit.void);
-      yield* detachPooledServer(pooledServer);
+      yield* closePooledServerScope(pooledServer);
     });
 
     const schedulePooledServerIdleClose = Effect.fn("schedulePooledServerIdleClose")(function* (
@@ -1348,8 +1412,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 return;
               }
               pooledServer.exitWatchFiber = null;
-              yield* Scope.close(pooledServer.scope, Exit.void);
-              yield* detachPooledServer(pooledServer);
+              yield* closePooledServerScope(pooledServer);
             }),
           ),
         ),
@@ -1373,64 +1436,70 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       readonly homeDir?: string;
       readonly isolationRootDir?: string;
     }) =>
-      pooledServerMutex.withPermit(
+      Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          // Collapse ordinary aliases, but let the OS resolve parent traversal: resolving `..`
-          // lexically can cross a symlink differently or hide a missing directory. Keep the same
-          // spelling in both the pool key and spawn options, without adding filesystem work here.
-          const hasParentTraversal = input.cwd?.split(/[\\/]/).includes("..");
-          // node:path never expands `~` the way a shell would — a literal tilde
-          // ENOENTs at spawn and would pool under the wrong key.
-          const pooledInput = {
-            ...input,
-            binaryPath: expandHomePath(input.binaryPath),
-            ...(input.cwd
-              ? {
-                  cwd: hasParentTraversal
-                    ? expandHomePath(input.cwd)
-                    : resolvePath(expandHomePath(input.cwd)),
-                }
-              : {}),
-          };
-          const key = pooledOpenCodeServerKey(pooledInput);
-          const existing = pooledServers.get(key);
-          if (existing) {
-            yield* cancelPooledServerIdleClose(existing);
-            existing.refCount += 1;
-            return existing;
-          }
+          const callerScope = yield* Scope.Scope;
+          const permits = yield* restore(pooledServerMutex.take(1));
+          const acquired = yield* Effect.gen(function* () {
+            // Let the OS resolve parent traversal; resolving .. lexically can cross a symlink differently or hide a missing directory.
+            const hasParentTraversal = input.cwd?.split(/[\\/]/).includes("..");
+            // node:path never expands `~` the way a shell would — a literal tilde
+            // ENOENTs at spawn and would pool under the wrong key.
+            const pooledInput = {
+              ...input,
+              binaryPath: expandHomePath(input.binaryPath),
+              ...(input.cwd
+                ? {
+                    cwd: hasParentTraversal
+                      ? expandHomePath(input.cwd)
+                      : resolvePath(expandHomePath(input.cwd)),
+                  }
+                : {}),
+            };
+            const key = pooledOpenCodeServerKey(pooledInput);
+            const existing = pooledServers.get(key);
+            if (existing) {
+              yield* cancelPooledServerIdleClose(existing);
+              existing.refCount += 1;
+              return existing;
+            }
 
-          // Start lazily on first real use, then keep warm only while recent sessions need it.
-          return yield* Effect.uninterruptibleMask((restore) =>
-            Effect.gen(function* () {
-              const serverScope = yield* Scope.make();
-              const startedExit = yield* Effect.exit(
-                restore(
-                  startOpenCodeServerProcess(pooledInput).pipe(
-                    Effect.provideService(Scope.Scope, serverScope),
-                  ),
+            const serverScope = yield* Scope.make();
+            const startedExit = yield* Effect.exit(
+              restore(
+                startOpenCodeServerProcess(pooledInput).pipe(
+                  Effect.provideService(Scope.Scope, serverScope),
                 ),
+              ),
+            );
+
+            if (Exit.isFailure(startedExit)) {
+              const stopped = yield* Effect.exit(Scope.close(serverScope, Exit.void));
+              return yield* Effect.failCause(
+                Exit.isFailure(stopped)
+                  ? Cause.combine(startedExit.cause, stopped.cause)
+                  : startedExit.cause,
               );
+            }
 
-              if (Exit.isFailure(startedExit)) {
-                yield* Scope.close(serverScope, Exit.void).pipe(Effect.ignore);
-                return yield* Effect.failCause(startedExit.cause);
-              }
+            const pooledServer: PooledOpenCodeServer = {
+              key,
+              server: startedExit.value,
+              scope: serverScope,
+              closeOnRelease: pooledInput.poolIsolationKey !== undefined,
+              refCount: 1,
+              state: "serving",
+              teardownFailure: null,
+              idleCloseFiber: null,
+              exitWatchFiber: null,
+            };
+            pooledServers.set(key, pooledServer);
+            yield* watchPooledServerExit(pooledServer);
+            return pooledServer;
+          }).pipe(Effect.ensuring(pooledServerMutex.release(permits)));
 
-              const pooledServer: PooledOpenCodeServer = {
-                key,
-                server: startedExit.value,
-                scope: serverScope,
-                closeOnRelease: pooledInput.poolIsolationKey !== undefined,
-                refCount: 1,
-                idleCloseFiber: null,
-                exitWatchFiber: null,
-              };
-              pooledServers.set(key, pooledServer);
-              yield* watchPooledServerExit(pooledServer);
-              return pooledServer;
-            }),
-          );
+          yield* Scope.addFinalizer(callerScope, releasePooledServer(acquired));
+          return acquired;
         }),
       );
 
@@ -1438,6 +1507,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       pooledServerMutex.withPermit(
         Effect.gen(function* () {
           if (pooledServers.get(pooledServer.key) !== pooledServer) {
+            if (pooledServer.teardownFailure !== null) {
+              return yield* Effect.failCause(pooledServer.teardownFailure);
+            }
             return;
           }
           pooledServer.refCount = Math.max(0, pooledServer.refCount - 1);
@@ -1454,50 +1526,87 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     yield* Effect.addFinalizer(() =>
       pooledServerMutex.withPermit(
         Effect.gen(function* () {
+          const teardownFailures: Cause.Reason<never>[] = [];
           for (const pooledServer of Array.from(pooledServers.values())) {
-            yield* closePooledServer(pooledServer);
+            const stopped = yield* Effect.exit(closePooledServer(pooledServer));
+            if (Exit.isFailure(stopped)) {
+              teardownFailures.push(...stopped.cause.reasons);
+            }
+          }
+          if (teardownFailures.length > 0) {
+            return yield* Effect.failCause(Cause.fromReasons(teardownFailures));
           }
         }),
       ),
     );
 
+    // Lazy import: skips ~29ms of startup cost when no OpenCode sessions are active.
+    type CreateOpencodeClientFn = typeof import("@opencode-ai/sdk/v2").createOpencodeClient;
+    let loadedCreateOpencodeClient: CreateOpencodeClientFn | null = null;
+    let loadCreateOpencodeClientPromise: Promise<CreateOpencodeClientFn> | null = null;
+    const ensureOpenCodeSdkLoaded = Effect.tryPromise({
+      try: async () => {
+        if (loadedCreateOpencodeClient) {
+          return loadedCreateOpencodeClient;
+        }
+        loadCreateOpencodeClientPromise ??= import("@opencode-ai/sdk/v2").then((sdk) => {
+          loadedCreateOpencodeClient = sdk.createOpencodeClient;
+          return sdk.createOpencodeClient;
+        });
+        return await loadCreateOpencodeClientPromise;
+      },
+      catch: (cause) =>
+        new OpenCodeRuntimeError({
+          operation: "loadOpenCodeSdk",
+          detail: cause instanceof Error ? cause.message : "Failed to load @opencode-ai/sdk/v2.",
+          cause,
+        }),
+    });
+
     const connectToOpenCodeServer: OpenCodeRuntimeShape["connectToOpenCodeServer"] = (input) => {
       const serverUrl = input.serverUrl?.trim();
       if (serverUrl) {
-        return Effect.succeed({
-          url: serverUrl,
-          exitCode: null,
-          external: true,
-        });
+        return ensureOpenCodeSdkLoaded.pipe(
+          Effect.as({
+            url: serverUrl,
+            exitCode: null,
+            external: true,
+          }),
+        );
       }
 
       return Effect.gen(function* () {
-        const callerScope = yield* Scope.Scope;
-        const pooledServer = yield* acquirePooledServer({
-          binaryPath: input.binaryPath,
-          ...(input.cliSpec !== undefined ? { cliSpec: input.cliSpec } : {}),
-          ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
-          ...(input.port !== undefined ? { port: input.port } : {}),
-          ...(input.hostname !== undefined ? { hostname: input.hostname } : {}),
-          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-          ...(input.experimentalWebSockets !== undefined
-            ? { experimentalWebSockets: input.experimentalWebSockets }
-            : {}),
-          ...(input.poolIsolationKey !== undefined
-            ? { poolIsolationKey: input.poolIsolationKey }
-            : {}),
-          ...(input.environment !== undefined ? { environment: input.environment } : {}),
-          ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
-          ...(input.homeDir !== undefined ? { homeDir: input.homeDir } : {}),
-          ...(input.isolationRootDir !== undefined
-            ? { isolationRootDir: input.isolationRootDir }
-            : {}),
-        });
-        yield* Scope.addFinalizer(callerScope, releasePooledServer(pooledServer));
+        const [, pooledServer] = yield* Effect.all(
+          [
+            ensureOpenCodeSdkLoaded,
+            acquirePooledServer({
+              binaryPath: input.binaryPath,
+              ...(input.cliSpec !== undefined ? { cliSpec: input.cliSpec } : {}),
+              ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+              ...(input.port !== undefined ? { port: input.port } : {}),
+              ...(input.hostname !== undefined ? { hostname: input.hostname } : {}),
+              ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+              ...(input.experimentalWebSockets !== undefined
+                ? { experimentalWebSockets: input.experimentalWebSockets }
+                : {}),
+              ...(input.poolIsolationKey !== undefined
+                ? { poolIsolationKey: input.poolIsolationKey }
+                : {}),
+              ...(input.environment !== undefined ? { environment: input.environment } : {}),
+              ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
+              ...(input.homeDir !== undefined ? { homeDir: input.homeDir } : {}),
+              ...(input.isolationRootDir !== undefined
+                ? { isolationRootDir: input.isolationRootDir }
+                : {}),
+            }),
+          ],
+          { concurrency: "unbounded" },
+        );
         return {
           url: pooledServer.server.url,
           exitCode: pooledServer.server.exitCode,
           external: false,
+          poolEntryState: Effect.sync(() => pooledServer.state),
           ...(pooledServer.server.serverPassword
             ? { serverPassword: pooledServer.server.serverPassword }
             : {}),
@@ -1506,12 +1615,17 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     };
 
     const createOpenCodeSdkClient: OpenCodeRuntimeShape["createOpenCodeSdkClient"] = (input) => {
+      if (!loadedCreateOpencodeClient) {
+        throw new Error(
+          "OpenCode SDK client was requested before connectToOpenCodeServer loaded @opencode-ai/sdk/v2.",
+        );
+      }
       const headers = input.serverPassword
         ? {
             Authorization: `Basic ${Buffer.from(`${(input.cliSpec ?? OPENCODE_CLI_SPEC).serverAuthUsername}:${input.serverPassword}`, "utf8").toString("base64")}`,
           }
         : undefined;
-      const client = createOpencodeClient({
+      const client = loadedCreateOpencodeClient({
         baseUrl: input.baseUrl,
         directory: input.directory,
         ...(input.serverPassword
@@ -1526,6 +1640,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       return withOpenCodeV2Client(client, {
         baseUrl: input.baseUrl,
         directory: input.directory,
+        ...(input.external === undefined ? {} : { external: input.external }),
         headers,
       });
     };
@@ -1567,7 +1682,6 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         client.experimental.console.get(undefined, { signal }),
       ).pipe(
         Effect.map((result) => result.data ?? null),
-        // Console metadata is optional and should not block model discovery.
         Effect.timeoutOption("2 seconds"),
         Effect.map(Option.getOrElse(() => null)),
         Effect.catch(() => Effect.succeed(null)),
@@ -1668,6 +1782,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             return Effect.fail(error);
           }
 
+          const supportsStandalone = /^\s*--standalone(?:\s|$)/m.test(
+            `${cause?.stdout ?? ""}\n${cause?.stderr ?? ""}`,
+          );
           return listOpenCodeCliModelsFromArgs({
             binaryPath: input.binaryPath,
             ...(input.cliSpec !== undefined ? { cliSpec: input.cliSpec } : {}),
@@ -1678,19 +1795,16 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             ...(input.isolationRootDir !== undefined
               ? { isolationRootDir: input.isolationRootDir }
               : {}),
-            args: ["models"],
+            args: supportsStandalone ? ["models", "--standalone"] : ["models"],
           });
         }),
       );
 
     const loadOpenCodeCredentialProviderIDs: OpenCodeRuntimeShape["loadOpenCodeCredentialProviderIDs"] =
-      (client, cliSpec = OPENCODE_CLI_SPEC) =>
-        Effect.gen(function* () {
+      (client, providerList, cliSpec = OPENCODE_CLI_SPEC) => {
+        if (isOpenCodeV2Client(client)) return Effect.succeed(providerList.connected);
+        return Effect.gen(function* () {
           const pathInfo = yield* loadOpenCodePaths(client);
-          const nativeIDs = yield* runOpenCodeSdk("provider.credentials", () =>
-            openCodeV2CredentialProviderIDs(client),
-          );
-          if (nativeIDs !== undefined) return nativeIDs;
           const content = yield* Effect.tryPromise({
             try: () =>
               readOpenCodeAuthFileUtf8({
@@ -1707,11 +1821,8 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               }),
           });
           return parseOpenCodeCredentialProviderIDs(content);
-        }).pipe(
-          // Credential metadata is optional; remote V2 discovery never reads a
-          // local auth file on behalf of another machine or provider account.
-          Effect.catch(() => Effect.succeed([])),
-        );
+        }).pipe(Effect.catch(() => Effect.succeed([])));
+      };
 
     return {
       startOpenCodeServerProcess,

@@ -1,7 +1,5 @@
-// FILE: pendingInteractions.ts
-// Purpose: Shared policy for claiming responses and recognizing invalidated approval/user-input callbacks.
-// Layer: Cross-package orchestration utility
-// Exports: stale-callback matcher, reclaim timing, and response-status predicates.
+// ProjectionPipeline decides every status move and also checks lifecycle generation and stale-callback evidence, which a table can't express.
+// unsettled means everything except confirmed and must be settled when its runtime dies.
 
 import type {
   OrchestrationPendingInteraction,
@@ -9,7 +7,6 @@ import type {
 } from "@synara/contracts";
 import { isStalePendingRequestFailureDetail, pendingRequestInstanceKey } from "./threadSummary";
 
-/** Index explicit callback invalidations without mixing runtime and orchestration sequences. */
 export function createStalePendingInteractionMatcher(
   activities: ReadonlyArray<Pick<OrchestrationThreadActivity, "kind" | "payload" | "createdAt">>,
 ): (
@@ -64,8 +61,7 @@ export function createStalePendingInteractionMatcher(
     const legacyStaleAt = staleAtByInstance.get(
       keyOf(interaction.interactionKind, interaction.requestId),
     );
-    // A legacy marker cannot identify a generation, so it only closes requests
-    // that existed when the callback was invalidated, not later request-ID reuse.
+    // A legacy marker can't identify a generation, so it only closes requests that existed when invalidated, not later request-ID reuse.
     return legacyStaleAt !== undefined && legacyStaleAt >= interaction.createdAt;
   };
 }
@@ -84,6 +80,12 @@ export function respondingInteractionReclaimAt(responseRequestedAt: string): str
   return Number.isNaN(responseRequestedAtMs)
     ? responseRequestedAt
     : new Date(responseRequestedAtMs + RESPONDING_INTERACTION_RECLAIM_GRACE_MS).toISOString();
+}
+
+export function isPendingInteractionAwaitingResponse(
+  status: OrchestrationPendingInteraction["status"] | null,
+): boolean {
+  return status === "pending" || status === "retryable";
 }
 
 export function isPendingInteractionResponseClaimable(input: {

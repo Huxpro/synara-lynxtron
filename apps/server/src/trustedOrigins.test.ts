@@ -1,7 +1,3 @@
-// FILE: trustedOrigins.test.ts
-// Purpose: Pins which browser origins can use local-data HTTP/WS surfaces.
-// Layer: Server utility tests
-
 import { describe, expect, it } from "vitest";
 
 import type { ServerConfigShape } from "./config";
@@ -13,8 +9,6 @@ import {
   shouldRejectUntrustedRequestOrigin,
 } from "./trustedOrigins";
 
-// SAFETY: Tests that exercise host, publicUrl, or authToken spread this fixture
-// and override that field; the base only relies on devUrl plus undefined-safe checks.
 const config = {
   devUrl: new URL("http://localhost:5173/"),
 } as ServerConfigShape;
@@ -58,9 +52,35 @@ describe("trustedOrigins", () => {
     ).toBe(true);
     expect(
       isTrustedAppOrigin({
+        origin: "synara-remote://app",
+        requestOrigin: "http://127.0.0.1:58090",
+        config,
+      }),
+    ).toBe(true);
+  });
+
+  it("no longer trusts the removed Synara Beta desktop origin", () => {
+    expect(
+      isTrustedAppOrigin({
         origin: "synara-beta://app",
         requestOrigin: "http://127.0.0.1:58090",
         config,
+      }),
+    ).toBe(false);
+    expect(normalizeCorsOrigin("synara-beta://app")).toBeNull();
+    expect(
+      shouldRejectUntrustedRequestOrigin({
+        rawOrigin: "synara-beta://app",
+        requestOrigin: "http://127.0.0.1:58090",
+        config,
+      }),
+    ).toBe(true);
+    expect(
+      shouldRejectAuthMutationOrigin({
+        rawOrigin: "synara-beta://app",
+        requestOrigin: "http://127.0.0.1:58090",
+        config,
+        credentialSource: "cookie",
       }),
     ).toBe(true);
   });
@@ -133,15 +153,15 @@ describe("trustedOrigins", () => {
     expect(normalizeCorsOrigin("synara://app/")).toBe("synara://app");
     expect(normalizeCorsOrigin("synara-canary://app/")).toBe("synara-canary://app");
     expect(normalizeCorsOrigin("synara-cua://app/")).toBe("synara-cua://app");
-    expect(normalizeCorsOrigin("synara-beta://app/")).toBe("synara-beta://app");
+    expect(normalizeCorsOrigin("synara-remote://app/")).toBe("synara-remote://app");
   });
 
   it("trusts every packaged desktop flavor at the request gate and rejects lookalikes", () => {
     for (const rawOrigin of [
       "synara://app",
-      "synara-beta://app",
       "synara-canary://app",
       "synara-cua://app",
+      "synara-remote://app",
     ]) {
       expect(
         shouldRejectUntrustedRequestOrigin({
@@ -153,11 +173,13 @@ describe("trustedOrigins", () => {
     }
     for (const rawOrigin of [
       "synara://evil.test",
-      "synara-beta://evil.test",
-      "synara-beta://app.evil.test",
-      "synara-betas://app",
       "synara-canary://evil.test",
       "synara-cua://evil.test",
+      "synara-remote://evil.test",
+      "synara-remote://app.evil.test",
+      "synara-remote://app:8080",
+      "synara-remote://user@app",
+      "synara-remotes://app",
     ]) {
       expect(
         shouldRejectUntrustedRequestOrigin({
@@ -238,6 +260,25 @@ describe("trustedOrigins", () => {
         publicUrl: new URL("https://synara.example.test/"),
       }),
     ).toBe(true);
+  });
+
+  it("withdraws local trust while an SSH forward is enabled", () => {
+    expect(
+      requiresWebSocketAuthentication({
+        host: "127.0.0.1",
+        authToken: undefined,
+        publicUrl: undefined,
+        sshForwardPort: 7071,
+      }),
+    ).toBe(true);
+    expect(
+      requiresWebSocketAuthentication({
+        host: "127.0.0.1",
+        authToken: undefined,
+        publicUrl: undefined,
+        sshForwardPort: undefined,
+      }),
+    ).toBe(false);
   });
 
   it("requires browser mutations to have a trusted origin or explicit bearer provenance", () => {

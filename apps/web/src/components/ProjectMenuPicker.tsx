@@ -1,6 +1,3 @@
-// FILE: ProjectMenuPicker.tsx
-// Purpose: Shared searchable project picker, grouped by the active and other Spaces.
-
 import type { ProjectId, SpaceId } from "@synara/contracts";
 import { Fragment, type ReactElement, type ReactNode, useMemo, useState } from "react";
 
@@ -20,6 +17,7 @@ import { useSpacesUiStore } from "~/spacesUiStore";
 import { useStore } from "~/store";
 import { useVoidSpace } from "~/voidSpaceStore";
 import { SpaceIcon } from "./SpaceIcon";
+import { useTranslation } from "~/i18n";
 
 export interface ProjectMenuPickerOption {
   readonly id: ProjectId;
@@ -28,7 +26,6 @@ export interface ProjectMenuPickerOption {
   readonly spaceName?: string;
 }
 
-/** A first row that clears the choice, e.g. "No project" on a to-do. */
 export interface ProjectMenuPickerNoneOption {
   readonly label: string;
   readonly onSelect: () => void;
@@ -43,15 +40,11 @@ export function ProjectMenuPicker(props: {
   projectOptions: ReadonlyArray<ProjectMenuPickerOption>;
   selectedProjectId: ProjectId | null;
   onProjectIdChange: (projectId: ProjectId) => void;
-  /** Rendered through MenuTrigger's `render` slot so each surface owns its trigger chrome. */
   trigger: ReactElement;
-  /** Content merged into the trigger element (label, chevron, …). */
   children?: ReactNode;
   align?: "start" | "center" | "end";
   popupClassName?: string;
-  /** Adds a first row that clears the choice. */
   noneOption?: ProjectMenuPickerNoneOption;
-  /** Closes the menu once a row is picked instead of leaving it open. */
   closeOnSelect?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -63,10 +56,7 @@ export function ProjectMenuPicker(props: {
         align={props.align ?? "start"}
         className={props.popupClassName ?? "min-w-60"}
       >
-        {/* The list is its own component so its store subscriptions mount with the popup
-            and unmount with it: `projects` churns on every thread update, and a closed
-            picker must stay completely inert rather than re-render on each tick. Query
-            state lives here too, so closing the menu discards the search for free. */}
+        {/* Own component so store subscriptions mount with the popup; `projects` churns on every thread update and a closed picker must stay inert. */}
         {open ? (
           <ProjectMenuPickerList
             projectOptions={props.projectOptions}
@@ -88,6 +78,8 @@ function ProjectMenuPickerList(props: {
   noneOption?: ProjectMenuPickerNoneOption | undefined;
   closeOnSelect: boolean;
 }) {
+  const { t } = useTranslation();
+
   const [query, setQuery] = useState("");
   const projects = useStore((state) => state.projects);
   const spaces = useStore((state) => state.spaces);
@@ -98,8 +90,6 @@ function ProjectMenuPickerList(props: {
   const groupedOptions = useMemo(() => {
     const normalizedQuery = query.trim().toLocaleLowerCase();
     const projectById = new Map(projects.map((project) => [project.id, project] as const));
-    // A caller may pass its own space assignment (e.g. an optimistic move); otherwise the
-    // project snapshot is the source of truth.
     const resolved: ResolvedProjectOption[] = props.projectOptions
       .map((option) => {
         const resolvedSpaceId =
@@ -110,7 +100,7 @@ function ProjectMenuPickerList(props: {
           ...option,
           resolvedSpaceId,
           resolvedSpaceName:
-            option.spaceName ?? spaceDisplayName(resolvedSpaceId, spaces, voidSpace),
+            option.spaceName ?? spaceDisplayName(resolvedSpaceId, spaces, voidSpace, t),
         };
       })
       .filter(
@@ -120,22 +110,23 @@ function ProjectMenuPickerList(props: {
           option.resolvedSpaceName.toLocaleLowerCase().includes(normalizedQuery),
       );
 
-    return groupItemsBySpace({
-      items: resolved,
-      spaces,
-      activeSpaceId,
-      spaceIdOf: (option) => option.resolvedSpaceId,
-      voidSpace,
-    });
-  }, [activeSpaceId, projects, props.projectOptions, query, spaces, voidSpace]);
+    return groupItemsBySpace(
+      {
+        items: resolved,
+        spaces,
+        activeSpaceId,
+        spaceIdOf: (option) => option.resolvedSpaceId,
+        voidSpace,
+      },
+      t,
+    );
+  }, [activeSpaceId, projects, props.projectOptions, query, spaces, voidSpace, t]);
 
   return (
     <PickerPanelShell
-      searchPlaceholder="Search projects"
+      searchPlaceholder={t("workspace:projectPicker_searchProjects")}
       query={query}
       onQueryChange={setQuery}
-      // Lets Arrow/Enter fall through to the menu so the search field and the
-      // list behave as one keyboard surface.
       stopSearchKeyPropagation
       autoFocusSearch
       widthClassName="w-full"
@@ -182,10 +173,11 @@ function ProjectMenuPickerList(props: {
           ))}
         </MenuRadioGroup>
       ) : null}
-      {/* Shown under the "none" row too, so an empty search still says why. */}
       {groupedOptions.length === 0 ? (
-        <p className="px-3 py-6 text-center text-ui-sm text-muted-foreground/60">
-          {props.projectOptions.length === 0 ? "No projects yet" : "No matching projects"}
+        <p className="px-3 py-6 text-center text-ui-sm text-[var(--color-text-foreground-tertiary)]">
+          {props.projectOptions.length === 0
+            ? t("common:emptyStates_noProjects")
+            : t("workspace:noMatchingProjects")}
         </p>
       ) : null}
     </PickerPanelShell>

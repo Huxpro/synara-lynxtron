@@ -1,8 +1,3 @@
-// FILE: EditedFileRow.tsx
-// Purpose: Render one changed-file row; the row itself opens the review, and a
-// compact always-visible action opens the file in the preferred editor.
-// Layer: Chat changed-files UI
-
 import type { EditorId, ResolvedKeybindingsConfig } from "@synara/contracts";
 import type { CSSProperties } from "react";
 
@@ -15,6 +10,7 @@ import { DiffStatLabel } from "./DiffStatLabel";
 import { FileEntryIcon } from "./FileEntryIcon";
 import { OpenInPicker } from "./OpenInPicker";
 import { resolveEditedFilePathTargets } from "./editedFilePathActions";
+import { useTranslation } from "~/i18n";
 
 interface EditedFileRowProps {
   filePath: string;
@@ -41,6 +37,8 @@ const EDITED_FILE_EDITOR_ORDER: ReadonlyArray<EditorId> = [
 ];
 
 export function EditedFileRow(props: EditedFileRowProps) {
+  const { t } = useTranslation();
+
   const copyPathToClipboard = useCopyPathToClipboard();
   const { absolutePath, relativePath } = resolveEditedFilePathTargets(
     props.filePath,
@@ -60,7 +58,7 @@ export function EditedFileRow(props: EditedFileRowProps) {
     >
       <button
         type="button"
-        aria-label={`Review changes to ${props.filePath}`}
+        aria-label={t("chat:reviewChangesTo", { value0: props.filePath })}
         className="group/file-row flex min-w-0 flex-1 items-center gap-2 self-stretch bg-transparent py-1 pl-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
         onClick={props.onReview}
       >
@@ -88,17 +86,14 @@ export function EditedFileRow(props: EditedFileRowProps) {
         ) : null}
       </button>
 
-      {/* One compact action pair per row: the preferred editor's own icon (opens the
-          file in that app) plus its picker menu. The whole row already opens the
-          review, so no per-row Review button and no separate in-app open. */}
       <OpenInPicker
         variant="compact"
         {...(props.keybindings ? { keybindings: props.keybindings } : {})}
         {...(props.availableEditors ? { availableEditors: props.availableEditors } : {})}
         openInTarget={launcherTarget}
         menuEditorOrder={EDITED_FILE_EDITOR_ORDER}
-        groupLabel={`Open ${props.filePath}`}
-        menuLabel={`Open ${props.filePath} options`}
+        groupLabel={t("workspace:openFileNamed", { file: props.filePath })}
+        menuLabel={t("workspace:openFileOptions", { file: props.filePath })}
         additionalMenuItems={
           <>
             <MenuItem
@@ -108,7 +103,7 @@ export function EditedFileRow(props: EditedFileRowProps) {
               }}
             >
               <CopyIcon className={MENU_ICON_CLASS_NAME} />
-              <span>Copy absolute path</span>
+              <span>{t("chat:copyAbsolutePath")}</span>
             </MenuItem>
             <MenuItem
               disabled={relativePath === null}
@@ -117,7 +112,7 @@ export function EditedFileRow(props: EditedFileRowProps) {
               }}
             >
               <CopyIcon className={MENU_ICON_CLASS_NAME} />
-              <span>Copy relative path</span>
+              <span>{t("chat:copyRelativePath")}</span>
             </MenuItem>
           </>
         }

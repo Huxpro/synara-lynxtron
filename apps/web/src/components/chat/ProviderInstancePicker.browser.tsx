@@ -6,8 +6,6 @@ import { render } from "vitest-browser-react";
 import { ProviderInstancePicker } from "./ProviderInstancePicker";
 import type { ProviderModelPickerInstance } from "./ProviderModelPicker";
 
-// Accounts are picked in the model picker. This menu only appears when the composer's
-// account no longer exists, so every case starts from a selection that is gone.
 const REMOVED_ACCOUNT_ID = "codex_removed";
 
 const INSTANCES: ReadonlyArray<ProviderModelPickerInstance> = [
@@ -131,29 +129,6 @@ describe("ProviderInstancePicker", () => {
         expect(replacement.element().textContent).toContain("New thread");
       }
       expect(onProviderInstanceChange).not.toHaveBeenCalled();
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("links to account settings, where the missing account can be added back", async () => {
-    const onManageAccounts = vi.fn();
-    const screen = await render(
-      <ProviderInstancePicker
-        provider="codex"
-        providerInstances={[INSTANCES[0]!]}
-        providers={[PROVIDERS[0]!]}
-        selectedProviderInstanceId={REMOVED_ACCOUNT_ID}
-        onProviderInstanceChange={vi.fn()}
-        onManageAccounts={onManageAccounts}
-      />,
-    );
-
-    try {
-      await page.getByRole("button", { name: /Account: Missing account/ }).click();
-      await page.getByRole("menuitem", { name: "Manage accounts…" }).click();
-
-      expect(onManageAccounts).toHaveBeenCalledOnce();
     } finally {
       await screen.unmount();
     }

@@ -12,6 +12,8 @@ import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Textarea } from "../ui/textarea";
 import { UserInputQuestionForm } from "./UserInputQuestionForm";
+import { useTranslation } from "~/i18n";
+import { settleAfter } from "~/lib/settle";
 
 export function AsyncUserInputCard({
   messageId,
@@ -22,7 +24,8 @@ export function AsyncUserInputCard({
   input: AsyncUserInput;
   onRespond?: ((messageId: MessageId, answers: readonly string[]) => Promise<void>) | undefined;
 }) {
-  // Native questions have no IDs. Their positions are stable within this message.
+  const { t } = useTranslation();
+
   const questions = useMemo<ReadonlyArray<UserInputQuestion>>(
     () =>
       input.questions.map((question, index) => ({
@@ -76,28 +79,33 @@ export function AsyncUserInputCard({
     inFlight.current = true;
     setSubmitting(true);
     setError(null);
-    try {
-      await onRespond!(messageId, response);
-      setSubmission({ answers: response, responseSequence: input.responseSequence ?? 0 });
-    } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "The answer could not be submitted. Try again.",
-      );
-    } finally {
-      inFlight.current = false;
-      setSubmitting(false);
-    }
+    await settleAfter(
+      async () => {
+        try {
+          await onRespond!(messageId, response);
+          setSubmission({ answers: response, responseSequence: input.responseSequence ?? 0 });
+        } catch (cause) {
+          setError(
+            cause instanceof Error ? cause.message : t("chat:theAnswerCouldNotBeSubmittedTryAgain"),
+          );
+        }
+      },
+      () => {
+        inFlight.current = false;
+        setSubmitting(false);
+      },
+    );
   };
 
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="my-2">
       <CollapsibleTrigger className="inline-flex items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-ui leading-snug text-muted-foreground hover:bg-muted/50 hover:text-foreground">
         <CircleQuestionIcon className="size-3.5" aria-hidden="true" />
-        {questions.length} {questions.length === 1 ? "question" : "questions"}
+        {questions.length} {questions.length === 1 ? t("chat:question") : t("chat:questions")}
         {answered && (
           <>
             <CheckIcon className="size-3" aria-hidden="true" />
-            <span>Answered</span>
+            <span>{t("chat:answered")}</span>
           </>
         )}
       </CollapsibleTrigger>
@@ -107,8 +115,10 @@ export function AsyncUserInputCard({
             <dl className="space-y-3 rounded-xl border border-border p-3.5 text-ui leading-snug">
               {questions.map((question, index) => (
                 <div key={question.id}>
-                  <dt className="font-medium">{question.question}</dt>
-                  <dd className="whitespace-pre-wrap text-muted-foreground">
+                  <dt className="font-medium" dir="auto">
+                    {question.question}
+                  </dt>
+                  <dd className="whitespace-pre-wrap text-muted-foreground" dir="auto">
                     {acceptedAnswers[index]}
                   </dd>
                 </div>
@@ -116,7 +126,7 @@ export function AsyncUserInputCard({
             </dl>
           ) : activeQuestion ? (
             <form
-              aria-label="Questions from Codex"
+              aria-label={t("chat:questionsFromCodex")}
               onSubmit={(event) => {
                 event.preventDefault();
                 void advance();
@@ -144,14 +154,15 @@ export function AsyncUserInputCard({
               >
                 <div className="mt-3 space-y-2">
                   <Textarea
-                    aria-label={`Answer: ${activeQuestion.question}`}
+                    aria-label={t("chat:answer2", { value0: activeQuestion.question })}
+                    dir="auto"
                     value={progress.customAnswer}
                     disabled={disabled}
                     rows={2}
                     placeholder={
                       activeQuestion.options.length > 0
-                        ? "Or type your own answer…"
-                        : "Type your answer…"
+                        ? t("chat:orTypeYourOwnAnswer")
+                        : t("chat:typeYourAnswer")
                     }
                     onChange={(event) => {
                       const draft = setPendingUserInputCustomAnswer(
@@ -161,7 +172,6 @@ export function AsyncUserInputCard({
                       setAnswers((current) => ({ ...current, [activeQuestion.id]: draft }));
                     }}
                     onKeyDown={(event) => {
-                      // Match the chat composer: Enter (or Cmd/Ctrl+Enter) sends, Shift+Enter breaks the line.
                       if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing)
                         return;
                       event.preventDefault();
@@ -175,7 +185,7 @@ export function AsyncUserInputCard({
                   )}
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-ui leading-snug text-muted-foreground">
-                      Codex can keep working
+                      {t("chat:codexCanKeepWorking")}
                     </span>
                     <Button
                       type="submit"
@@ -187,10 +197,10 @@ export function AsyncUserInputCard({
                       }
                     >
                       {submitting
-                        ? "Submitting…"
+                        ? t("chat:submitting")
                         : progress.isLastQuestion
-                          ? "Send answer"
-                          : "Next"}
+                          ? t("chat:sendAnswer")
+                          : t("onboarding:common_next")}
                     </Button>
                   </div>
                 </div>

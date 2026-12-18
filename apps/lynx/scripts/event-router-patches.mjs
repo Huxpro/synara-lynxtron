@@ -122,10 +122,20 @@ export function applyEventRouterPatches({ sourceText, sourcePath }) {
       ts.isIdentifier(node.expression) &&
       node.expression.text === SNAPSHOT_APPLY
     ) {
-      const [thread, sequence] = node.arguments;
+      // Upstream passes a third argument read from the same snapshot (v1.0.2:
+      // `history`; v1.0.4: `historyRevisionSequence`). It does not change which
+      // queued events the snapshot covers.
+      const [thread, sequence, history] = node.arguments;
       const line = lineOf(sourceFile, node.getStart(sourceFile));
+      const historyIsFromSnapshot =
+        history === undefined ||
+        (ts.isPropertyAccessExpression(history) &&
+          ts.isPropertyAccessExpression(thread) &&
+          history.expression.getText(sourceFile) === thread.expression.getText(sourceFile));
       if (
-        node.arguments.length !== 2 ||
+        node.arguments.length < 2 ||
+        node.arguments.length > 3 ||
+        !historyIsFromSnapshot ||
         !ts.isPropertyAccessExpression(thread) ||
         thread.name.text !== "thread" ||
         !ts.isPropertyAccessExpression(sequence) ||
@@ -134,7 +144,7 @@ export function applyEventRouterPatches({ sourceText, sourcePath }) {
       ) {
         fail(
           `${SNAPSHOT_APPLY} at ${sourcePath}:${line} is not called as ` +
-            `(snapshot.thread, snapshot.snapshotSequence)`,
+            `(snapshot.thread, snapshot.snapshotSequence[, snapshot.<field>])`,
         );
       }
       if (!ts.isExpressionStatement(node.parent) || !ts.isBlock(node.parent.parent)) {

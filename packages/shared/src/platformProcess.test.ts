@@ -4,7 +4,11 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ExecutableNotFoundError, prepareProcess } from "./platformProcess";
+import {
+  ExecutableNotFoundError,
+  prepareProcess,
+  WorkingDirectoryNotFoundError,
+} from "./platformProcess";
 import * as executable from "./executable";
 import { spawnProcess } from "./processRuntime";
 import os from "node:os";
@@ -30,6 +34,32 @@ function windowsEnv(pathValue = root): NodeJS.ProcessEnv {
 }
 
 describe("prepareProcess", () => {
+  it("plans the non-cwd Windows PATH shim and fails closed when only cwd matches", () => {
+    const workingDirectory = path.join(root, "working");
+    const pathDirectory = path.join(root, "bin");
+    mkdirSync(workingDirectory);
+    mkdirSync(pathDirectory);
+    writeFileSync(path.join(workingDirectory, "tool.EXE"), "local executable");
+    const shim = path.join(pathDirectory, "tool.CMD");
+    writeFileSync(shim, "@echo off\r\n");
+    const input = {
+      platform: "win32" as const,
+      cwd: workingDirectory,
+      env: windowsEnv(`${workingDirectory};${pathDirectory}`),
+      requireExecutable: true,
+    };
+    expect(prepareProcess("tool", ["--version"], input)).toMatchObject({
+      resolvedCommand: shim,
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/s", "/v:off", "/c", `call "${shim}" "--version"`],
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
+    expect(() =>
+      prepareProcess("tool", [], { ...input, env: windowsEnv(workingDirectory) }),
+    ).toThrow(ExecutableNotFoundError);
+  });
+
   it.each(["linux", "darwin"] as const)(
     "preserves lower inherited priority before exec on %s",
     (platform) => {
@@ -86,7 +116,6 @@ describe("prepareProcess", () => {
           lowerPriority: true,
         },
       );
-      // Execute the guest-side argv locally; Windows/WSL host launch remains platform-specific.
       const guestArgs =
         backend === "wsl"
           ? plan.args.slice(plan.args.indexOf("--exec") + 1)
@@ -305,6 +334,27 @@ describe("prepareProcess", () => {
       }),
     ).toThrow(ExecutableNotFoundError);
   });
+
+  // Spawning into a missing cwd emits ENOENT, which the Claude Agent SDK reports as "native binary not found".
+  it.each(["win32", "linux"] as const)(
+    "names a missing or non-directory working directory before spawn on %s",
+    (platform) => {
+      writeFileSync(path.join(root, "tool.EXE"), "native");
+      writeFileSync(path.join(root, "tool"), "#!/bin/sh\n", { mode: 0o755 });
+      const file = path.join(root, "notes.txt");
+      writeFileSync(file, "");
+      for (const cwd of [path.join(root, "missing"), file]) {
+        expect(() =>
+          prepareProcess("tool", [], {
+            platform,
+            cwd,
+            env: platform === "win32" ? windowsEnv() : { PATH: root },
+            requireExecutable: true,
+          }),
+        ).toThrow(new WorkingDirectoryNotFoundError(cwd));
+      }
+    },
+  );
 
   it("preserves native Windows support while isolating WSL UNC execution", () => {
     expect(

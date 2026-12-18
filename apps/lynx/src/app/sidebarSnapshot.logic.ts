@@ -13,9 +13,11 @@ import type {
   SidebarSearchThread,
 } from "@synara-web/components/SidebarSearchPalette.logic";
 import {
+  collectSnoozedThreadIds,
   createSidebarDisplayThreadsSelector,
-  createSidebarTreeThreadsSelector,
+  createSidebarThreadSummariesSelector,
   createThreadShellsSelector,
+  isSidebarThreadVisible,
 } from "@synara-web/storeSelectors";
 import { syncServerShellSnapshot } from "@synara-web/storeProjection";
 import type { AppState } from "@synara-web/storeState";
@@ -409,8 +411,26 @@ export function createSidebarSnapshotSelector(): (
 export function createRouteThreadSummariesSelector(): (
   state: AppState,
 ) => readonly ThreadSummary[] | undefined {
-  const selectTreeThreads = createSidebarTreeThreadsSelector();
-  let previousThreads: ReturnType<typeof selectTreeThreads> | undefined;
+  // Upstream's sidebar no longer lists subagent children (v1.0.9), so its selector for
+  // them is gone; the route shell still has to resolve a child thread that is open.
+  const selectSummaries = createSidebarThreadSummariesSelector();
+  let previousSummaries: readonly SidebarThreadSummary[] | undefined;
+  let treeThreads: readonly SidebarThreadSummary[] = [];
+  const selectTreeThreads = (state: AppState): readonly SidebarThreadSummary[] => {
+    const summaries = selectSummaries(state);
+    if (summaries !== previousSummaries) {
+      previousSummaries = summaries;
+      const snoozedThreadIds = collectSnoozedThreadIds(summaries);
+      treeThreads = summaries.filter(
+        (thread) =>
+          thread.archivedAt == null &&
+          !snoozedThreadIds.has(thread.id) &&
+          isSidebarThreadVisible(thread, { includeSubagents: true }),
+      );
+    }
+    return treeThreads;
+  };
+  let previousThreads: readonly SidebarThreadSummary[] | undefined;
   let previousProjects: AppState["projects"] | undefined;
   let previousValue: readonly ThreadSummary[] = [];
 

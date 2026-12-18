@@ -14,7 +14,6 @@ const waitForFrames = () =>
 
 describe("transcript follow after switching threads", () => {
   it("follows an idle destination after leaving a detached transcript", async () => {
-    // Detached nodes have no layout, so model an overflowing viewport directly.
     const node = document.createElement("div");
     Object.defineProperties(node, {
       scrollHeight: { value: 1_000 },
@@ -90,7 +89,6 @@ describe("transcript follow after switching threads", () => {
           await waitForFrames();
           expect(scrollToEnd).not.toHaveBeenCalled();
         }
-        // Detach again so the return trip starts from a detached reader too.
         controls!.onTranscriptNavigate();
         await screen.rerender(<Harness threadId={threadId} />);
       }
@@ -98,6 +96,70 @@ describe("transcript follow after switching threads", () => {
       await screen.unmount();
     }
   });
+
+  it.each([false, true])(
+    "keeps live follow during the scroll guard (switch while pending: %s)",
+    async (switchWhilePending) => {
+      let controls: ReturnType<typeof useChatTranscriptScroll> | undefined;
+      const node = document.createElement("div");
+      node.style.cssText = "height: 200px; overflow: auto";
+      const content = document.createElement("div");
+      content.style.height = "1000px";
+      node.append(content);
+      document.body.append(node);
+      let lastEndScrollTime = 0;
+      const listRef = {
+        current: {
+          scrollToEnd: async () => {
+            lastEndScrollTime = performance.now();
+            node.scrollTop = node.scrollHeight;
+          },
+          getScrollableNode: () => node,
+        } as unknown as LegendListRef,
+      };
+      function Harness({ threadId }: { threadId: string }) {
+        controls = useChatTranscriptScroll({
+          activeThreadId: ThreadId.makeUnsafe(threadId),
+          legendListRef: listRef,
+          timelineEntries: EMPTY_TIMELINE,
+          hasStreamingAssistantText: true,
+          composerTranscriptInsetPx: 0,
+          isInactiveSplitPane: false,
+        });
+        return null;
+      }
+      const screen = await render(<Harness threadId="first" />);
+      try {
+        await waitForFrames();
+        await screen.rerender(<Harness threadId="second" />);
+        await waitForFrames();
+        expect(node.scrollHeight - node.clientHeight - node.scrollTop).toBe(0);
+        content.style.height = "1600px";
+        const notifyLayoutChange = () => {
+          const clock = vi.spyOn(performance, "now").mockReturnValue(lastEndScrollTime);
+          try {
+            controls!.onIsAtEndChange(false);
+          } finally {
+            clock.mockRestore();
+          }
+        };
+        notifyLayoutChange();
+        if (switchWhilePending) {
+          await screen.rerender(<Harness threadId="third" />);
+          await waitForFrames();
+          content.style.height = "2000px";
+          notifyLayoutChange();
+        }
+        await vi.waitFor(() =>
+          expect(node.scrollHeight - node.clientHeight - node.scrollTop).toBe(0),
+        );
+        expect(controls!.isUserScrollDetached).toBe(false);
+      } finally {
+        await screen.unmount();
+        node.remove();
+      }
+    },
+  );
 
   it("preserves send-anchor ownership when an idle destination starts streaming", async () => {
     const node = document.createElement("div");
@@ -127,8 +189,6 @@ describe("transcript follow after switching threads", () => {
       await waitForFrames();
       scrollToEnd.mockClear();
 
-      // Sending owns the scroll before the optimistic row appears. Provider text
-      // can arrive while the 320ms anchor slide is still moving that row.
       controls!.tailAnchorScrollInFlightRef.current = true;
       await screen.rerender(<Harness threadId="second" streaming />);
       await waitForFrames();
@@ -139,28 +199,28 @@ describe("transcript follow after switching threads", () => {
   });
 });
 
-describe("transcript detach on reader gestures", () => {
-  function createOverflowingList() {
-    // Detached nodes have no layout, so model an overflowing viewport directly.
-    const node = document.createElement("div");
-    Object.defineProperties(node, {
-      scrollHeight: { value: 1_000 },
-      clientHeight: { value: 200 },
-      scrollTop: { value: 800, writable: true },
-    });
-    return {
-      current: {
-        scrollToEnd: vi.fn(async () => {}),
-        getScrollableNode: () => node,
-        getState: () => ({ isAtEnd: false }),
-      } as unknown as LegendListRef,
-    };
-  }
+function createOverflowingList(owner = document) {
+  // Detached nodes have no layout, so model an overflowing viewport directly.
+  const node = owner.createElement("div");
+  Object.defineProperties(node, {
+    scrollHeight: { value: 1_000 },
+    clientHeight: { value: 200 },
+    scrollTop: { value: 800, writable: true },
+  });
+  return {
+    current: {
+      scrollToEnd: vi.fn(async () => {}),
+      getScrollableNode: () => node,
+      getState: () => ({ isAtEnd: false }),
+    } as unknown as LegendListRef,
+  };
+}
 
-  it("commits the detached follow state before an already queued frame runs", async () => {
-    const listRef = createOverflowingList();
+describe("transcript detach on reader gestures", () => {
+  it.each([false, true])("detaches before the queued frame (child window %s)", async (child) => {
+    const frame = child ? document.body.appendChild(document.createElement("iframe")) : null;
+    const listRef = createOverflowingList(frame?.contentDocument ?? document);
     let controls: ReturnType<typeof useChatTranscriptScroll> | undefined;
-    // Stands in for the list, which reads `followLiveOutput` from its last committed render.
     const committedFollow = { current: true };
     function List({ followLiveOutput }: { followLiveOutput: boolean }) {
       useLayoutEffect(() => {
@@ -183,9 +243,7 @@ describe("transcript detach on reader gestures", () => {
     try {
       await waitForFrames();
       expect(committedFollow.current).toBe(true);
-      // Browsers deliver wheel input in the same frame as animation callbacks, so the
-      // list's already queued maintain-at-end callback runs right after the gesture,
-      // before any task React could schedule a deferred render in.
+      // Wheel input arrives in the same frame as animation callbacks, so the queued maintain-at-end callback runs before any deferred React render.
       requestAnimationFrame(() => {
         controls!.onMessagesWheelBase({ ctrlKey: false, deltaY: -120 } as never);
       });
@@ -195,6 +253,7 @@ describe("transcript detach on reader gestures", () => {
       expect(await followSeenByQueuedFrame).toBe(false);
     } finally {
       await screen.unmount();
+      frame?.remove();
     }
   });
 
@@ -231,6 +290,62 @@ describe("transcript detach on reader gestures", () => {
     } finally {
       consoleError.mockRestore();
       await screen.unmount();
+    }
+  });
+});
+
+describe("transcript follow when the composer changes height", () => {
+  it("keeps a reader at the end as it grows and leaves a reader who scrolled up in place", async () => {
+    const node = document.createElement("div");
+    node.style.cssText = "height: 200px; overflow: auto";
+    const content = document.createElement("div");
+    content.style.height = "1000px";
+    node.append(content);
+    document.body.append(node);
+    const listRef = {
+      current: {
+        scrollToEnd: async () => {
+          node.scrollTop = node.scrollHeight;
+        },
+        getScrollableNode: () => node,
+      } as unknown as LegendListRef,
+    };
+    function Harness({ insetPx }: { insetPx: number }) {
+      useChatTranscriptScroll({
+        activeThreadId: ThreadId.makeUnsafe("thread"),
+        legendListRef: listRef,
+        timelineEntries: EMPTY_TIMELINE,
+        hasStreamingAssistantText: false,
+        composerTranscriptInsetPx: insetPx,
+        isInactiveSplitPane: false,
+      });
+      return null;
+    }
+    const setInset = async (insetPx: number) => {
+      content.style.paddingBottom = `${insetPx}px`;
+      await screen.rerender(<Harness insetPx={insetPx} />);
+      await waitForFrames();
+    };
+    const distanceFromEnd = () => node.scrollHeight - node.clientHeight - node.scrollTop;
+    const screen = await render(<Harness insetPx={0} />);
+    try {
+      node.scrollTop = node.scrollHeight;
+      await waitForFrames();
+
+      for (const insetPx of [48, 96]) {
+        await setInset(insetPx);
+        expect(distanceFromEnd()).toBeLessThan(1);
+      }
+
+      node.scrollTop = 300;
+      await waitForFrames();
+      for (const insetPx of [144, 48, 0]) {
+        await setInset(insetPx);
+        expect(node.scrollTop).toBe(300);
+      }
+    } finally {
+      await screen.unmount();
+      node.remove();
     }
   });
 });

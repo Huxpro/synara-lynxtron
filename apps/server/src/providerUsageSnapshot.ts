@@ -1,7 +1,5 @@
-// FILE: providerUsageSnapshot.ts
-// Purpose: Read provider-specific local usage archives for recent usage snapshots.
-
-import { createReadStream, type Dirent, type Stats } from "node:fs";
+import { createHash, type Hash } from "node:crypto";
+import type { Dirent, Stats } from "node:fs";
 import fs from "node:fs/promises";
 import nodePath from "node:path";
 
@@ -21,13 +19,15 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const LOOKBACK_7D_MS = 7 * ONE_DAY_MS;
 const LOOKBACK_30D_MS = LOOKBACK_DAYS * ONE_DAY_MS;
 const USAGE_CACHE_TTL_MS = 30_000;
-// Keep enough recent archives to make the 30d summary materially different from 7d
-// for heavy local usage without scanning the full historical archive every refresh.
 const MAX_RECENT_USAGE_FILES = 2_000;
 const PROVIDER_USAGE_FILE_READ_CONCURRENCY = 16;
 const CODEX_SESSION_READ_CHUNK_BYTES = 64 * 1024;
 const MAX_CODEX_SESSION_LINE_BYTES = 1024 * 1024;
 const MAX_CLAUDE_TRANSCRIPT_LINE_BYTES = 1024 * 1024;
+const CLAUDE_TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024;
+// Testing raw bytes for the usage key first spares decoding tool output and prompts (over 90% of a measured 4 GB month).
+const CLAUDE_USAGE_KEY_BYTES = Buffer.from('"usage"');
+const MAX_CACHED_CLAUDE_USAGE_SAMPLES = 100_000;
 
 type UsageSnapshot = Exclude<ServerGetProviderUsageSnapshotResult, null>;
 
@@ -50,7 +50,41 @@ interface ClaudeUsageSample {
   model: string | null;
 }
 
+interface ClaudeTranscriptFile {
+  readonly path: string;
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+interface ClaudeTranscriptCacheEntry {
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly offset: number;
+  readonly prefixDigest: string;
+  readonly lineCount: number;
+  readonly samples: ReadonlyArray<ClaudeUsageSample>;
+  readonly tailSamples: ReadonlyArray<ClaudeUsageSample>;
+  readonly seenKeys: ReadonlySet<string>;
+}
+
 const usageSnapshotCache = new Map<string, CachedUsageSnapshot>();
+const claudeTranscriptCache = new Map<string, ClaudeTranscriptCacheEntry>();
+const EMPTY_KEYS: ReadonlySet<string> = new Set();
+// Archive reads outlive their request; a first snapshot on a heavy machine takes seconds and kept a quitting backend alive.
+let usageScanController = new AbortController();
+
+/** The controller stays aborted on purpose: a usage request during shutdown would start a multi-second read that holds the process open. */
+export function stopProviderUsageScans(): void {
+  usageScanController.abort();
+}
+
+export function resumeProviderUsageScans(): void {
+  if (usageScanController.signal.aborted) {
+    usageScanController = new AbortController();
+  }
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
@@ -119,12 +153,11 @@ async function safeStat(path: string): Promise<Stats | null> {
   }
 }
 
-// Bounds archive reads so a cold stats load does useful parallel work without
-// flooding the filesystem with thousands of simultaneous readFile calls.
-async function mapWithConcurrency<T, R>(
+export async function mapWithConcurrency<T, R>(
   items: ReadonlyArray<T>,
   concurrency: number,
   mapper: (item: T) => Promise<R>,
+  signal?: AbortSignal,
 ): Promise<R[]> {
   const results: Array<{ index: number; value: R }> = [];
   let nextIndex = 0;
@@ -133,6 +166,7 @@ async function mapWithConcurrency<T, R>(
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
       while (true) {
+        signal?.throwIfAborted();
         const index = nextIndex;
         nextIndex += 1;
         if (index >= items.length) {
@@ -484,22 +518,23 @@ function readClaudeToolResultSample(input: {
   };
 }
 
-// Claude Code stores transcripts under `<CLAUDE_CONFIG_DIR>/projects`, defaulting to
-// `~/.claude/projects`. Honor the override so the Profile reads the SAME transcripts
-// the active Claude provider does (the adapter inherits `process.env`).
-function resolveClaudeProjectsRoot(homeDir: string): string {
+// Honor CLAUDE_CONFIG_DIR so the Profile reads the same transcripts as the active Claude provider.
+export function resolveClaudeProjectsRoot(homeDir: string): string {
   const configDir = process.env.CLAUDE_CONFIG_DIR?.trim();
   return nodePath.join(configDir || nodePath.join(homeDir, ".claude"), "projects");
 }
 
 async function listRecentClaudeTranscriptFiles(
   projectsRoot: string,
+  nowMs: number,
+  signal?: AbortSignal,
   maxFiles: number = MAX_RECENT_USAGE_FILES,
-): Promise<ReadonlyArray<string>> {
+): Promise<ReadonlyArray<ClaudeTranscriptFile>> {
   const candidates: string[] = [];
   const projectEntries = await safeReadDir(projectsRoot);
 
   for (const projectEntry of projectEntries) {
+    signal?.throwIfAborted();
     if (!projectEntry.isDirectory()) {
       continue;
     }
@@ -513,30 +548,71 @@ async function listRecentClaudeTranscriptFiles(
     }
   }
 
-  return listRecentFiles(candidates, maxFiles);
+  const cutoffMs = nowMs - LOOKBACK_30D_MS;
+  const files = await mapWithConcurrency(
+    candidates,
+    PROVIDER_USAGE_FILE_READ_CONCURRENCY,
+    async (path): Promise<ClaudeTranscriptFile | null> => {
+      const stats = await safeStat(path);
+      return stats && stats.isFile() && stats.mtimeMs >= cutoffMs
+        ? { path, ino: stats.ino, size: stats.size, mtimeMs: stats.mtimeMs }
+        : null;
+    },
+    signal,
+  );
+
+  return files
+    .filter((file): file is ClaudeTranscriptFile => file !== null)
+    .toSorted((left, right) => right.mtimeMs - left.mtimeMs)
+    .slice(0, maxFiles);
 }
 
-/**
- * Claude transcripts are unbounded: a long-running session writes hundreds of megabytes
- * into one file, and a snapshot reads PROVIDER_USAGE_FILE_READ_CONCURRENCY of them at
- * once. Reading one into a string costs its full size in the heap plus a second copy for
- * the line split, so a few large transcripts are enough to exhaust old space and abort the
- * backend. Stream chunks and cap individual records so malformed or tool-heavy lines cannot
- * recreate the same problem inside a line reader.
- */
-export async function readClaudeUsageSamples(
-  path: string,
-): Promise<ReadonlyArray<ClaudeUsageSample>> {
+type FileHandle = Awaited<ReturnType<typeof fs.open>>;
+
+interface ClaudeTranscriptScan {
+  readonly samples: ClaudeUsageSample[];
+  readonly dedupeKeys: ReadonlyArray<string>;
+  readonly tailSamples: ClaudeUsageSample[];
+  readonly nextOffset: number;
+  readonly prefixDigest: string;
+  readonly nextLineIndex: number;
+  readonly complete: boolean;
+}
+
+/** Claude transcripts are unbounded (hundreds of MB); read fixed chunks into one reused buffer and cap records, or the heap is exhausted. */
+async function scanClaudeTranscript(input: {
+  readonly handle: FileHandle;
+  readonly path: string;
+  readonly start: number;
+  readonly end: number;
+  readonly lineIndex: number;
+  readonly seenKeys: ReadonlySet<string>;
+  readonly prefixHash?: Hash;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<ClaudeTranscriptScan> {
   const samples: ClaudeUsageSample[] = [];
-  const seenKeys = new Set<string>();
-  const stream = createReadStream(path);
+  const tailSamples: ClaudeUsageSample[] = [];
+  const newKeys = new Set<string>();
+  const strings = new Map<string, string>();
+  const intern = (value: string): string => {
+    const existing = strings.get(value);
+    if (existing !== undefined) {
+      return existing;
+    }
+    strings.set(value, value);
+    return value;
+  };
   let lineChunks: Buffer[] = [];
   let lineBytes = 0;
-  let lineIndex = 0;
+  let lineIndex = input.lineIndex;
+  let nextOffset = input.start;
   let skippingOversizedLine = false;
+  let complete = true;
+  const hash = input.prefixHash ?? createHash("sha256");
+  let completePrefixHash = hash.copy();
 
-  const collectLine = (line: Buffer, index: number): void => {
-    if (line.length === 0) {
+  const collectLine = (line: Buffer, index: number, terminated: boolean): void => {
+    if (line.length === 0 || line.indexOf(CLAUDE_USAGE_KEY_BYTES) === -1) {
       return;
     }
     const contents = line.toString("utf8");
@@ -556,21 +632,35 @@ export async function readClaudeUsageSamples(
       return;
     }
 
-    const fallbackKey = `${path}:${index}`;
-    const assistantSample = readClaudeAssistantSample({ record, fallbackKey });
-    if (assistantSample && !seenKeys.has(assistantSample.dedupeKey)) {
-      seenKeys.add(assistantSample.dedupeKey);
-      samples.push(assistantSample.sample);
-    }
-
-    const toolResultSample = readClaudeToolResultSample({ record, fallbackKey });
-    if (toolResultSample && !seenKeys.has(toolResultSample.dedupeKey)) {
-      seenKeys.add(toolResultSample.dedupeKey);
-      samples.push(toolResultSample.sample);
+    const fallbackKey = `${input.path}:${index}`;
+    for (const candidate of [
+      readClaudeAssistantSample({ record, fallbackKey }),
+      readClaudeToolResultSample({ record, fallbackKey }),
+    ]) {
+      if (
+        !candidate ||
+        input.seenKeys.has(candidate.dedupeKey) ||
+        newKeys.has(candidate.dedupeKey)
+      ) {
+        continue;
+      }
+      const sample: ClaudeUsageSample = {
+        sessionId: intern(candidate.sample.sessionId),
+        timestampMs: candidate.sample.timestampMs,
+        totalTokens: candidate.sample.totalTokens,
+        model: candidate.sample.model === null ? null : intern(candidate.sample.model),
+      };
+      if (terminated) {
+        newKeys.add(candidate.dedupeKey);
+        samples.push(sample);
+      } else {
+        tailSamples.push(sample);
+      }
     }
   };
 
-  const appendLineChunk = (chunk: Buffer): void => {
+  // `retain` copies a piece that must outlive the read buffer, such as the unfinished record at the end of a read.
+  const appendLineChunk = (chunk: Buffer, retain = false): void => {
     if (skippingOversizedLine || chunk.length === 0) {
       return;
     }
@@ -580,13 +670,18 @@ export async function readClaudeUsageSamples(
       skippingOversizedLine = true;
       return;
     }
-    lineChunks.push(chunk);
+    lineChunks.push(retain ? Buffer.from(chunk) : chunk);
     lineBytes += chunk.length;
   };
 
   const finishLine = (): void => {
     if (!skippingOversizedLine) {
-      collectLine(Buffer.concat(lineChunks, lineBytes), lineIndex);
+      // collectLine reads bytes synchronously, so a line inside one read chunk can be a view of that chunk instead of a copy.
+      collectLine(
+        lineChunks.length === 1 ? lineChunks[0]! : Buffer.concat(lineChunks, lineBytes),
+        lineIndex,
+        true,
+      );
     }
     lineChunks = [];
     lineBytes = 0;
@@ -594,37 +689,245 @@ export async function readClaudeUsageSamples(
     skippingOversizedLine = false;
   };
 
-  try {
-    for await (const chunk of stream) {
-      let lineStart = 0;
-      for (let index = 0; index < chunk.length; index += 1) {
-        if (chunk[index] !== 0x0a) {
-          continue;
+  if (input.end > input.start) {
+    const buffer = Buffer.allocUnsafe(
+      Math.min(CLAUDE_TRANSCRIPT_READ_CHUNK_BYTES, input.end - input.start),
+    );
+    let position = input.start;
+    try {
+      while (position < input.end) {
+        if (input.signal?.aborted) {
+          complete = false;
+          break;
         }
-        appendLineChunk(chunk.subarray(lineStart, index));
-        finishLine();
-        lineStart = index + 1;
+        const { bytesRead } = await input.handle.read(
+          buffer,
+          0,
+          Math.min(buffer.length, input.end - position),
+          position,
+        );
+        if (bytesRead === 0) {
+          break;
+        }
+        const chunk = buffer.subarray(0, bytesRead);
+        // Commit a digest only through the last complete record; a partial tail is re-parsed later and must not enter the cached prefix.
+        const lastNewline = chunk.lastIndexOf(0x0a);
+        if (lastNewline >= 0) {
+          hash.update(chunk.subarray(0, lastNewline + 1));
+          completePrefixHash = hash.copy();
+          hash.update(chunk.subarray(lastNewline + 1));
+        } else {
+          hash.update(chunk);
+        }
+        let lineStart = 0;
+        for (
+          let index = chunk.indexOf(0x0a);
+          index !== -1;
+          index = chunk.indexOf(0x0a, lineStart)
+        ) {
+          appendLineChunk(chunk.subarray(lineStart, index));
+          finishLine();
+          lineStart = index + 1;
+          nextOffset = position + lineStart;
+        }
+        appendLineChunk(chunk.subarray(lineStart), true);
+        position += bytesRead;
       }
-      appendLineChunk(chunk.subarray(lineStart));
-    }
 
-    // Match readFile/split behavior for a final record that has not been newline-terminated.
-    if (lineBytes > 0 && !skippingOversizedLine) {
-      collectLine(Buffer.concat(lineChunks, lineBytes), lineIndex);
+      if (complete && lineBytes > 0 && !skippingOversizedLine) {
+        collectLine(Buffer.concat(lineChunks, lineBytes), lineIndex, false);
+      }
+    } catch {
+      complete = false;
     }
-  } catch {
-    // A transcript that vanishes or fails partway through yields what was read by then,
-    // which is the same outcome as a truncated archive.
-  } finally {
-    stream.destroy();
   }
 
-  return samples;
+  return {
+    samples,
+    dedupeKeys: [...newKeys],
+    tailSamples,
+    nextOffset,
+    prefixDigest: completePrefixHash.digest("hex"),
+    nextLineIndex: lineIndex,
+    complete,
+  };
+}
+
+function cachedClaudeSamples(entry: ClaudeTranscriptCacheEntry): ReadonlyArray<ClaudeUsageSample> {
+  return entry.tailSamples.length === 0 ? entry.samples : entry.samples.concat(entry.tailSamples);
+}
+
+// Growth and inode cannot tell an append from an in-place rewrite, so verify the committed prefix before reusing samples.
+async function hashClaudeTranscriptPrefix(
+  handle: FileHandle,
+  offset: number,
+  signal?: AbortSignal,
+): Promise<Hash | null> {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(Math.min(CLAUDE_TRANSCRIPT_READ_CHUNK_BYTES, offset));
+  let position = 0;
+  while (position < offset) {
+    if (signal?.aborted) return null;
+    const { bytesRead } = await handle.read(
+      buffer,
+      0,
+      Math.min(buffer.length, offset - position),
+      position,
+    );
+    if (bytesRead === 0) return null;
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return hash;
+}
+
+export async function readClaudeUsageSamples(
+  path: string,
+): Promise<ReadonlyArray<ClaudeUsageSample>> {
+  let handle: FileHandle;
+  try {
+    handle = await fs.open(path, "r");
+  } catch {
+    return [];
+  }
+  try {
+    const { size } = await handle.stat();
+    const scan = await scanClaudeTranscript({
+      handle,
+      path,
+      start: 0,
+      end: size,
+      lineIndex: 0,
+      seenKeys: EMPTY_KEYS,
+    });
+    return scan.tailSamples.length === 0 ? scan.samples : scan.samples.concat(scan.tailSamples);
+  } catch {
+    return [];
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+async function readCachedClaudeUsageSamples(
+  file: ClaudeTranscriptFile,
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<ClaudeUsageSample>> {
+  const cached = claudeTranscriptCache.get(file.path);
+  if (
+    cached &&
+    cached.ino === file.ino &&
+    cached.size === file.size &&
+    cached.mtimeMs === file.mtimeMs
+  ) {
+    return cachedClaudeSamples(cached);
+  }
+
+  let handle: FileHandle;
+  try {
+    handle = await fs.open(file.path, "r");
+  } catch {
+    claudeTranscriptCache.delete(file.path);
+    return [];
+  }
+
+  try {
+    const stats = await handle.stat();
+    let base: ClaudeTranscriptCacheEntry | null = null;
+    let prefixHash: Hash | undefined;
+    if (cached && cached.ino === stats.ino && stats.size > cached.size) {
+      const candidateHash = await hashClaudeTranscriptPrefix(handle, cached.offset, signal);
+      if (candidateHash?.copy().digest("hex") === cached.prefixDigest) {
+        base = cached;
+        prefixHash = candidateHash;
+      }
+    }
+    const scan = await scanClaudeTranscript({
+      handle,
+      path: file.path,
+      start: base?.offset ?? 0,
+      end: stats.size,
+      lineIndex: base?.lineCount ?? 0,
+      seenKeys: base?.seenKeys ?? EMPTY_KEYS,
+      ...(prefixHash ? { prefixHash } : {}),
+      signal,
+    });
+
+    let seenKeys: ReadonlySet<string> = new Set(scan.dedupeKeys);
+    if (base) {
+      const merged = new Set(base.seenKeys);
+      for (const key of scan.dedupeKeys) {
+        merged.add(key);
+      }
+      seenKeys = merged;
+    }
+    const entry: ClaudeTranscriptCacheEntry = {
+      ino: stats.ino,
+      size: stats.size,
+      mtimeMs: stats.mtimeMs,
+      offset: scan.nextOffset,
+      prefixDigest: scan.prefixDigest,
+      lineCount: scan.nextLineIndex,
+      samples: base ? base.samples.concat(scan.samples) : scan.samples,
+      tailSamples: scan.tailSamples,
+      seenKeys,
+    };
+    if (scan.complete) {
+      claudeTranscriptCache.set(file.path, entry);
+    } else {
+      claudeTranscriptCache.delete(file.path);
+    }
+    return cachedClaudeSamples(entry);
+  } catch {
+    claudeTranscriptCache.delete(file.path);
+    return [];
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+function pruneClaudeTranscriptCache(files: ReadonlyArray<ClaudeTranscriptFile>): void {
+  const retainedPaths = new Set<string>();
+  let retainedSamples = 0;
+  for (const file of files) {
+    const entry = claudeTranscriptCache.get(file.path);
+    if (!entry) {
+      continue;
+    }
+    const sampleCount = entry.samples.length + entry.tailSamples.length;
+    if (retainedSamples + sampleCount > MAX_CACHED_CLAUDE_USAGE_SAMPLES) {
+      continue;
+    }
+    retainedSamples += sampleCount;
+    retainedPaths.add(file.path);
+  }
+  for (const path of claudeTranscriptCache.keys()) {
+    if (!retainedPaths.has(path)) {
+      claudeTranscriptCache.delete(path);
+    }
+  }
+}
+
+export async function readRecentClaudeUsageSamples(
+  projectsRoot: string,
+  nowMs: number = Date.now(),
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<ClaudeUsageSample>> {
+  const transcriptFiles = await listRecentClaudeTranscriptFiles(projectsRoot, nowMs, signal);
+  const samplesByFile = await mapWithConcurrency(
+    transcriptFiles,
+    PROVIDER_USAGE_FILE_READ_CONCURRENCY,
+    (file) => readCachedClaudeUsageSamples(file, signal),
+    signal,
+  );
+  signal?.throwIfAborted();
+  pruneClaudeTranscriptCache(transcriptFiles);
+  return samplesByFile.flat();
 }
 
 async function loadCodexUsageSnapshot(input: {
   homeDir: string;
   homePath?: string;
+  signal?: AbortSignal;
 }): Promise<UsageSnapshot | null> {
   const codexHomeDir =
     input.homePath?.trim() || process.env.CODEX_HOME || nodePath.join(input.homeDir, ".codex");
@@ -639,6 +942,7 @@ async function loadCodexUsageSnapshot(input: {
       sessionFiles,
       PROVIDER_USAGE_FILE_READ_CONCURRENCY,
       readCodexSessionSummary,
+      input.signal,
     )
   ).filter((summary): summary is CodexSessionSummary => summary !== null);
 
@@ -674,21 +978,15 @@ async function loadCodexUsageSnapshot(input: {
   };
 }
 
-async function loadClaudeUsageSnapshot(input: { homeDir: string }): Promise<UsageSnapshot | null> {
-  const projectsRoot = resolveClaudeProjectsRoot(input.homeDir);
-  const transcriptFiles = await listRecentClaudeTranscriptFiles(projectsRoot);
-  if (transcriptFiles.length === 0) {
-    return null;
-  }
-
-  const usageSamples = (
-    await mapWithConcurrency(
-      transcriptFiles,
-      PROVIDER_USAGE_FILE_READ_CONCURRENCY,
-      readClaudeUsageSamples,
-    )
-  ).flat();
-
+async function loadClaudeUsageSnapshot(input: {
+  homeDir: string;
+  signal?: AbortSignal;
+}): Promise<UsageSnapshot | null> {
+  const usageSamples = await readRecentClaudeUsageSamples(
+    resolveClaudeProjectsRoot(input.homeDir),
+    Date.now(),
+    input.signal,
+  );
   if (usageSamples.length === 0) {
     return null;
   }
@@ -724,15 +1022,17 @@ async function loadProviderUsageSnapshot(input: {
   provider: ProviderKind;
   homeDir: string;
   homePath?: string;
+  signal: AbortSignal;
 }): Promise<ServerGetProviderUsageSnapshotResult> {
   switch (input.provider) {
     case "codex":
       return loadCodexUsageSnapshot({
         homeDir: input.homeDir,
         ...(input.homePath ? { homePath: input.homePath } : {}),
+        signal: input.signal,
       });
     case "claudeAgent":
-      return loadClaudeUsageSnapshot({ homeDir: input.homeDir });
+      return loadClaudeUsageSnapshot({ homeDir: input.homeDir, signal: input.signal });
     default:
       return null;
   }
@@ -754,9 +1054,26 @@ async function getCachedProviderUsageSnapshot(input: {
     return existing.pending;
   }
 
-  const pending = loadProviderUsageSnapshot(input)
+  const { signal } = usageScanController;
+  if (signal.aborted) {
+    return existing?.value ?? null;
+  }
+  const pending: Promise<ServerGetProviderUsageSnapshotResult> = loadProviderUsageSnapshot({
+    ...input,
+    signal,
+  })
     .catch(() => null)
     .then((value) => {
+      if (signal.aborted) {
+        if (usageSnapshotCache.get(cacheKey)?.pending === pending) {
+          usageSnapshotCache.set(cacheKey, {
+            expiresAtMs: existing?.expiresAtMs ?? 0,
+            value: existing?.value ?? null,
+            pending: null,
+          });
+        }
+        return existing?.value ?? null;
+      }
       usageSnapshotCache.set(cacheKey, {
         expiresAtMs: Date.now() + USAGE_CACHE_TTL_MS,
         value,
@@ -789,8 +1106,6 @@ export const getProviderUsageSnapshot = Effect.fn(function* (
   });
 });
 
-// Reused by the live-usage batch (providerUsage/index.ts) to enrich live snapshots with the
-// locally-derived 24h/7d/30d token-total lines for providers that keep on-disk archives.
 export async function loadLocalProviderUsageLines(input: {
   provider: ProviderKind;
   homeDir: string;

@@ -1,8 +1,3 @@
-// FILE: AcpElicitationSupport.test.ts
-// Purpose: Verifies ACP form schemas and Synara answers round-trip without losing primitive types.
-// Layer: Provider ACP tests
-// Depends on: AcpElicitationSupport.
-
 import { describe, expect, it } from "vitest";
 
 import {
@@ -106,6 +101,59 @@ describe("ACP elicitation mapping", () => {
     ).toEqual({
       action: "accept",
       content: { environment: "Production", replicas: 3, notify: true },
+    });
+  });
+
+  it("round-trips an Antigravity ask_question as one question with native choice IDs", () => {
+    const mapping = { otherAnswerConvention: "antigravity" } as const;
+    const antigravityRequest = {
+      mode: "form" as const,
+      sessionId: "session-1",
+      message: "The agent has a question.",
+      requestedSchema: {
+        type: "object" as const,
+        properties: {
+          q1: {
+            type: "string" as const,
+            title: "Which fruit should I use?",
+            oneOf: [
+              { const: "1", title: "Apple" },
+              { const: "2", title: "Pear" },
+            ],
+          },
+          q1_other: {
+            type: "string" as const,
+            title: "Other",
+            description: "Optional free-form answer to: Which fruit should I use?",
+          },
+        },
+      },
+    };
+
+    expect(elicitationQuestionsFromRequest(antigravityRequest, mapping)).toEqual([
+      {
+        id: "q1",
+        customAnswerId: "q1_other",
+        header: "Which fruit should I use?",
+        question: "Which fruit should I use?",
+        options: [
+          { value: "1", label: "Apple", description: "Apple" },
+          { value: "2", label: "Pear", description: "Pear" },
+        ],
+        multiSelect: false,
+      },
+    ]);
+    expect(elicitationResponseFromAnswers(antigravityRequest, { q1: "2" }, mapping)).toEqual({
+      action: "accept",
+      content: { q1: "2" },
+    });
+    expect(elicitationResponseFromAnswers(antigravityRequest, { q1: "Peach" }, mapping)).toEqual({
+      action: "accept",
+      content: { q1_other: "Peach" },
+    });
+    expect(elicitationResponseFromAnswers(antigravityRequest, { q1_other: "2" }, mapping)).toEqual({
+      action: "accept",
+      content: { q1_other: "2" },
     });
   });
 

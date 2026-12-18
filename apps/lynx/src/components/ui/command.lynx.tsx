@@ -1,7 +1,6 @@
 import {
   useCallback,
   createContext,
-  Fragment,
   useContext,
   useEffect,
   useRef,
@@ -394,11 +393,11 @@ export function CommandShortcut(props: ChildrenProps) {
 }
 
 export function CommandCollection(props: ChildrenProps) {
-  return <Fragment>{props.children}</Fragment>;
+  return <>{props.children}</>;
 }
 
 export function CommandDialogTrigger(props: ChildrenProps) {
-  return <Fragment>{props.children}</Fragment>;
+  return <>{props.children}</>;
 }
 
 export const CommandCreateHandle = undefined;

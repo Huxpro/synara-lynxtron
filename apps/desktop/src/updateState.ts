@@ -6,6 +6,10 @@ export type DownloadProgressSample = {
   readonly transferred?: number | null;
 };
 
+export function canCheckForDesktopUpdates(state: DesktopUpdateState): boolean {
+  return state.status !== "checking" && state.status !== "downloading";
+}
+
 export function getDownloadStallTimeoutMessage(timeoutMs: number): string {
   const timeoutSeconds = Math.max(1, Math.round(timeoutMs / 1000));
   return `Download stalled after ${timeoutSeconds} seconds without progress. Try again.`;
@@ -81,7 +85,11 @@ type ParsedUpdateVersion = {
 };
 
 function parseUpdateVersion(version: string): ParsedUpdateVersion | null {
-  const match = version.trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/);
+  const match = version
+    .trim()
+    .match(
+      /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/,
+    );
   if (!match?.[1] || !match[2] || !match[3]) {
     return null;
   }
@@ -104,8 +112,6 @@ export function isUpdateVersionNewer(currentVersion: string, candidateVersion: s
   if (candidate.minor !== current.minor) return candidate.minor > current.minor;
   if (candidate.patch !== current.patch) return candidate.patch > current.patch;
 
-  // Both prereleases of the same core: compare semver identifiers so a
-  // prerelease train can advance within one base version (beta.2 > beta.1).
   if (current.prerelease !== null && candidate.prerelease !== null) {
     const candidateParts = candidate.prerelease.split(".");
     const currentParts = current.prerelease.split(".");
@@ -128,33 +134,22 @@ export function isUpdateVersionNewer(currentVersion: string, candidateVersion: s
     return false;
   }
 
-  // Treat stable as newer than the same prerelease, but never reinstall the
-  // exact same stable version from a stale updater cache.
   return current.prerelease !== null && candidate.prerelease === null;
 }
 
-/**
- * Whether a release is on this flavor's lane. Electron-updater's GitHub
- * provider falls back to `latest-mac.yml` when the channel manifest is absent,
- * so without this gate a beta install offers the newest *stable* build — and
- * installing it would silently swap the app to a different flavor and home
- * directory. Flavors are install identities, not in-place channels: a beta
- * only updates to `*-beta.*` releases and a production build only takes stable
- * ones; upgrading lanes always happens by installing the other app.
- */
+/** electron-updater's GitHub provider falls back to latest-mac.yml, so Remote would install stable and silently swap flavor and home. */
 export function isUpdateVersionAllowedForFlavor(
   candidateVersion: string,
   flavor: SynaraDesktopFlavor,
 ): boolean {
   const candidate = parseUpdateVersion(candidateVersion);
   if (!candidate) {
-    // Beta and production fail closed: an unparseable version can never be
-    // proven to be on the right lane, so it is not offered. Canary/cua keep
-    // the pre-existing "differs means newer" behavior.
-    return flavor !== "beta" && flavor !== "production";
+    return flavor !== "remote" && flavor !== "production";
   }
-  if (flavor === "beta") {
-    return candidate.prerelease === "beta" || (candidate.prerelease?.startsWith("beta.") ?? false);
+  if (flavor === "remote") {
+    return (
+      candidate.prerelease === flavor || (candidate.prerelease?.startsWith(`${flavor}.`) ?? false)
+    );
   }
   if (flavor === "production") {
     return candidate.prerelease === null;
@@ -185,7 +180,6 @@ export function shouldCheckForUpdatesOnForeground(args: {
     return false;
   }
 
-  // Ignore fleeting blur/focus churn from window transitions and native dialogs.
   if (foregroundedAtMs - backgroundedAtMs < minBackgroundDurationMs) {
     return false;
   }
@@ -223,4 +217,54 @@ export function getAutoUpdateDisabledReason(args: {
     return "Automatic updates on Linux require running the AppImage build.";
   }
   return null;
+}
+
+/** Both `files[]` and the legacy `path` are inspected by base name; electron-updater falls back to the first `files[]` entry when none matches. */
+export function updateFilesMatchRuntimeArch(
+  info: {
+    readonly path?: string | undefined;
+    readonly files?: ReadonlyArray<{ readonly url?: string | undefined }> | undefined;
+  },
+  platform: NodeJS.Platform,
+  arch: string,
+): boolean {
+  if (platform !== "linux") return true;
+  const candidates = [info.path, ...(info.files ?? []).map((file) => file.url)];
+  const appImages = candidates.flatMap((url) => {
+    if (typeof url !== "string") return [];
+    const basename = payloadBasename(url);
+    return /\.AppImage$/i.test(basename) ? [basename] : [];
+  });
+  if (appImages.length === 0) return false;
+  return appImages.every((name) =>
+    arch === "arm64" ? /arm64\.AppImage$/i.test(name) : !/arm64/i.test(name),
+  );
+}
+
+function payloadBasename(value: string): string {
+  try {
+    const pathname = new URL(value, "https://payload.invalid/").pathname;
+    return pathname.slice(pathname.lastIndexOf("/") + 1);
+  } catch {
+    return "";
+  }
+}
+
+export function shouldAcceptAvailableUpdate(input: {
+  readonly currentVersion: string;
+  readonly version: string | null | undefined;
+  readonly flavor: SynaraDesktopFlavor;
+  readonly info: {
+    readonly path?: string | undefined;
+    readonly files?: ReadonlyArray<{ readonly url?: string | undefined }> | undefined;
+  };
+  readonly platform: NodeJS.Platform;
+  readonly arch: string;
+}): boolean {
+  return (
+    typeof input.version === "string" &&
+    isUpdateVersionAllowedForFlavor(input.version, input.flavor) &&
+    isUpdateVersionNewer(input.currentVersion, input.version) &&
+    updateFilesMatchRuntimeArch(input.info, input.platform, input.arch)
+  );
 }

@@ -15,10 +15,10 @@ import settingsFillSvg from "@synara-central-icons-fill/settings-gear-4.svg?raw"
 import { useEffect, type ReactNode } from "@lynx-js/react";
 
 import {
-  DEFAULT_HIDDEN_RAIL_ITEMS,
   RAIL_ORDERABLE_ITEM_IDS,
-  RAIL_PANEL_ITEM_LABELS,
   buildRailItemOrder,
+  isRailItemAvailable,
+  railItemCanHide,
   railItemForPathname,
   railItemShowsPanel,
   type RailItemId,
@@ -33,15 +33,29 @@ import { useTheme } from "../../adapters/useTheme.lynx";
 import { Hugeicon, type HugeiconName } from "../../lib/hugeicons.lynx";
 import { colorizeLynxSvg } from "../../lib/themedSvg.lynx";
 import { useLynxInteractiveState } from "../ui/interactive-state.lynx";
-import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu.lynx";
+import {
+  Menu,
+  MenuCheckboxItem,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuPopup,
+  MenuTrigger,
+} from "../ui/menu.lynx";
 import { toastManager } from "../ui/toast.lynx";
 import { AppRailHelp } from "./AppRailHelp.lynx";
 import { AppRailUsage } from "./AppRailUsage.lynx";
+import { useHiddenRailItems } from "./railItemVisibility.lynx";
 import "./app-rail.css";
+
+/** Upstream's `APP_RAIL_LABEL_KEYS` (`AppRail.tsx`) for the two panel items, in English. */
+const RAIL_PANEL_ITEM_LABELS = { home: "Home", spaces: "Spaces" } as const;
 
 /** Upstream's `sidebarNavDescriptors` labels for the rail's route items. */
 const RAIL_ROUTE_ITEM_LABELS = {
   inbox: "Inbox",
+  canvas: "Synara Design",
+  mates: "Mates",
   kanban: "Kanban",
   tasks: "Tasks",
   pullRequests: "Code review",
@@ -80,7 +94,7 @@ export function railPanelShownForPathname(pathname: string): boolean {
 }
 
 /**
- * Upstream's `RAIL_HUGEICON_GLYPHS` (components/AppRail.tsx): the `~/lib/icons` name of each
+ * Upstream's `RAIL_SINGLE_GLYPHS` (components/AppRail.tsx): the `~/lib/icons` name of each
  * rail item's glyph at rest and while active. Only Hubs has a solid active twin.
  */
 export const RAIL_HUGEICON_GLYPH_NAMES: Readonly<
@@ -88,11 +102,12 @@ export const RAIL_HUGEICON_GLYPH_NAMES: Readonly<
 > = {
   home: { idle: "HomeIcon", active: "HomeIcon" },
   inbox: { idle: "InboxIcon", active: "InboxIcon" },
+  canvas: { idle: "CanvasIcon", active: "CanvasIcon" },
   pullRequests: { idle: "CodeReviewIcon", active: "CodeReviewIcon" },
   automations: { idle: "ClockIcon", active: "ClockIcon" },
   tasks: { idle: "TasksIcon", active: "TasksIcon" },
   spaces: { idle: "FoldersIcon", active: "FoldersIcon" },
-  studio: { idle: "HubIcon", active: "HubActiveIcon" },
+  studio: { idle: "HubIcon", active: "HubIcon" },
 };
 
 /**
@@ -157,8 +172,20 @@ function AppRailButton(props: {
   );
 }
 
-/** Upstream's AppRailMoreMenu. Rail shortcuts and Customize are not ported yet. */
-function AppRailMoreMenu(props: { readonly active: boolean; readonly onOpenStudio: () => void }) {
+/**
+ * Upstream's AppRailMoreMenu, with the show/hide half of its Customize popover as
+ * checkbox rows. Reordering and rail shortcuts are not ported yet.
+ */
+function AppRailMoreMenu(props: {
+  readonly active: boolean;
+  readonly onOpenStudio: () => void;
+  readonly customizeItems: ReadonlyArray<{
+    readonly id: RailOrderableItemId;
+    readonly label: string;
+    readonly visible: boolean;
+  }>;
+  readonly onItemVisibleChange: (id: RailOrderableItemId, visible: boolean) => void;
+}) {
   return (
     <Menu autoHighlightFirst={false}>
       <MenuTrigger ariaLabel="More" className={appRailButtonClassName(props.active)}>
@@ -174,9 +201,20 @@ function AppRailMoreMenu(props: { readonly active: boolean; readonly onOpenStudi
           <MenuItem onClick={props.onOpenStudio}>Hubs</MenuItem>
         </MenuGroup>
         <MenuGroup>
+          <MenuGroupLabel>Show in the rail</MenuGroupLabel>
+          {props.customizeItems.map((item) => (
+            <MenuCheckboxItem
+              key={item.id}
+              checked={item.visible}
+              onCheckedChange={(visible) => props.onItemVisibleChange(item.id, visible)}
+            >
+              {item.label}
+            </MenuCheckboxItem>
+          ))}
+        </MenuGroup>
+        <MenuGroup>
           <MenuGroupLabel>Spaces and projects in the rail</MenuGroupLabel>
           <MenuItem disabled>Rail shortcuts are not available in the Native app yet</MenuItem>
-          <MenuItem disabled>Customize is not available in the Native app yet</MenuItem>
         </MenuGroup>
       </MenuPopup>
     </Menu>
@@ -211,14 +249,29 @@ function AppRail(props: { readonly onHome: () => void }) {
   // (upstream `railSlotActiveItem`). Read from the route so the first frame is right.
   const slotActive: RailItemId =
     routeItem === "kanban" ? "tasks" : (routeItem ?? (activeItem === "spaces" ? "spaces" : "home"));
-  const itemIds = buildRailItemOrder({
-    // Upstream `resolveTasksSurfaceSlot`: Tasks stands in Kanban's slot.
-    order: RAIL_ORDERABLE_ITEM_IDS.filter((id) => id !== "kanban"),
-    hidden: new Set(DEFAULT_HIDDEN_RAIL_ITEMS),
-    activeItem: slotActive,
+  // The user's Customize choice (upstream `hiddenRailItems`); hidden items drop out
+  // unless active.
+  const { hidden: hiddenItems, setItemVisible } = useHiddenRailItems();
+  // Upstream `resolveTasksSurfaceSlot`: Tasks stands in Kanban's slot.
+  const itemOrder = RAIL_ORDERABLE_ITEM_IDS.filter((id) => id !== "kanban");
+  const availability = {
     studioAvailable: true,
     inboxAvailable: true,
+    // Mates (upstream v2.0.0) is not ported; the rail does not offer it.
+    matesAvailable: false,
+  };
+  const itemIds = buildRailItemOrder({
+    order: itemOrder,
+    hidden: new Set(hiddenItems),
+    activeItem: slotActive,
+    ...availability,
   });
+  const itemLabel = (id: RailOrderableItemId): string =>
+    id === "home" || id === "spaces" ? RAIL_PANEL_ITEM_LABELS[id] : RAIL_ROUTE_ITEM_LABELS[id];
+  // Upstream's `railCustomizeItems`, without the locked Home row.
+  const customizeItems = itemOrder
+    .filter((id) => isRailItemAvailable(id, availability) && railItemCanHide(id))
+    .map((id) => ({ id, label: itemLabel(id), visible: !hiddenItems.includes(id) }));
   const navigate = (to: string) => {
     "background only";
     void router.navigate({ to });
@@ -257,11 +310,7 @@ function AppRail(props: { readonly onHome: () => void }) {
             <AppRailButton
               key={id}
               id={id}
-              label={
-                id === "home" || id === "spaces"
-                  ? RAIL_PANEL_ITEM_LABELS[id]
-                  : RAIL_ROUTE_ITEM_LABELS[id]
-              }
+              label={itemLabel(id)}
               active={slotActive === id}
               badge={id === "pullRequests" ? pullRequestsReviewBadge : null}
               onSelect={() => selectItem(id)}
@@ -270,6 +319,8 @@ function AppRail(props: { readonly onHome: () => void }) {
           <AppRailMoreMenu
             active={slotActive === "studio" && !itemIds.includes("studio")}
             onOpenStudio={() => selectItem("studio")}
+            customizeItems={customizeItems}
+            onItemVisibleChange={setItemVisible}
           />
         </view>
       </scroll-view>

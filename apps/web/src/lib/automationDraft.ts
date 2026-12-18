@@ -1,9 +1,4 @@
-// FILE: automationDraft.ts
-// Purpose: Builds editable automation drafts and safety warnings for chat-triggered creation.
-// Layer: Web lib
-// Exports: AutomationCreationDraft plus pure warning/skill helpers.
-// Depends on: automation contracts shared with the native API.
-
+import { t } from "~/i18n";
 import { DEFAULT_AUTOMATION_FAST_INTERVAL_MAX_ITERATIONS } from "@synara/contracts";
 import type {
   AutomationMode,
@@ -19,8 +14,6 @@ import { automationRequiresTargetThread } from "@synara/shared/automationMode";
 
 import type { ChatAutomationExecutionScope } from "./automationIntent";
 
-// Heartbeat runs inside a thread the user already owns, so its checkout is the user's
-// concern. Every other mode opens its own thread and may create its own worktree.
 function automationOpensItsOwnCheckout(mode: AutomationMode): boolean {
   return !automationRequiresTargetThread(mode);
 }
@@ -41,6 +34,8 @@ export interface AutomationDraftWarning {
   readonly id: AutomationDraftWarningId;
   readonly title: string;
   readonly detail: string;
+  readonly titleKey?: string;
+  readonly detailKey?: string;
   readonly requiresAcknowledgement: boolean;
 }
 
@@ -59,7 +54,6 @@ export interface AutomationCreationDraft {
   readonly interactionMode: AutomationInteractionMode;
   readonly worktreeMode: AutomationWorktreeMode;
   readonly maxIterations: number | null;
-  /** Consecutive failed runs before auto-disable; null = never auto-disable. */
   readonly stopAfterConsecutiveFailures: number | null;
   readonly warnings: readonly AutomationDraftWarning[];
 }
@@ -82,7 +76,9 @@ export function buildAutomationDraftWarnings(input: {
   if (input.hasEphemeralContext) {
     warnings.push({
       id: "attachments-not-persisted",
+      titleKey: "automation:warningContextTitle",
       title: "Composer context is not persisted",
+      detailKey: "automation:warningContextDetail",
       detail:
         "Attachments, provider mentions, pasted context, and terminal snippets will not be replayed on scheduled runs.",
       requiresAcknowledgement: true,
@@ -91,7 +87,9 @@ export function buildAutomationDraftWarnings(input: {
   if (input.schedule.type === "manual") {
     warnings.push({
       id: "missing-schedule",
+      titleKey: "automation:warningManualTitle",
       title: "Manual runs only",
+      detailKey: "automation:warningManualDetail",
       detail: "This automation only runs when you press Run now.",
       requiresAcknowledgement: false,
     });
@@ -99,7 +97,9 @@ export function buildAutomationDraftWarnings(input: {
   if (input.schedule.type === "interval" && input.schedule.everySeconds < 60) {
     warnings.push({
       id: "fast-recurring-interval",
+      titleKey: "automation:warningFastTitle",
       title: "Fast recurring loop",
+      detailKey: "automation:warningFastDetail",
       detail: "Intervals under one minute can create noisy unattended runs.",
       requiresAcknowledgement: true,
     });
@@ -107,7 +107,9 @@ export function buildAutomationDraftWarnings(input: {
   if (input.runtimeMode === "full-access") {
     warnings.push({
       id: "full-access",
+      titleKey: "automation:warningFullAccessTitle",
       title: "Full access",
+      detailKey: "automation:warningFullAccessDetail",
       detail: "Scheduled full-access runs can make changes without per-step approval.",
       requiresAcknowledgement: true,
     });
@@ -118,6 +120,14 @@ export function buildAutomationDraftWarnings(input: {
   ) {
     warnings.push({
       id: "local-checkout",
+      titleKey:
+        input.worktreeMode === "auto"
+          ? "automation:warningLocalFallbackTitle"
+          : "automation:warningLocalTitle",
+      detailKey:
+        input.worktreeMode === "auto"
+          ? "automation:warningLocalFallbackDetail"
+          : "automation:warningLocalDetail",
       title:
         input.worktreeMode === "auto" ? "Auto fallback may use local checkout" : "Local checkout",
       detail:
@@ -133,7 +143,9 @@ export function buildAutomationDraftWarnings(input: {
   ) {
     warnings.push({
       id: "worktree-cleanup",
+      titleKey: "automation:warningCleanupTitle",
       title: "Worktree cleanup",
+      detailKey: "automation:warningCleanupDetail",
       detail: "Generated worktrees or branches are kept after archiving until you remove them.",
       requiresAcknowledgement: false,
     });
@@ -144,7 +156,9 @@ export function buildAutomationDraftWarnings(input: {
   ) {
     warnings.push({
       id: "generated-low-confidence",
+      titleKey: "automation:warningGeneratedTitle",
       title: "Review generated fields",
+      detailKey: "automation:warningGeneratedDetail",
       detail: "Synara was not fully confident about the parsed automation fields.",
       requiresAcknowledgement: false,
     });
@@ -152,7 +166,9 @@ export function buildAutomationDraftWarnings(input: {
   if (containsAutomationSkillReference(input.prompt)) {
     warnings.push({
       id: "skill-reference",
+      titleKey: "automation:warningSkillTitle",
       title: "Skill reference kept in prompt",
+      detailKey: "automation:warningSkillDetail",
       detail:
         "Skill tokens stay as prompt text unless the selected provider can resolve them at run time.",
       requiresAcknowledgement: false,
@@ -161,9 +177,6 @@ export function buildAutomationDraftWarnings(input: {
   return warnings;
 }
 
-// Computes the approval an existing automation still needs before it can run or update.
-// `warnings` drives the banner; `runBlockingWarnings` is the narrower subset that should
-// disable Run now. `acknowledgedRisks` is the full set to persist on approval.
 export function automationApprovalGaps(input: {
   readonly schedule: AutomationSchedule;
   readonly enabled: boolean;
@@ -182,9 +195,6 @@ export function automationApprovalGaps(input: {
   const acknowledged = new Set(input.acknowledgedRisks);
   const approvalIds = new Set<AutomationDraftWarningId>();
   const maxIterations = maxIterationsForFastIntervalApproval(input);
-  // Definite run blockers: full-access and a local checkout the automation opens itself.
-  // Heartbeats reuse their target thread, so local-checkout consent is needed for updates
-  // but not dispatch.
   const runBlockingIds = new Set<AutomationDraftWarningId>();
   if (input.runtimeMode === "full-access" && !acknowledged.has("full-access")) {
     approvalIds.add("full-access");
@@ -212,8 +222,6 @@ export function automationApprovalGaps(input: {
     input.worktreeMode === "auto" &&
     !acknowledged.has("local-checkout")
   ) {
-    // Auto fallback is not enough to show the banner by itself, but if the user is already
-    // approving another risk, include the fallback consent instead of saving a hidden risk.
     approvalIds.add("local-checkout");
   }
   if (approvalIds.size === 0) {
@@ -248,7 +256,6 @@ export function automationApprovalGaps(input: {
   };
 }
 
-// Approval of an enabled legacy fast loop must also satisfy the server's hard iteration cap.
 function maxIterationsForFastIntervalApproval(input: {
   readonly schedule: AutomationSchedule;
   readonly enabled: boolean;
@@ -307,7 +314,6 @@ export function hasBlockingAutomationDraftWarnings(
   );
 }
 
-// Thread-bound chat creation can accept bounded fast loops without reopening the form.
 export function acknowledgedWarningIdsForAutomaticChatAutomation(input: {
   readonly warnings: readonly AutomationDraftWarning[];
   readonly maxIterations: number | null;
@@ -327,4 +333,15 @@ export function acknowledgedWarningIdsForAutomaticChatAutomation(input: {
     }
   }
   return ids;
+}
+
+export function automationDraftWarningPresentation(
+  warning: AutomationDraftWarning,
+  translate: typeof t = t,
+): AutomationDraftWarning {
+  return {
+    ...warning,
+    title: warning.titleKey ? translate(warning.titleKey) : warning.title,
+    detail: warning.detailKey ? translate(warning.detailKey) : warning.detail,
+  };
 }

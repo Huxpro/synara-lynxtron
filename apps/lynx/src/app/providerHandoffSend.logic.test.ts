@@ -5,9 +5,7 @@ import type { ChatMessage, Thread } from "@synara-web/types";
 
 import {
   isProviderHandoffDisabled,
-  needsProviderHandoffForSend,
   resolveProviderHandoffSendRefusal,
-  resolveSendCreatedAtAfterProviderHandoff,
 } from "./providerHandoffSend.logic";
 import { projectThreadTranscriptRows } from "./threadPageProjection.logic";
 
@@ -59,38 +57,31 @@ function handoffActivity(
 }
 
 describe("in-thread provider handoff on send", () => {
-  it("needs a handoff only when a started thread sends with another provider", () => {
-    expect(needsProviderHandoffForSend(startedThread(), CLAUDE)).toBe(true);
-    // The thread's own provider, whatever the model: an ordinary send.
-    expect(
-      needsProviderHandoffForSend(startedThread(), { provider: "codex" } as ModelSelection),
-    ).toBe(false);
-    // A thread that has not run yet is not bound to a provider: the send just uses the pick.
-    expect(
-      needsProviderHandoffForSend(startedThread({ messages: [], latestTurn: null }), CLAUDE),
-    ).toBe(false);
-  });
-
   it("refuses the send up front, with upstream's toast copy, while the thread cannot hand off", () => {
-    expect(
-      resolveProviderHandoffSendRefusal({
-        providerHandoffPendingForSend: true,
-        handoffDisabled: true,
-        selectedProvider: "claudeAgent",
-      }),
-    ).toEqual({
+    const refused = {
+      needsProviderHandoff: true,
+      handoffDisabled: true,
+      threadProvider: "codex",
+      target: { provider: "claudeAgent" },
+    } as const;
+    expect(resolveProviderHandoffSendRefusal(refused)).toEqual({
       title: "Cannot switch to Claude yet",
       description:
         "Wait for the current turn to finish and answer any pending request, then send again.",
     });
-    for (const input of [
-      { providerHandoffPendingForSend: false, handoffDisabled: true },
-      { providerHandoffPendingForSend: true, handoffDisabled: false },
-    ]) {
-      expect(
-        resolveProviderHandoffSendRefusal({ ...input, selectedProvider: "claudeAgent" }),
-      ).toBeNull();
-    }
+    expect(
+      resolveProviderHandoffSendRefusal({ ...refused, needsProviderHandoff: false }),
+    ).toBeNull();
+    expect(resolveProviderHandoffSendRefusal({ ...refused, handoffDisabled: false })).toBeNull();
+    // Another account of the thread's own provider is named by its account label.
+    expect(
+      resolveProviderHandoffSendRefusal({
+        ...refused,
+        threadProvider: "claudeAgent",
+        target: { provider: "claudeAgent", instanceId: "claude-work" as never },
+        targetAccountLabel: "Work",
+      })?.title,
+    ).toBe("Cannot switch to Work yet");
   });
 
   it("disables the handoff by upstream's rule: busy, nothing to carry, or an imported-only thread", () => {
@@ -117,44 +108,6 @@ describe("in-thread provider handoff on send", () => {
       ),
     ).toBe(true);
     expect(isProviderHandoffDisabled(startedThread({ handoff }))).toBe(false);
-  });
-
-  it("positions the send after the handoff row, also when the server clock is ahead", () => {
-    const nowMs = Date.parse("2026-10-10T00:00:10.000Z");
-    const messageCreatedAt = "2026-10-10T00:00:10.000Z";
-    // Server ahead of this clock: one millisecond past the handoff row.
-    expect(
-      resolveSendCreatedAtAfterProviderHandoff({
-        thread: startedThread({
-          activities: [
-            handoffActivity("provider.handoff", "2026-10-10T00:00:05.000Z"),
-            handoffActivity("provider.handoff", "2026-10-10T00:00:30.000Z"),
-          ],
-        }),
-        messageCreatedAt,
-        nowMs,
-      }),
-    ).toBe("2026-10-10T00:00:30.001Z");
-    // Server behind: now.
-    expect(
-      resolveSendCreatedAtAfterProviderHandoff({
-        thread: startedThread({
-          activities: [handoffActivity("provider.handoff", "2026-10-10T00:00:05.000Z")],
-        }),
-        messageCreatedAt,
-        nowMs,
-      }),
-    ).toBe("2026-10-10T00:00:10.000Z");
-    // No handoff row yet (or only a failed one): never earlier than the message itself.
-    expect(
-      resolveSendCreatedAtAfterProviderHandoff({
-        thread: startedThread({
-          activities: [handoffActivity("provider.handoff.failed", "2026-10-10T00:00:40.000Z")],
-        }),
-        messageCreatedAt,
-        nowMs,
-      }),
-    ).toBe("2026-10-10T00:00:10.001Z");
   });
 
   it("projects a handoff activity as its own transcript row carrying upstream's handoff info", () => {

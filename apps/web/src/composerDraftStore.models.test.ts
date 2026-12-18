@@ -87,7 +87,7 @@ describe("resolvePreferredComposerModelSelection", () => {
       },
       threadModelSelection: null,
       projectModelSelection: null,
-      defaultProvider: "claudeAgent",
+      newChatDefault: { defaultProvider: "claudeAgent", defaultProviderInstanceId: null },
       resolveProviderForInstanceId: (instanceId) =>
         instanceId === ProviderInstanceId.makeUnsafe("claude_work") ||
         instanceId === ProviderInstanceId.makeUnsafe("claude_personal")
@@ -99,6 +99,236 @@ describe("resolvePreferredComposerModelSelection", () => {
       provider: "claudeAgent",
       instanceId: "claudeAgent",
       model: "claude-sonnet-5",
+    });
+  });
+});
+
+function resolveClaudeAccounts(instanceId: string) {
+  return instanceId === "claude_work" ? ("claudeAgent" as const) : null;
+}
+
+describe("resolvePreferredComposerModelSelection default account", () => {
+  it("starts on the default account when the default agent decides the provider", () => {
+    expect(
+      resolvePreferredComposerModelSelection({
+        draft: null,
+        threadModelSelection: null,
+        projectModelSelection: null,
+        newChatDefault: {
+          defaultProvider: "claudeAgent",
+          defaultProviderInstanceId: ProviderInstanceId.makeUnsafe("claude_work"),
+        },
+        resolveProviderForInstanceId: resolveClaudeAccounts,
+      }),
+    ).toEqual({ provider: "claudeAgent", instanceId: "claude_work", model: "claude-sonnet-5" });
+  });
+
+  it("keeps the sticky last-used selection ahead of the default account", () => {
+    const sticky = modelSelection("claudeAgent", "claude-opus-4-6", { effort: "max" });
+    expect(
+      resolvePreferredComposerModelSelection({
+        draft: { modelSelectionByProvider: { claudeAgent: sticky }, activeProvider: "claudeAgent" },
+        threadModelSelection: null,
+        projectModelSelection: null,
+        newChatDefault: {
+          defaultProvider: "claudeAgent",
+          defaultProviderInstanceId: ProviderInstanceId.makeUnsafe("claude_work"),
+        },
+        resolveProviderForInstanceId: resolveClaudeAccounts,
+      }),
+    ).toEqual(sticky);
+  });
+
+  it("keeps a project selection's own account", () => {
+    const project = modelSelection("claudeAgent", "claude-opus-4-6");
+    expect(
+      resolvePreferredComposerModelSelection({
+        draft: null,
+        threadModelSelection: null,
+        projectModelSelection: project,
+        newChatDefault: {
+          defaultProvider: "claudeAgent",
+          defaultProviderInstanceId: ProviderInstanceId.makeUnsafe("claude_work"),
+        },
+        resolveProviderForInstanceId: resolveClaudeAccounts,
+      }),
+    ).toEqual(project);
+  });
+
+  it("ignores an account that belongs to another agent", () => {
+    expect(
+      resolvePreferredComposerModelSelection({
+        draft: null,
+        threadModelSelection: null,
+        projectModelSelection: null,
+        newChatDefault: {
+          defaultProvider: "codex",
+          defaultProviderInstanceId: ProviderInstanceId.makeUnsafe("claude_work"),
+        },
+        resolveProviderForInstanceId: resolveClaudeAccounts,
+      }),
+    ).toMatchObject({ provider: "codex", instanceId: "codex" });
+  });
+});
+
+describe("OMP role-era persisted selections", () => {
+  const customModelsByProvider = {
+    codex: [],
+    claudeAgent: [],
+    cursor: [],
+    devin: [],
+    antigravity: [],
+    grok: [],
+    droid: [],
+    opencode: [],
+    pi: [],
+    omp: [],
+  };
+  const catalog = {
+    omp: [{ slug: "upstream/catalog-model", name: "Catalog Model" }],
+  };
+
+  beforeEach(() => {
+    resetComposerDraftStore();
+  });
+
+  it("normalizes the old concrete model + thinking shape without changing the account", () => {
+    expect(
+      normalizeModelSelection({
+        provider: "omp",
+        instanceId: "omp_work",
+        model: "upstream/catalog-model",
+        options: { thinkingLevel: "high", role: "smol" },
+        role: { name: "smol", model: "different/model" },
+      }),
+    ).toEqual({
+      provider: "omp",
+      instanceId: "omp_work",
+      model: "upstream/catalog-model",
+      options: { thinkingLevel: "high" },
+    });
+  });
+
+  it.each(["role:smol", "opaque-custom-selector", "provider/router:max", "@smol", "pi/slow"])(
+    "keeps hydrated OMP selector %s and its account until an explicit model selection",
+    (model) => {
+      const threadId = ThreadId.makeUnsafe("thread-omp-legacy-model");
+      const rawSelection = {
+        provider: "omp",
+        instanceId: "omp_work",
+        model,
+        options: { thinkingLevel: "high" },
+      };
+      const store = useComposerDraftStore.getState();
+      const merged = useComposerDraftStore.persist.getOptions().merge!(
+        {
+          draftsByThreadId: {
+            [threadId]: {
+              modelSelectionByProvider: { omp_work: rawSelection },
+              activeProvider: "omp_work",
+              prompt: "Keep this prompt",
+            },
+          },
+          stickyModelSelectionByProvider: { omp_work: rawSelection },
+          stickyActiveProvider: "omp_work",
+        },
+        store,
+      );
+      const draft = merged.draftsByThreadId[threadId]!;
+      expect(draft.modelSelectionByProvider.omp_work).toEqual(rawSelection);
+      expect(merged.stickyModelSelectionByProvider.omp_work).toEqual(rawSelection);
+      expect(draft.prompt).toBe("Keep this prompt");
+      const input = {
+        draft,
+        selectedProvider: "omp" as const,
+        selectedProviderInstanceId: "omp_work",
+        threadModelSelection: modelSelection(
+          "omp",
+          "upstream/catalog-model",
+          undefined,
+          "omp_work",
+        ),
+        projectModelSelection: modelSelection("codex", "gpt-5.5"),
+        customModelsByProvider,
+        availableModelOptionsByProvider: catalog,
+      };
+      expect(deriveEffectiveComposerModelState(input)).toMatchObject({
+        selectedModel: model,
+        modelOptions: { omp: { thinkingLevel: "high" } },
+      });
+      expect(resolvePreferredComposerModelSelection(input)).toEqual(rawSelection);
+      store.setModelSelection(
+        threadId,
+        modelSelection("omp", "upstream/catalog-model", undefined, "omp_work"),
+      );
+      const selectedDraft = useComposerDraftStore.getState().draftsByThreadId[threadId];
+      expect(
+        deriveEffectiveComposerModelState({ ...input, draft: selectedDraft }).selectedModel,
+      ).toBe("upstream/catalog-model");
+      expect(
+        resolvePreferredComposerModelSelection({ ...input, draft: selectedDraft }),
+      ).toMatchObject({
+        provider: "omp",
+        instanceId: "omp_work",
+        model: "upstream/catalog-model",
+      });
+    },
+  );
+
+  it.each(["thread", "project"] as const)(
+    "preserves a stale %s role key for actionable rejection, not a catalog fallback",
+    (source) => {
+      const staleSelection = modelSelection(
+        "omp",
+        "role:smol",
+        { thinkingLevel: "high" },
+        "omp_work",
+      );
+      const input = {
+        draft: null,
+        selectedProvider: "omp" as const,
+        selectedProviderInstanceId: "omp_work",
+        threadModelSelection: source === "thread" ? staleSelection : null,
+        projectModelSelection:
+          source === "project"
+            ? staleSelection
+            : modelSelection("omp", "upstream/catalog-model", undefined, "omp_work"),
+        customModelsByProvider,
+        availableModelOptionsByProvider: catalog,
+      };
+      expect(deriveEffectiveComposerModelState(input).selectedModel).toBe("role:smol");
+      expect(resolvePreferredComposerModelSelection(input)).toEqual(staleSelection);
+    },
+  );
+
+  it("does not borrow another OMP account's selection or thinking options", () => {
+    const state = deriveEffectiveComposerModelState({
+      draft: {
+        modelSelectionByProvider: {
+          omp_work: modelSelection("omp", "work/custom", { thinkingLevel: "high" }, "omp_work"),
+        },
+        activeProvider: "omp_work",
+      },
+      selectedProvider: "omp",
+      selectedProviderInstanceId: "omp_personal",
+      threadModelSelection: modelSelection(
+        "omp",
+        "role:smol",
+        { thinkingLevel: "low" },
+        "omp_work",
+      ),
+      projectModelSelection: modelSelection(
+        "omp",
+        "personal/custom",
+        { thinkingLevel: "medium" },
+        "omp_personal",
+      ),
+      customModelsByProvider,
+      availableModelOptionsByProvider: catalog,
+    });
+    expect(state).toEqual({
+      selectedModel: "personal/custom",
+      modelOptions: { omp: { thinkingLevel: "medium" } },
     });
   });
 });
@@ -201,7 +431,6 @@ describe("composerDraftStore modelSelection", () => {
     expect(draft?.modelSelectionByProvider.claudeAgent).toEqual(
       modelSelection("claudeAgent", "claude-opus-4-5"),
     );
-    // A later explicit pick can still switch providers — the seed is only a default.
     store.setModelSelection(threadId, modelSelection("claudeAgent", "claude-fable-5"));
     expect(useComposerDraftStore.getState().draftsByThreadId[threadId]?.activeProvider).toBe(
       "claudeAgent",
@@ -356,7 +585,6 @@ describe("composerDraftStore modelSelection", () => {
   it("does not clear other provider options when setting options for a single provider", () => {
     const store = useComposerDraftStore.getState();
 
-    // Set options for both providers
     store.setModelOptions(
       threadId,
       providerModelOptions({
@@ -365,7 +593,6 @@ describe("composerDraftStore modelSelection", () => {
       }),
     );
 
-    // Now set options for only codex — claudeAgent should be untouched
     store.setModelOptions(threadId, providerModelOptions({ codex: { reasoningEffort: "xhigh" } }));
 
     const draft = useComposerDraftStore.getState().draftsByThreadId[threadId];
@@ -711,25 +938,6 @@ describe("composerDraftStore sticky composer settings", () => {
     resetComposerDraftStore();
   });
 
-  it("stores a sticky model selection", () => {
-    const store = useComposerDraftStore.getState();
-
-    store.setStickyModelSelection(
-      modelSelection("codex", "gpt-5.3-codex", {
-        reasoningEffort: "medium",
-        fastMode: true,
-      }),
-    );
-
-    expect(useComposerDraftStore.getState().stickyModelSelectionByProvider.codex).toEqual(
-      modelSelection("codex", "gpt-5.3-codex", {
-        reasoningEffort: "medium",
-        fastMode: true,
-      }),
-    );
-    expect(useComposerDraftStore.getState().stickyActiveProvider).toBe("codex");
-  });
-
   it("preserves Claude Auto support through sticky updates, options, and hydration", () => {
     const store = useComposerDraftStore.getState();
     const threadId = ThreadId.makeUnsafe("thread-claude-auto-capability");
@@ -956,14 +1164,12 @@ describe("composerDraftStore sticky composer settings", () => {
     );
 
     const state = useComposerDraftStore.getState();
-    // The thread keeps its own choice and migrates the legacy field name.
     expect(state.draftsByThreadId[threadId]?.modelSelectionByProvider.claudeAgent?.options).toEqual(
       {
         effort: "xhigh",
         autoCompactWindow: "1m",
       },
     );
-    // The sticky snapshot only carries options that are safe to inherit.
     expect(state.stickyModelSelectionByProvider.claudeAgent).toEqual(
       modelSelection("claudeAgent", "claude-opus-4-7", { effort: "xhigh" }),
     );

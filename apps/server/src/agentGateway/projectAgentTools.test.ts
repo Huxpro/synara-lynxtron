@@ -53,23 +53,6 @@ describe("project agent tool surface", () => {
     expect(tools.length).toBe(12);
   });
 
-  it("declares the documented inputs for each new tool", () => {
-    const required = (name: string) =>
-      (
-        (byName.get(name)?.definition.inputSchema as { required?: string[] } | undefined)
-          ?.required ?? []
-      )
-        .slice()
-        .sort();
-    expect(required("synara_project_remember")).toEqual(["note", "projectId"]);
-    expect(required("synara_project_forget")).toEqual(["path", "projectId"]);
-    // Exactly one of linkedProjectId / workspacePath is enforced at runtime.
-    expect(required("synara_project_link_repository")).toEqual(["projectId"]);
-    expect(required("synara_project_library_list")).toEqual(["projectId"]);
-    expect(required("synara_project_library_add")).toEqual(["projectId", "sourcePath"]);
-    expect(required("synara_project_list_threads")).toEqual(["projectId"]);
-  });
-
   it("rejects link_repository calls that pass both selectors or neither", async () => {
     const tool = byName.get("synara_project_link_repository");
     const context = {
@@ -105,7 +88,6 @@ describe("project agent tool surface", () => {
       jsonRpcRequestId: 1,
     } as unknown as ToolContext;
 
-    // note > 4000 chars and title > 160 chars are contract violations.
     const remember = byName.get("synara_project_remember")!;
     const bigNote = await Effect.runPromise(
       remember.handler({ projectId: "p", note: "x".repeat(4_001) }, context),
@@ -118,14 +100,12 @@ describe("project agent tool surface", () => {
     const missingProject = await Effect.runPromise(remember.handler({ note: "n" }, context));
     expect(JSON.stringify(missingProject)).toContain("Invalid tool input");
 
-    // library_add paths are capped at 4096 chars.
     const libraryAdd = byName.get("synara_project_library_add")!;
     const longPath = await Effect.runPromise(
       libraryAdd.handler({ projectId: "p", sourcePath: "a".repeat(4_097) }, context),
     );
     expect(JSON.stringify(longPath)).toContain("Invalid tool input");
 
-    // read_document rejects paths over the 512-char contract cap.
     const readDocument = byName.get("synara_project_read_document")!;
     const badPath = await Effect.runPromise(
       readDocument.handler({ projectId: "p", logicalPath: `${"x".repeat(513)}.md` }, context),

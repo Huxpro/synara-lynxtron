@@ -1,9 +1,3 @@
-/**
- * Device-specific adapter for the shared bounded frame fan-out transport.
- * Keeping this small wrapper preserves the old device names and API while
- * allowing computer and future display streams to use the same backpressure
- * and keyframe rules.
- */
 import { encodeDeviceFrame } from "@synara/shared/deviceFrame";
 import {
   classifyByFrameFlags,
@@ -14,8 +8,9 @@ import {
 
 import type { DeviceStreamFrame } from "./DeviceBackend.ts";
 
-export const DEVICE_FRAME_QUEUE_LIMIT = 8;
-export const DEVICE_FRAME_SOCKET_BUDGET_BYTES = 2 * 1024 * 1024;
+/** The encoder runs up to 12 Mbps (1.5 MB/s); a smaller budget sheds stale frames sooner and the client asks for a keyframe. */
+export const DEVICE_FRAME_QUEUE_LIMIT = 4;
+export const DEVICE_FRAME_SOCKET_BUDGET_BYTES = 512 * 1024;
 
 export type DeviceFrameSink = FrameSink;
 export type DeviceFrameSubscriberStats = FrameSubscriberStats;
@@ -29,6 +24,7 @@ export class DeviceFrameTransport extends FrameTransport<string, DeviceStreamFra
   constructor(options: DeviceFrameTransportOptions = {}) {
     super({
       encode: (deviceId, frame) =>
+        frame.encodedEnvelope ??
         encodeDeviceFrame({
           header: {
             deviceId,

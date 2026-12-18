@@ -17,6 +17,7 @@ interface ProfileSnapshot {
   capability: string;
   frameIntervals: number[];
   frameCapability: string;
+  firstRowsAt: number | null;
 }
 interface ProfileApi {
   estimates: () => unknown;
@@ -44,6 +45,7 @@ function profile(): ProfileApi | undefined {
     capability: "not subscribed",
     frameIntervals: [],
     frameCapability: "not started",
+    firstRowsAt: null,
   };
   let sequence = 0;
   let subscribers = 0;
@@ -62,6 +64,7 @@ function profile(): ProfileApi | undefined {
       capability,
       frameIntervals: [],
       frameCapability: "starting",
+      firstRowsAt,
     };
     void runOnMainThread(startMainThreadFrames)()
       .then((value: unknown) => {
@@ -72,9 +75,11 @@ function profile(): ProfileApi | undefined {
       });
   };
   let estimateRows: (() => unknown) | undefined;
+  let firstRowsAt: number | null = null;
   const api: ProfileApi = {
     estimates: () => estimateRows?.() ?? null,
     setRows: (threadId, rows, fontSize) => {
+      if (firstRowsAt === null && rows.length > 0) firstRowsAt = Date.now();
       estimateRows = () => ({
         threadId,
         fontSize,
@@ -107,6 +112,7 @@ function profile(): ProfileApi | undefined {
       rowRenders: { ...state.rowRenders },
       pipelines: [...state.pipelines],
       frameIntervals: [...state.frameIntervals],
+      firstRowsAt,
     }),
     subscribe: () => {
       subscribers += 1;

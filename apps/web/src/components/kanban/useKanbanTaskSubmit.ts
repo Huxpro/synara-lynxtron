@@ -1,8 +1,3 @@
-// FILE: useKanbanTaskSubmit.ts
-// Purpose: Owns the kanban new-task dialog's draft/create/send lifecycle.
-// Layer: Kanban UI hook
-// Exports: useKanbanTaskSubmit
-
 import type {
   AssistantDeliveryMode,
   ModelSlug,
@@ -19,7 +14,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 
 import { toastManager } from "~/components/ui/toast";
-import type { ProviderInstanceOption } from "~/appSettings";
+import type { NewChatDefault, ProviderInstanceOption } from "~/appSettings";
 import type { DraftThreadEnvMode } from "~/composerDraftStore";
 import { providerInstanceModelSelectionKey, useComposerDraftStore } from "~/composerDraftStore";
 import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh";
@@ -42,9 +37,8 @@ interface UseKanbanTaskSubmitInput {
   readonly interactionMode: ProviderInteractionMode;
   readonly envMode: DraftThreadEnvMode;
   readonly sendAsDraft: boolean;
-  /** New-task dialog "send as goal" toggle (off by default; dialog-owned state). */
   readonly sendAsGoal?: boolean | undefined;
-  readonly defaultProvider: ProviderKind;
+  readonly newChatDefault: NewChatDefault;
   readonly assistantDeliveryMode: AssistantDeliveryMode;
   readonly providerOptionsForDispatch: ProviderStartOptions | undefined;
   readonly providerInstances: ReadonlyArray<
@@ -52,7 +46,7 @@ interface UseKanbanTaskSubmitInput {
   >;
   readonly providerStatuses: readonly ServerProviderStatus[];
   readonly isPreparingImages: boolean;
-  readonly waitForPendingImages: () => Promise<void>;
+  readonly waitForPendingImages: () => Promise<boolean>;
   readonly onOpenChange: (open: boolean) => void;
 }
 
@@ -72,7 +66,7 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
     envMode,
     sendAsDraft,
     sendAsGoal = false,
-    defaultProvider,
+    newChatDefault,
     assistantDeliveryMode,
     providerOptionsForDispatch,
     providerInstances,
@@ -84,8 +78,7 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
   const navigate = useNavigate();
   const [isCreating, setIsCreating] = useState(false);
   const refreshProviderStatuses = useRefreshProviderStatusesNow();
-  // Synchronous re-entry guard: repeated Cmd+Enter can fire before React flushes
-  // the loading state, and two passes here would create two tasks.
+  // Synchronous re-entry guard: repeated Cmd+Enter can fire before React flushes the loading state and would create two tasks.
   const isCreatingRef = useRef(false);
 
   const canCreate =
@@ -107,10 +100,11 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
     }
 
     isCreatingRef.current = true;
-    await waitForPendingImages();
+    if (!(await waitForPendingImages())) {
+      isCreatingRef.current = false;
+      return;
+    }
     const truncatedPrompt = truncateKanbanTaskPreview(taskPreview);
-    // The scratch draft carries the full selection (model + reasoning effort +
-    // speed) set through the picker; fall back to a bare selection otherwise.
     const scratchState = useComposerDraftStore.getState().draftsByThreadId[scratchThreadId];
     const storedModelSelection =
       scratchState?.modelSelectionByProvider[
@@ -150,7 +144,6 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
       return;
     }
 
-    // Send now: create + promote + dispatch straight to In Progress.
     const sendAvailability = await resolveProviderSendAvailabilityWithRefresh({
       provider: modelSelection.provider,
       instanceId: modelSelection.instanceId ?? selectedProviderInstanceId,
@@ -169,7 +162,7 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
     setIsCreating(true);
     void createAndSendKanbanTask({
       ...taskInput,
-      defaultProvider,
+      newChatDefault,
       assistantDeliveryMode,
       providerOptions: providerOptionsForDispatch,
       ...(sendAsGoal ? { sendAsGoal: true as const } : {}),
@@ -207,8 +200,6 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
           void navigate({ to: "/$threadId", params: { threadId } });
           return;
         }
-        // Promotion/dispatch could not complete faithfully; the draft still
-        // exists on the board, so surface the failure and keep the dialog open.
         toastManager.add({
           type: "error",
           title: "Couldn't start the task",

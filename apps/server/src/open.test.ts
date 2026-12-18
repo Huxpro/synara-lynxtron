@@ -4,9 +4,10 @@ import { assertSuccess } from "@effect/vitest/utils";
 import { EDITORS } from "@synara/contracts";
 import { FileSystem, Path, Effect } from "effect";
 
-import { launchDetached, resolveAvailableEditors, resolveEditorLaunch } from "./open";
+import { launchDetached, resolveEditorLaunch } from "./open";
 import {
   clearWindowsStorePackageDiscoveryCache,
+  resolveAvailableEditors,
   getEditorWindowsStorePackages,
   resolveWindowsStorePackageDirectoryFromPowerShell,
   resolveWindowsStorePackageInstallLocation,
@@ -281,7 +282,7 @@ it.layer(NodeServices.layer)("resolveEditorLaunch", (it) => {
         ],
       });
 
-      const availableEditors = resolveAvailableEditors("darwin", { HOME: home, PATH: "" });
+      const availableEditors = resolveAvailableEditors(EDITORS, "darwin", { HOME: home, PATH: "" });
       assert.equal(availableEditors.includes("ghostty"), true);
       assert.equal(availableEditors.includes("muxy"), true);
       assert.equal(availableEditors.includes("iterm"), true);
@@ -355,8 +356,6 @@ it.layer(NodeServices.layer)("resolveEditorLaunch", (it) => {
       const parentPath = yield* fs.makeTempDirectoryScoped({
         prefix: "synara-file-manager-",
       });
-      // An empty .app folder still classifies as a bundle without an Info.plist.
-      // This checks the chosen arguments, not that the bundle launches.
       const bundlePath = path.join(parentPath, "Bare.app");
       const dottedFolderPath = path.join(parentPath, "next.js");
       yield* fs.makeDirectory(bundlePath);
@@ -447,7 +446,7 @@ it.layer(NodeServices.layer)("resolveAvailableEditors", (it) => {
       yield* fs.writeFileString(path.join(dir, "code-insiders.CMD"), "@echo off\r\n");
       yield* fs.writeFileString(path.join(dir, "zeditor.CMD"), "@echo off\r\n");
       yield* fs.writeFileString(path.join(dir, "explorer.CMD"), "MZ");
-      const editors = resolveAvailableEditors("win32", {
+      const editors = resolveAvailableEditors(EDITORS, "win32", {
         PATH: dir,
         PATHEXT: ".COM;.EXE;.BAT;.CMD",
       });
@@ -476,7 +475,7 @@ it.layer(NodeServices.layer)("resolveAvailableEditors", (it) => {
 
       clearWindowsStorePackageDiscoveryCache();
 
-      const editors = resolveAvailableEditors("win32", {
+      const editors = resolveAvailableEditors(EDITORS, "win32", {
         PATH: binDir,
         PATHEXT: ".COM;.EXE;.BAT;.CMD",
         ProgramFiles: programFiles,

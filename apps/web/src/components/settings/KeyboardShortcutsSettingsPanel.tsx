@@ -1,17 +1,12 @@
-// FILE: KeyboardShortcutsSettingsPanel.tsx
-// Purpose: Settings → Keybindings: every built-in command with its shortcuts, each one
-//          changed, added, or removed in place, plus the reset back to what ships.
-// Layer: Settings UI components
-// Depends on: the shortcut editor model, the recorder dialog, server keybindings config, and the Kbd pill.
-
 import type {
   ResolvedKeybindingsConfig,
   ServerConfig,
   ServerKeybindingEdit,
 } from "@synara/contracts";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { IconButton } from "~/components/ui/icon-button";
 import { SearchInput } from "~/components/ui/search-input";
@@ -30,6 +25,7 @@ import { CentralIcon } from "~/lib/central-icons";
 import { AddPlusIcon, PencilIcon, ResetIcon, TrashCanIcon } from "~/lib/icons";
 import { ensureNativeApi, readNativeApi } from "~/nativeApi";
 import { serverConfigQueryOptions, serverQueryKeys } from "~/lib/serverReactQuery";
+import { readWorkspaceFrame } from "~/lib/hosts/workspaceFrame";
 import { cn, getNavigatorPlatform } from "~/lib/utils";
 import {
   SETTINGS_CARD_ROW_CLASS_NAME,
@@ -38,12 +34,14 @@ import {
 } from "~/settingsPanelStyles";
 import { SettingsCard, SettingsEmptyState } from "./SettingsPanelPrimitives";
 import { ShortcutRecorderDialog, type ShortcutRecorderTarget } from "./ShortcutRecorderDialog";
+import { useTranslation } from "~/i18n";
+import { settleAfter } from "~/lib/settle";
 
-// Stable empty reference while the server config query is still loading.
 const EMPTY_KEYBINDINGS: ResolvedKeybindingsConfig = [];
 
-/** The live bindings as editor rows, and the one call that changes them. */
 function useShortcutEditor() {
+  const { t } = useTranslation();
+
   const serverConfigQuery = useQuery(serverConfigQueryOptions());
   const queryClient = useQueryClient();
   const source: ShortcutEditorSource = {
@@ -56,20 +54,16 @@ function useShortcutEditor() {
     if (edits.length === 0) return true;
     try {
       const result = await ensureNativeApi().server.editKeybindings({ edits });
-      // Issues arrive with the config update that follows the write; the edit reply
-      // does not carry them.
       queryClient.setQueryData(serverQueryKeys.config(), (current: ServerConfig | undefined) =>
         current ? { ...current, keybindings: result.keybindings } : current,
       );
       return true;
     } catch (error) {
-      // The server refuses edits made from bindings that changed in the meantime; load
-      // the current ones so the list and an open dialog show what is really there.
       void queryClient.invalidateQueries({ queryKey: serverQueryKeys.config() });
       toastManager.add({
         type: "error",
-        title: "Could not change shortcuts",
-        description: error instanceof Error ? error.message : "Try again.",
+        title: t("settings:couldNotChangeShortcuts"),
+        description: error instanceof Error ? error.message : t("chat:tryAgain"),
       });
       return false;
     }
@@ -83,8 +77,13 @@ function useShortcutEditor() {
   };
 }
 
-/** Header action for the Keybindings section: puts every built-in shortcut back. */
 export function KeyboardShortcutsResetButton() {
+  return readWorkspaceFrame() ? null : <LocalKeyboardShortcutsResetButton />;
+}
+
+function LocalKeyboardShortcutsResetButton() {
+  const { t } = useTranslation();
+
   const { rows, isLoading, applyEdits } = useShortcutEditor();
   const [isResetting, setIsResetting] = useState(false);
   const customized = rows.some((row) => !row.isDefault);
@@ -100,13 +99,16 @@ export function KeyboardShortcutsResetButton() {
       : await showConfirmDialogFallback(message);
     if (!confirmed) return;
     setIsResetting(true);
-    try {
-      if (await applyEdits([{ type: "reset" }])) {
-        toastManager.add({ type: "success", title: "Shortcuts reset to defaults" });
-      }
-    } finally {
-      setIsResetting(false);
-    }
+    await settleAfter(
+      async () => {
+        if (await applyEdits([{ type: "reset" }])) {
+          toastManager.add({ type: "success", title: t("settings:shortcutsResetToDefaults") });
+        }
+      },
+      () => {
+        setIsResetting(false);
+      },
+    );
   };
 
   return (
@@ -118,12 +120,31 @@ export function KeyboardShortcutsResetButton() {
       onClick={() => void resetAll()}
     >
       <ResetIcon className="size-3.5" />
-      Reset all to defaults
+      {t("settings:resetAllToDefaults")}
     </Button>
   );
 }
 
 export function KeyboardShortcutsSettingsPanel() {
+  const frame = readWorkspaceFrame();
+  useEffect(() => {
+    frame?.controller.navigate("/settings?section=shortcuts");
+  }, [frame]);
+  return frame ? (
+    <SettingsEmptyState>
+      <p className="mb-3">App shortcuts are managed on this computer.</p>
+      <Button onClick={() => frame.controller.navigate("/settings?section=shortcuts")}>
+        Edit keybindings on this computer
+      </Button>
+    </SettingsEmptyState>
+  ) : (
+    <LocalKeyboardShortcutsSettingsPanel />
+  );
+}
+
+function LocalKeyboardShortcutsSettingsPanel() {
+  const { t } = useTranslation();
+
   const { source, rows, isLoading, applyEdits } = useShortcutEditor();
   const [query, setQuery] = useState("");
   const [recorderTarget, setRecorderTarget] = useState<ShortcutRecorderTarget | null>(null);
@@ -140,11 +161,14 @@ export function KeyboardShortcutsSettingsPanel() {
   const remove = async (binding: ShortcutEditorBinding) => {
     if (isRemoving) return;
     setIsRemoving(true);
-    try {
-      await applyEdits(shortcutRemoveEdits(binding));
-    } finally {
-      setIsRemoving(false);
-    }
+    await settleAfter(
+      async () => {
+        await applyEdits(shortcutRemoveEdits(binding));
+      },
+      () => {
+        setIsRemoving(false);
+      },
+    );
   };
 
   return (
@@ -153,9 +177,9 @@ export function KeyboardShortcutsSettingsPanel() {
         <SearchInput
           type="search"
           nativeInput
-          placeholder="Search shortcuts"
+          placeholder={t("common:searchShortcuts")}
           value={query}
-          aria-label="Search shortcuts"
+          aria-label={t("common:searchShortcuts")}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Escape" && query.length > 0) {
@@ -168,12 +192,12 @@ export function KeyboardShortcutsSettingsPanel() {
         />
         <CentralIcon
           name="cmd-box"
-          className="pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground/70"
+          className="pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-[var(--color-text-foreground-tertiary)]"
         />
       </div>
 
       {isLoading ? (
-        <SettingsEmptyState layout="status">Loading shortcuts…</SettingsEmptyState>
+        <SettingsEmptyState layout="status">{t("settings:loadingShortcuts")}</SettingsEmptyState>
       ) : filteredRows.length > 0 ? (
         <SettingsCard>
           {filteredRows.map((row) => (
@@ -187,7 +211,7 @@ export function KeyboardShortcutsSettingsPanel() {
           ))}
         </SettingsCard>
       ) : (
-        <SettingsEmptyState>No shortcuts match &ldquo;{query}&rdquo;.</SettingsEmptyState>
+        <SettingsEmptyState>{t("settings:noShortcutsMatchQuery", { query })}</SettingsEmptyState>
       )}
 
       <ShortcutRecorderDialog
@@ -212,17 +236,30 @@ function ShortcutRow({
   onRecord: (binding: ShortcutEditorBinding | null) => void;
   onRemove: (binding: ShortcutEditorBinding) => void;
 }) {
+  const { t } = useTranslation();
+
   return (
     <div
       className={cn(
         SETTINGS_CARD_ROW_CLASS_NAME,
-        // Tighter than a regular settings row: this list runs to dozens of commands. The
-        // density setting still scales it.
         "group/shortcut flex flex-wrap items-center gap-x-3 gap-y-1.5 py-[calc(var(--app-density-settings-row-padding-y,0.625rem)*0.6)]",
       )}
     >
       <div className="min-w-0 flex-1 basis-48">
-        <div className={cn(SETTINGS_CARD_ROW_TITLE_CLASS_NAME, "leading-snug")}>{row.label}</div>
+        <div
+          className={cn(
+            SETTINGS_CARD_ROW_TITLE_CLASS_NAME,
+            "inline-flex items-center gap-2 leading-snug",
+          )}
+        >
+          {row.label}
+          {/* Quick chat ships in Stable while still in beta. */}
+          {row.commands.includes("quickChat.toggle") ? (
+            <Badge variant="secondary" size="sm">
+              {t("workspace:beta")}
+            </Badge>
+          ) : null}
+        </div>
         <div className={cn(SETTINGS_CARD_ROW_DESCRIPTION_CLASS_NAME, "text-ui-sm leading-snug")}>
           {row.description}
         </div>
@@ -233,8 +270,11 @@ function ShortcutRow({
             <div key={binding.id} className="flex min-h-6 flex-wrap items-center gap-0.5">
               <ShortcutKbd shortcutLabel={binding.label} groupClassName="mr-1.5 shrink-0" />
               <IconButton
-                label={`Change the shortcut ${binding.label} for ${row.label}`}
-                tooltip="Change shortcut"
+                label={t("settings:changeTheShortcutFor", {
+                  value0: binding.label,
+                  value1: row.label,
+                })}
+                tooltip={t("settings:changeShortcut")}
                 disabled={disabled}
                 onClick={() => onRecord(binding)}
               >
@@ -242,8 +282,8 @@ function ShortcutRow({
               </IconButton>
               {index === row.bindings.length - 1 ? (
                 <IconButton
-                  label={`Add another shortcut for ${row.label}`}
-                  tooltip="Add another shortcut"
+                  label={t("settings:addAnotherShortcutFor", { value0: row.label })}
+                  tooltip={t("settings:addAnotherShortcut")}
                   className="opacity-0 transition-opacity focus-visible:opacity-100 group-hover/shortcut:opacity-100 pointer-coarse:opacity-100"
                   disabled={disabled}
                   onClick={() => onRecord(null)}
@@ -252,8 +292,11 @@ function ShortcutRow({
                 </IconButton>
               ) : null}
               <IconButton
-                label={`Remove the shortcut ${binding.label} from ${row.label}`}
-                tooltip="Remove shortcut"
+                label={t("settings:removeTheShortcutFrom", {
+                  value0: binding.label,
+                  value1: row.label,
+                })}
+                tooltip={t("settings:removeShortcut")}
                 className="ml-auto"
                 disabled={disabled}
                 onClick={() => onRemove(binding)}
@@ -264,10 +307,10 @@ function ShortcutRow({
           ))
         ) : (
           <div className="flex min-h-6 flex-wrap items-center gap-0.5">
-            <span className="mr-1.5 text-ui text-muted-foreground">Unassigned</span>
+            <span className="mr-1.5 text-ui text-muted-foreground">{t("git:unassigned")}</span>
             <IconButton
-              label={`Set a shortcut for ${row.label}`}
-              tooltip="Set shortcut"
+              label={t("settings:setAShortcutFor", { value0: row.label })}
+              tooltip={t("settings:setShortcut")}
               disabled={disabled}
               onClick={() => onRecord(null)}
             >

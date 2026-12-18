@@ -8,7 +8,9 @@ import {
   type OrchestrationThreadShell,
 } from "@synara/contracts";
 import { Effect, Exit, Layer, Option } from "effect";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { stableGatewayDigest } from "../agentGateway/creationUtils";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts";
 import { ProjectionThreadMessageRepositoryLive } from "../persistence/Layers/ProjectionThreadMessages";
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts";
@@ -128,6 +130,20 @@ function harness(name: string) {
       failNotifications: () => {
         notificationsFail = true;
       },
+      setLimits: (maxNewWorkersPerTurn: number) =>
+        Effect.gen(function* () {
+          const current = yield* projectAgentRepository.getConfig(projectId);
+          if (Option.isNone(current)) throw new Error("Missing test hub");
+          yield* projectAgentRepository.saveConfig(
+            {
+              ...current.value,
+              limits: { ...current.value.limits, maxNewWorkersPerTurn },
+              revision: current.value.revision + 1,
+            },
+            current.value.revision,
+          );
+        }),
+      restart: () => makeHubWorkService(dependencies),
       setShells: (value: OrchestrationThreadShell[]) => {
         shells = value;
       },
@@ -195,6 +211,234 @@ tests("Hub work provenance, ownership and lifecycle", (it) => {
       }),
   );
 
+  it.effect("freezes one worker per task key across retries, wakes and restarts", () =>
+    Effect.gen(function* () {
+      const h = yield* harness("keyed-routing");
+      const keyed = {
+        callerThreadId: h.coordinator,
+        callerTurnId: TurnId.makeUnsafe(`${h.projectId}:turn:1`),
+        requestId: "keyed-request",
+        sourceMessages: h.input.sourceMessages,
+        tasks: [
+          {
+            spec: { ...h.input.tasks[0]!.spec, taskKey: "Alpha", routingReason: "Ship the fix" },
+          },
+          {
+            spec: { ...h.input.tasks[1]!.spec, taskKey: "beta", routingReason: "Add the test" },
+          },
+        ],
+      };
+      const first = yield* h.service.submit(keyed);
+      assert.equal(first.replayed, false);
+      assert.deepEqual(
+        first.items.map((item) => item.taskKey),
+        ["alpha", "beta"],
+      );
+      assert.deepEqual(
+        first.items.map((item) => item.routingReason),
+        ["Ship the fix", "Add the test"],
+      );
+      assert.equal(first.items[0]!.creationSpec.taskKey, "alpha");
+      const ids = first.items.map((item) => item.id);
+
+      const wake = yield* h.service.submit({
+        ...keyed,
+        callerTurnId: TurnId.makeUnsafe(`${h.projectId}:turn:2`),
+        requestId: "later-wake",
+      });
+      assert.equal(wake.replayed, true);
+      assert.deepEqual(
+        wake.items.map((item) => item.id),
+        ids,
+      );
+
+      const restarted = yield* h.restart().submit({
+        ...keyed,
+        callerTurnId: TurnId.makeUnsafe(`${h.projectId}:turn:3`),
+        requestId: "after-restart",
+      });
+      assert.equal(restarted.replayed, true);
+      assert.deepEqual(
+        (yield* h.repository.list(h.projectId)).map((item) => item.id),
+        ids,
+      );
+
+      assert.equal(
+        Exit.isFailure(
+          yield* Effect.exit(
+            h.service.submit({
+              ...keyed,
+              requestId: "changed-plan",
+              tasks: [
+                {
+                  spec: { ...h.input.tasks[0]!.spec, prompt: "Changed", taskKey: "alpha" },
+                },
+              ],
+            }),
+          ),
+        ),
+        true,
+      );
+      assert.equal(
+        (yield* h.service.submit({
+          ...keyed,
+          requestId: "refined-reason",
+          tasks: [
+            {
+              spec: { ...h.input.tasks[0]!.spec, taskKey: "alpha", routingReason: "Fix bug" },
+            },
+          ],
+        })).replayed,
+        true,
+      );
+      assert.equal(
+        Exit.isFailure(
+          yield* Effect.exit(
+            h.service.submit({
+              ...keyed,
+              requestId: "unusable-key",
+              tasks: [{ spec: { ...h.input.tasks[0]!.spec, taskKey: "not a key" } }],
+            }),
+          ),
+        ),
+        true,
+      );
+      assert.equal(
+        Exit.isFailure(
+          yield* Effect.exit(
+            h.service.submit({
+              ...keyed,
+              requestId: "duplicate-key",
+              tasks: [
+                { spec: { ...h.input.tasks[0]!.spec, taskKey: "gamma" } },
+                { spec: { ...h.input.tasks[1]!.spec, taskKey: "GAMMA" } },
+              ],
+            }),
+          ),
+        ),
+        true,
+      );
+      assert.equal((yield* h.repository.list(h.projectId)).length, 2);
+    }),
+  );
+
+  it.effect("adds a new task from the same original message without reworking frozen tasks", () =>
+    Effect.gen(function* () {
+      const h = yield* harness("appended-routing");
+      const submit = (keys: readonly string[], requestId: string) =>
+        h.service.submit({
+          callerThreadId: h.coordinator,
+          requestId,
+          sourceMessages: h.input.sourceMessages,
+          tasks: keys.map((taskKey, index) => ({
+            spec: { ...h.input.tasks[index]!.spec, taskKey },
+          })),
+        });
+      const first = yield* submit(["alpha"], "plan-one");
+      const claimed = yield* h.service.claimNext(h.projectId);
+      yield* h.service.attachWorker({ workItemId: claimed!.id, workerThreadId: h.workerId });
+      const extended = yield* submit(["alpha", "gamma"], "plan-two");
+      assert.equal(extended.replayed, false);
+      assert.equal(extended.items.length, 2);
+      assert.deepEqual(
+        extended.items.map((item) => item.id),
+        [first.items[0]!.id, extended.items[1]!.id],
+      );
+      const frozen = (yield* h.repository.get(first.items[0]!.id))!;
+      assert.equal(frozen.workerThreadId, h.workerId);
+      assert.equal(frozen.taskIndex, 0);
+      assert.equal((yield* h.repository.get(extended.items[1]!.id))?.taskIndex, 1);
+      const originalReplay = yield* submit(["alpha"], "plan-one");
+      assert.deepEqual(
+        originalReplay.items.map((item) => item.id),
+        [first.items[0]!.id],
+      );
+      yield* h.service.setState({ workItemId: frozen.id, state: "completed" });
+      assert.equal((yield* h.service.claimNext(h.projectId))?.id, extended.items[1]?.id);
+    }),
+  );
+
+  it.effect("replays an unkeyed request persisted before keyed routing", () =>
+    Effect.gen(function* () {
+      const h = yield* harness("legacy-routing");
+      const initial = yield* h.service.submit(h.input);
+      const legacyFingerprint = stableGatewayDigest(
+        {
+          sourceMessages: h.input.sourceMessages,
+          tasks: h.input.tasks,
+        },
+        64,
+      );
+      for (const item of initial.items) {
+        const { taskKey: _key, taskFingerprint: _fingerprint, ...record } = item;
+        yield* h.repository.save({
+          record: {
+            ...record,
+            fingerprint: legacyFingerprint,
+            revision: item.revision + 1,
+          },
+          expectedRevision: item.revision,
+        });
+      }
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE project_agent_work_requests SET fingerprint = ${legacyFingerprint}
+        WHERE project_id = ${h.projectId} AND request_id = ${h.input.requestId}`;
+      const replay = yield* h.restart().submit(h.input);
+      assert.equal(replay.replayed, true);
+      assert.deepEqual(
+        replay.items.map((record) => record.id),
+        initial.items.map((record) => record.id),
+      );
+    }),
+  );
+
+  it.effect("verifies a replay before refusing a saturated per-turn cap", () =>
+    Effect.gen(function* () {
+      const h = yield* harness("cap-replay");
+      const plan = {
+        callerThreadId: h.coordinator,
+        requestId: "cap-plan",
+        sourceMessages: h.input.sourceMessages,
+        tasks: [0, 1].map((index) => ({
+          spec: { ...h.input.tasks[index]!.spec, taskKey: `task-${index}` },
+        })),
+      };
+      yield* h.setLimits(2);
+      const first = yield* h.service.submit(plan);
+      assert.equal(first.items.length, 2);
+      yield* h.setLimits(1);
+      const replayed = yield* h.service.submit({ ...plan, requestId: "cap-replay" });
+      assert.equal(replayed.replayed, true);
+      assert.deepEqual(
+        replayed.items.map((item) => item.id),
+        first.items.map((item) => item.id),
+      );
+      assert.equal(
+        Exit.isFailure(
+          yield* Effect.exit(
+            h.service.submit({
+              ...plan,
+              requestId: "cap-overflow",
+              tasks: [
+                ...plan.tasks,
+                { spec: { ...plan.tasks[0]!.spec, taskKey: "task-2" } },
+                { spec: { ...plan.tasks[1]!.spec, taskKey: "task-3" } },
+              ],
+            }),
+          ),
+        ),
+        true,
+      );
+      const extended = yield* h.service.submit({
+        ...plan,
+        requestId: "cap-extended",
+        tasks: [...plan.tasks, { spec: { ...plan.tasks[0]!.spec, taskKey: "task-2" } }],
+      });
+      assert.equal(extended.items.length, 3);
+      assert.equal((yield* h.repository.list(h.projectId)).length, 3);
+    }),
+  );
+
   it.effect(
     "replays followup admission and recovers a crash without freeing an already active slot",
     () =>
@@ -212,13 +456,10 @@ tests("Hub work provenance, ownership and lifecycle", (it) => {
         const replay = yield* h.service.admitFollowup(command);
         assert.equal(replay?.revision, admission?.revision);
         assert.equal(replay?.admittedAt, admission?.admittedAt);
-        assert.equal(
-          Exit.isFailure(
-            yield* Effect.exit(h.service.admitFollowup({ ...command, commandId: "another" })),
-          ),
-          true,
-        );
-        yield* h.service.recoverFollowupAdmissions(h.projectId);
+        yield* h.service.admitFollowup({ ...command, commandId: "another" });
+        const pending = yield* h.repository.get(claimed!.id);
+        assert.equal(pending?.admissionCommandId, "followup-command");
+        yield* h.restart().recoverFollowupAdmissions(h.projectId);
         const restored = yield* h.repository.get(claimed!.id);
         assert.equal(restored?.state, "working");
         assert.equal(restored?.slotHeld, true);
@@ -227,6 +468,12 @@ tests("Hub work provenance, ownership and lifecycle", (it) => {
           ...command,
           commandId: "idle-command",
         });
+        assert.equal(
+          Exit.isFailure(
+            yield* Effect.exit(h.service.admitFollowup({ ...command, commandId: "idle-another" })),
+          ),
+          true,
+        );
         yield* h.service.updateProgress({
           callerThreadId: h.workerId,
           workItemId: claimed!.id,
@@ -371,6 +618,75 @@ tests("Hub work provenance, ownership and lifecycle", (it) => {
     }),
   );
 
+  it.effect("holds the worker slot while a second follow-up is still dispatching", () =>
+    Effect.gen(function* () {
+      const h = yield* harness("overlapping-steers");
+      yield* h.service.submit(h.input);
+      const claimed = yield* h.service.claimNext(h.projectId);
+      yield* h.service.attachWorker({ workItemId: claimed!.id, workerThreadId: h.workerId });
+      const commandId = CommandId.makeUnsafe("first-steer:send");
+      const messageId = MessageId.makeUnsafe("first-steer:message");
+      const first = yield* h.service.admitFollowup({ threadId: h.workerId, commandId, messageId });
+      const next = {
+        threadId: h.workerId,
+        commandId: CommandId.makeUnsafe("second-steer:send"),
+        messageId: MessageId.makeUnsafe("second-steer:message"),
+      };
+      const second = yield* h.service.admitFollowup(next);
+      yield* h.commandReceipts.insert({
+        commandId,
+        aggregateKind: "thread",
+        aggregateId: h.workerId,
+        acceptedAt: first!.admittedAt!,
+        resultSequence: 1,
+        status: "accepted",
+        error: null,
+        fingerprintVersion: 1,
+        commandFingerprint: "a".repeat(64),
+      });
+      yield* h.messages.upsert({
+        threadId: h.workerId,
+        messageId,
+        turnId: null,
+        role: "user",
+        text: "First steer",
+        startsNewTurn: false,
+        isStreaming: false,
+        source: "native",
+        createdAt: first!.admittedAt!,
+        updatedAt: first!.admittedAt!,
+      });
+      h.setShells([
+        {
+          id: h.workerId,
+          archivedAt: null,
+          session: null,
+          latestTurn: {
+            turnId: TurnId.makeUnsafe("original-provider-turn"),
+            state: "completed",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: new Date(Date.parse(first!.admittedAt!) + 1_000).toISOString(),
+            assistantMessageId: null,
+          },
+        } as unknown as OrchestrationThreadShell,
+      ]);
+      yield* h.service.reconcile(h.projectId);
+      assert.isNull(yield* h.service.claimNext(h.projectId));
+      assert.isNotNull(second);
+      assert.equal((yield* h.service.admitFollowup(next))?.admittedAt, second?.admittedAt);
+
+      yield* h.service.releaseFailedFollowup({
+        workItemId: claimed!.id,
+        commandId: next.commandId,
+        admittedAt: second!.admittedAt,
+        expectedRevision: second!.revision,
+      });
+      yield* h.service.reconcile(h.projectId);
+      assert.isNotNull(yield* h.service.claimNext(h.projectId));
+    }),
+  );
+
   it.effect("does not roll back another admission when the command identity differs", () =>
     Effect.gen(function* () {
       const h = yield* harness("mismatched-rollback");
@@ -491,6 +807,10 @@ tests("Hub work provenance, ownership and lifecycle", (it) => {
       const claimed = yield* h.service.claimNext(h.projectId);
       yield* h.service.attachWorker({ workItemId: claimed!.id, workerThreadId: h.workerId });
       yield* h.service.setState({ workItemId: claimed!.id, state: "idle" });
+      const outdatedStop = yield* Effect.flip(
+        h.service.cancel({ workItemId: claimed!.id, queuedOnly: true }, { kind: "user" }),
+      );
+      assert.strictEqual(outdatedStop.code, "conflict");
       yield* h.service.cancel({ workItemId: claimed!.id }, { kind: "user" });
       const shell = {
         id: h.workerId,

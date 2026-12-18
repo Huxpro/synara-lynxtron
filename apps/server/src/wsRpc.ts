@@ -1,5 +1,57 @@
+import { MateService, MateServiceError, type MateServiceShape } from "./mates/Services/MateService";
+import {
+  CHAT_RECAPS_UNAVAILABLE_MESSAGE,
+  ChatRecapService,
+  ChatRecapServiceError,
+  type ChatRecapServiceShape,
+} from "./chatRecaps/Services/ChatRecapService";
+import { MATES_UNAVAILABLE_MESSAGE } from "./mates/matesGate";
+import { convertLocalWebsite } from "./agentGateway/artifactTools";
+import { inlineVisualActivityId, makeVisualInputs } from "./agentGateway/visualInputs";
+import {
+  artifactDeviceForSession,
+  artifactDeviceAllowed,
+  hasArtifactDevice,
+} from "./artifactSessions";
+import { previewWebsite } from "./websitePreview";
+import { artifactAccess, handleArtifactRequest } from "./artifacts";
+import { onProEntitlementChange } from "./proEntitlementRegistry";
+import { designCanvasAccess } from "./designCanvasAccess";
+import { makeCanvasRpcHandlers, projectExistsFrom } from "./wsCanvasRpc";
+import { AgentGateway } from "./agentGateway/Services/AgentGateway";
+import {
+  desktopUpdateAuthorityForSession,
+  hasDesktopUpdateThreadWork,
+  hasDesktopUpdateProviderWork,
+  makeDesktopUpdateRpcHandlers,
+} from "./desktopUpdateRpc";
+import { QueuedTurnPromotionRepository } from "./persistence/Services/QueuedTurnPromotions";
+import { AutomationRepository } from "./persistence/Services/AutomationRepository";
+import { ALTO_ACCESS_ERROR_CODES, RemoteAgentResult } from "@synara/contracts";
+import { parseComputerInvocation } from "@synara/shared/computerInvocation";
+import { createCompactThreadStreamEncoder } from "@synara/shared/wsCompactWire";
+import { superviseHostConnections } from "./hostConnections/supervisor";
+import { remoteConnectionsUnavailableReason } from "./remoteFeaturePolicy";
+import { accountStateDirectory } from "./accountAuth";
+import { REMOTE_NATIVE_UNAVAILABLE } from "@synara/shared/remoteCapabilities";
+import { AuthControlPlane } from "./auth/Services/AuthControlPlane";
+import { RemoteDeviceTrustRepository } from "./persistence/Services/RemoteDeviceTrust";
+import { makeRemoteAccessManagement, remotePairingChannel } from "./remotePairing/management";
+import { RemoteHostTrustRepository } from "./persistence/Services/RemoteHostTrust";
+import { readAccountCredentials, accountApiIssuer } from "./accountAuth";
+import { EditorDebugService } from "./editor/debugService";
+import type { EditorLanguageService } from "./editor/languageService";
+import { requireNativeEditor } from "./editor/nativeEditorGate";
 import { readEventLoopStatus } from "./eventLoopMonitor";
 import { makeGitActionRunner } from "./git/gitActionRunner";
+import {
+  createDetachedWorktreeForSetup,
+  makeDetachedWorktreeSetupStream,
+} from "./git/worktreeSetupStream";
+import {
+  pullRequestFromGitActionResult,
+  refreshReopenedThreadPullRequest,
+} from "./git/gitActionPullRequest";
 import { AgentGatewaySessionRegistry } from "./agentGateway/Services/AgentGatewaySessionRegistry";
 import { execFile } from "node:child_process";
 
@@ -11,6 +63,7 @@ import {
   DEVICE_WS_METHODS,
   ORCHESTRATION_WS_METHODS,
   ORCHESTRATION_STREAM_OVERFLOW_CODE,
+  REMOTE_THREAD_HANDOFF_COMMAND_PREFIX,
   ThreadId,
   WS_BOOTSTRAP_METHOD,
   WS_BOOTSTRAP_PATH,
@@ -21,6 +74,8 @@ import {
   WsCompatibilityError,
   WsComputerRpcGroup,
   WsDeviceRpcGroup,
+  WsMatesRpcGroup,
+  WsInboxRecapsRpcGroup,
   WsFeatureRpcGroup,
   WsProjectAgentRpcGroup,
   WsRpcError,
@@ -28,32 +83,49 @@ import {
   type DeviceEvent,
   type ComputerEvent,
   type GitRemoveWorktreeInput,
+  type GitRunStackedActionResult,
   type GitHubProjectProvisionProgressEvent,
-  type GitWorktreeSetupProgressEvent,
   type ModelSelection,
   type OrchestrationCommand,
   type OrchestrationEvent,
-  type OrchestrationProject,
   type ProjectDevServerEvent,
+  type ProviderPrewarmDraft,
   type ProviderStartOptions,
-  type OrchestrationShellStreamEvent,
-  type OrchestrationShellStreamItem,
+  type OrchestrationShellWireStreamItem,
   type ProjectId,
   type OrchestrationThreadDetailSnapshot,
+  type OrchestrationThreadPullRequest,
   type OrchestrationThreadStreamItem,
+  type OrchestrationThreadWireStreamItem,
   type ServerConfigStreamEvent,
   type ServerDiagnosticsResult,
   type ServerLifecycleStreamEvent,
   type ServerSettings,
 } from "@synara/contracts";
 import { clamp } from "effect/Number";
-import { Effect, FileSystem, Layer, Option, Path, Queue, Schema, Scope, Stream } from "effect";
+import {
+  Cause,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Queue,
+  Schedule,
+  Schema,
+  Scope,
+  Stream,
+} from "effect";
+import * as Arr from "effect/Array";
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
-import { RpcMiddleware, RpcSchema, RpcSerialization, RpcServer } from "effect/unstable/rpc";
+import { RpcSerialization, RpcServer } from "effect/unstable/rpc";
 
+import { createAccountSession } from "./accountSession";
 import { AutomationService } from "./automation/Services/AutomationService";
 import { TodoService } from "./todo/Services/TodoService";
 import { isServerBetaFeatureEnabled } from "./betaFeatureGate";
+import { readInlineVisual } from "./inlineVisualStore";
+import { INLINE_VISUALS_BETA_FEATURE } from "@synara/shared/betaFeatures";
 import { ProjectAgentService } from "./projectAgent/Services/ProjectAgentService";
 import { isGroupCoordinatorHostProject } from "./projectAgent/groupCoordinatorHost";
 import {
@@ -67,6 +139,7 @@ import {
   deleteLibraryEntry,
   ensureLibraryRepo,
   listLibraryEntries,
+  searchLibraryEntries,
   normalizeLibraryRelativePath,
   renameLibraryEntry,
   resolveLibraryRoot,
@@ -83,21 +156,34 @@ import {
 import { ProjectAgentRepository } from "./persistence/Services/ProjectAgentRepository";
 import { authErrorResponse, makeEffectAuthRequest } from "./auth/effectHttp";
 import {
+  decideWithBillingPolicy,
+  isTrustedLocalServerToken,
+  runWithRemoteAdmission,
+} from "./auth/remoteAccess";
+import {
   ServerAuth,
-  type AuthError,
+  AuthError,
   type AuthRequest,
   type AuthenticatedSession,
   type ServerAuthShape,
 } from "./auth/Services/ServerAuth";
-import { SessionCredentialService } from "./auth/Services/SessionCredentialService";
+import {
+  SessionCapacityError,
+  SessionCredentialError,
+  SessionCredentialService,
+} from "./auth/Services/SessionCredentialService";
 import { CheckpointDiffQuery } from "./checkpointing/Services/CheckpointDiffQuery";
 import { resolveThreadWorkspaceCwd } from "./checkpointing/Utils";
 import { ServerConfig, type ServerConfigShape } from "./config";
 import { realpathNearestExisting } from "./realpathNearestExisting";
 import { isGroupContainerKind } from "@synara/shared/projectContainers";
-import { PROJECT_FOLDERS_WORKTREE_ISSUE } from "@synara/shared/projectFolders";
 import { workspaceRootsEqual } from "@synara/shared/threadWorkspace";
+import { resolveThreadWorkspaceState } from "@synara/shared/threadEnvironment";
 import { WORKSPACE_FILE_WRITE_CONFLICT_CODE } from "@synara/shared/workspaceFileWrite";
+import {
+  LOCAL_PREVIEW_PATH_IS_DIRECTORY_CODE,
+  WORKSPACE_PATH_IS_DIRECTORY_CODE,
+} from "@synara/shared/workspacePathErrors";
 import {
   mergeProviderStartOptions,
   providerStartOptionsFromInstance,
@@ -136,9 +222,9 @@ import {
   recordGitHandoffResult,
 } from "./gitHandoffOperations";
 import { DEFAULT_RESOLVED_KEYBINDINGS, Keybindings } from "./keybindings";
-import { createLocalPreviewGrant } from "./localImageFiles";
+import { createLocalPreviewGrant, LocalPreviewPathIsDirectoryError } from "./localImageFiles";
 import { inspectLocalPdf } from "./localPdfPreview";
-import { listLocalServers, stopLocalServer } from "./localServerMonitor";
+import { findLocalServerForStop, listLocalServers, stopLocalServer } from "./localServerMonitor";
 import {
   archivedWorktreeHasNoOtherOwners,
   discardEmptyManagedWorktreeParent,
@@ -153,12 +239,19 @@ import {
   CurrentManagedAttachmentPrincipal,
   LOCAL_LOOPBACK_ATTACHMENT_PRINCIPAL,
 } from "./managedAttachmentPrincipal";
-import { Open, resolveAvailableEditors } from "./open";
+import { Open } from "./open";
+import { makeEditorDiscovery } from "./editorDiscovery";
 import {
   OrchestrationCommandInvariantError,
   OrchestrationCommandPreviouslyRejectedError,
+  ProviderDeliveryRecoveryError,
 } from "./orchestration/Errors";
-import { makeDispatchCommandNormalizer } from "./orchestration/dispatchCommandNormalization";
+import {
+  makeDispatchCommandNormalizer,
+  withoutRemoteResumeComputerGrant,
+} from "./orchestration/dispatchCommandNormalization";
+import { makeRemoteThreadHandoffHandlers } from "./orchestration/remoteThreadHandoff";
+import { OrchestrationCommandReceiptRepository } from "./persistence/Services/OrchestrationCommandReceipts";
 import { sanitizeOrchestrationEventProviderOptions } from "./orchestration/providerOptionsSecurity";
 import { prepareQuitResume } from "./orchestration/quitResume";
 import { makeImportThreadHandler } from "./orchestration/importThreadRoute";
@@ -168,8 +261,10 @@ import { OrchestrationEngineService } from "./orchestration/Services/Orchestrati
 import { ProviderCommandReactor } from "./orchestration/Services/ProviderCommandReactor";
 import { SidechatExpiryReactor } from "./orchestration/Services/SidechatExpiryReactor";
 import { ProjectionStateIncompleteError } from "./persistence/Errors";
+import { makeShellStreamProjector } from "./wsShellStream";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery";
 import { shouldPublishThreadShellForEvent } from "./orchestration/threadShellEvents";
+import { draftSessionStartInput } from "./provider/draftSessionPrewarm";
 import { ProviderDiscoveryService } from "./provider/Services/ProviderDiscoveryService";
 import { discoverSkillsCatalog, synaraSkillsDir } from "./provider/skillsCatalog";
 import { recoverUnregisteredGitHubCheckout } from "./project/githubProjectRegistration";
@@ -180,10 +275,13 @@ import { consumeCodexResetCreditEffect, listProviderUsage } from "./providerUsag
 import { getProviderUsageSnapshot } from "./providerUsageSnapshot";
 import { ProfileStatsQuery } from "./profileStats";
 import { RecapStatsQuery } from "./recapStats";
+import { UsageAnalyticsQuery } from "./usageAnalyticsStats";
 import { ThreadSearchQuery } from "./threadSearch";
 import { redactSensitiveProcessArgs } from "./processArgumentRedaction";
+import { SecretRequestError, secretRequestGate } from "./secrets/SecretRequestGate.ts";
 import { ServerEnvironment } from "./environment/Services/ServerEnvironment";
 import { ExternalMcpService } from "./externalMcp/Services/ExternalMcpService";
+import { McpConnectors } from "./mcpConnectors/Services/McpConnectors";
 import { ServerLifecycleEvents } from "./serverLifecycleEvents";
 import { ServerRuntimeStartup } from "./serverRuntimeStartup";
 import { KeepAwakeService } from "./keepAwake";
@@ -192,12 +290,18 @@ import { isLoopbackHost } from "./startupAccess";
 import { TerminalManager } from "./terminal/Services/Manager";
 import { TerminalThreadTitleTracker } from "./terminal/terminalThreadTitleTracker";
 import { resolveOutOfRootFileReference } from "./workspace/outOfRootFileReference";
+import {
+  isLinkedWorktreeOf,
+  listLocalPreviewWorktreeRoots,
+} from "./workspace/localPreviewWorktrees";
+import { makeWorktreeSetupRuns } from "./worktreeSetup";
 import { watchWorkspaceFile } from "./workspaceFileChanges";
 import { WorkspaceEntries } from "./workspace/Services/WorkspaceEntries";
 import {
   WorkspaceFileConflictError,
   WorkspaceFileDeletedError,
   WorkspaceFileSystem,
+  WorkspacePathIsDirectoryError,
 } from "./workspace/Services/WorkspaceFileSystem";
 import {
   MAX_STREAMS_PER_RPC_CLIENT,
@@ -208,16 +312,35 @@ import { ThreadDiagnosticsQuery } from "./diagnostics/Services/ThreadDiagnostics
 import { makeOwnerThreadDiagnosticReader } from "./diagnostics/ownerThreadDiagnostics";
 import { OrchestrationEventStore } from "./persistence/Services/OrchestrationEventStore";
 import { ProviderRuntimeEventRepository } from "./persistence/Services/ProviderRuntimeEvents";
-import { requireWsOwnerSession } from "./wsOwnerAuthorization";
-import { makeWsRequestAdmission } from "./wsRequestAdmission";
+import {
+  requireUsageAnalyticsAccess,
+  requireWsOwnerSession,
+  withHubPausePermission,
+} from "./wsOwnerAuthorization";
+import {
+  WsRequestAdmissionMiddleware,
+  wsRequestAdmissionMiddlewareLayer,
+} from "./wsRequestAdmission";
 import { voiceUploadAdmissionGate } from "./voiceUploadAdmission";
 import {
-  provideWsConnectionSession,
+  withoutWsConnectionSessionHeaders,
   WS_CONNECTION_SESSION_HEADER,
   WsConnectionSessions,
   WsConnectionSessionsLive,
   type WsConnectionSession,
 } from "./wsConnectionSessions";
+import { makeAccountRpcHandlers } from "./wsAccountRpc";
+import { makeMcpConnectorRpcHandlers } from "./wsMcpConnectorRpc";
+import { makeHostsRpcHandlers } from "./wsHostsRpc";
+import {
+  RemoteSessionRegistryService,
+  type RemoteSessionRegistry,
+} from "./remoteSessions/sessionRegistry";
+import { HostConnectionRegistryService } from "./hostConnections/registry";
+import { makeHostConnectionsPort } from "./hostConnections/port";
+import { makeSshHostRuntime } from "./hostConnections/sshHostRuntime";
+import { version as serverVersion } from "../package.json" with { type: "json" };
+import { requireOwnerRole, isOwnerRole, projectProviderStatusesForWsSession } from "./wsOwnerOnly";
 import {
   negotiateWsCompatibility,
   parseWsNegotiateSearchParams,
@@ -236,6 +359,7 @@ import {
 } from "./wsSnapshotLiveStream";
 import { PullRequestService } from "./pullRequests/Services/PullRequestService";
 import { PullRequestAutoFixService } from "./pullRequestAutoFix/Services/PullRequestAutoFixService";
+import { ComposerPredictionService } from "./composerPrediction/Services/ComposerPredictionService";
 import {
   GitHubInboxRateLimitedError,
   GitHubInboxService,
@@ -247,54 +371,24 @@ import {
 } from "./project/githubProjectProvisioning";
 
 export function canManageExternalMcp(role: "owner" | "client"): boolean {
-  return role === "owner";
+  return isOwnerRole(role);
 }
 
 const MAX_DIAGNOSTIC_CHILD_PROCESSES = 80;
 const MAX_DIAGNOSTIC_ARGS_CHARS = 500;
 
-// Bounded window a thread subscription waits for the projector to commit the
-// thread's detail read model before failing with THREAD_SNAPSHOT_NOT_FOUND.
-// Covers subscribe-vs-projection races on freshly created threads; a thread
-// that truly does not exist still fails, just this much later.
+// Bounded wait for the projector to commit a fresh thread's detail model before failing with THREAD_SNAPSHOT_NOT_FOUND.
 const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_TIMEOUT_MS = 5_000;
-const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_POLL_MS = 100;
+const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_INITIAL_POLL_MS = 100;
+const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_MAX_POLL_MS = 1_000;
 
-class WsRequestAdmissionMiddleware extends RpcMiddleware.Service<WsRequestAdmissionMiddleware>()(
-  "synara/WsRequestAdmissionMiddleware",
-  { error: WsRpcError, requiredForClient: false },
-) {}
-
-// Optional device, computer, and project-agent link groups are served on the
-// same socket: one connection, one admission middleware, one exhaustive
-// handler map.
 const AdmittedWsFeatureRpcGroup = WsFeatureRpcGroup.merge(WsDeviceRpcGroup)
   .merge(WsComputerRpcGroup)
   .merge(WsProjectAgentRpcGroup)
+  .merge(WsMatesRpcGroup)
+  .merge(WsInboxRecapsRpcGroup)
   .middleware(WsRequestAdmissionMiddleware);
 
-const wsRequestAdmissionMiddlewareLayer = Layer.effect(
-  WsRequestAdmissionMiddleware,
-  Effect.gen(function* () {
-    const admission = yield* makeWsRequestAdmission;
-    const connectionSessions = yield* WsConnectionSessions;
-    return ((effect, options) => {
-      // Handler fibers descend from the RPC server fiber (forked at layer build),
-      // not from the connection's HTTP upgrade fiber, so connection-scoped
-      // services must be re-provided here from the connection-session registry.
-      const scoped = provideWsConnectionSession(
-        effect,
-        connectionSessions.lookup(Headers.get(options.headers, WS_CONNECTION_SESSION_HEADER)),
-      );
-      return RpcSchema.isStreamSchema(options.rpc.successSchema)
-        ? scoped
-        : admission.guard(options.clientId, options.rpc._tag, scoped);
-    }) satisfies RpcMiddleware.RpcMiddleware<never, WsRpcError, never>;
-  }),
-);
-
-// Relative subdirectories scaffolded under a freshly created chat container workspace root.
-// The Studio layout lives in studioWorkspaceScaffold.ts alongside its instruction files.
 const CHAT_WORKSPACE_SUBDIRECTORIES = ["work", "outputs"] as const;
 
 interface ProcessTableRow {
@@ -375,6 +469,17 @@ export function toWsRpcError(cause: unknown, fallbackMessage: string) {
   if (Schema.is(WsRpcError)(cause)) {
     return cause;
   }
+  if (cause instanceof ProviderDeliveryRecoveryError) {
+    return new WsRpcError({
+      message: cause.message,
+      code:
+        cause.reason === "stop-required"
+          ? "PROVIDER_DELIVERY_STOP_REQUIRED"
+          : "PROVIDER_DELIVERY_STOP_UNCONFIRMED",
+      retryable: false,
+      cause,
+    });
+  }
   if (
     cause instanceof OrchestrationCommandInvariantError ||
     cause instanceof OrchestrationCommandPreviouslyRejectedError
@@ -386,9 +491,39 @@ export function toWsRpcError(cause: unknown, fallbackMessage: string) {
       cause,
     });
   }
-  // Missing projector cursors make the snapshot fence underivable. Mark the
-  // failure non-retryable with its own code so clients surface a diagnosable
-  // fault instead of restarting the stream into the same condition forever.
+  if (cause instanceof MateServiceError && cause.code === "unavailable") {
+    return new WsRpcError({
+      message: cause.message,
+      code: "FEATURE_UNAVAILABLE",
+      retryable: false,
+      cause,
+    });
+  }
+  if (cause instanceof ChatRecapServiceError && cause.code === "unavailable") {
+    return new WsRpcError({
+      message: cause.message,
+      code: "FEATURE_UNAVAILABLE",
+      retryable: false,
+      cause,
+    });
+  }
+  if (cause instanceof MateServiceError || cause instanceof ChatRecapServiceError) {
+    const { code, message } = cause;
+    if (
+      code === "subscription-required" ||
+      code === "sign-in-required" ||
+      code === "billing-pending" ||
+      code === "billing-unavailable"
+    ) {
+      return new WsRpcError({
+        message,
+        code: ALTO_ACCESS_ERROR_CODES[code],
+        retryable: code === "billing-pending" || code === "billing-unavailable",
+        cause,
+      });
+    }
+  }
+  // Missing projector cursors make the fence underivable; a non-retryable code stops clients restarting into the same fault forever.
   if (Schema.is(ProjectionStateIncompleteError)(cause)) {
     return new WsRpcError({
       message: cause.message,
@@ -403,16 +538,21 @@ export function toWsRpcError(cause: unknown, fallbackMessage: string) {
   });
 }
 
-// Process-wide so a subscriber's restart chain survives its own reconnects
-// (the client id is stable across a socket reconnect), but keyed per
-// subscriber inside the tracker — see makeResnapshotEscalationTracker.
+// A bare Effect.tryPromise would replace this message with Effect's generic one; carry the directory signal across the RPC boundary.
+function toLocalPreviewGrantError(cause: unknown) {
+  if (cause instanceof LocalPreviewPathIsDirectoryError) {
+    return new WsRpcError({
+      message: cause.message,
+      code: LOCAL_PREVIEW_PATH_IS_DIRECTORY_CODE,
+      retryable: false,
+    });
+  }
+  return cause instanceof Error ? cause : new Error("Failed to create local file preview grant");
+}
+
 const resnapshotEscalationTracker = makeResnapshotEscalationTracker();
 
-// Legacy/native callers may pin a text-generation model via the model-only
-// `textGenerationModel` field. Downstream routing prefers a model selection
-// over the raw model, so the global settings selection must only be injected
-// when the caller supplied neither — injecting it alongside an explicit model
-// would silently reroute the request to the globally configured model.
+// Inject the global text-generation selection only when the caller supplied neither model field, or it overrides an explicit model.
 function resolveTextGenerationRouting(
   settings: ServerSettings,
   input: {
@@ -456,9 +596,6 @@ const failLiveUiStreamForSnapshotResync = (report: LiveUiStreamDropReport) =>
     }),
   );
 
-// Must mirror the cases of toShellStreamEvent: events rejected here are dropped
-// before the live-UI buffer so the sliding window only holds events that can
-// actually project to a shell update.
 function isShellRelevantEvent(event: OrchestrationEvent): boolean {
   return (
     event.type === "space.created" ||
@@ -473,24 +610,6 @@ function isShellRelevantEvent(event: OrchestrationEvent): boolean {
   );
 }
 
-/** Keeps the two worktree RPCs behind the same project eligibility check. */
-export function makeProjectWorktreeGuard<E1, R1, E2, R2>(dependencies: {
-  readonly canonicalizeWorkspaceRoot: (cwd: string) => Effect.Effect<string, E1, R1>;
-  readonly getActiveProjectByWorkspaceRoot: (
-    cwd: string,
-  ) => Effect.Effect<Option.Option<OrchestrationProject>, E2, R2>;
-}) {
-  return (cwd: string) =>
-    dependencies.canonicalizeWorkspaceRoot(cwd).pipe(
-      Effect.flatMap(dependencies.getActiveProjectByWorkspaceRoot),
-      Effect.flatMap((project) =>
-        Option.isSome(project) && (project.value.additionalFolders ?? []).length > 0
-          ? Effect.fail(new WsRpcError({ message: PROJECT_FOLDERS_WORKTREE_ISSUE }))
-          : Effect.void,
-      ),
-    );
-}
-
 const makeWsRpcHandlersLayer = () =>
   AdmittedWsFeatureRpcGroup.toLayer(
     Effect.gen(function* () {
@@ -499,10 +618,58 @@ const makeWsRpcHandlersLayer = () =>
       const todoService = yield* TodoService;
       const projectAgentService = yield* ProjectAgentService;
       const projectAgentRepository = yield* ProjectAgentRepository;
+      const mateService = Option.getOrUndefined(yield* Effect.serviceOption(MateService));
+      const withMates = <A>(use: (mates: MateServiceShape) => Effect.Effect<A, unknown>) =>
+        mateService
+          ? use(mateService)
+          : Effect.fail(
+              new MateServiceError({ message: MATES_UNAVAILABLE_MESSAGE, code: "unavailable" }),
+            );
+      const chatRecapService = Option.getOrUndefined(yield* Effect.serviceOption(ChatRecapService));
+      const chatRecapsUnavailable = () =>
+        new ChatRecapServiceError({
+          message: CHAT_RECAPS_UNAVAILABLE_MESSAGE,
+          code: "unavailable",
+        });
+      const withChatRecaps = <A>(
+        use: (recaps: ChatRecapServiceShape) => Effect.Effect<A, unknown>,
+      ) => (chatRecapService ? use(chatRecapService) : Effect.fail(chatRecapsUnavailable()));
       const config = yield* ServerConfig;
+      let editorLanguagesDisposed = false;
+      let editorLanguagesInstance: EditorLanguageService | null = null;
+      let editorLanguagesPromise: Promise<EditorLanguageService> | null = null;
+      const getEditorLanguages = (): Promise<EditorLanguageService> => {
+        if (editorLanguagesInstance) {
+          return Promise.resolve(editorLanguagesInstance);
+        }
+        editorLanguagesPromise ??= import("./editor/languageService").then(
+          ({ EditorLanguageService: EditorLanguageServiceCtor }) => {
+            const service = new EditorLanguageServiceCtor();
+            if (editorLanguagesDisposed) {
+              service.dispose();
+              throw new Error("Language service has been disposed.");
+            }
+            editorLanguagesInstance = service;
+            return service;
+          },
+        );
+        return editorLanguagesPromise;
+      };
+      const worktreeSetupRuns = makeWorktreeSetupRuns();
+      yield* Effect.addFinalizer(() => Effect.promise(() => worktreeSetupRuns.stopAll()));
+      const editorDebug = new EditorDebugService(config.stateDir);
+      yield* Effect.addFinalizer(() => Effect.promise(() => editorDebug.dispose()));
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          editorLanguagesDisposed = true;
+          editorLanguagesInstance?.dispose();
+          editorLanguagesInstance = null;
+        }),
+      );
       const devServerManager = yield* DevServerManager;
       const fileSystem = yield* FileSystem.FileSystem;
       const externalMcp = yield* ExternalMcpService;
+      const mcpConnectors = yield* McpConnectors;
       const git = yield* GitCore;
       const github = yield* GitHubCli;
       const gitManager = yield* GitManager;
@@ -515,25 +682,112 @@ const makeWsRpcHandlersLayer = () =>
       const path = yield* Path.Path;
       const pullRequests = yield* PullRequestService;
       const pullRequestAutoFix = yield* PullRequestAutoFixService;
+      const composerPrediction = yield* ComposerPredictionService;
       const githubInbox = yield* GitHubInboxService;
       const profileStatsQuery = yield* ProfileStatsQuery;
       const recapStatsQuery = yield* RecapStatsQuery;
+      const usageAnalyticsQuery = yield* UsageAnalyticsQuery;
       const threadSearchQuery = yield* ThreadSearchQuery;
       const projectionReadModelQuery = yield* ProjectionSnapshotQuery;
+      const lifecycleEvents = yield* ServerLifecycleEvents;
+      const runtimeStartup = yield* ServerRuntimeStartup;
+      const serverEnvironment = yield* ServerEnvironment;
+      const queuedTurnPromotions = yield* QueuedTurnPromotionRepository;
+      const automationRepository = yield* AutomationRepository;
+      const desktopUpdates = makeDesktopUpdateRpcHandlers(
+        Effect.gen(function* () {
+          const [sessions, model, queued, servers, automations] = yield* Effect.all(
+            [
+              providerService.listSessions(),
+              orchestrationEngine.getReadModel(),
+              queuedTurnPromotions.listPendingThreadIds,
+              devServerManager.list,
+              automationRepository.listRecoverableRuns({ limit: 1 }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          if (
+            model.threads.some(hasDesktopUpdateThreadWork) ||
+            queued.length > 0 ||
+            servers.servers.length > 0 ||
+            automations.length > 0
+          )
+            return true;
+          return yield* hasDesktopUpdateProviderWork(
+            sessions,
+            model.threads.map((thread) => thread.id),
+            providerService.hasLiveRuntimeTasks,
+            providerService.listRetainedSessions,
+          );
+        }),
+      );
+      const agentGateway = Option.getOrUndefined(yield* Effect.serviceOption(AgentGateway));
+      const serverSettings = yield* ServerSettingsService;
+      const prewarmDraftThread = (threadId: ThreadId, draft: ProviderPrewarmDraft | null) =>
+        Effect.gen(function* () {
+          if (draft === null) {
+            yield* providerService.releaseDraftPrewarm?.(threadId) ?? Effect.void;
+            return false;
+          }
+          if (!providerService.prewarmDraftSession) return false;
+          const [thread, project, settings] = yield* Effect.all([
+            projectionReadModelQuery.getThreadShellById(threadId),
+            projectionReadModelQuery.getProjectShellById(draft.projectId),
+            serverSettings.getSettings,
+          ]);
+          const startInput = Option.isSome(thread)
+            ? undefined
+            : draftSessionStartInput({
+                threadId,
+                draft,
+                settings,
+                project: Option.getOrUndefined(project),
+              });
+          if (startInput === undefined) {
+            yield* providerService.releaseDraftPrewarm?.(threadId) ?? Effect.void;
+            return false;
+          }
+          return yield* providerService.prewarmDraftSession(threadId, startInput);
+        });
+
+      const prewarmExistingThread = (threadId: ThreadId) =>
+        Effect.gen(function* () {
+          if (!providerService.prewarmSession) return false;
+          const thread = Option.getOrUndefined(
+            yield* projectionReadModelQuery
+              .getThreadShellById(threadId)
+              .pipe(Effect.catch(() => Effect.succeed(Option.none()))),
+          );
+          const inWorktree =
+            thread !== undefined &&
+            resolveThreadWorkspaceState({
+              envMode: thread.envMode,
+              worktreePath: thread.worktreePath,
+            }) === "worktree-ready";
+          const project = inWorktree
+            ? Option.getOrUndefined(
+                yield* projectionReadModelQuery
+                  .getProjectShellById(thread.projectId)
+                  .pipe(Effect.catch(() => Effect.succeed(Option.none()))),
+              )
+            : undefined;
+          return yield* providerService.prewarmSession({
+            threadId,
+            ...(project?.workspaceRoot ? { projectRoot: project.workspaceRoot } : {}),
+          });
+        });
+
       const providerAdapterRegistry = yield* ProviderAdapterRegistry;
       const providerDiscoveryService = yield* ProviderDiscoveryService;
       const providerHealth = yield* ProviderHealth;
       const providerService = yield* ProviderService;
-      const lifecycleEvents = yield* ServerLifecycleEvents;
-      const runtimeStartup = yield* ServerRuntimeStartup;
-      const serverEnvironment = yield* ServerEnvironment;
-      const serverSettings = yield* ServerSettingsService;
       const keepAwake = yield* KeepAwakeService;
       const terminalManager = yield* TerminalManager;
       const textGeneration = yield* TextGeneration;
       const workspaceEntries = yield* WorkspaceEntries;
       const workspaceFileSystem = yield* WorkspaceFileSystem;
       const threadDiagnostics = yield* ThreadDiagnosticsQuery;
+      const remoteSessions = yield* RemoteSessionRegistryService;
       const eventStore = yield* OrchestrationEventStore;
       const providerRuntimeEvents = yield* ProviderRuntimeEventRepository;
       const readOwnerThreadDiagnostics = makeOwnerThreadDiagnosticReader({
@@ -549,10 +803,12 @@ const makeWsRpcHandlersLayer = () =>
             ),
           ),
       });
-      // Optional so route-level tests and non-macOS builds can mount the RPC
-      // group without a device engine; the handlers below then refuse cleanly
-      // with the same unsupported-platform answer the backend would give.
       const deviceService = Option.getOrUndefined(yield* Effect.serviceOption(DeviceService));
+      // One per server: it owns the credential file, and pending sign-ins must outlive the WebSocket so a reconnecting client can finish.
+      const accountSession = createAccountSession({
+        baseDir: config.baseDir,
+        ...(config.devUrl ? { devUrl: config.devUrl } : {}),
+      });
       const computerService = Option.getOrUndefined(yield* Effect.serviceOption(ComputerService));
       const connectionSessions = yield* WsConnectionSessions;
       const computerInterests = new ComputerEventInterests(connectionSessions.onClose);
@@ -564,7 +820,7 @@ const makeWsRpcHandlersLayer = () =>
         Effect.gen(function* () {
           const settings = yield* serverSettings.getSettings;
           const routing = resolveTextGenerationRouting(settings, input);
-          yield* gitManager.runStackedAction(
+          const result = yield* gitManager.runStackedAction(
             {
               ...input,
               ...(routing.modelSelection
@@ -574,7 +830,9 @@ const makeWsRpcHandlersLayer = () =>
             },
             { actionId: input.actionId, progressReporter: { publish } },
           );
-          yield* refreshGitStatusInBackground(input.cwd);
+          yield* input.threadId !== undefined
+            ? linkGitActionPullRequestInBackground(input.threadId, input.cwd, result)
+            : refreshGitStatusInBackground(input.cwd);
         }).pipe(
           Effect.catchCause((cause) => Effect.fail(toWsRpcError(cause, "Git action failed"))),
         ),
@@ -676,24 +934,41 @@ const makeWsRpcHandlersLayer = () =>
             ),
           );
 
-      // A thread subscription can race the projector: the client subscribes the
-      // moment a create/turn RPC resolves, while the detail read model commits
-      // asynchronously behind the journal. Failing straight away with
-      // THREAD_SNAPSHOT_NOT_FOUND tears the stream down for a thread the server
-      // is actively running. Waiting here is safe because the cursor-safe
-      // stream attaches its live tap before evaluating the snapshot effect, so
-      // no event that commits during the wait is lost.
+      // The client subscribes as soon as a create RPC resolves, before the projector commits; waiting is safe as the live tap attaches first.
       const loadThreadDetailSnapshotWithBootstrapWait = (threadId: ThreadId) =>
         Effect.gen(function* () {
+          const immediate = yield* projectionReadModelQuery.getThreadDetailSnapshotById(threadId);
+          if (Option.isSome(immediate)) {
+            return immediate;
+          }
           const deadline = Date.now() + THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_TIMEOUT_MS;
+          const wake = yield* Queue.sliding<void>(1);
+          const domainEventSubscription = orchestrationEngine.subscribeDomainEvents;
+          if (domainEventSubscription) {
+            const domainEvents = yield* domainEventSubscription;
+            yield* domainEvents.pipe(
+              Stream.filter((event) => isThreadDetailEventFor(event, threadId)),
+              Stream.runForEach(() => Effect.sync(() => Queue.offerUnsafe(wake, undefined))),
+              Effect.forkScoped,
+            );
+          }
+          let pollDelayMs = THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_INITIAL_POLL_MS;
           while (true) {
+            const remainingMs = deadline - Date.now();
+            if (remainingMs <= 0) {
+              return Option.none<OrchestrationThreadDetailSnapshot>();
+            }
+            yield* Effect.sleep(Math.min(pollDelayMs, remainingMs)).pipe(
+              Effect.raceFirst(Queue.take(wake)),
+              Effect.asVoid,
+            );
             const detail = yield* projectionReadModelQuery.getThreadDetailSnapshotById(threadId);
             if (Option.isSome(detail) || Date.now() >= deadline) {
               return detail;
             }
-            yield* Effect.sleep(THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_POLL_MS);
+            pollDelayMs = Math.min(THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_MAX_POLL_MS, pollDelayMs * 2);
           }
-        });
+        }).pipe(Effect.scoped);
 
       const isGlobalGitHubCliError = (error: unknown): error is GitHubCliError =>
         error instanceof GitHubCliError &&
@@ -775,15 +1050,6 @@ const makeWsRpcHandlersLayer = () =>
           Effect.provideService(Path.Path, path),
         );
       });
-      // Fail before Git runs; a refused turn must not leave an orphaned worktree.
-      const refuseMultiFolderProjectWorktree = makeProjectWorktreeGuard({
-        canonicalizeWorkspaceRoot: canonicalizeProjectWorkspaceRoot,
-        getActiveProjectByWorkspaceRoot: projectionReadModelQuery.getActiveProjectByWorkspaceRoot,
-      });
-      // One mkdir loop shared by every container kind; the relative directory set is the
-      // only thing that varies (general chats scaffold work/outputs, Studio mirrors the
-      // Claude Outbox layout). Keeping a single implementation keeps error handling and
-      // idempotency identical across kinds.
       const prepareWorkspaceSubdirectories = Effect.fnUntraced(function* (
         workspaceRoot: string,
         relativeDirnames: readonly string[],
@@ -803,8 +1069,6 @@ const makeWsRpcHandlersLayer = () =>
       });
       const prepareChatWorkspaceRoot = (workspaceRoot: string) =>
         prepareWorkspaceSubdirectories(workspaceRoot, CHAT_WORKSPACE_SUBDIRECTORIES);
-      // Instruction files are best-effort: they steer agents toward the Outbox layout but
-      // must never fail (or retry-loop) the container create that scaffolds the folders.
       const prepareStudioWorkspaceRoot = (workspaceRoot: string) =>
         prepareWorkspaceSubdirectories(workspaceRoot, STUDIO_WORKSPACE_SUBDIRECTORIES).pipe(
           Effect.andThen(
@@ -882,7 +1146,6 @@ const makeWsRpcHandlersLayer = () =>
         projectionSnapshotQuery: projectionReadModelQuery,
         providerAdapterRegistry,
         providerService,
-        serverConfig: config,
         serverSettings,
       });
       const projectImports = makeProjectImportHandlers({
@@ -899,17 +1162,27 @@ const makeWsRpcHandlersLayer = () =>
         Effect.gen(function* () {
           const attachmentPrincipal = yield* CurrentManagedAttachmentPrincipal;
           return yield* runtimeStartup.enqueueCommand(
-            orchestrationEngine.dispatch(command, { attachmentPrincipal }),
+            orchestrationEngine.dispatch(command, {
+              attachmentPrincipal,
+              readLiveSteerTurn: (ownerThreadId) =>
+                providerService
+                  .listSessions()
+                  .pipe(
+                    Effect.map(
+                      (sessions) =>
+                        sessions.find(
+                          (session) =>
+                            session.threadId === ownerThreadId && session.status === "running",
+                        )?.activeTurnId,
+                    ),
+                  ),
+            }),
           );
         });
 
-      // Terminal-first threads are created with the generic "New terminal" placeholder.
-      // The tracker buffers per-terminal input and, once a meaningful command is submitted,
-      // surfaces a safe title used to auto-rename the thread on its first command.
       const terminalTitleTracker = new TerminalThreadTitleTracker();
       const resetTerminalTitleBuffer = (threadId: string, terminalId: string | null) =>
         Effect.sync(() => terminalTitleTracker.reset(threadId, terminalId));
-      // Terminal auto-titles are best-effort metadata and must never block or fail terminal writes.
       const maybeAutoRenameTerminalThread = Effect.fnUntraced(function* (input: {
         threadId: string;
         terminalId: string;
@@ -941,10 +1214,7 @@ const makeWsRpcHandlersLayer = () =>
         pid: number;
         port: number;
       }) {
-        const localServer =
-          (yield* Effect.promise(() => listLocalServers())).servers.find(
-            (server) => server.pid === input.pid && server.ports.includes(input.port),
-          ) ?? null;
+        const localServer = yield* Effect.promise(() => findLocalServerForStop(input));
         const result = yield* Effect.promise(() => stopLocalServer(input, localServer));
         if (localServer?.isStoppable) {
           const devServers = yield* devServerManager.list;
@@ -961,9 +1231,16 @@ const makeWsRpcHandlersLayer = () =>
         return result;
       });
 
+      const readProviderStatuses = providerHealth.getStatuses.pipe(
+        Effect.flatMap(projectProviderStatusesForWsSession),
+      );
+      const streamProviderStatuses = providerHealth.streamChanges.pipe(
+        Stream.mapEffect(projectProviderStatusesForWsSession),
+      );
+      const discoverEditors = yield* makeEditorDiscovery;
       const loadServerConfig = Effect.gen(function* () {
         const keybindingsConfig = yield* keybindings.loadConfigState;
-        const providerStatuses = yield* providerHealth.getStatuses;
+        const providerStatuses = yield* readProviderStatuses;
         return {
           cwd: config.cwd,
           homeDir: config.homeDir,
@@ -976,8 +1253,26 @@ const makeWsRpcHandlersLayer = () =>
           defaultKeybindings: DEFAULT_RESOLVED_KEYBINDINGS,
           issues: keybindingsConfig.issues,
           providers: providerStatuses,
-          availableEditors: resolveAvailableEditors(),
+          availableEditors: yield* discoverEditors.pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("editor discovery failed", { cause }).pipe(Effect.as([])),
+            ),
+          ),
+          designCanvas: designCanvasAccess(),
+          artifacts: { ...artifactAccess(), canManage: yield* hasArtifactDevice },
         };
+      });
+
+      const previewThreadWorkspace = Effect.fnUntraced(function* (threadId: ThreadId) {
+        const thread = yield* projectionReadModelQuery.getThreadShellById(threadId);
+        if (Option.isNone(thread)) {
+          return yield* new WsRpcError({ message: "Preview thread was not found." });
+        }
+        const project = yield* projectionReadModelQuery.getProjectShellById(thread.value.projectId);
+        return resolveThreadWorkspaceCwd({
+          thread: thread.value,
+          projects: Option.isSome(project) ? [project.value] : [],
+        });
       });
 
       const refreshGitStatusAfter = <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) =>
@@ -993,6 +1288,41 @@ const makeWsRpcHandlersLayer = () =>
           Effect.forkDetach,
           Effect.asVoid,
         );
+
+      const linkGitActionPullRequestInBackground = (
+        threadId: ThreadId,
+        cwd: string,
+        result: GitRunStackedActionResult,
+      ) => {
+        const dispatchLink = (
+          pullRequest: OrchestrationThreadPullRequest,
+          source: "created" | "user",
+        ) =>
+          orchestrationEngine.dispatch({
+            type: "thread.pull-request.link",
+            commandId: CommandId.makeUnsafe(`server:git-action-pr:${crypto.randomUUID()}`),
+            threadId,
+            pullRequest,
+            source,
+          });
+        return Effect.gen(function* () {
+          const created = pullRequestFromGitActionResult(result);
+          if (created) yield* dispatchLink(created, "created");
+          const status = yield* gitStatusBroadcaster.refreshStatus(cwd);
+          if (!created && result.push.status === "pushed" && status.pr?.state === "open") {
+            yield* dispatchLink(status.pr, "user");
+          }
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("git action pull request link failed", {
+              threadId,
+              cause: Cause.pretty(cause),
+            }),
+          ),
+          Effect.forkDetach,
+          Effect.asVoid,
+        );
+      };
 
       const validateArchiveWorktreeRemoval = (input: GitRemoveWorktreeInput) =>
         Effect.gen(function* () {
@@ -1031,8 +1361,7 @@ const makeWsRpcHandlersLayer = () =>
               new WsRpcError({ message: "Archive cleanup only removes managed worktrees." }),
             );
           }
-          // A detached HEAD may contain commits with no branch reference. Do
-          // not silently make those commits unreachable through auto-cleanup.
+          // A detached HEAD may hold commits with no branch reference; auto-cleanup would silently make them unreachable.
           const branchContext = yield* git.readBranchContext(input.path);
           if (!branchContext.isRepo || branchContext.branch === null) {
             return yield* Effect.fail(
@@ -1051,8 +1380,7 @@ const makeWsRpcHandlersLayer = () =>
               new WsRpcError({ message: "Another task still refers to this worktree." }),
             );
           }
-          // Archive's terminal reactor is asynchronous. Close only sessions
-          // opened before this archive event, preserving a newer restored one.
+          // Archive's terminal reactor is asynchronous; close only sessions opened before this archive event to preserve a newer restored one.
           yield* terminalManager.closeSessionsOpenedAtOrBefore({
             threadId,
             openedAtOrBefore: archiveEvent.payload.archivedAt,
@@ -1073,8 +1401,6 @@ const makeWsRpcHandlersLayer = () =>
         snapshotQuery: projectionReadModelQuery,
         git,
       }).pipe(
-        // A retention failure must not present as an empty inventory: fall back
-        // to a plain scan so listing callers still see the real worktrees.
         Effect.catchCause((cause) =>
           Effect.logWarning("managed worktree retention failed", {
             cause: String(cause),
@@ -1097,87 +1423,172 @@ const makeWsRpcHandlersLayer = () =>
         ),
       );
 
-      const toShellStreamEvent = (
-        event: OrchestrationEvent,
-      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never> => {
-        switch (event.type) {
-          case "space.created":
-          case "space.meta-updated":
-            return projectionReadModelQuery.getSpaceShellById(event.payload.spaceId).pipe(
-              Effect.map((space) =>
-                Option.map(space, (nextSpace) => ({
-                  kind: "space-upserted" as const,
-                  sequence: event.sequence,
-                  space: nextSpace,
-                })),
-              ),
-              Effect.catch(() => Effect.succeed(Option.none())),
-            );
-          case "space.order-updated":
-            return Effect.succeed(
-              Option.some({
-                kind: "space-order-updated" as const,
-                sequence: event.sequence,
-                orderedSpaceIds: event.payload.orderedSpaceIds,
-              }),
-            );
-          case "space.deleted":
-            return Effect.succeed(
-              Option.some({
-                kind: "space-removed" as const,
-                sequence: event.sequence,
-                spaceId: event.payload.spaceId,
-                updatedAt: event.payload.deletedAt,
-              }),
-            );
-          case "project.created":
-          case "project.meta-updated":
-            return projectionReadModelQuery.getProjectShellById(event.payload.projectId).pipe(
-              Effect.map((project) =>
-                Option.map(project, (nextProject) => ({
-                  kind: "project-upserted" as const,
-                  sequence: event.sequence,
-                  project: nextProject,
-                })),
-              ),
-              Effect.catch(() => Effect.succeed(Option.none())),
-            );
-          case "project.deleted":
-            return Effect.succeed(
-              Option.some({
-                kind: "project-removed" as const,
-                sequence: event.sequence,
-                projectId: event.payload.projectId,
-              }),
-            );
-          case "thread.deleted":
-            return Effect.succeed(
-              Option.some({
-                kind: "thread-removed" as const,
-                sequence: event.sequence,
-                threadId: event.payload.threadId,
-              }),
-            );
-          default:
-            if (event.aggregateKind !== "thread") return Effect.succeed(Option.none());
-            return projectionReadModelQuery
-              .getThreadShellById(ThreadId.makeUnsafe(String(event.aggregateId)))
-              .pipe(
-                Effect.map((thread) =>
-                  Option.map(thread, (nextThread) => ({
-                    kind: "thread-upserted" as const,
-                    sequence: event.sequence,
-                    thread: nextThread,
-                  })),
-                ),
-                Effect.catch(() => Effect.succeed(Option.none())),
-              );
-        }
-      };
-
       const rpcEffect = <A, E, R>(effect: Effect.Effect<A, E, R>, fallbackMessage: string) =>
         effect.pipe(Effect.mapError((cause) => toWsRpcError(cause, fallbackMessage)));
+      const canvasRpcHandlers = makeCanvasRpcHandlers({
+        stateDir: config.stateDir,
+        projectExists: projectExistsFrom(projectionReadModelQuery.getProjectShellById),
+        guardEventStream: (clientId, stream) =>
+          streamAdmission.guard(
+            clientId,
+            { key: "canvas.events" },
+            bufferLiveUiStream(stream, {
+              label: "canvas.events",
+              capacity: 256,
+              onDroppedEvents: failLiveUiStreamForSnapshotResync,
+            }),
+          ),
+        toRpcError: toWsRpcError,
+      });
 
+      const accountRpcHandlers = makeAccountRpcHandlers({
+        accountSession,
+        openBrowser: (url) => open.openBrowser(url),
+      });
+      const hostConnectionRegistry = yield* HostConnectionRegistryService;
+      const hostTrust = yield* RemoteHostTrustRepository;
+      const deviceTrust = yield* RemoteDeviceTrustRepository;
+      const authControlPlane = yield* AuthControlPlane;
+      const readRemoteAccountBinding = async () => {
+        const credentials = await readAccountCredentials(
+          accountStateDirectory(config.baseDir, config.devUrl),
+        );
+        if (!credentials?.userId) return undefined;
+        const local = await Effect.runPromise(serverEnvironment.getDescriptor);
+        return {
+          controllerEnvironmentId: local.environmentId,
+          accountAuthority: accountApiIssuer(credentials.accountUrl),
+          userId: credentials.userId,
+          organizationId: credentials.organizationId,
+        };
+      };
+      const sshHosts = makeSshHostRuntime({
+        config,
+        desktopVersion: serverVersion,
+        readBinding: readRemoteAccountBinding,
+        remoteEntitlement: () => accountSession.remoteEntitlement(),
+      });
+      const threadHandoff = makeRemoteThreadHandoffHandlers({
+        environment: serverEnvironment,
+        registry: hostConnectionRegistry,
+        projection: projectionReadModelQuery,
+        receipts: yield* OrchestrationCommandReceiptRepository,
+        discovery: providerDiscoveryService,
+        settings: serverSettings,
+        fileSystem,
+        git,
+        stateDir: config.stateDir,
+        worktreesDir: config.worktreesDir,
+        awaitReady: runtimeStartup.awaitCommandReady,
+        readAccountBinding: readRemoteAccountBinding,
+        isPairedHost: async (environmentId, hostId) => {
+          if (sshHosts.isSshHost(hostId)) {
+            return (await sshHosts.listPaired()).some(
+              (pairing) => pairing.hostId === hostId && pairing.environmentId === environmentId,
+            );
+          }
+          const binding = await readRemoteAccountBinding();
+          if (!binding) return false;
+          const row = await Effect.runPromise(hostTrust.get(binding, environmentId));
+          return Boolean(row?.pairedAt && row.hostId === hostId);
+        },
+        dispatch: dispatchOrchestrationCommand,
+      });
+      const hostConnections = makeHostConnectionsPort({
+        accountSession,
+        registry: hostConnectionRegistry,
+        sshHosts,
+        sshExecutionScope: async (environmentId) => {
+          const binding = await readRemoteAccountBinding();
+          return binding
+            ? {
+                environmentId,
+                channel: remotePairingChannel(),
+                accountAuthority: binding.accountAuthority,
+                userId: binding.userId,
+                organizationId: binding.organizationId,
+              }
+            : undefined;
+        },
+        setDesired: async (hostId, desired) => {
+          const binding = await readRemoteAccountBinding();
+          if (binding) await Effect.runPromise(hostTrust.setDesired(binding, hostId, desired));
+        },
+        listPaired: async () => {
+          const binding = await readRemoteAccountBinding();
+          if (!binding) return [];
+          return (await Effect.runPromise(hostTrust.listPaired(binding))).map(
+            ({ hostId, environmentId }) => ({ hostId, environmentId }),
+          );
+        },
+        listDesired: async () => {
+          const binding = await readRemoteAccountBinding();
+          if (!binding) return [];
+          return (await Effect.runPromise(hostTrust.listDesired(binding))).map(
+            ({ hostId, environmentId, label }) => ({ hostId, environmentId, label }),
+          );
+        },
+        readTrust: async (host) => {
+          const credentials = await readAccountCredentials(
+            accountStateDirectory(config.baseDir, config.devUrl),
+          );
+          if (!credentials?.userId) return undefined;
+          const local = await Effect.runPromise(serverEnvironment.getDescriptor);
+          const trusted = await Effect.runPromise(
+            hostTrust.get(
+              {
+                controllerEnvironmentId: local.environmentId,
+                accountAuthority: accountApiIssuer(credentials.accountUrl),
+                userId: credentials.userId,
+                organizationId: credentials.organizationId,
+              },
+              host.environmentId,
+            ),
+          );
+          return trusted?.pairedAt && trusted.hostId === host.id
+            ? {
+                ...trusted,
+                executionScope: {
+                  environmentId: trusted.environmentId,
+                  channel: trusted.channel,
+                  accountAuthority: accountApiIssuer(credentials.accountUrl),
+                  userId: credentials.userId,
+                  organizationId: credentials.organizationId,
+                },
+              }
+            : undefined;
+        },
+      });
+      if (!remoteConnectionsUnavailableReason(config.stateDir)) {
+        const stopConnections = superviseHostConnections(hostConnections, hostConnectionRegistry);
+        yield* Effect.addFinalizer(() => Effect.sync(stopConnections));
+        yield* runtimeStartup.awaitCommandReady.pipe(
+          Effect.andThen(
+            threadHandoff.reapWorkspace.pipe(
+              Effect.ignore,
+              Effect.repeat(Schedule.spaced("10 minutes")),
+            ),
+          ),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+      }
+      const hostsRpcHandlers = makeHostsRpcHandlers({
+        remoteAccess: makeRemoteAccessManagement({
+          config,
+          environment: serverEnvironment,
+          control: authControlPlane,
+          devices: deviceTrust,
+          hosts: hostTrust,
+          account: accountSession,
+          connections: hostConnectionRegistry,
+          sshHosts,
+        }),
+        accountSession,
+        remoteSessions,
+        hostConnections,
+        sshHosts,
+      });
       const tasksEnabled = isServerBetaFeatureEnabled("tasks");
       const tasksUnavailableError = () =>
         new WsRpcError({
@@ -1187,6 +1598,7 @@ const makeWsRpcHandlersLayer = () =>
         });
       const whenTasksEnabled = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         tasksEnabled ? effect : Effect.fail(tasksUnavailableError());
+      const inlineVisualsEnabled = isServerBetaFeatureEnabled(INLINE_VISUALS_BETA_FEATURE);
 
       const toProjectProvisionRpcError = (cause: unknown) =>
         cause instanceof GitHubProjectProvisioningError
@@ -1212,11 +1624,6 @@ const makeWsRpcHandlersLayer = () =>
             ),
           );
 
-      // Resolves the caller's library root while enforcing the same
-      // group-container gate ProjectAgentService applies: the project must
-      // exist and be a group/studio container. The coordinator config is
-      // optional — the library works before setup and honors `libraryPath`
-      // overrides when configured.
       const resolveGroupLibrary = (projectId: ProjectId) =>
         Effect.gen(function* () {
           if (!isServerGroupsEnabled()) {
@@ -1266,8 +1673,7 @@ const makeWsRpcHandlersLayer = () =>
           };
         });
 
-      // Push is detached from the request (still serialized on the library
-      // root): a dead or credential-prompting remote must not stall writes.
+      // Push is detached from the request so a dead or credential-prompting remote cannot stall writes.
       const pushGroupLibraryInBackground = (
         root: string,
         agentConfig: {
@@ -1287,21 +1693,51 @@ const makeWsRpcHandlersLayer = () =>
           ),
         );
 
-      const requireOwner = Effect.gen(function* () {
-        yield* requireWsOwnerSession;
-        if (!isLoopbackHost(config.host) || config.publicUrl !== undefined) {
-          return yield* Effect.fail(
-            new WsRpcError({
-              message: "External MCP management is available only on a loopback-only instance.",
-            }),
-          );
-        }
+      const requireLoopbackOwner = (message: string) =>
+        Effect.gen(function* () {
+          yield* requireWsOwnerSession;
+          if (!isLoopbackHost(config.host) || config.publicUrl !== undefined) {
+            return yield* Effect.fail(new WsRpcError({ message }));
+          }
+        });
+      const requireOwner = requireLoopbackOwner(
+        "External MCP management is available only on a loopback-only instance.",
+      );
+      const mcpConnectorRpcHandlers = makeMcpConnectorRpcHandlers({
+        connectors: mcpConnectors,
+        loopbackOnly: isLoopbackHost(config.host) && config.publicUrl === undefined,
+        toRpcError: toWsRpcError,
       });
 
       return AdmittedWsFeatureRpcGroup.of({
+        [WS_METHODS.remoteThreadHandoff]: (request) =>
+          rpcEffect(threadHandoff.handoff(request), "Conversation handoff failed."),
+        [WS_METHODS.remoteThreadHandoffExport]: (request) =>
+          rpcEffect(threadHandoff.exportToPeer(request), "Conversation handoff export failed."),
+        [WS_METHODS.remoteThreadHandoffReceive]: (request) =>
+          rpcEffect(threadHandoff.receiveFromPeer(request), "Conversation handoff import failed."),
+        [WS_METHODS.remoteThreadHandoffWorkspace]: (request) =>
+          rpcEffect(threadHandoff.workspaceFromPeer(request), "Workspace handoff failed."),
+        [WS_METHODS.agentGatewayCall]: (call) =>
+          rpcEffect(
+            Effect.gen(function* () {
+              const principal = yield* CurrentManagedAttachmentPrincipal;
+              if (!agentGateway?.handleRemoteTool)
+                return yield* Effect.fail(
+                  new WsRpcError({ message: "Remote agent tools require an updated server." }),
+                );
+              const result = yield* agentGateway.handleRemoteTool(call, principal.ownerId);
+              return yield* Schema.decodeUnknownEffect(RemoteAgentResult)(result);
+            }),
+            "Remote agent tool failed",
+          ),
         [ORCHESTRATION_WS_METHODS.settleTurnDispatch]: ({ command }) =>
           rpcEffect(
             Effect.gen(function* () {
+              if (command.commandId.startsWith(REMOTE_THREAD_HANDOFF_COMMAND_PREFIX))
+                return yield* new WsRpcError({
+                  message: "This command ID is reserved by the server.",
+                });
               const { command: normalizedCommand } = yield* normalizeDispatchCommand({ command });
               const attachmentPrincipal = yield* CurrentManagedAttachmentPrincipal;
               return yield* runtimeStartup
@@ -1323,23 +1759,58 @@ const makeWsRpcHandlersLayer = () =>
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
           rpcEffect(
             Effect.gen(function* () {
-              // Groups is Beta-only: Stable refuses to create or re-kind a group.
+              // Only the authenticated receiver may assign cross-computer provenance or receipts.
+              if (
+                command.commandId.startsWith(REMOTE_THREAD_HANDOFF_COMMAND_PREFIX) ||
+                (command.type === "thread.meta.update" &&
+                  command.handoff?.sourceEnvironmentId !== undefined)
+              )
+                return yield* new WsRpcError({
+                  message:
+                    "Cross-computer handoff metadata and command IDs are reserved by the server.",
+                });
+              if (
+                command.commandId.startsWith("mates:") ||
+                (command.type === "thread.turn.start" &&
+                  command.message.messageId.startsWith("mates:")) ||
+                (command.type === "thread.activity.append" &&
+                  command.activity.id.startsWith("mates:"))
+              ) {
+                return yield* new WsRpcError({
+                  message: "Mates command, message, and activity IDs are reserved by the server.",
+                });
+              }
+              const principal = yield* CurrentManagedAttachmentPrincipal;
+              if (
+                principal.ownerId.startsWith("remote-device:") &&
+                (("enableComputerControl" in command && command.enableComputerControl) ||
+                  ("computerControlMode" in command &&
+                    command.computerControlMode &&
+                    command.computerControlMode !== "off") ||
+                  (command.type === "thread.turn.start" &&
+                    parseComputerInvocation(command.message.text)) ||
+                  (command.type === "thread.message.edit-and-resend" &&
+                    parseComputerInvocation(command.text)))
+              ) {
+                return yield* Effect.fail(new WsRpcError({ message: REMOTE_NATIVE_UNAVAILABLE }));
+              }
               if (!isServerGroupsEnabled() && isGroupProjectCommand(command)) {
                 return yield* Effect.fail(new WsRpcError({ message: GROUPS_BETA_ONLY_MESSAGE }));
               }
               const { command: normalizedCommand, prepareWorkspaceRoot } =
-                yield* normalizeDispatchCommand({ command });
-              // A paused/archived group's coordinator must not run turns —
-              // the picker filters them out, but the server enforces it.
-              if (normalizedCommand.type === "thread.turn.start") {
+                yield* normalizeDispatchCommand({
+                  command: withoutRemoteResumeComputerGrant(command, principal.ownerId),
+                });
+              if (
+                normalizedCommand.type === "thread.turn.start" ||
+                normalizedCommand.type === "thread.turn.resume"
+              ) {
                 yield* projectAgentService.assertGroupCoordinatorTurnAllowed({
                   threadId: normalizedCommand.threadId,
                 });
               }
               const result = yield* dispatchOrchestrationCommand(normalizedCommand);
-              // Only scaffold managed workspace-root subdirectories (Inbox/Outbox/work/outputs)
-              // AFTER the decider has accepted the command. A rejected dispatch (e.g. a
-              // cross-kind workspace-root ownership conflict) must never mutate the filesystem.
+              // Scaffold managed workspace subdirectories only after the decider accepts the command; a rejected dispatch must not touch disk.
               if (prepareWorkspaceRoot) {
                 yield* prepareWorkspaceRoot;
               }
@@ -1354,6 +1825,16 @@ const makeWsRpcHandlersLayer = () =>
           rpcEffect(importThread(input), "Failed to import thread"),
         [ORCHESTRATION_WS_METHODS.listProjectImports]: (input) =>
           rpcEffect(projectImports.listProjectImports(input), "Failed to find local projects"),
+        [ORCHESTRATION_WS_METHODS.listProjectImportThreads]: (input) =>
+          rpcEffect(
+            projectImports.listProjectImportThreads(input),
+            "Failed to list project conversations",
+          ),
+        [ORCHESTRATION_WS_METHODS.findProjectImportSessions]: (input) =>
+          rpcEffect(
+            projectImports.findProjectImportSessions(input),
+            "Failed to find local conversations",
+          ),
         [ORCHESTRATION_WS_METHODS.loadProjectImportHistory]: (input) =>
           rpcEffect(
             projectImports.loadProjectImportHistory(input),
@@ -1373,7 +1854,10 @@ const makeWsRpcHandlersLayer = () =>
           ),
         [ORCHESTRATION_WS_METHODS.getShellSnapshot]: () =>
           rpcEffect(
-            projectionReadModelQuery.getShellSnapshot(),
+            projectionReadModelQuery.getShellSnapshot({
+              verifyEmptyThreads: true,
+              includeLatestReplyPreview: true,
+            }),
             "Failed to load orchestration shell snapshot",
           ),
         [ORCHESTRATION_WS_METHODS.getThreadDetailSnapshot]: (input) =>
@@ -1394,6 +1878,73 @@ const makeWsRpcHandlersLayer = () =>
             checkpointDiffQuery.getFullThreadDiff(input),
             "Failed to load full thread diff",
           ),
+        [ORCHESTRATION_WS_METHODS.artifact]: (input) =>
+          artifactDeviceAllowed(input.scope).pipe(
+            Effect.flatMap((allowed) => (allowed ? Effect.void : requireOwnerRole)),
+            Effect.flatMap(() =>
+              input.action === "convert"
+                ? rpcEffect(
+                    convertLocalWebsite(
+                      makeVisualInputs(
+                        config.attachmentsDir,
+                        orchestrationEngine,
+                        projectionReadModelQuery,
+                      ),
+                      input,
+                    ),
+                    "Unable to make an artifact from this website.",
+                  )
+                : Effect.tryPromise({
+                    try: () =>
+                      handleArtifactRequest(input, config.attachmentsDir, accountSession, () =>
+                        Effect.runPromise(
+                          projectionReadModelQuery.listThreadWebsiteActivities(
+                            input.threadId,
+                            inlineVisualActivityId(input.revision),
+                          ),
+                        ),
+                      ),
+                    catch: (cause) =>
+                      cause instanceof WsRpcError
+                        ? cause
+                        : new WsRpcError({
+                            message: "Unable to load or share this artifact.",
+                            retryable: false,
+                          }),
+                  }),
+            ),
+          ),
+        [ORCHESTRATION_WS_METHODS.getInlineVisual]: (input) =>
+          inlineVisualsEnabled
+            ? rpcEffect(
+                Effect.tryPromise(() =>
+                  readInlineVisual({
+                    attachmentsDir: config.attachmentsDir,
+                    threadId: input.threadId,
+                    visualId: input.visualId,
+                  }),
+                ),
+                "Failed to load visual",
+              ).pipe(
+                Effect.flatMap((html) =>
+                  html === null
+                    ? Effect.fail(
+                        new WsRpcError({
+                          message: "This visual is no longer available.",
+                          code: "inline-visual-missing",
+                          retryable: false,
+                        }),
+                      )
+                    : Effect.succeed({ visualId: input.visualId, html }),
+                ),
+              )
+            : Effect.fail(
+                new WsRpcError({
+                  message: "Inline visuals are unavailable on this server.",
+                  code: "inline-visuals-unavailable",
+                  retryable: false,
+                }),
+              ),
         [ORCHESTRATION_WS_METHODS.replayEvents]: (input) => {
           const fromSequenceExclusive = clamp(input.fromSequenceExclusive, {
             maximum: Number.MAX_SAFE_INTEGER,
@@ -1423,18 +1974,21 @@ const makeWsRpcHandlersLayer = () =>
             "Failed to load provider delivery blockers",
           ),
         [ORCHESTRATION_WS_METHODS.prepareQuitResume]: (input) =>
-          rpcEffect(
-            // Gated as a whole (not just its dispatches) so the record can never be
-            // written while startup is still claiming the previous quit's record.
-            runtimeStartup.enqueueCommand(
-              prepareQuitResume({
-                request: input,
-                recordPath: config.quitResumeStatePath,
-                getReadModel: orchestrationEngine.getReadModel,
-                dispatch: dispatchOrchestrationCommand,
-              }),
+          requireWsOwnerSession.pipe(
+            Effect.andThen(() =>
+              rpcEffect(
+                // Gated as a whole, not just its dispatches, so the record is never written while startup still claims the previous quit's record.
+                runtimeStartup.enqueueCommand(
+                  prepareQuitResume({
+                    request: input,
+                    recordPath: config.quitResumeStatePath,
+                    getReadModel: orchestrationEngine.getReadModel,
+                    dispatch: dispatchOrchestrationCommand,
+                  }),
+                ),
+                "Failed to prepare chats for resume after quit",
+              ),
             ),
-            "Failed to prepare chats for resume after quit",
           ),
         [ORCHESTRATION_WS_METHODS.reconcileProviderDelivery]: (input) =>
           rpcEffect(
@@ -1460,17 +2014,30 @@ const makeWsRpcHandlersLayer = () =>
             }),
             "Failed to reconcile provider delivery",
           ),
-        [ORCHESTRATION_WS_METHODS.subscribeShell]: (_, { clientId }) =>
-          streamAdmission.guard(
+        [ORCHESTRATION_WS_METHODS.subscribeShell]: (input, { clientId }) => {
+          const projectShellItem = makeShellStreamProjector(
+            projectionReadModelQuery,
+            input.compact === true,
+          );
+          return streamAdmission.guard(
             clientId,
             { key: "orchestration.shell" },
             makeCursorSafeSnapshotLiveStream({
-              // Keyed per subscriber: concurrent clients hitting the same
-              // stale fence are independent first offenses, not one chain.
               resnapshotEscalation: {
                 streamKey: `${clientId}:orchestration.shell`,
                 tracker: resnapshotEscalationTracker,
               },
+              resumeFromSequence: input.afterSequence,
+              batchReplay: input.batchReplay,
+              emitEmptyBatchReplay: input.batchReplay === true,
+              validateReplaySuffix: (cursor, limit) =>
+                eventStore
+                  .hasCompleteShellReplaySuffix(cursor, limit)
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      toWsRpcError(cause, "Failed to verify shell replay"),
+                    ),
+                  ),
               subscribeLive: orchestrationEngine.subscribeDomainEvents.pipe(
                 Effect.map((stream) => stream.pipe(Stream.filter(isShellRelevantEvent))),
               ),
@@ -1479,7 +2046,7 @@ const makeWsRpcHandlersLayer = () =>
                 onDroppedEvents: () => Effect.void,
               },
               snapshot: projectionReadModelQuery
-                .getShellSnapshot()
+                .getShellSnapshot({ includeLatestReplyPreview: true })
                 .pipe(
                   Effect.mapError((cause) => toWsRpcError(cause, "Failed to load shell snapshot")),
                 ),
@@ -1495,54 +2062,53 @@ const makeWsRpcHandlersLayer = () =>
                     ),
                   ),
             }).pipe(
-              Stream.mapEffect((item) =>
-                item.kind === "snapshot"
-                  ? Effect.succeed(
-                      Option.some<OrchestrationShellStreamItem>({
-                        kind: "snapshot",
-                        snapshot: item.snapshot,
-                      }),
-                    )
-                  : item.kind === "event"
-                    ? toShellStreamEvent(item.event)
-                    : // The shell stream never opts into batched replay.
-                      Effect.succeed(Option.none<OrchestrationShellStreamItem>()),
+              // Preserve Effect chunk batching so bursts of shell events share one RPC Chunk + Ack.
+              Stream.mapArrayEffect((items) =>
+                Effect.forEach(items, projectShellItem).pipe(
+                  Effect.map(
+                    (resolved) =>
+                      resolved as Arr.NonEmptyReadonlyArray<
+                        Option.Option<OrchestrationShellWireStreamItem>
+                      >,
+                  ),
+                ),
               ),
-              Stream.flatMap((item) =>
-                Option.isSome(item) ? Stream.succeed(item.value) : Stream.empty,
-              ),
+              Stream.filter(Option.isSome),
+              Stream.map((entry) => entry.value),
             ),
-          ),
+          );
+        },
         [ORCHESTRATION_WS_METHODS.unsubscribeShell]: () => Effect.void,
-        [ORCHESTRATION_WS_METHODS.subscribeThread]: (input, { clientId }) =>
-          streamAdmission.guard(
+        [ORCHESTRATION_WS_METHODS.subscribeThread]: (input, { clientId }) => {
+          const compactEncoder =
+            input.compact === true ? createCompactThreadStreamEncoder(input.threadId) : null;
+          return streamAdmission.guard(
             clientId,
             {
               key: `orchestration.thread:${input.threadId}`,
               threadId: input.threadId,
             },
             makeCursorSafeSnapshotLiveStream({
-              // Keyed per subscriber: concurrent clients hitting the same
-              // stale fence are independent first offenses, not one chain.
               resnapshotEscalation: {
                 streamKey: `${clientId}:orchestration.thread:${input.threadId}`,
                 tracker: resnapshotEscalationTracker,
               },
-              // Cursor resume: a client holding cached detail replays only the
-              // gap. Out-of-range cursors (negative or overflowing gap) fall
-              // back to the snapshot inside the stream factory.
               resumeFromSequence: input.afterSequence,
-              // Opted-in clients get the whole gap as one item and apply it in a
-              // single store update, so a stale cached turn does not replay its
-              // intermediate states on screen.
+              resumeReplayFits: (sequenceExclusive, throughSequenceInclusive, limit) =>
+                eventStore
+                  .canReplayThreadEventsInRange({
+                    threadId: input.threadId,
+                    sequenceExclusive,
+                    throughSequenceInclusive,
+                    limit,
+                  })
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      toWsRpcError(cause, "Failed to verify thread replay range"),
+                    ),
+                  ),
               batchReplay: input.batchReplay,
-              // A hard-purged thread leaves no rows to replay while the journal
-              // head stays above the cursor, so the gap check alone would
-              // accept the resume and stream nothing. Falling through to the
-              // snapshot path surfaces THREAD_SNAPSHOT_NOT_FOUND instead.
-              // The shell read shares the detail loader's active-thread
-              // predicate but skips hydrating and validating the transcript,
-              // which the resume path would discard for a boolean anyway.
+              // A hard-purged thread leaves nothing to replay above the cursor, so verify it exists and else fall through to the snapshot path.
               resumeSubjectExists: projectionReadModelQuery.getThreadShellById(input.threadId).pipe(
                 Effect.map(Option.isSome),
                 Effect.mapError((cause) =>
@@ -1563,6 +2129,25 @@ const makeWsRpcHandlersLayer = () =>
                 label: "orchestration.thread-detail",
                 onDroppedEvents: (report) => recordThreadStreamOverflow(input.threadId, report),
               },
+              ...(input.progressiveSnapshot === true &&
+              input.afterSequence === undefined &&
+              projectionReadModelQuery.getThreadDetailPreviewById
+                ? {
+                    preview: projectionReadModelQuery
+                      .getThreadDetailPreviewById(input.threadId)
+                      .pipe(
+                        Effect.map(
+                          Option.map((detail) => ({
+                            detail: Option.some(detail),
+                            snapshotSequence: detail.snapshotSequence,
+                          })),
+                        ),
+                        Effect.mapError((cause) =>
+                          toWsRpcError(cause, "Failed to load thread preview snapshot"),
+                        ),
+                      ),
+                  }
+                : {}),
               snapshot: loadThreadDetailSnapshotWithBootstrapWait(input.threadId).pipe(
                 Effect.flatMap(
                   Option.match({
@@ -1600,37 +2185,49 @@ const makeWsRpcHandlersLayer = () =>
                     ),
                   ),
             }).pipe(
-              Stream.flatMap((item) => {
-                if (item.kind === "event") {
-                  return Stream.succeed<OrchestrationThreadStreamItem>({
-                    kind: "event",
-                    event: item.event,
-                  });
-                }
-                if (item.kind === "replay") {
-                  return Stream.succeed<OrchestrationThreadStreamItem>({
-                    kind: "replay",
-                    events: item.events,
-                  });
-                }
-                // A silently empty snapshot would leave the client waiting forever
-                // for thread history; fail identifiably so it can surface the state.
-                return Option.isSome(item.snapshot.detail)
-                  ? Stream.succeed<OrchestrationThreadStreamItem>({
-                      kind: "snapshot",
-                      snapshot: item.snapshot.detail.value,
-                    })
-                  : Stream.fail(
+              // Map whole batches: each RPC chunk waits for a client ACK, so one-event chunks capped streamed replies at one event per round trip.
+              Stream.mapArrayEffect((items) =>
+                items.some(
+                  (item) => item.kind === "snapshot" && Option.isNone(item.snapshot.detail),
+                )
+                  ? Effect.fail(
                       new WsRpcError({
                         message: `Thread detail snapshot not found for thread ${input.threadId}.`,
                         code: "THREAD_SNAPSHOT_NOT_FOUND",
                         retryable: false,
                       }),
-                    );
-              }),
+                    )
+                  : Effect.succeed(
+                      Arr.map(items, (item): OrchestrationThreadWireStreamItem => {
+                        let decoded: OrchestrationThreadStreamItem;
+                        switch (item.kind) {
+                          case "event":
+                            decoded = { kind: "event", event: item.event };
+                            break;
+                          case "replay":
+                            decoded = { kind: "replay", events: item.events };
+                            break;
+                          case "preview":
+                            decoded = {
+                              kind: "preview",
+                              snapshot: Option.getOrThrow(item.snapshot.detail),
+                            };
+                            break;
+                          case "snapshot":
+                            decoded = {
+                              kind: "snapshot",
+                              snapshot: Option.getOrThrow(item.snapshot.detail),
+                            };
+                            break;
+                        }
+                        return compactEncoder ? compactEncoder.encode(decoded) : decoded;
+                      }),
+                    ),
+              ),
               trackSidechatVisibility(input.threadId),
             ),
-          ),
+          );
+        },
         [ORCHESTRATION_WS_METHODS.unsubscribeThread]: () => Effect.void,
         [WS_METHODS.subscribeOrchestrationDomainEvents]: (_, { clientId }) =>
           streamAdmission.guard(
@@ -1665,7 +2262,17 @@ const makeWsRpcHandlersLayer = () =>
         [WS_METHODS.projectsSearchLocalEntries]: (input) =>
           rpcEffect(workspaceEntries.searchLocal(input), "Failed to search local entries"),
         [WS_METHODS.projectsReadFile]: (input) =>
-          rpcEffect(workspaceFileSystem.readFile(input), "Failed to read workspace file"),
+          workspaceFileSystem.readFile(input).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof WorkspacePathIsDirectoryError
+                ? new WsRpcError({
+                    message: cause.message,
+                    code: WORKSPACE_PATH_IS_DIRECTORY_CODE,
+                    retryable: false,
+                  })
+                : toWsRpcError(cause, "Failed to read workspace file"),
+            ),
+          ),
         [WS_METHODS.projectsSubscribeFileChange]: (input, { clientId }) =>
           streamAdmission.guard(
             clientId,
@@ -1701,9 +2308,42 @@ const makeWsRpcHandlersLayer = () =>
             })),
             "Failed to resolve file reference outside the workspace",
           ),
+        [WS_METHODS.projectsResolveEntry]: (input) =>
+          rpcEffect(workspaceEntries.resolveEntry(input), "Failed to resolve workspace entry"),
         [WS_METHODS.projectsCreateLocalFilePreviewGrant]: (input) =>
           rpcEffect(
-            Effect.promise(() => createLocalPreviewGrant({ requestedPath: input.path })),
+            Effect.gen(function* () {
+              if (path.isAbsolute(input.path)) {
+                return yield* Effect.tryPromise({
+                  try: () => createLocalPreviewGrant({ requestedPath: input.path }),
+                  catch: toLocalPreviewGrantError,
+                });
+              }
+              let workspaceCwd = input.cwd;
+              if (input.threadId !== undefined) {
+                workspaceCwd = yield* previewThreadWorkspace(input.threadId);
+              }
+              if (!workspaceCwd) {
+                return yield* new WsRpcError({
+                  message: "Relative local files need a workspace or thread.",
+                });
+              }
+              const cwd = yield* canonicalizeProjectWorkspaceRoot(workspaceCwd);
+              const worktreeRoots = yield* listLocalPreviewWorktreeRoots({
+                cwd,
+                requestedPaths: [input.path],
+              }).pipe(Effect.provideService(GitCore, git));
+              return yield* Effect.tryPromise({
+                try: () =>
+                  createLocalPreviewGrant({
+                    requestedPath: input.path,
+                    cwd,
+                    homeDir: config.homeDir,
+                    worktreeRoots,
+                  }),
+                catch: toLocalPreviewGrantError,
+              });
+            }),
             "Failed to create local file preview grant",
           ),
         [WS_METHODS.projectsInspectPdf]: (input) =>
@@ -1715,6 +2355,69 @@ const makeWsRpcHandlersLayer = () =>
               }),
             ),
             "Failed to inspect PDF",
+          ),
+        [WS_METHODS.editorDebugStart]: (input, { clientId }) =>
+          requireNativeEditor.pipe(
+            Effect.andThen(() => requireWsOwnerSession),
+            Effect.andThen(() => canonicalizeProjectWorkspaceRoot(input.cwd)),
+            Effect.andThen((cwd) =>
+              rpcEffect(
+                Effect.tryPromise({
+                  try: (signal) => editorDebug.start(String(clientId), { ...input, cwd }, signal),
+                  catch: (cause) =>
+                    cause instanceof Error ? cause : new Error("Debug launch failed."),
+                }),
+                "Debug launch failed",
+              ),
+            ),
+          ),
+        [WS_METHODS.editorDebugAction]: (input, { clientId }) =>
+          requireNativeEditor.pipe(
+            Effect.andThen(() => requireWsOwnerSession),
+            Effect.andThen(() =>
+              rpcEffect(
+                Effect.tryPromise({
+                  try: () => editorDebug.action(String(clientId), input),
+                  catch: (cause) =>
+                    cause instanceof Error ? cause : new Error("Debug command failed."),
+                }),
+                "Debug command failed",
+              ),
+            ),
+          ),
+        [WS_METHODS.editorDebugPoll]: (input, { clientId }) =>
+          requireNativeEditor.pipe(
+            Effect.andThen(() => requireWsOwnerSession),
+            Effect.andThen(() =>
+              rpcEffect(
+                Effect.try({
+                  try: () => editorDebug.poll(String(clientId), input.sessionId, input.after),
+                  catch: (cause) =>
+                    cause instanceof Error ? cause : new Error("Debug session is unavailable."),
+                }),
+                "Debug session is unavailable",
+              ),
+            ),
+          ),
+        [WS_METHODS.editorIntelligence]: (input, { clientId }) =>
+          requireNativeEditor.pipe(
+            Effect.andThen(() => requireWsOwnerSession),
+            Effect.andThen(() => canonicalizeProjectWorkspaceRoot(input.cwd)),
+            Effect.andThen((cwd) =>
+              rpcEffect(
+                Effect.tryPromise({
+                  try: async (signal) =>
+                    (await getEditorLanguages()).request(
+                      String(clientId),
+                      { ...input, cwd },
+                      signal,
+                    ),
+                  catch: (cause) =>
+                    cause instanceof Error ? cause : new Error("Language service failed."),
+                }),
+                "Language service failed",
+              ),
+            ),
           ),
         [WS_METHODS.projectsWriteFile]: (input) =>
           workspaceFileSystem.writeFile(input).pipe(
@@ -1801,9 +2504,6 @@ const makeWsRpcHandlersLayer = () =>
                   const existingProjectId = yield* findRegisteredProjectId(
                     normalizedCommand.workspaceRoot,
                   );
-                  // Re-adding an existing checkout opens the existing project as-is. In
-                  // particular, it must not silently move that project between Spaces;
-                  // newProjectSpaceId applies only when project.create runs below.
                   const registration = existingProjectId
                     ? { projectId: existingProjectId, created: false }
                     : yield* dispatchOrchestrationCommand(normalizedCommand).pipe(
@@ -1818,8 +2518,7 @@ const makeWsRpcHandlersLayer = () =>
                           ),
                         ),
                       );
-                  // This assignment is synchronous, so a pending interruption cannot run
-                  // recovery between a successful dispatch and recording that fact.
+                  // This assignment is synchronous, so a pending interruption cannot run recovery between a successful dispatch and recording it.
                   registrationCommitted = true;
                   if (registration.created && prepareWorkspaceRoot) {
                     yield* prepareWorkspaceRoot;
@@ -1841,9 +2540,7 @@ const makeWsRpcHandlersLayer = () =>
                         fileSystem.rename(workspaceRoot, recoveryPath),
                     }),
                   ),
-                  // Promotion and registration form one critical section. If the client cancels
-                  // after cloning, finish registration first so its workspace is never moved out
-                  // from under a committed project. Recovery must share the same guarantee.
+                  // Promotion and registration are one critical section: cancelling after clone must not move a workspace from under a committed project.
                   Effect.uninterruptible,
                 );
 
@@ -1865,17 +2562,9 @@ const makeWsRpcHandlersLayer = () =>
         [WS_METHODS.studioListThreadOutputs]: (input) =>
           rpcEffect(
             Effect.gen(function* () {
-              // Self-heal the container folder tree: an accepted create whose deferred scaffold
-              // failed (crash, transient FS error) must not leave the workspace without its Outbox
-              // forever. mkdir -p is idempotent and cheap, and this endpoint only fires while
-              // a group/studio chat's environment panel is actually open. Failures degrade to the
-              // empty-list behavior.
               yield* prepareStudioWorkspaceRoot(config.studioWorkspaceRoot).pipe(
                 Effect.catch(() => Effect.void),
               );
-              // Checkpoints cover Git workspaces; file-change activities preserve the same
-              // attribution in the default non-Git container root. Unknown/non-container ids
-              // stay empty.
               const context = yield* projectionReadModelQuery.getThreadCheckpointContext(
                 input.threadId,
                 { includeFileChangeActivityPayloads: true },
@@ -1911,6 +2600,8 @@ const makeWsRpcHandlersLayer = () =>
             }),
             "Failed to list studio thread outputs",
           ),
+        [WS_METHODS.filesystemCreateFolder]: (input) =>
+          rpcEffect(workspaceEntries.createFolder(input), "Failed to create folder"),
         [WS_METHODS.filesystemBrowse]: (input) =>
           rpcEffect(workspaceEntries.browse(input), "Failed to browse filesystem"),
         [WS_METHODS.shellOpenInEditor]: (input) =>
@@ -1960,13 +2651,11 @@ const makeWsRpcHandlersLayer = () =>
             "Failed to pull branch",
           ),
         [WS_METHODS.gitRunStackedAction]: runGitAction,
-        // Summary lookups gate cache misses inside GitHubCli so fresh badge data stays available.
         [WS_METHODS.gitResolvePullRequest]: (input) =>
           rpcEffect(
             gitManager.resolvePullRequest(input, { background: true }),
             "Failed to resolve pull request",
           ),
-        // Uncached snapshot polling shares the inbox read queue and rate-limit pause.
         [WS_METHODS.gitPullRequestSnapshot]: (input) =>
           rpcEffect(
             github.withRead(gitManager.pullRequestSnapshot(input)),
@@ -1991,9 +2680,39 @@ const makeWsRpcHandlersLayer = () =>
         [WS_METHODS.pullRequestsDiff]: (input) =>
           pullRequestsEffect(pullRequests.diff(input), "Failed to load pull request diff"),
         [WS_METHODS.pullRequestsAction]: (input) =>
-          pullRequestsEffect(pullRequests.action(input), "Pull request action failed"),
+          pullRequestsEffect(
+            pullRequests.action(input).pipe(
+              Effect.tap((result) => {
+                const threadId = input.threadId;
+                if (input.action !== "reopen" || !threadId) return Effect.void;
+                return Effect.gen(function* () {
+                  const thread = Option.getOrUndefined(
+                    yield* projectionReadModelQuery.getThreadShellById(threadId),
+                  );
+                  if (!thread || thread.projectId !== result.projectId) return;
+                  yield* refreshReopenedThreadPullRequest({
+                    thread,
+                    repository: result.repository,
+                    number: result.number,
+                    dispatch: orchestrationEngine.dispatch,
+                  });
+                }).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("reopened pull request link refresh failed", {
+                      threadId,
+                      cause: Cause.pretty(cause),
+                    }),
+                  ),
+                  Effect.uninterruptible,
+                );
+              }),
+            ),
+            "Pull request action failed",
+          ),
         [WS_METHODS.pullRequestsComment]: (input) =>
           pullRequestsEffect(pullRequests.comment(input), "Could not post the comment"),
+        [WS_METHODS.pullRequestsEditTitle]: (input) =>
+          pullRequestsEffect(pullRequests.editTitle(input), "Could not rename the pull request"),
         [WS_METHODS.pullRequestsSetPinned]: (input) =>
           rpcEffect(pullRequests.setPinned(input), "Failed to update pull request pin"),
         [WS_METHODS.pullRequestsGetAutoFix]: (input) =>
@@ -2006,51 +2725,19 @@ const makeWsRpcHandlersLayer = () =>
           rpcEffect(git.listRecentCommits(input), "Failed to list recent commits"),
         [WS_METHODS.gitCreateWorktree]: (input) =>
           rpcEffect(
-            refuseMultiFolderProjectWorktree(input.cwd).pipe(
-              Effect.andThen(
-                refreshGitStatusAfter(
-                  input.cwd,
-                  git.withMutation(input.cwd, git.createWorktree(input)),
-                ),
-              ),
-            ),
+            git
+              .withMutation(input.cwd, git.createWorktree(input))
+              .pipe(Effect.tap(() => refreshGitStatusInBackground(input.cwd))),
             "Failed to create worktree",
           ),
         [WS_METHODS.gitCreateDetachedWorktree]: (input) =>
-          bufferLiveUiStream(
-            Stream.callback<GitWorktreeSetupProgressEvent, WsRpcError>((queue) => {
-              const progressId = input.progressId ?? null;
-              return refuseMultiFolderProjectWorktree(input.cwd)
-                .pipe(
-                  Effect.andThen(
-                    refreshGitStatusAfter(
-                      input.cwd,
-                      git.withMutation(
-                        input.cwd,
-                        git.createDetachedWorktree(input, {
-                          onPhase: (phase) =>
-                            Queue.offer(queue, { kind: "phase_started", progressId, phase }).pipe(
-                              Effect.asVoid,
-                            ),
-                        }),
-                      ),
-                    ),
-                  ),
-                )
-                .pipe(
-                  Effect.matchCauseEffect({
-                    onFailure: (cause) =>
-                      Queue.fail(queue, toWsRpcError(cause, "Failed to create detached worktree")),
-                    onSuccess: (result) =>
-                      Queue.offer(queue, { kind: "completed", progressId, result }).pipe(
-                        Effect.andThen(Queue.end(queue)),
-                        Effect.asVoid,
-                      ),
-                  }),
-                );
-            }),
-            { label: "git.create-detached-worktree" },
-          ),
+          makeDetachedWorktreeSetupStream({
+            progressId: input.progressId ?? null,
+            create: (onPhase, armRollback) =>
+              createDetachedWorktreeForSetup(git, input, onPhase, armRollback),
+            refreshStatusInBackground: refreshGitStatusInBackground(input.cwd),
+            toError: (cause) => toWsRpcError(cause, "Failed to create detached worktree"),
+          }),
         [WS_METHODS.gitRemoveWorktree]: (input) =>
           rpcEffect(
             refreshGitStatusAfter(
@@ -2058,6 +2745,7 @@ const makeWsRpcHandlersLayer = () =>
               git.withMutation(
                 input.cwd,
                 validateArchiveWorktreeRemoval(input).pipe(
+                  Effect.andThen(Effect.promise(() => worktreeSetupRuns.stop(input.path))),
                   Effect.andThen(
                     git.removeWorktree(
                       input.archiveCleanup
@@ -2065,8 +2753,6 @@ const makeWsRpcHandlersLayer = () =>
                         : input,
                     ),
                   ),
-                  // Automatic archive cleanup preserves recovery data; an
-                  // explicit removal discards snapshots and empty directories.
                   Effect.tap(() =>
                     isManagedWorktreePathCanonical({
                       worktreesDir: config.worktreesDir,
@@ -2093,6 +2779,34 @@ const makeWsRpcHandlersLayer = () =>
               ),
             ),
             "Failed to remove worktree",
+          ),
+        [WS_METHODS.gitRunWorktreeSetup]: (input) =>
+          rpcEffect(
+            Effect.gen(function* () {
+              const project = yield* projectionReadModelQuery.getProjectShellById(input.projectId);
+              if (Option.isNone(project)) {
+                return yield* new WsRpcError({ message: "Project was not found." });
+              }
+              const { workspaceRoot, scripts } = project.value;
+              const isLinkedWorktree = yield* isLinkedWorktreeOf(
+                workspaceRoot,
+                input.worktreePath,
+              ).pipe(Effect.provideService(GitCore, git));
+              if (!isLinkedWorktree) {
+                return yield* new WsRpcError({
+                  message: "Setup actions only run in the project's own worktrees.",
+                });
+              }
+              // No abort signal: the run outlives a caller that disconnects. Removing the worktree stops it.
+              return yield* Effect.promise(() =>
+                worktreeSetupRuns.run({
+                  scripts,
+                  projectRoot: workspaceRoot,
+                  worktreePath: input.worktreePath,
+                }),
+              );
+            }),
+            "Failed to run the worktree setup action",
           ),
         [WS_METHODS.gitCreateBranch]: (input) =>
           rpcEffect(
@@ -2227,8 +2941,6 @@ const makeWsRpcHandlersLayer = () =>
             "Failed to close terminal",
           ),
         [WS_METHODS.subscribeTerminalEvents]: (_, { clientId }) =>
-          // Terminal output is an ordered byte stream with renderer ACK accounting.
-          // Keep this lossless: dropping chunks would create holes until reattach.
           streamAdmission.guard(
             clientId,
             { key: "terminal.events" },
@@ -2248,16 +2960,31 @@ const makeWsRpcHandlersLayer = () =>
           rpcEffect(loadServerConfig, "Failed to load server config"),
         [WS_METHODS.serverGetEnvironment]: () =>
           rpcEffect(serverEnvironment.getDescriptor, "Failed to load server environment"),
+        [WS_METHODS.serverDesktopUpdateStatus]: () => desktopUpdates.status,
+        [WS_METHODS.serverDesktopUpdate]: (input) => desktopUpdates.action(input),
         [WS_METHODS.serverGetSettings]: () =>
           rpcEffect(serverSettings.getSettingsView, "Failed to load server settings"),
         [WS_METHODS.serverUpdateSettings]: (input) =>
-          rpcEffect(serverSettings.updateSettingsView(input), "Failed to update server settings"),
+          rpcEffect(
+            (input.legacyProviders === undefined && input.legacyProviderInstances === undefined
+              ? Effect.void
+              : requireWsOwnerSession
+            ).pipe(Effect.andThen(serverSettings.updateSettingsView(input))),
+            "Failed to update server settings",
+          ),
         [WS_METHODS.serverRefreshProviders]: () =>
           rpcEffect(
-            providerHealth.refresh.pipe(Effect.map((providers) => ({ providers }))),
+            providerHealth.refresh.pipe(
+              Effect.flatMap(projectProviderStatusesForWsSession),
+              Effect.map((providers) => ({ providers })),
+            ),
             "Failed to refresh providers",
           ),
-        [WS_METHODS.serverUpdateProvider]: (input) => providerHealth.updateProvider(input),
+        [WS_METHODS.serverUpdateProvider]: (input) =>
+          providerHealth.updateProvider(input).pipe(
+            Effect.flatMap(({ providers }) => projectProviderStatusesForWsSession(providers)),
+            Effect.map((providers) => ({ providers })),
+          ),
         [WS_METHODS.serverListExternalMcpIntegrations]: () =>
           rpcEffect(
             requireOwner.pipe(Effect.andThen(externalMcp.listIntegrations())),
@@ -2267,11 +2994,6 @@ const makeWsRpcHandlersLayer = () =>
           rpcEffect(
             requireOwner.pipe(Effect.andThen(externalMcp.createIntegration(input))),
             "Failed to create external MCP integration",
-          ),
-        [WS_METHODS.serverUpdateExternalMcpIntegration]: (input) =>
-          rpcEffect(
-            requireOwner.pipe(Effect.andThen(externalMcp.updateIntegration(input))),
-            "Failed to update external MCP integration",
           ),
         [WS_METHODS.serverRevokeExternalMcpIntegration]: (input) =>
           rpcEffect(
@@ -2286,10 +3008,28 @@ const makeWsRpcHandlersLayer = () =>
             requireOwner.pipe(Effect.andThen(externalMcp.refreshPairing(input))),
             "Failed to refresh external MCP pairing",
           ),
+        ...mcpConnectorRpcHandlers,
         [WS_METHODS.serverListWorktrees]: () =>
           rpcEffect(
             pruneManagedWorktrees.pipe(Effect.map((worktrees) => ({ worktrees }))),
             "Failed to list managed worktrees",
+          ),
+        [WS_METHODS.serverPreviewWebsite]: (input) =>
+          rpcEffect(
+            Effect.gen(function* () {
+              const cwd = yield* previewThreadWorkspace(input.threadId);
+              if (!cwd)
+                return yield* new WsRpcError({ message: "This chat has no preview workspace." });
+              return yield* Effect.tryPromise({
+                try: (signal) => previewWebsite(cwd, input.resource, signal),
+                catch: () =>
+                  new WsRpcError({
+                    message: "This development server is unavailable for this chat.",
+                    retryable: false,
+                  }),
+              });
+            }),
+            "Unable to preview website",
           ),
         [WS_METHODS.serverListLocalServers]: () =>
           rpcEffect(
@@ -2307,6 +3047,15 @@ const makeWsRpcHandlersLayer = () =>
           ),
         [WS_METHODS.statsGetRecap]: (input) =>
           rpcEffect(recapStatsQuery.getRecap(input), "Failed to load the recap"),
+        [WS_METHODS.statsGetUsageAnalytics]: (input) =>
+          requireUsageAnalyticsAccess(input.scope).pipe(
+            Effect.andThen(() =>
+              rpcEffect(
+                usageAnalyticsQuery.getUsageAnalytics(input),
+                "Failed to load usage analytics",
+              ),
+            ),
+          ),
         [WS_METHODS.serverGetProviderUsageSnapshot]: (input) =>
           rpcEffect(getProviderUsageSnapshot(input), "Failed to load provider usage"),
         [WS_METHODS.serverListProviderUsage]: (input) =>
@@ -2442,6 +3191,8 @@ const makeWsRpcHandlersLayer = () =>
             }),
             "Failed to generate thread recap",
           ),
+        [WS_METHODS.serverGenerateComposerPrediction]: (input) =>
+          rpcEffect(composerPrediction.generate(input), "Failed to generate a composer suggestion"),
         [WS_METHODS.serverGenerateAutomationIntent]: (input) =>
           rpcEffect(
             Effect.gen(function* () {
@@ -2507,20 +3258,34 @@ const makeWsRpcHandlersLayer = () =>
               ),
             ),
           ),
-        [WS_METHODS.subscribeServerConfig]: (_, { clientId }) =>
+        [WS_METHODS.subscribeServerConfig]: (input, { clientId }) =>
           streamAdmission.guard(
             clientId,
             { key: "server.config" },
             Stream.concat(
-              Stream.fromEffect(
-                loadServerConfig.pipe(
-                  Effect.map(
-                    (config): ServerConfigStreamEvent => ({
-                      type: "snapshot" as const,
-                      config,
-                    }),
+              Stream.concat(
+                Stream.fromEffect(
+                  loadServerConfig.pipe(
+                    Effect.map(
+                      (config): ServerConfigStreamEvent => ({
+                        type: "snapshot" as const,
+                        config,
+                      }),
+                    ),
                   ),
                 ),
+                input.includeInitialSettings === true
+                  ? Stream.fromEffect(
+                      serverSettings.getSettingsView.pipe(
+                        Effect.map(
+                          (settings): ServerConfigStreamEvent => ({
+                            type: "settingsUpdated" as const,
+                            payload: { settings },
+                          }),
+                        ),
+                      ),
+                    )
+                  : Stream.empty,
               ),
               Stream.merge(
                 bufferLiveUiStream(keybindings.streamChanges, {
@@ -2533,7 +3298,7 @@ const makeWsRpcHandlersLayer = () =>
                   })),
                 ),
                 Stream.merge(
-                  bufferLiveUiStream(providerHealth.streamChanges, {
+                  bufferLiveUiStream(streamProviderStatuses, {
                     label: "server.provider-statuses",
                     onDroppedEvents: failLiveUiStreamForSnapshotResync,
                   }).pipe(
@@ -2542,14 +3307,34 @@ const makeWsRpcHandlersLayer = () =>
                       payload: { providers },
                     })),
                   ),
-                  bufferLiveUiStream(serverSettings.streamViews, {
-                    label: "server.settings",
-                    onDroppedEvents: failLiveUiStreamForSnapshotResync,
-                  }).pipe(
-                    Stream.map((settings) => ({
-                      type: "settingsUpdated" as const,
-                      payload: { settings },
-                    })),
+                  Stream.merge(
+                    bufferLiveUiStream(serverSettings.streamViews, {
+                      label: "server.settings",
+                      onDroppedEvents: failLiveUiStreamForSnapshotResync,
+                    }).pipe(
+                      Stream.map((settings) => ({
+                        type: "settingsUpdated" as const,
+                        payload: { settings },
+                      })),
+                    ),
+                    Stream.callback<ServerConfigStreamEvent>((queue) =>
+                      Effect.gen(function* () {
+                        const unwatch = onProEntitlementChange(() => {
+                          Effect.runFork(
+                            Queue.offer(queue, {
+                              type: "configUpdated",
+                              payload: {
+                                issues: [],
+                                providers: [],
+                                designCanvas: designCanvasAccess(),
+                                artifacts: artifactAccess(),
+                              },
+                            }).pipe(Effect.asVoid),
+                          );
+                        });
+                        yield* Effect.addFinalizer(() => Effect.sync(unwatch));
+                      }),
+                    ),
                   ),
                 ),
               ),
@@ -2561,9 +3346,9 @@ const makeWsRpcHandlersLayer = () =>
             { key: "server.provider-statuses" },
             Stream.concat(
               Stream.fromEffect(
-                providerHealth.getStatuses.pipe(Effect.map((providers) => ({ providers }))),
+                readProviderStatuses.pipe(Effect.map((providers) => ({ providers }))),
               ),
-              bufferLiveUiStream(providerHealth.streamChanges, {
+              bufferLiveUiStream(streamProviderStatuses, {
                 label: "server.provider-statuses",
                 onDroppedEvents: failLiveUiStreamForSnapshotResync,
               }).pipe(Stream.map((providers) => ({ providers }))),
@@ -2609,6 +3394,14 @@ const makeWsRpcHandlersLayer = () =>
           ),
         [WS_METHODS.providerCompactThread]: (input) =>
           rpcEffect(providerService.compactThread(input), "Failed to compact thread"),
+        [WS_METHODS.providerPrewarmThread]: (input) =>
+          rpcEffect(
+            (input.draft === undefined
+              ? prewarmExistingThread(input.threadId)
+              : prewarmDraftThread(input.threadId, input.draft)
+            ).pipe(Effect.map((started) => ({ started }))),
+            "Failed to prewarm the thread's provider",
+          ),
         [WS_METHODS.providerListCommands]: (input) =>
           rpcEffect(providerDiscoveryService.listCommands(input), "Failed to list commands"),
         [WS_METHODS.providerListSkills]: (input) =>
@@ -2638,6 +3431,8 @@ const makeWsRpcHandlersLayer = () =>
           rpcEffect(providerDiscoveryService.listModels(input), "Failed to list models"),
         [WS_METHODS.providerListAgents]: (input) =>
           rpcEffect(providerDiscoveryService.listAgents(input), "Failed to list agents"),
+        ...accountRpcHandlers,
+        ...hostsRpcHandlers,
         [WS_METHODS.automationList]: (input) =>
           rpcEffect(automationService.list(input), "Failed to list automations"),
         [WS_METHODS.automationGetMemory]: ({ automationId }) =>
@@ -2663,7 +3458,9 @@ const makeWsRpcHandlersLayer = () =>
           ),
         [WS_METHODS.projectAgentGetOverview]: (input) =>
           rpcEffect(
-            projectAgentService.getOverview(input, { kind: "user" }),
+            projectAgentService
+              .getOverview(input, { kind: "user" })
+              .pipe(Effect.flatMap(withHubPausePermission)),
             "Failed to load project overview",
           ),
         [WS_METHODS.projectAgentListSummaries]: (input) =>
@@ -2672,8 +3469,6 @@ const makeWsRpcHandlersLayer = () =>
             "Failed to list project agents",
           ),
         [WS_METHODS.projectAgentConfigure]: (input) =>
-          // Library fields move real directories and remotes; only the owner
-          // session may change them. Other configure fields stay user-level.
           (input.libraryPath !== undefined ||
           input.libraryRemoteUrl !== undefined ||
           input.libraryPushOnChange !== undefined
@@ -2701,7 +3496,9 @@ const makeWsRpcHandlersLayer = () =>
           requireWsOwnerSession.pipe(
             Effect.andThen(
               rpcEffect(
-                projectAgentService.pauseGroup(input, { kind: "user" }),
+                projectAgentService
+                  .pauseGroup(input, { kind: "user" })
+                  .pipe(Effect.flatMap(withHubPausePermission)),
                 "Failed to pause hub",
               ),
             ),
@@ -2710,7 +3507,9 @@ const makeWsRpcHandlersLayer = () =>
           requireWsOwnerSession.pipe(
             Effect.andThen(
               rpcEffect(
-                projectAgentService.resumeGroup(input, { kind: "user" }),
+                projectAgentService
+                  .resumeGroup(input, { kind: "user" })
+                  .pipe(Effect.flatMap(withHubPausePermission)),
                 "Failed to resume hub",
               ),
             ),
@@ -2847,16 +3646,18 @@ const makeWsRpcHandlersLayer = () =>
               input.projectId,
               Effect.gen(function* () {
                 const { root, libraryIsManaged } = yield* resolveGroupLibrary(input.projectId);
-                const entries = yield* withLibraryQueue(
+                const page = yield* withLibraryQueue(
                   root,
                   Effect.gen(function* () {
                     yield* ensureLibraryRepo(git, root, input.projectId, {
                       isManaged: libraryIsManaged,
                     });
-                    return yield* listLibraryEntries(root, input.relativePath);
+                    if (input.query)
+                      return yield* searchLibraryEntries(root, { ...input, query: input.query });
+                    return { entries: yield* listLibraryEntries(root, input.relativePath) };
                   }),
                 );
-                return { root, entries };
+                return { root, ...page };
               }),
             ),
             "Failed to list the hub library",
@@ -3046,6 +3847,152 @@ const makeWsRpcHandlersLayer = () =>
               .streamEvents(input)
               .pipe(Stream.mapError((cause) => toWsRpcError(cause, "Project event stream failed"))),
           ),
+        [WS_METHODS.matesList]: () =>
+          rpcEffect(
+            withMates((mates) => mates.snapshot()),
+            "Failed to load mates",
+          ),
+        [WS_METHODS.matesEnsureMain]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.ensureMain(input)),
+            "Failed to set up Mates",
+          ),
+        [WS_METHODS.matesCreate]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.create(input)),
+            "Failed to create the mate",
+          ),
+        [WS_METHODS.matesUpdate]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.update(input)),
+            "Failed to update the mate",
+          ),
+        [WS_METHODS.matesRemove]: (input) =>
+          requireWsOwnerSession.pipe(
+            Effect.andThen(
+              rpcEffect(
+                withMates((mates) => mates.remove(input)),
+                "Failed to remove the mate",
+              ),
+            ),
+          ),
+        [WS_METHODS.matesUpdateSettings]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.updateSettings(input)),
+            "Failed to save Mates settings",
+          ),
+        [WS_METHODS.matesCardAction]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.cardAction(input)),
+            "Failed to answer the card",
+          ),
+        [WS_METHODS.matesSuggest]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.suggest(input)),
+            "Failed to suggest mates",
+          ),
+        [WS_METHODS.matesCancelDelegation]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.cancelDelegation(input)),
+            "Failed to stop the delegation",
+          ),
+        [WS_METHODS.matesMergeProof]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.mergeProof(input)),
+            "Failed to check the merge proof",
+          ),
+        [WS_METHODS.matesMerge]: (input) =>
+          requireWsOwnerSession.pipe(
+            Effect.andThen(
+              rpcEffect(
+                withMates((mates) => mates.merge(input)),
+                "Failed to merge",
+              ),
+            ),
+          ),
+        [WS_METHODS.matesUpdateBranch]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.updateBranch(input)),
+            "Failed to update the branch",
+          ),
+        [WS_METHODS.matesApplyLocal]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.applyLocal(input)),
+            "Failed to apply the task locally",
+          ),
+        [WS_METHODS.matesStopAll]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.stopAll(input)),
+            "Failed to stop the mates",
+          ),
+        [WS_METHODS.matesReact]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.react(input)),
+            "Failed to save the reaction",
+          ),
+        [WS_METHODS.matesMarkRead]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.markRead(input)),
+            "Failed to update the read mark",
+          ),
+        [WS_METHODS.matesAddRule]: (input) =>
+          requireWsOwnerSession.pipe(
+            Effect.andThen(
+              rpcEffect(
+                withMates((mates) => mates.addRule(input)),
+                "Failed to add the rule",
+              ),
+            ),
+          ),
+        [WS_METHODS.matesRemoveRule]: (input) =>
+          rpcEffect(
+            withMates((mates) => mates.removeRule(input)),
+            "Failed to remove the rule",
+          ),
+        [WS_METHODS.subscribeMatesEvents]: (_, { clientId }) =>
+          mateService
+            ? streamAdmission.guard(
+                clientId,
+                { key: "mates.events" },
+                mateService
+                  .streamEvents()
+                  .pipe(
+                    Stream.mapError((cause) => toWsRpcError(cause, "Mates event stream failed")),
+                  ),
+              )
+            : Stream.fail(
+                toWsRpcError(
+                  new MateServiceError({ message: MATES_UNAVAILABLE_MESSAGE, code: "unavailable" }),
+                  MATES_UNAVAILABLE_MESSAGE,
+                ),
+              ),
+        [WS_METHODS.inboxRecapsList]: (input) =>
+          rpcEffect(
+            withChatRecaps((recaps) => recaps.list(input)),
+            "Failed to list the chat recaps",
+          ),
+        [WS_METHODS.inboxRecapsMarkRead]: (input) =>
+          rpcEffect(
+            withChatRecaps((recaps) => recaps.markRead(input)),
+            "Failed to mark the recaps read",
+          ),
+        [WS_METHODS.inboxRecapsMarkAllRead]: () =>
+          rpcEffect(
+            withChatRecaps((recaps) => recaps.markAllRead()),
+            "Failed to mark the recaps read",
+          ),
+        [WS_METHODS.subscribeInboxRecapsEvents]: (_, { clientId }) =>
+          chatRecapService
+            ? streamAdmission.guard(
+                clientId,
+                { key: "inbox.recaps.events" },
+                chatRecapService
+                  .streamEvents()
+                  .pipe(
+                    Stream.mapError((cause) => toWsRpcError(cause, "Chat recap stream failed")),
+                  ),
+              )
+            : Stream.fail(toWsRpcError(chatRecapsUnavailable(), CHAT_RECAPS_UNAVAILABLE_MESSAGE)),
         [WS_METHODS.subscribeAutomationEvents]: (_, { clientId }) =>
           streamAdmission.guard(
             clientId,
@@ -3066,7 +4013,7 @@ const makeWsRpcHandlersLayer = () =>
               Stream.mapError((cause) => toWsRpcError(cause, "Automation event stream failed")),
             ),
           ),
-        // Keep refusal handling for hosts that do not offer Tasks.
+        ...canvasRpcHandlers,
         [WS_METHODS.todoList]: () =>
           whenTasksEnabled(rpcEffect(todoService.list(), "Failed to list tasks")),
         [WS_METHODS.todoCreate]: (input) =>
@@ -3075,6 +4022,17 @@ const makeWsRpcHandlersLayer = () =>
           whenTasksEnabled(rpcEffect(todoService.update(input), "Failed to update task")),
         [WS_METHODS.todoDelete]: (input) =>
           whenTasksEnabled(rpcEffect(todoService.delete(input), "Failed to delete task")),
+        [WS_METHODS.secretRequestAnswer]: (input) =>
+          Effect.tryPromise({
+            try: (signal) => secretRequestGate.answer(input, signal),
+            catch: (cause) =>
+              new WsRpcError({
+                message:
+                  cause instanceof SecretRequestError
+                    ? cause.message
+                    : "Could not deliver the secret.",
+              }),
+          }),
         [WS_METHODS.subscribeTodoEvents]: (_, { clientId }) =>
           tasksEnabled
             ? streamAdmission.guard(
@@ -3091,24 +4049,7 @@ const makeWsRpcHandlersLayer = () =>
           streamAdmission.guard(
             clientId,
             { key: "device.events" },
-            // Device pushes are lossy by design: thread state is a versioned
-            // full snapshot, so a client that falls behind converges on the
-            // next one rather than needing every intermediate state.
-            //
-            // `Stream.never`, not `Stream.empty`, where no device engine can
-            // run. This is an infinite subscription, and the client treats one
-            // that completes as a zombie socket: it forces a full reconnect to
-            // recover it, and an empty stream completes instantly, so the pair
-            // loops. That churn restarts every other subscription with it,
-            // which is how unrelated RPCs began missing their replies on Linux
-            // CI. Staying open and silent is what "no events will ever arrive"
-            // actually means.
-            //
-            // Gated on `supported`, not just on the service existing: the layer
-            // is provided on every platform so callers need not branch on null,
-            // and off darwin it resolves to a service whose backend reports
-            // unsupported-platform. `makeWsDeviceHandlers` already branches the
-            // same way.
+            // Use Stream.never, not empty: the client treats a completed subscription as a zombie socket and reconnects in a loop.
             deviceService?.supported !== true
               ? Stream.never
               : bufferLiveUiStream(
@@ -3154,8 +4095,6 @@ const makeWsRpcHandlersLayer = () =>
                           Effect.runFork(Queue.offer(queue, event).pipe(Effect.asVoid));
                         },
                       );
-                      // Socket cleanup owns interests; a stream retry only
-                      // replaces its listener and must retain every live view.
                       yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
                     }),
                   ),
@@ -3170,10 +4109,16 @@ export const makeWsRpcLayer = () =>
   Layer.merge(makeWsRpcHandlersLayer(), wsRequestAdmissionMiddlewareLayer);
 
 const makeRpcWebSocketHttpEffect = Effect.gen(function* () {
-  // Keep handler-owned jobs alive for the HTTP server lifetime. Effect.provide
-  // with a Layer would close its build scope as soon as this constructor returns.
+  // Keep handler-owned jobs alive for the HTTP server lifetime; Effect.provide with a Layer closes its build scope when this returns.
   const handlers = yield* Layer.buildWithScope(
-    makeWsRpcLayer().pipe(Layer.provideMerge(RpcSerialization.layerJson)),
+    makeWsRpcLayer().pipe(
+      Layer.provideMerge(
+        Layer.succeed(
+          RpcSerialization.RpcSerialization,
+          withoutWsConnectionSessionHeaders(RpcSerialization.json),
+        ),
+      ),
+    ),
     yield* Effect.scope,
   );
   return yield* RpcServer.toHttpEffectWebsocket(AdmittedWsFeatureRpcGroup, {
@@ -3182,9 +4127,7 @@ const makeRpcWebSocketHttpEffect = Effect.gen(function* () {
       "rpc.transport": "websocket",
       "rpc.system": "effect-rpc",
     },
-    // JSON keeps the wire format symmetric with any web build. A serialization
-    // mismatch on this single multiplexed socket is a hard connect failure, and the
-    // desktop/dev setup routinely runs server and web on independently-built copies.
+    // JSON keeps the wire format symmetric with any web build; a serialization mismatch on this multiplexed socket is a hard failure.
   }).pipe(Effect.provide(handlers));
 });
 
@@ -3225,30 +4168,45 @@ export function authenticateRpcWebSocketUpgrade(input: {
   readonly config: Pick<ServerConfigShape, "authToken" | "host" | "publicUrl">;
   readonly legacyToken: string | null;
   readonly request: AuthRequest;
+  readonly sessionCookieName: string;
   readonly serverAuth: Pick<ServerAuthShape, "authenticateWebSocketUpgrade">;
+  readonly remoteSessions: RemoteSessionRegistry;
 }): Effect.Effect<AuthenticatedSession | null, AuthError> {
-  if (
-    !requiresWebSocketAuthentication(input.config) ||
-    (isLoopbackHost(input.config.host) &&
-      !input.config.publicUrl &&
-      input.legacyToken === input.config.authToken)
-  ) {
-    return Effect.succeed(null);
-  }
-  return input.serverAuth.authenticateWebSocketUpgrade(input.request);
+  const explicitCredential =
+    input.request.url?.searchParams.has("wsToken") ||
+    input.request.headers.authorization ||
+    Boolean(input.request.cookies[input.sessionCookieName]);
+  const route = (remoteBillingEnforced: boolean): "local" | "authenticate" => {
+    if (remoteBillingEnforced && isTrustedLocalServerToken(input.config, input.legacyToken))
+      return "local";
+    if (explicitCredential) return "authenticate";
+    if (
+      !remoteBillingEnforced &&
+      (!requiresWebSocketAuthentication(input.config) ||
+        (isLoopbackHost(input.config.host) &&
+          !input.config.publicUrl &&
+          input.legacyToken === input.config.authToken))
+    )
+      return "local";
+    return "authenticate";
+  };
+  return decideWithBillingPolicy(input.remoteSessions, route).pipe(
+    Effect.flatMap((decision) =>
+      decision === "local"
+        ? Effect.succeed(null)
+        : input.serverAuth.authenticateWebSocketUpgrade(input.request),
+    ),
+  );
 }
 
-/**
- * Apply the feature socket's authentication policy to the separate device
- * frame socket. The desktop bridge still supplies the loopback-only legacy
- * `?token=` credential, so this path must share the same compatibility rule as
- * the RPC socket rather than calling ServerAuth directly.
- */
+/** The desktop bridge still supplies the legacy loopback-only ?token= credential, so share the RPC socket's compatibility rule. */
 export function authorizeDeviceFrameWebSocketUpgrade(input: {
   readonly config: Pick<ServerConfigShape, "authToken" | "host" | "publicUrl">;
   readonly legacyToken: string | null;
   readonly request: AuthRequest;
+  readonly sessionCookieName: string;
   readonly serverAuth: Pick<ServerAuthShape, "authenticateWebSocketUpgrade">;
+  readonly remoteSessions: RemoteSessionRegistry;
 }): Effect.Effect<boolean> {
   return authenticateRpcWebSocketUpgrade(input).pipe(
     Effect.as(true),
@@ -3256,7 +4214,6 @@ export function authorizeDeviceFrameWebSocketUpgrade(input: {
   );
 }
 
-/** Computer still frames use the same trusted-origin and authentication policy. */
 export const authorizeComputerFrameWebSocketUpgrade = authorizeDeviceFrameWebSocketUpgrade;
 
 export function makeWebsocketRpcRouteLayer<R>(
@@ -3275,12 +4232,7 @@ export function makeWebsocketRpcRouteLayer<R>(
       const rpcWebSocketHttpEffect = yield* rpcWebSocketHttpEffectSource;
       const connectionSessions = yield* WsConnectionSessions;
       const router = yield* HttpRouter.HttpRouter;
-      // RPC handlers run on fibers forked from the layer-build scope, not from
-      // this per-connection fiber, so the authenticated session cannot be
-      // provided as a plain service around rpcWebSocketHttpEffect. Instead the
-      // session is registered for the connection's lifetime and its key is
-      // injected as a synthetic upgrade header; the admission middleware
-      // resolves it back into handler-scoped services on every request.
+      // RPC handlers run on layer-build fibers, so the session is registered per connection and its key injected as a synthetic header.
       const runWithConnectionSession = (
         request: HttpServerRequest.HttpServerRequest,
         session: WsConnectionSession,
@@ -3304,6 +4256,7 @@ export function makeWebsocketRpcRouteLayer<R>(
           const config = yield* ServerConfig;
           const serverAuth = yield* ServerAuth;
           const sessions = yield* SessionCredentialService;
+          const remoteSessions = yield* RemoteSessionRegistryService;
           const url = trustedWebSocketRequestUrl(request, config);
           if (!url) {
             return HttpServerResponse.text("Forbidden", { status: 403 });
@@ -3320,7 +4273,9 @@ export function makeWebsocketRpcRouteLayer<R>(
             config,
             legacyToken,
             request: makeEffectAuthRequest(request),
+            sessionCookieName: sessions.cookieName,
             serverAuth,
+            remoteSessions,
           });
 
           if (!authenticatedSession) {
@@ -3330,13 +4285,28 @@ export function makeWebsocketRpcRouteLayer<R>(
             });
           }
 
-          return yield* sessions.runAuthenticatedConnection(
+          const attachmentPrincipal = attachmentPrincipalForSession(authenticatedSession.sessionId);
+          const connection = sessions.runAuthenticatedConnection(
             authenticatedSession.sessionId,
             runWithConnectionSession(request, {
               role: authenticatedSession.role,
-              attachmentPrincipal: attachmentPrincipalForSession(authenticatedSession.sessionId),
+              attachmentPrincipal,
+              artifactDevice: artifactDeviceForSession(authenticatedSession.sessionId),
+              desktopUpdateAuthority: desktopUpdateAuthorityForSession(
+                authenticatedSession.sessionId,
+                authenticatedSession.role,
+              ),
             }),
           );
+          if (authenticatedSession.accessOrigin === "local") return yield* connection;
+          if (!remoteSessions.canAdmitRemoteSession())
+            return yield* new AuthError({
+              message: "Remote authorization unavailable.",
+              status: 503,
+            });
+          return yield* attachmentPrincipal.ownerId.startsWith("remote-device:")
+            ? connection
+            : runWithRemoteAdmission(remoteSessions, authenticatedSession, connection);
         }).pipe(
           Effect.catchTags({
             AuthError: (error) => Effect.succeed(authErrorResponse(error)),
@@ -3359,10 +4329,6 @@ export function makeWebsocketRpcRouteLayer<R>(
   );
 }
 
-// Negotiation over plain HTTP: a connect costs exactly one WebSocket upgrade
-// instead of the legacy bootstrap-socket round trip. Advertised to clients via
-// the "transport.http-negotiate" capability; the WS_BOOTSTRAP_PATH socket stays
-// available for older clients during rollout.
 function makeWsNegotiateHttpRouteLayer() {
   return Layer.effectDiscard(
     Effect.gen(function* () {
@@ -3375,15 +4341,12 @@ function makeWsNegotiateHttpRouteLayer() {
           const config = yield* ServerConfig;
           const url = trustedWebSocketRequestUrl(request, config);
           if (!url) {
-            // Same no-store discipline as the negotiated responses: an
-            // intermediary must never cache a refusal keyed on our behalf.
             return HttpServerResponse.text("Forbidden", {
               status: 403,
               headers: { "Cache-Control": "no-store", Vary: "Origin" },
             });
           }
-          // The desktop app fetches cross-origin (synara://app); reflect only
-          // origins the WS upgrade itself would trust.
+          // The desktop app fetches cross-origin (synara://app); reflect only origins the WS upgrade itself would trust.
           const origin = normalizeCorsOrigin(request.headers.origin);
           const corsHeaders =
             origin && isTrustedAppOrigin({ origin, requestOrigin: url.origin, config })
@@ -3438,58 +4401,73 @@ function makeWebsocketBootstrapRouteLayer<R>(
   );
 }
 
-// Both negotiation surfaces: the single-handshake HTTP endpoint and the legacy
-// bootstrap socket kept for older clients during rollout. Exported separately
-// so route-level tests can mount them beside a custom feature RPC group.
 export const makeWebsocketNegotiationRouteLayer = () =>
   Layer.merge(
     makeWsNegotiateHttpRouteLayer(),
     makeWebsocketBootstrapRouteLayer(makeBootstrapWebSocketHttpEffect),
   );
 
-/**
- * Video rides a second WebSocket (see `deviceFrameRoute`), so it is admitted by
- * the same rules as the RPC upgrade: trusted origin, then whatever
- * authentication the config requires.
- */
-const deviceFrameRouteLayer = makeDeviceFrameRouteLayer({
-  authorizeUpgrade: (request) =>
-    Effect.gen(function* () {
-      const config = yield* ServerConfig;
-      const serverAuth = yield* ServerAuth;
-      const url = trustedWebSocketRequestUrl(request, config);
-      if (url === null) return false;
-      return yield* authorizeDeviceFrameWebSocketUpgrade({
-        config,
-        legacyToken: url.searchParams.get("token"),
-        request: makeEffectAuthRequest(request),
-        serverAuth,
-      });
-    }),
+const authorizeFrameOrigin = (request: HttpServerRequest.HttpServerRequest) =>
+  Effect.gen(function* () {
+    return trustedWebSocketRequestUrl(request, yield* ServerConfig) !== null;
+  });
+
+const runAuthorizedFrameConnection = <E, R>(
+  request: HttpServerRequest.HttpServerRequest,
+  connection: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>,
+) =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    const serverAuth = yield* ServerAuth;
+    const remoteSessions = yield* RemoteSessionRegistryService;
+    const sessions = yield* SessionCredentialService;
+    const url = trustedWebSocketRequestUrl(request, config);
+    if (url === null) return HttpServerResponse.text("Forbidden", { status: 403 });
+    const authenticated = yield* authenticateRpcWebSocketUpgrade({
+      config,
+      legacyToken: url.searchParams.get("token"),
+      request: makeEffectAuthRequest(request),
+      sessionCookieName: sessions.cookieName,
+      serverAuth,
+      remoteSessions,
+    });
+    return yield* authenticated
+      ? runWithRemoteAdmission(
+          remoteSessions,
+          authenticated,
+          sessions.runAuthenticatedConnection(authenticated.sessionId, connection),
+        )
+      : connection;
+  }).pipe(
+    Effect.catch((error) =>
+      error instanceof AuthError
+        ? Effect.succeed(authErrorResponse(error))
+        : error instanceof SessionCapacityError
+          ? Effect.succeed(HttpServerResponse.text(error.message, { status: 429 }))
+          : error instanceof SessionCredentialError
+            ? Effect.succeed(HttpServerResponse.text(error.message, { status: 401 }))
+            : Effect.fail(error),
+    ),
+  );
+
+const deviceFrameRouteLayer = makeDeviceFrameRouteLayer<
+  ServerConfig | ServerAuth | RemoteSessionRegistryService | SessionCredentialService
+>({
+  authorizeUpgrade: authorizeFrameOrigin,
+  runAuthorizedConnection: runAuthorizedFrameConnection,
 });
 
-const computerFrameRouteLayer = makeComputerFrameRouteLayer({
-  authorizeUpgrade: (request) =>
-    Effect.gen(function* () {
-      const config = yield* ServerConfig;
-      const serverAuth = yield* ServerAuth;
-      const url = trustedWebSocketRequestUrl(request, config);
-      if (url === null) return false;
-      return yield* authorizeComputerFrameWebSocketUpgrade({
-        config,
-        legacyToken: url.searchParams.get("token"),
-        request: makeEffectAuthRequest(request),
-        serverAuth,
-      });
-    }),
+const computerFrameRouteLayer = makeComputerFrameRouteLayer<
+  ServerConfig | ServerAuth | RemoteSessionRegistryService | SessionCredentialService
+>({
+  authorizeUpgrade: authorizeFrameOrigin,
+  runAuthorizedConnection: runAuthorizedFrameConnection,
 });
 
 export const websocketRpcRouteLayer = Layer.mergeAll(
   deviceFrameRouteLayer,
   computerFrameRouteLayer,
   makeWebsocketNegotiationRouteLayer(),
-  // The registry must be provided here so the upgrade route and the RPC
-  // middleware (built from the same source effect) share one instance.
   makeWebsocketRpcRouteLayer(makeRpcWebSocketHttpEffect).pipe(
     Layer.provide(WsConnectionSessionsLive),
   ),

@@ -1,7 +1,3 @@
-import { requestCurrentAppSnap } from "../appSnap.logic";
-// FILE: BranchToolbar.tsx
-// Purpose: Renders the chat thread's compact workspace controls, including the
-// local usage popover, inline workspace handoff actions, and runtime access toggle.
 import type {
   ProviderKind,
   ProviderModelDescriptor,
@@ -20,10 +16,7 @@ import { readNativeApi } from "../nativeApi";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useProviderUsageSummary } from "../hooks/useProviderUsageSummary";
 import { resolveThreadEnvironmentPresentation } from "../lib/threadEnvironment";
-import {
-  RUNTIME_MODE_PRESENTATION,
-  providerModelSupportsAutoRuntimeMode,
-} from "../lib/runtimeMode";
+import { runtimeModePresentation, providerModelSupportsAutoRuntimeMode } from "../lib/runtimeMode";
 import { useStore } from "../store";
 import {
   createAccountRateLimitThreadsSelector,
@@ -42,7 +35,6 @@ import {
   type BranchSelectorVariant,
 } from "./BranchToolbarBranchSelector";
 import {
-  RUNTIME_AUTO_ACCENT_CLASS_NAME,
   RUNTIME_FULL_ACCESS_ACCENT_CLASS_NAME,
   COMPOSER_PICKER_TRIGGER_TEXT_CLASS_NAME,
 } from "./chat/composerPickerStyles";
@@ -67,6 +59,7 @@ import {
   MenuTrigger,
 } from "./ui/menu";
 import type { ThreadWorkspacePatch } from "../types";
+import { useTranslation } from "~/i18n";
 
 function WorktreeGlyph({ className }: { className?: string }) {
   return <WorktreeIcon className={className} />;
@@ -74,20 +67,24 @@ function WorktreeGlyph({ className }: { className?: string }) {
 
 function RuntimeModeMenuItem({
   mode,
+  provider,
   icon,
   accent = false,
 }: {
   mode: RuntimeMode;
+  provider: ProviderKind | undefined;
   icon: ReactNode;
   accent?: boolean;
 }) {
-  const presentation = RUNTIME_MODE_PRESENTATION[mode];
+  const { t } = useTranslation();
+  const presentation = runtimeModePresentation(mode, provider, t);
   return (
     <MenuRadioItem
       value={mode}
+      preserveChildLayout
+      closeOnClick
       className={cn(
-        "runtime-mode-menu-item",
-        mode === "auto" && "runtime-mode-menu-item--auto",
+        "runtime-mode-menu-item data-checked:bg-[var(--color-background-button-secondary-hover)]",
         accent &&
           "text-[var(--runtime-full-access-accent)] data-highlighted:text-[var(--runtime-full-access-accent)]",
       )}
@@ -121,15 +118,8 @@ export interface BranchToolbarProps {
   handoffBusy?: boolean;
   onCheckoutPullRequestRequest?: (reference: string) => void;
   onComposerFocusRequest?: () => void;
-  // `toolbar` renders the compact composer-footer row; `panel` stacks the env and branch
-  // pickers as full-width Environment panel rows that open downward.
   variant?: BranchSelectorVariant;
-  // Keeps the Local/Worktree control visible while hiding Git-only branch UI for non-repo cwd.
   showBranchSelector?: boolean;
-  // The new-chat landing tray swaps the Local/Worktree picker for its own Worktree checkbox.
-  showEnvironmentPicker?: boolean;
-  // Group-like containers bind the toolbar to one concrete local folder and
-  // must not persist project/worktree metadata from branch selector actions.
   fixedLocalWorkspaceCwd?: string | null;
 }
 
@@ -145,9 +135,7 @@ export interface RuntimeUsageControlsProps {
   activeContextWindowLabel?: string | null | undefined;
   pendingContextWindowLabel?: string | null | undefined;
   className?: string | undefined;
-  // Force icon-only rendering regardless of container width. Used when the
-  // control is relocated outside the composer footer (which provides the
-  // @container the responsive sr-only fallback depends on).
+  // Needed outside the composer footer, which provides the @container the responsive sr-only fallback depends on.
   hideLabel?: boolean | undefined;
 }
 
@@ -161,22 +149,25 @@ export function RuntimeUsageControls({
   className,
   hideLabel: hideLabelProp,
 }: RuntimeUsageControlsProps) {
+  const { t } = useTranslation();
+
   const autoModeAvailable =
     provider !== undefined &&
     providerModelSupportsAutoRuntimeMode(provider, runtimeModel, providerStatus);
-  const runtimePresentation = RUNTIME_MODE_PRESENTATION[runtimeMode ?? "approval-required"];
+  const runtimePresentation = runtimeModePresentation(
+    runtimeMode ?? "approval-required",
+    provider,
+    t,
+  );
   const runtimeModePending = activeRuntimeMode !== undefined && activeRuntimeMode !== runtimeMode;
   const pendingDescription = runtimeModePending
-    ? ` Applies next turn. This turn still uses ${RUNTIME_MODE_PRESENTATION[activeRuntimeMode].label}.`
+    ? t("common:appliesNextTurnThisTurnStillUses", {
+        value0: runtimeModePresentation(activeRuntimeMode, provider, t).label,
+      })
     : "";
   const hideLabel = hideLabelProp ?? false;
   return (
-    <div
-      className={cn(
-        "flex items-center gap-1.5 text-[var(--color-text-foreground-secondary)]",
-        className,
-      )}
-    >
+    <div className={cn("flex items-center gap-1.5 text-muted-foreground", className)}>
       {runtimeMode && onRuntimeModeChange ? (
         <Menu>
           <MenuTrigger
@@ -187,10 +178,13 @@ export function RuntimeUsageControls({
                 className={cn(
                   "min-w-0 shrink-0 justify-start gap-1.5 whitespace-nowrap px-2 [&_svg]:mx-0 sm:px-2.5",
                   COMPOSER_PICKER_TRIGGER_TEXT_CLASS_NAME,
-                  runtimeMode === "auto" && RUNTIME_AUTO_ACCENT_CLASS_NAME,
                   runtimeMode === "full-access" && RUNTIME_FULL_ACCESS_ACCENT_CLASS_NAME,
                 )}
-                title={`${runtimePresentation.label}: ${runtimePresentation.description}.${pendingDescription} Click to change permissions.`}
+                title={t("common:clickToChangePermissions", {
+                  value0: runtimePresentation.label,
+                  value1: runtimePresentation.description,
+                  value2: pendingDescription,
+                })}
               />
             }
           >
@@ -204,9 +198,10 @@ export function RuntimeUsageControls({
               )}
               <span className={cn("truncate", hideLabel ? "sr-only" : "@max-[480px]:sr-only")}>
                 {runtimePresentation.label}
-                {runtimeModePending ? " (next turn)" : ""}
+                {runtimeModePending ? t("common:nextTurn") : ""}
               </span>
               <ChevronDownIcon
+                data-slot="chevron"
                 className={cn(
                   "size-3 shrink-0 opacity-70",
                   hideLabel ? "hidden" : "@max-[480px]:hidden",
@@ -236,26 +231,23 @@ export function RuntimeUsageControls({
             >
               <RuntimeModeMenuItem
                 mode="approval-required"
+                provider={provider}
                 icon={<HiOutlineHandRaised className="size-4 shrink-0" />}
               />
               {autoModeAvailable ? (
                 <RuntimeModeMenuItem
                   mode="auto"
+                  provider={provider}
                   icon={<CentralIcon name="shield-code" className="size-4 shrink-0" />}
                 />
               ) : null}
               <RuntimeModeMenuItem
                 mode="full-access"
+                provider={provider}
                 accent
                 icon={<CentralIcon name="shield-access" className="size-4 shrink-0" />}
               />
             </MenuRadioGroup>
-            {typeof window !== "undefined" && window.desktopBridge?.appSnap?.captureCurrentApp ? (
-              <>
-                <MenuSeparator />
-                <MenuItem onClick={requestCurrentAppSnap}>Share current app</MenuItem>
-              </>
-            ) : null}
           </ComposerPickerMenuPopup>
         </Menu>
       ) : null}
@@ -276,13 +268,13 @@ export default function BranchToolbar({
   onComposerFocusRequest,
   variant: variantProp,
   showBranchSelector: showBranchSelectorProp,
-  showEnvironmentPicker: showEnvironmentPickerProp,
   fixedLocalWorkspaceCwd,
 }: BranchToolbarProps) {
+  const { t } = useTranslation();
+
   const handoffBusy = handoffBusyProp ?? false;
   const variant = variantProp ?? "toolbar";
   const showBranchSelector = showBranchSelectorProp ?? true;
-  const showEnvironmentPicker = showEnvironmentPickerProp ?? true;
   const isPanel = variant === "panel";
   const setThreadWorkspaceAction = useStore((store) => store.setThreadWorkspace);
   const draftThread = useComposerDraftStore((store) => store.getDraftThread(threadId));
@@ -291,8 +283,7 @@ export default function BranchToolbar({
   const threads = useStore(rateLimitThreadsSelector);
   const { settings } = useAppSettings();
 
-  // Settings and session only, never the transcript: subscribing to the whole thread
-  // re-rendered the toolbar for every streamed token.
+  // Subscribing to the whole thread re-rendered the toolbar for every streamed token.
   const serverThread = useStore(
     useMemo(() => createThreadShellSettingsSelector(threadId), [threadId]),
   );
@@ -392,8 +383,6 @@ export default function BranchToolbar({
           : {}),
       });
       const api = readNativeApi();
-      // If the effective cwd is about to change, stop the running session so the
-      // next message creates a new one with the correct cwd.
       if (serverThreadSession && worktreePath !== activeWorktreePath && api) {
         void api.orchestration
           .dispatchCommand({
@@ -492,8 +481,8 @@ export default function BranchToolbar({
         className,
       )}
     >
-      <div className={isPanel ? "flex flex-col gap-0.5" : "flex items-center gap-2"}>
-        {!showEnvironmentPicker ? null : showEnvPicker ? (
+      <div className={isPanel ? "flex flex-col gap-0.5" : "flex w-full min-w-0 items-center gap-2"}>
+        {!isPanel ? null : showEnvPicker ? (
           <ComposerEnvironmentPicker
             environmentPresentation={environmentPresentation}
             onEnvModeChange={onEnvModeChange}
@@ -503,9 +492,8 @@ export default function BranchToolbar({
             onHandoffToLocal={onHandoffToLocal}
             onHandoffToWorktree={onHandoffToWorktree}
             handoffBusy={handoffBusy}
-            isPanel={isPanel}
+            isPanel
           >
-            {/* Rate limits are noise while drafting a new chat — no session has run yet. */}
             {hasServerThread ? (
               <>
                 <MenuSeparator />
@@ -513,11 +501,10 @@ export default function BranchToolbar({
                 <Collapsible open={rateLimitsOpen} onOpenChange={setRateLimitsOpen}>
                   <MenuItem closeOnClick={false} onClick={() => setRateLimitsOpen((open) => !open)}>
                     <CentralIcon name="clock" className="size-3.5 text-muted-foreground" />
-                    <span className="min-w-0 flex-1 truncate">Rate limits remaining</span>
-                    <DisclosureChevron
-                      open={rateLimitsOpen}
-                      className="text-[var(--color-text-foreground-secondary)]"
-                    />
+                    <span className="min-w-0 flex-1 truncate">
+                      {t("common:rateLimitsRemaining")}
+                    </span>
+                    <DisclosureChevron open={rateLimitsOpen} className="text-muted-foreground" />
                   </MenuItem>
                   <CollapsiblePanel>
                     <ProviderUsagePanelContent
@@ -538,26 +525,20 @@ export default function BranchToolbar({
               </>
             ) : null}
           </ComposerEnvironmentPicker>
-        ) : isPanel ? (
+        ) : (
           <div className={cn(ENVIRONMENT_ROW_CLASS_NAME, "cursor-default hover:bg-transparent")}>
             <EnvironmentRowBody
               icon={<WorktreeGlyph className={ENVIRONMENT_ROW_ICON_CLASS_NAME} />}
               label={environmentPresentation.shortLabel}
             />
           </div>
-        ) : (
-          <span className="inline-flex items-center gap-2 px-1.5 text-ui-sm font-normal text-[var(--color-text-foreground-secondary)]">
-            <WorktreeGlyph className="size-3.5" />
-            {environmentPresentation.shortLabel}
-          </span>
         )}
 
         {showBranchSelector ? (
-          /* ChatView stays mounted while the route switches threads. Reset the selector's
-             optimistic checkout state at that boundary so a previous thread cannot paint its
-             branch while the new thread's workspace query is resolving. */
+          /* ChatView stays mounted across thread switches; reset optimistic checkout state so a previous thread's branch cannot paint. */
           <BranchToolbarBranchSelector
             key={threadId}
+            projectId={activeProject.id}
             activeProjectCwd={branchProjectCwd ?? activeProject.cwd}
             activeThreadBranch={activeThreadBranch}
             activeWorktreePath={activeWorktreePath}

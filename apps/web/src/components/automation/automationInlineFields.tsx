@@ -1,18 +1,14 @@
-// FILE: automationInlineFields.tsx
-// Purpose: Row and inline-control primitives for the automation detail page.
-// Layer: Web components (automation)
-// Exports: DetailGroup/DetailRow/StatusValue/EditRow layout rows plus the inline
-// commit-on-change controls (select, toggle, time, commit-on-blur text input).
-
 import type { AutomationMode, AutomationWorktreeMode } from "@synara/contracts";
 
 import { CentralIcon } from "~/lib/central-icons";
 import { useCommitDraft, useCommitDraftBlurHandlers } from "~/lib/automationInlineDraft";
 import { cn } from "~/lib/utils";
+import { t, useTranslation } from "~/i18n";
 
 export type SelectOption = {
   readonly value: string;
   readonly label: string;
+  readonly labelKey?: string;
   readonly disabled?: boolean | undefined;
   readonly title?: string | undefined;
 };
@@ -23,14 +19,21 @@ export const MODE_LABELS: Record<AutomationMode, string> = {
   dedicated: "Dedicated thread",
 };
 
+export const MODE_LABEL_KEYS: Record<AutomationMode, string> = {
+  standalone: "automation:mode_standalone",
+  heartbeat: "automation:mode_heartbeat",
+  dedicated: "automation:dedicatedThread",
+};
+
 export const WORKTREE_OPTIONS: readonly SelectOption[] = [
-  { value: "auto", label: "Auto" },
-  { value: "local", label: "Local" },
-  { value: "worktree", label: "Worktree" },
+  { value: "auto", label: "Auto", labelKey: "common:worktreeMode_auto" },
+  { value: "local", label: "Local", labelKey: "computer:worktreeMode_local" },
+  { value: "worktree", label: "Worktree", labelKey: "common:worktreeMode_worktree" },
 ];
 
-export function worktreeModeLabel(mode: AutomationWorktreeMode): string {
-  return WORKTREE_OPTIONS.find((option) => option.value === mode)?.label ?? mode;
+export function worktreeModeLabel(mode: AutomationWorktreeMode, translate: typeof t = t): string {
+  const labelKey = WORKTREE_OPTIONS.find((option) => option.value === mode)?.labelKey;
+  return labelKey ? translate(labelKey) : mode;
 }
 
 export function DetailGroup({
@@ -42,7 +45,7 @@ export function DetailGroup({
 }) {
   return (
     <section className="space-y-0.5">
-      <h2 className="px-1.5 pb-1 text-ui leading-snug font-medium text-muted-foreground/70">
+      <h2 className="px-1.5 pb-1 text-ui leading-snug font-medium text-[var(--color-text-foreground-tertiary)]">
         {title}
       </h2>
       <div className="flex flex-col">{children}</div>
@@ -65,9 +68,6 @@ export function DetailRow({
   );
 }
 
-// Read-only Status group values (Active/Next run/Last ran). The reference renders these as
-// plain right-aligned text — the status as foreground, timestamps muted — with no chip behind
-// them, so the value column stays quiet and flush to the right.
 export function StatusValue({
   tone: toneProp,
   children,
@@ -158,6 +158,8 @@ export function InlineToggle({
   readonly disabled?: boolean | undefined;
   readonly title?: string | undefined;
 }) {
+  const { t } = useTranslation();
+
   return (
     <button
       type="button"
@@ -166,7 +168,7 @@ export function InlineToggle({
       onClick={() => onChange(!value)}
       className={cn(INLINE_CONTROL_CLASS, "min-w-[3rem]")}
     >
-      {value ? "On" : "Off"}
+      {value ? t("automation:modelEffort_thinkingOn") : t("automation:traitsPicker_off")}
     </button>
   );
 }
@@ -194,9 +196,6 @@ export function InlineTime({
   );
 }
 
-// Keeps free-text schedule fields editable while intermediate cron/timezone text is invalid.
-// Enter commits, Escape reverts, and an invalid draft silently reverts on blur instead of
-// sending a doomed request.
 export function InlineCommitTextInput({
   value,
   onCommit,

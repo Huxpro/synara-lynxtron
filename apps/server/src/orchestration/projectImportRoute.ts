@@ -1,19 +1,36 @@
+import { resolveCodexImportHome } from "../codexHomePaths";
 import { homedir } from "node:os";
 import nodePath from "node:path";
 import {
   CommandId,
   DEFAULT_MODEL_BY_PROVIDER,
+  PROJECT_IMPORT_SOURCE_SESSION_LIMIT,
+  PROVIDER_DISPLAY_NAMES,
+  PROJECT_IMPORT_THREAD_PREVIEW_LIMIT,
   ProjectId,
   ThreadId,
+  type FindProjectImportSessionsInput,
+  type FindProjectImportSessionsResult,
   type LoadProjectImportHistoryInput,
   type ImportProjectInput,
   type ImportProjectResult,
   type ListProjectImportsInput,
   type ListProjectImportsResult,
+  type ListProjectImportThreadsInput,
+  type ListProjectImportThreadsResult,
   type ModelSelection,
+  type OrchestrationReadModel,
+  type ProjectImportDestination,
   type ProjectImportProvider,
+  type ProjectImportSessionHit,
+  type ProjectImportSessionRef,
+  type ProjectImportThread,
+  type ProviderInstanceId,
   type ProviderStartOptions,
 } from "@synara/contracts";
+import { isRecommendedProjectImport, parseProjectImportQuery } from "@synara/shared/projectImport";
+import { mergeProviderStartOptions } from "@synara/shared/providerInstances";
+import { providerStartOptionsFromServerSettings } from "@synara/shared/serverSettings";
 import { isWorkspaceRootWithin, workspaceRootsEqual } from "@synara/shared/threadWorkspace";
 import { Effect } from "effect";
 import type {
@@ -21,7 +38,14 @@ import type {
   ProjectImportOrigin,
   ProjectImportHistoryState,
 } from "../persistence/projectImportRepository";
-import { discoverClaudeProjects } from "../provider/claudeProjectImport";
+import { relocateClaudeImportedCopy } from "../provider/claudeImportedCopyRelocation";
+import { publishPreparedClaudeImportCopy } from "../provider/claudeImportCopy";
+import { discoverClaudeProjects, lookupClaudeSession } from "../provider/claudeProjectImport";
+import {
+  claudeConfigDirForEnvironment,
+  listClaudeSessionsInEnvironment,
+  readClaudeSessionInfoInEnvironment,
+} from "../provider/claudeSessionStore";
 import { discoverCodexProjects } from "../provider/codexProjectImport";
 import { ensureProviderEnabled } from "../provider/enabledProviderAdapter";
 import { makeKeyedLock } from "../provider/keyedLock";
@@ -31,13 +55,16 @@ import type { ProviderServiceShape } from "../provider/Services/ProviderService"
 import type { ServerSettingsShape } from "../serverSettings";
 import {
   buildProjectImportCatalog,
+  compareImportThreads,
   type ResolvedImportProject,
   type ResolvedImportSession,
 } from "./projectImportCatalog";
+import { pageProjectImportThreads, projectImportLocation } from "./projectImportLookup";
 import {
   canonicalImportPath,
   findImportGitWorkspace,
   importDirectoryExists,
+  importPathIdentity,
 } from "./projectImportPaths";
 import {
   makeProjectImportHistoryReader,
@@ -47,9 +74,12 @@ import {
 } from "./projectImportHistory";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine";
 import { makeProjectImportDestinations } from "./projectImportDestinations";
-import { listClaudeSessionsInEnvironment } from "./importThreadRoute";
 import {
+  displayProjectImportPath,
+  isScannableProjectImportSource,
+  projectImportDestinations,
   type ProjectImportSource,
+  resolveProjectImportAccountStores,
   resolveProjectImportSourceHome,
   resolveProjectImportSources,
 } from "./projectImportSources";
@@ -63,14 +93,93 @@ interface ProjectImportRouteOptions {
   readonly discover?: (
     provider: ProjectImportProvider,
     source: ProjectImportSource,
+    options: { readonly limit: number },
+  ) => Promise<NativeProjectImportCatalog>;
+  readonly lookup?: (
+    provider: ProjectImportProvider,
+    source: ProjectImportSource,
+    externalId: string,
   ) => Promise<NativeProjectImportCatalog>;
   readonly readHistory?: ReturnType<typeof makeProjectImportHistoryReader>;
-  /** Server paths used to derive isolated account homes, matching the runtime. */
+  readonly relocateClaudeCopy?: typeof relocateClaudeImportedCopy;
   readonly homeDir?: string;
   readonly stateDir?: string;
+  readonly now?: () => number;
 }
 
 const CATALOG_TTL_MS = 30 * 60 * 1000;
+const IMPORT_PROVIDERS: ReadonlyArray<ProjectImportProvider> = ["codex", "claudeAgent"];
+
+type ReadModelProject = OrchestrationReadModel["projects"][number];
+
+interface SourceResult {
+  readonly source: ProjectImportSource;
+  readonly home: string | null;
+  readonly sharedOwner: ProjectImportSource | null;
+  readonly catalog: NativeProjectImportCatalog | null;
+  readonly error: string | null;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function expandImportRoot(rawRoot: string): string {
+  return rawRoot.startsWith("~/") ? nodePath.join(homedir(), rawRoot.slice(2)) : rawRoot;
+}
+
+function sessionMatchesRef(session: ResolvedImportSession, ref: ProjectImportSessionRef): boolean {
+  return (
+    session.provider === ref.provider &&
+    session.id === ref.externalId &&
+    (session.providerInstanceId ?? session.provider) === ref.providerInstanceId
+  );
+}
+
+function withoutImportCopies(
+  results: ReadonlyArray<SourceResult>,
+  copies: ReadonlySet<string>,
+): ReadonlyArray<SourceResult> {
+  if (copies.size === 0) return results;
+  return results.map((result) =>
+    result.catalog
+      ? {
+          ...result,
+          catalog: {
+            ...result.catalog,
+            sessions: result.catalog.sessions.filter(
+              (session) => !copies.has(`${result.source.provider}:${session.id}`),
+            ),
+          },
+        }
+      : result,
+  );
+}
+
+function claudeStoreOf(account: ProjectImportSource): string {
+  return account.claudeConfigDir ?? claudeConfigDirForEnvironment(account.environment);
+}
+
+function destinationView(source: ProjectImportSource): ProjectImportDestination {
+  return {
+    providerInstanceId: source.instanceId,
+    ...(source.accountLabel !== undefined ? { accountLabel: source.accountLabel } : {}),
+  };
+}
+
+function accountLabelsOf(sources: ReadonlyArray<ProjectImportSource>): ReadonlyMap<string, string> {
+  return new Map(
+    sources.flatMap((source) =>
+      source.accountLabel !== undefined
+        ? [[source.instanceId as string, source.accountLabel] as const]
+        : [],
+    ),
+  );
+}
+
+function settled(result: ImportProjectResult) {
+  return { settled: true as const, result };
+}
 
 export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
   const projects = new Map<string, { project: ResolvedImportProject; expiresAt: number }>();
@@ -78,29 +187,65 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
     string,
     { session: ResolvedImportSession; projectKey: string; expiresAt: number }
   >();
-  // One native copy at a time bounds subprocesses, and serializes project creation
-  // and origin reservations across browser clients sharing this server.
+  let latestScan:
+    | {
+        readonly providers: ReadonlyArray<ProjectImportProvider>;
+        readonly projects: ReadonlyArray<ResolvedImportProject>;
+        readonly failures: ReadonlyArray<SourceResult>;
+        readonly expiresAt: number;
+      }
+    | undefined;
   const imports = makeKeyedLock<string>();
+  const now = options.now ?? Date.now;
+  const codexImportHome = options.stateDir ? resolveCodexImportHome(options.stateDir) : undefined;
   const readHistory =
     options.readHistory ?? makeProjectImportHistoryReader(options.providerAdapterRegistry);
+  const relocateClaudeCopy = options.relocateClaudeCopy ?? relocateClaudeImportedCopy;
   const discover =
     options.discover ??
-    ((provider, source) => {
+    ((provider, source, { limit }) => {
       if (provider === "codex") {
         return discoverCodexProjects({
           env: source.environment,
+          limit,
           ...(source.codexHomePath ? { homePath: source.codexHomePath } : {}),
         });
       }
       const claudeEnvironment = source.claudeEnvironment;
       return discoverClaudeProjects({
+        limit,
         ...(source.claudeConfigDir ? { configDir: source.claudeConfigDir } : {}),
         ...(claudeEnvironment
-          ? { listSessions: () => listClaudeSessionsInEnvironment(claudeEnvironment) }
+          ? {
+              listSessions: (listOptions) =>
+                listClaudeSessionsInEnvironment(claudeEnvironment, listOptions),
+            }
           : {}),
       });
     });
+  const lookup =
+    options.lookup ??
+    ((provider, source, externalId) => {
+      if (provider === "codex") {
+        return discoverCodexProjects({
+          env: source.environment,
+          threadIds: [externalId],
+          ...(source.codexHomePath ? { homePath: source.codexHomePath } : {}),
+        });
+      }
+      return lookupClaudeSession({
+        sessionId: externalId,
+        ...(source.claudeConfigDir ? { configDir: source.claudeConfigDir } : {}),
+        getSessionInfo: (sessionId) =>
+          readClaudeSessionInfoInEnvironment({
+            sessionId,
+            environment: source.claudeEnvironment,
+          }),
+      });
+    });
   const sourcePaths = { homeDir: options.homeDir, stateDir: options.stateDir };
+  const displayHome = (value: string) =>
+    displayProjectImportPath(value, options.homeDir ?? homedir());
 
   const saveOlderPageBoundary = Effect.fn(function* (state: ProjectImportHistoryState) {
     const page = state.pending;
@@ -136,7 +281,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
 
   const loadProjectImportHistory = (input: LoadProjectImportHistoryInput) =>
     imports.withLock(
-      "imports",
+      `history:${input.threadId}`,
       Effect.gen(function* () {
         const model = yield* options.orchestrationEngine.getReadModel();
         const thread = model.threads.find(
@@ -167,7 +312,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
           const source = resolveProjectImportSources(settings, [state.provider], sourcePaths).find(
             (candidate) => candidate.instanceId === state!.providerInstanceId,
           );
-          if (!source)
+          if (!source || !isScannableProjectImportSource(source))
             return yield* new ProjectImportError({
               message: "The source account is unavailable. Enable it to load older messages.",
             });
@@ -182,6 +327,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
           }
           const page = yield* readHistory({
             ...state,
+            codexImportHome,
             cursor: state.cursor,
             before: state.before ?? undefined,
             providerOptions: source.providerOptions,
@@ -194,8 +340,6 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
           state = { ...state, pending: page };
           yield* options.repository.saveHistory(state);
         }
-        // Cache display pages independently of live messages. Retrying the same
-        // cursor returns the same page; it never appends history to an active turn.
         yield* saveOlderPageBoundary(state);
         return {
           nextCursor: state.pending!.nextCursor ? String(revision + 1) : null,
@@ -225,53 +369,140 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
     return known;
   });
 
-  const listProjectImports = Effect.fn(function* (input: ListProjectImportsInput) {
-    const settings = yield* options.serverSettings.getSettings;
-    const providers = [...new Set(input.providers)];
-    // Every enabled account is scanned; accounts sharing one store dedupe by
-    // source key, keeping the default account's attribution.
-    const importSources = resolveProjectImportSources(settings, providers, sourcePaths);
-    const results = yield* Effect.forEach(
-      importSources,
+  /** Import copies Synara created are its continuations, never candidates, so discovery hides them; the original stays listed. */
+  const readImportCopies = Effect.fn(function* () {
+    const origins = yield* options.repository.list();
+    const copies = new Set(
+      (yield* options.repository.listCopies()).map((copy) => `${copy.provider}:${copy.nativeId}`),
+    );
+    const bindings = new Map(
+      (yield* options.repository.listNativeBindings()).map(
+        (binding) => [binding.threadId as string, binding] as const,
+      ),
+    );
+    for (const origin of origins) {
+      const binding = bindings.get(origin.threadId);
+      if (!binding || binding.provider !== origin.provider) continue;
+      let cursor: unknown;
+      try {
+        cursor = JSON.parse(binding.cursor ?? "null");
+      } catch {
+        continue;
+      }
+      const nativeId = nativeImportId(origin.provider, cursor);
+      if (nativeId) copies.add(`${origin.provider}:${nativeId}`);
+    }
+    for (const origin of origins) copies.delete(`${origin.provider}:${origin.externalId}`);
+    return copies;
+  });
+
+  const readImportStatus = Effect.fn(function* () {
+    const readModel = yield* options.orchestrationEngine.getReadModel();
+    const destinations = makeProjectImportDestinations(readModel);
+    const origins = new Map(
+      (yield* options.repository.list()).flatMap((origin) => {
+        const destination = destinations.findOrigin(origin);
+        return destination ? [[destination.sourceKey, destination] as const] : [];
+      }),
+    );
+    const known = yield* readKnownBindings(destinations);
+    const statusOf = (session: ResolvedImportSession): ThreadId | null => {
+      const origin = origins.get(session.key);
+      if (origin) return origin.status === "completed" ? origin.threadId : null;
+      return known.get(`${session.provider}:${session.id}`)?.threadId ?? null;
+    };
+    return { readModel, statusOf };
+  });
+
+  const threadView =
+    (
+      accountLabels: ReadonlyMap<string, string>,
+      statusOf: (session: ResolvedImportSession) => ThreadId | null,
+    ) =>
+    (session: ResolvedImportSession): ProjectImportThread => {
+      const providerInstanceId = session.providerInstanceId ?? session.provider;
+      const importedThreadId = statusOf(session);
+      const accountLabel = accountLabels.get(providerInstanceId);
+      return {
+        key: session.key,
+        provider: session.provider,
+        providerInstanceId,
+        ...(accountLabel !== undefined ? { accountLabel } : {}),
+        externalId: session.id,
+        title: session.title,
+        cwd: session.cwd,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+        archived: session.archived,
+        alreadyImported: importedThreadId !== null,
+        ...(importedThreadId !== null ? { importedThreadId } : {}),
+      };
+    };
+
+  const readSources = Effect.fn(function* (
+    sources: ReadonlyArray<ProjectImportSource>,
+    read: (source: ProjectImportSource) => Promise<NativeProjectImportCatalog>,
+  ) {
+    const homes = yield* Effect.forEach(
+      sources,
       (source) =>
         projectImportPromise(async () => {
           try {
-            return {
-              provider: source.provider,
-              providerInstanceId: source.instanceId,
-              accountLabel: source.accountLabel,
-              catalog: await discover(source.provider, source),
-              error: null,
-            };
+            return { home: await resolveProjectImportSourceHome(source), error: null };
           } catch (error) {
-            return {
-              provider: source.provider,
-              providerInstanceId: source.instanceId,
-              accountLabel: source.accountLabel,
-              catalog: null,
-              error: error instanceof Error ? error.message : String(error),
-            };
+            return { home: null, error: errorMessage(error) };
           }
         }),
       { concurrency: 2 },
     );
-    const accountLabels = new Map(
-      importSources.flatMap((source) =>
-        source.accountLabel !== undefined
-          ? [[source.instanceId, source.accountLabel] as const]
-          : [],
+    const owners = new Map<string, ProjectImportSource>();
+    const planned = sources.map((source, index) => {
+      const { home, error } = homes[index]!;
+      const identity = home === null ? null : `${source.provider}:${importPathIdentity(home)}`;
+      const owner = identity === null ? undefined : owners.get(identity);
+      const scannable = isScannableProjectImportSource(source);
+      if (identity !== null && owner === undefined && scannable) owners.set(identity, source);
+      return { source, home, error, sharedOwner: owner ?? null, read: scannable && !owner };
+    });
+    return yield* Effect.forEach(
+      planned,
+      (entry) =>
+        projectImportPromise(async (): Promise<SourceResult> => {
+          const result = {
+            source: entry.source,
+            home: entry.home,
+            sharedOwner: entry.sharedOwner,
+          };
+          if (!entry.read || entry.error !== null)
+            return { ...result, catalog: null, error: entry.read ? entry.error : null };
+          try {
+            return { ...result, catalog: await read(entry.source), error: null };
+          } catch (error) {
+            return { ...result, catalog: null, error: errorMessage(error) };
+          }
+        }),
+      { concurrency: 2 },
+    );
+  });
+
+  const scanSources = Effect.fn(function* (providers: ReadonlyArray<ProjectImportProvider>) {
+    const settings = yield* options.serverSettings.getSettings;
+    const importSources = resolveProjectImportSources(settings, providers, sourcePaths);
+    const results = withoutImportCopies(
+      yield* readSources(importSources, (source) =>
+        discover(source.provider, source, { limit: PROJECT_IMPORT_SOURCE_SESSION_LIMIT }),
       ),
+      yield* readImportCopies(),
     );
     const readModel = yield* options.orchestrationEngine.getReadModel();
-    const destinations = makeProjectImportDestinations(readModel);
     const candidates = yield* projectImportPromise(() =>
       buildProjectImportCatalog(
         results.flatMap((result) =>
           result.catalog
             ? [
                 {
-                  provider: result.provider,
-                  providerInstanceId: result.providerInstanceId,
+                  provider: result.source.provider,
+                  providerInstanceId: result.source.instanceId,
                   catalog: result.catalog,
                 },
               ]
@@ -280,110 +511,526 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
         readModel.projects,
       ),
     );
-    const origins = new Map(
-      (yield* options.repository.list()).flatMap((origin) => {
-        const destination = destinations.findOrigin(origin);
-        return destination ? [[destination.sourceKey, destination] as const] : [];
-      }),
-    );
-    const known = yield* readKnownBindings(destinations);
-    const now = Date.now();
-    for (const [key, value] of projects) if (value.expiresAt < now) projects.delete(key);
-    for (const [key, value] of sessions) if (value.expiresAt < now) sessions.delete(key);
+    const scannedAt = now();
+    for (const [key, value] of projects) if (value.expiresAt < scannedAt) projects.delete(key);
+    for (const [key, value] of sessions) if (value.expiresAt < scannedAt) sessions.delete(key);
+    const expiresAt = scannedAt + CATALOG_TTL_MS;
     for (const project of candidates) {
-      projects.set(project.key, { project, expiresAt: now + CATALOG_TTL_MS });
+      projects.set(project.key, { project, expiresAt });
       for (const session of project.threads)
-        sessions.set(session.key, {
-          session,
-          projectKey: project.key,
-          expiresAt: now + CATALOG_TTL_MS,
-        });
+        sessions.set(session.key, { session, projectKey: project.key, expiresAt });
     }
-    return {
-      projects: candidates.map((project) => ({
+    latestScan = {
+      providers,
+      projects: candidates,
+      failures: results.filter((result) => result.error !== null),
+      expiresAt,
+    };
+    return { candidates, results, importSources };
+  });
+
+  const listProjectImports = Effect.fn(function* (input: ListProjectImportsInput) {
+    const providers = [...new Set(input.providers)];
+    const { candidates, results, importSources } = yield* scanSources(providers);
+    const { statusOf } = yield* readImportStatus();
+    const toThread = threadView(accountLabelsOf(importSources), statusOf);
+    const nowMs = now();
+    const perAccount = new Map<string, { sessions: number; projects: Set<string> }>();
+    const projectViews = candidates.map((project) => {
+      const threads = project.threads.map(toThread);
+      for (const thread of threads) {
+        const account = perAccount.get(thread.providerInstanceId) ?? {
+          sessions: 0,
+          projects: new Set<string>(),
+        };
+        account.sessions += 1;
+        account.projects.add(project.key);
+        perAccount.set(thread.providerInstanceId, account);
+      }
+      const importedCount = threads.filter((thread) => thread.alreadyImported).length;
+      const pending = new Map<
+        ProjectImportThread["providerInstanceId"],
+        { active: number; archived: number }
+      >();
+      for (const thread of threads) {
+        if (thread.alreadyImported) continue;
+        const counts = pending.get(thread.providerInstanceId) ?? { active: 0, archived: 0 };
+        if (thread.archived) counts.archived += 1;
+        else counts.active += 1;
+        pending.set(thread.providerInstanceId, counts);
+      }
+      const summary = {
+        lastActiveAt: project.lastActiveAt,
+        threadCount: threads.length,
+        importedCount,
+      };
+      return {
         key: project.key,
         title: project.title,
         workspaceRoot: project.workspaceRoot,
         directoryExists: project.directoryExists,
         existingProjectId: project.existingProjectId,
         providers: project.providers,
-        threads: project.threads.map((session) => ({
-          key: session.key,
-          provider: session.provider,
-          ...(session.providerInstanceId !== undefined
-            ? { providerInstanceId: session.providerInstanceId }
-            : {}),
-          ...(session.providerInstanceId !== undefined &&
-          accountLabels.has(session.providerInstanceId)
-            ? { accountLabel: accountLabels.get(session.providerInstanceId) }
-            : {}),
-          title: session.title,
-          cwd: session.cwd,
-          createdAt: session.createdAt,
-          updatedAt: session.updatedAt,
-          archived: session.archived,
-          alreadyImported:
-            origins.get(session.key)?.status === "completed" ||
-            (!origins.has(session.key) && known.has(`${session.provider}:${session.id}`)),
+        threads: input.threadLimit === undefined ? threads : threads.slice(0, input.threadLimit),
+        lastActiveAt: project.lastActiveAt,
+        threadCount: threads.length,
+        archivedCount: threads.filter((thread) => thread.archived).length,
+        importedCount,
+        pendingByAccount: [...pending].map(([providerInstanceId, { active, archived }]) => ({
+          providerInstanceId,
+          active,
+          archived,
         })),
-      })),
-      sources: results.map(({ provider, providerInstanceId, accountLabel, error }) => ({
-        provider,
-        providerInstanceId,
-        ...(accountLabel !== undefined ? { accountLabel } : {}),
-        error,
-      })),
+        worktreeCount: project.worktreeCount,
+        recommended: isRecommendedProjectImport(summary, nowMs),
+        suggestedWorkspaceRoot: project.suggestedWorkspaceRoot,
+      };
+    });
+    const storeMembers = new Map<string, ProjectImportSource[]>();
+    for (const result of results) {
+      if (result.home === null) continue;
+      const identity = `${result.source.provider}:${importPathIdentity(result.home)}`;
+      storeMembers.set(identity, [...(storeMembers.get(identity) ?? []), result.source]);
+    }
+    return {
+      projects: projectViews,
+      sources: results.map((result) => {
+        const { source } = result;
+        const account = perAccount.get(source.instanceId);
+        const members =
+          result.home === null
+            ? []
+            : (storeMembers.get(`${source.provider}:${importPathIdentity(result.home)}`) ?? []);
+        return {
+          provider: source.provider,
+          providerInstanceId: source.instanceId,
+          ...(source.accountLabel !== undefined ? { accountLabel: source.accountLabel } : {}),
+          sourceHome: displayHome(
+            result.home ?? source.claudeConfigDir ?? source.codexHomePath ?? "",
+          ),
+          enabled: source.enabled,
+          sessionCount: account?.sessions ?? 0,
+          projectCount: account?.projects.size ?? 0,
+          sharedWith: members
+            .filter((member) => member.instanceId !== source.instanceId)
+            .map((member) => member.displayName),
+          truncated: result.catalog?.truncated === true,
+          error: result.error,
+          destinations: projectImportDestinations(results, source.instanceId).map(destinationView),
+        };
+      }),
     } satisfies ListProjectImportsResult;
   });
 
-  const importProject = (input: ImportProjectInput) =>
+  const cachedProject = Effect.fn(function* (projectKey: string) {
+    const entry = projects.get(projectKey);
+    if (entry && entry.expiresAt >= now()) return entry.project;
+    yield* scanSources(latestScan?.providers ?? IMPORT_PROVIDERS);
+    return projects.get(projectKey)?.project;
+  });
+
+  const listProjectImportThreads = Effect.fn(function* (input: ListProjectImportThreadsInput) {
+    const project = yield* cachedProject(input.projectKey);
+    if (!project)
+      return yield* new ProjectImportError({
+        message: "This project is no longer in the local history. Refresh the list.",
+      });
+    const archived = input.archived ?? "include";
+    const page = pageProjectImportThreads(
+      project.threads.filter((thread) =>
+        archived === "include" ? true : archived === "only" ? thread.archived : !thread.archived,
+      ),
+      { cursor: input.cursor, limit: input.limit ?? PROJECT_IMPORT_THREAD_PREVIEW_LIMIT },
+    );
+    if (!page)
+      return yield* new ProjectImportError({ message: "Invalid conversation page cursor." });
+    const settings = yield* options.serverSettings.getSettings;
+    const { statusOf } = yield* readImportStatus();
+    const toThread = threadView(
+      accountLabelsOf(resolveProjectImportSources(settings, IMPORT_PROVIDERS, sourcePaths)),
+      statusOf,
+    );
+    return {
+      threads: page.items.map(toThread),
+      nextCursor: page.nextCursor,
+    } satisfies ListProjectImportThreadsResult;
+  });
+
+  /** Codex accounts are always consulted for declared project roots so the conversation lands where a full catalog would put it. */
+  const lookupSession = Effect.fn(function* (
+    externalId: string,
+    accounts: ReadonlyArray<ProjectImportSource>,
+  ) {
+    const settings = yield* options.serverSettings.getSettings;
+    const allSources = resolveProjectImportSources(settings, IMPORT_PROVIDERS, sourcePaths);
+    const selected = new Set(accounts.map((source) => source.instanceId));
+    const consulted = allSources.filter(
+      (source) => selected.has(source.instanceId) || source.provider === "codex",
+    );
+    const results = withoutImportCopies(
+      yield* readSources(consulted, (source) => lookup(source.provider, source, externalId)),
+      yield* readImportCopies(),
+    );
+    const readModel = yield* options.orchestrationEngine.getReadModel();
+    const candidates = yield* projectImportPromise(() =>
+      buildProjectImportCatalog(
+        results.flatMap((result) =>
+          result.catalog
+            ? [
+                {
+                  provider: result.source.provider,
+                  providerInstanceId: result.source.instanceId,
+                  catalog: selected.has(result.source.instanceId)
+                    ? result.catalog
+                    : { ...result.catalog, sessions: [] },
+                },
+              ]
+            : [],
+        ),
+        readModel.projects,
+      ),
+    );
+    const order = new Map(consulted.map((source, index) => [source.instanceId as string, index]));
+    const matches = candidates
+      .flatMap((project) =>
+        project.threads
+          .filter((session) => session.id === externalId)
+          .map((session) => ({ project, session })),
+      )
+      .toSorted(
+        (left, right) =>
+          (order.get(left.session.providerInstanceId ?? left.session.provider) ?? 0) -
+          (order.get(right.session.providerInstanceId ?? right.session.provider) ?? 0),
+      );
+    return {
+      matches,
+      failures: results.filter(
+        (result) => result.error !== null && selected.has(result.source.instanceId),
+      ),
+      allSources,
+    };
+  });
+
+  const findProjectImportSessions = Effect.fn(function* (input: FindProjectImportSessionsInput) {
+    const limit = input.limit ?? PROJECT_IMPORT_THREAD_PREVIEW_LIMIT;
+    const query = parseProjectImportQuery(input.query);
+    let matches: ReadonlyArray<{ project: ResolvedImportProject; session: ResolvedImportSession }>;
+    let failures: ReadonlyArray<SourceResult>;
+    let sources: ReadonlyArray<ProjectImportSource>;
+    if (query.kind === "recent" || query.kind === "title") {
+      const scan =
+        latestScan &&
+        latestScan.expiresAt >= now() &&
+        IMPORT_PROVIDERS.every((provider) => latestScan!.providers.includes(provider))
+          ? latestScan
+          : undefined;
+      let candidates = scan?.projects;
+      failures = scan?.failures ?? [];
+      if (!candidates) {
+        const scanned = yield* scanSources(IMPORT_PROVIDERS);
+        candidates = scanned.candidates;
+        failures = scanned.results.filter((result) => result.error !== null);
+      }
+      const needle = query.kind === "title" ? query.text.toLocaleLowerCase() : "";
+      matches = candidates
+        .flatMap((project) =>
+          project.threads
+            .filter((session) => !needle || session.title.toLocaleLowerCase().includes(needle))
+            .map((session) => ({ project, session })),
+        )
+        .toSorted((left, right) => compareImportThreads(left.session, right.session))
+        .slice(0, limit);
+      const settings = yield* options.serverSettings.getSettings;
+      sources = resolveProjectImportSources(settings, IMPORT_PROVIDERS, sourcePaths);
+    } else {
+      const settings = yield* options.serverSettings.getSettings;
+      const scannable = resolveProjectImportSources(settings, IMPORT_PROVIDERS, sourcePaths).filter(
+        isScannableProjectImportSource,
+      );
+      let accounts = scannable;
+      if (query.kind === "path") {
+        const physical = yield* projectImportPromise(() =>
+          canonicalImportPath(expandImportRoot(query.path)),
+        );
+        const homes = yield* Effect.forEach(scannable, (source) =>
+          projectImportPromise(() => resolveProjectImportSourceHome(source).catch(() => null)),
+        );
+        const containing = scannable.filter((_, index) => {
+          const home = homes[index];
+          return (
+            home !== null &&
+            home !== undefined &&
+            isWorkspaceRootWithin(physical, home, { platform: process.platform })
+          );
+        });
+        if (containing.length > 0) accounts = containing;
+      }
+      const found = yield* lookupSession(query.id, accounts);
+      matches = found.matches.slice(0, limit);
+      failures = found.failures;
+      sources = found.allSources;
+    }
+    const { statusOf } = yield* readImportStatus();
+    const toThread = threadView(accountLabelsOf(sources), statusOf);
+    const stores =
+      matches.length > 0
+        ? yield* projectImportPromise(() => resolveProjectImportAccountStores(sources))
+        : [];
+    const hits = yield* Effect.forEach(matches, ({ project, session }) =>
+      projectImportPromise(async (): Promise<ProjectImportSessionHit> => {
+        const thread = toThread(session);
+        return {
+          thread,
+          sourceHome: displayHome(session.sourceHome),
+          project: {
+            key: project.key,
+            title: project.title,
+            workspaceRoot: project.workspaceRoot,
+            directoryExists: project.directoryExists,
+            existingProjectId: project.existingProjectId,
+          },
+          location: await projectImportLocation(session.cwd, project.workspaceRoot),
+          destinations: projectImportDestinations(stores, thread.providerInstanceId).map(
+            destinationView,
+          ),
+        };
+      }),
+    );
+    return {
+      kind: query.kind,
+      hits,
+      failedSources: failures.map((failure) => ({
+        provider: failure.source.provider,
+        providerInstanceId: failure.source.instanceId,
+        ...(failure.source.accountLabel !== undefined
+          ? { accountLabel: failure.source.accountLabel }
+          : {}),
+        error: failure.error ?? "",
+      })),
+    } satisfies FindProjectImportSessionsResult;
+  });
+
+  const requireImportAccount = Effect.fn(function* (
+    provider: ProjectImportProvider,
+    providerInstanceId: string,
+  ) {
+    const settings = yield* options.serverSettings.getSettings;
+    const account = resolveProjectImportSources(settings, [provider], sourcePaths).find(
+      (candidate) => candidate.instanceId === providerInstanceId,
+    );
+    if (!account)
+      return yield* new ProjectImportError({
+        message: "The account this conversation was found in no longer exists. Refresh the list.",
+      });
+    if (!isScannableProjectImportSource(account))
+      return yield* new ProjectImportError({
+        message: `The ${account.displayName} account is disabled in Settings. Enable it to import this conversation.`,
+      });
+    return account;
+  });
+
+  /** An interrupted import keeps its first account, read from the copy's binding or the reserved conversation's model selection. */
+  const resolveImportDestination = Effect.fn(function* (input: {
+    readonly source: ProjectImportSource;
+    readonly requested: ProviderInstanceId | undefined;
+    readonly origin: ProjectImportOrigin | undefined;
+    readonly model: OrchestrationReadModel;
+  }) {
+    const provider = input.source.provider;
+    let chosen: string | undefined;
+    if (input.origin) {
+      const threadId = input.origin.threadId;
+      const binding = yield* options.repository.findNativeBinding(threadId);
+      if (binding?.provider === provider) chosen = binding.providerInstanceId ?? provider;
+      else {
+        const selection = input.model.threads.find(
+          (entry) => entry.id === threadId,
+        )?.modelSelection;
+        if (selection?.provider === provider) chosen = selection.instanceId ?? provider;
+      }
+    }
+    const destinationId = chosen ?? input.requested ?? input.source.instanceId;
+    if (destinationId === input.source.instanceId) return input.source;
+    const settings = yield* options.serverSettings.getSettings;
+    const destination = resolveProjectImportSources(settings, IMPORT_PROVIDERS, sourcePaths).find(
+      (candidate) => candidate.instanceId === destinationId,
+    );
+    if (!destination)
+      return yield* new ProjectImportError({
+        message: "The account chosen to continue this conversation no longer exists.",
+      });
+    if (destination.provider !== provider)
+      return yield* new ProjectImportError({
+        message: `A ${PROVIDER_DISPLAY_NAMES[provider]} conversation can only continue with a ${PROVIDER_DISPLAY_NAMES[provider]} account.`,
+      });
+    if (!destination.enabled)
+      return yield* new ProjectImportError({
+        message: `The ${destination.displayName} account is disabled in Settings. Enable it to continue this conversation there.`,
+      });
+    const stores = yield* projectImportPromise(() =>
+      resolveProjectImportAccountStores([input.source, destination]),
+    );
+    if (
+      !projectImportDestinations(stores, input.source.instanceId).some(
+        (candidate) => candidate.instanceId === destination.instanceId,
+      )
+    ) {
+      const [sourceStore, destinationStore] = stores;
+      return yield* new ProjectImportError({
+        message:
+          provider === "codex" && sourceStore?.home && destinationStore?.home
+            ? `A Codex conversation can only continue with an account that reads the same history. ${input.source.displayName} reads ${displayHome(sourceStore.home)}, ${destination.displayName} reads ${displayHome(destinationStore.home)}.`
+            : `The history of the ${destination.displayName} account could not be read.`,
+      });
+    }
+    return destination;
+  });
+
+  /** A cold or expired catalog is re-resolved from the session reference or one rescan instead of asking the user to refresh. */
+  const resolveImportSelection = Effect.fn(function* (input: ImportProjectInput) {
+    const fresh = <T extends { readonly expiresAt: number }>(entry: T | undefined) =>
+      entry && entry.expiresAt >= now() ? entry : undefined;
+    let project = fresh(projects.get(input.projectKey))?.project;
+    let selected = input.threadKey ? fresh(sessions.get(input.threadKey)) : undefined;
+    if (selected && input.session && !sessionMatchesRef(selected.session, input.session)) {
+      return yield* new ProjectImportError({
+        message: "The conversation reference does not match the selected conversation.",
+      });
+    }
+    if (input.threadKey && (!project || !selected)) {
+      if (input.session) {
+        const account = yield* requireImportAccount(
+          input.session.provider,
+          input.session.providerInstanceId,
+        );
+        const found = yield* lookupSession(input.session.externalId, [account]);
+        if (found.failures.length > 0)
+          return yield* new ProjectImportError({
+            message: found.failures[0]!.error ?? "The conversation could not be read.",
+          });
+        const match = found.matches.find(({ session }) =>
+          sessionMatchesRef(session, input.session!),
+        );
+        if (!match)
+          return yield* new ProjectImportError({
+            message: `This conversation is no longer in ${account.displayName}'s history.`,
+          });
+        if (match.session.key !== input.threadKey)
+          return yield* new ProjectImportError({
+            message: "This conversation's history location changed. Refresh the list.",
+          });
+        if (match.project.key !== input.projectKey)
+          return yield* new ProjectImportError({
+            message: `This conversation now belongs to ${match.project.workspaceRoot}. Refresh the list.`,
+          });
+        project = match.project;
+        selected = { session: match.session, projectKey: match.project.key, expiresAt: now() };
+      } else {
+        yield* scanSources(latestScan?.providers ?? IMPORT_PROVIDERS);
+        project = fresh(projects.get(input.projectKey))?.project;
+        selected = fresh(sessions.get(input.threadKey));
+      }
+    }
+    if (!input.threadKey && !project) project = yield* cachedProject(input.projectKey);
+    if (!project)
+      return yield* new ProjectImportError({
+        message: "This project is no longer in the local history. Refresh the list.",
+      });
+    if (input.threadKey && (!selected || selected.projectKey !== input.projectKey))
+      return yield* new ProjectImportError({
+        message: "This conversation is no longer in the project preview. Refresh the list.",
+      });
+    return { project, session: selected?.session };
+  });
+
+  /** A destination must contain the conversation's working directory (or its worktree's original location) or be the relinked folder. */
+  const resolveExplicitDestination = Effect.fn(function* (input: {
+    readonly input: ImportProjectInput;
+    readonly model: OrchestrationReadModel;
+    readonly source: ResolvedImportSession | undefined;
+  }) {
+    const projectId = input.input.projectId;
+    if (projectId === undefined) return undefined;
+    if (!input.source)
+      return yield* new ProjectImportError({
+        message: "Choose a conversation to import into an existing project.",
+      });
+    const source = input.source;
+    const project: ReadModelProject | undefined = input.model.projects.find(
+      (entry) =>
+        entry.id === projectId &&
+        entry.deletedAt === null &&
+        (entry.kind ?? "project") === "project",
+    );
+    if (!project)
+      return yield* new ProjectImportError({ message: "The selected project no longer exists." });
+    const platform = { platform: process.platform };
+    const projectRoot = yield* projectImportPromise(() =>
+      canonicalImportPath(project.workspaceRoot),
+    );
+    const relinked = input.input.workspaceRoot?.trim();
+    if (relinked) {
+      const chosen = yield* projectImportPromise(() =>
+        canonicalImportPath(expandImportRoot(relinked)),
+      );
+      if (!workspaceRootsEqual(chosen, projectRoot, platform))
+        return yield* new ProjectImportError({
+          message: `The chosen folder is not the folder of ${project.title} (${project.workspaceRoot}).`,
+        });
+      return { project, containsSource: false };
+    }
+    const containsSource = yield* projectImportPromise(async () => {
+      const physical = await canonicalImportPath(source.cwd);
+      if (isWorkspaceRootWithin(physical, projectRoot, platform)) return true;
+      const git = await findImportGitWorkspace(physical).catch(() => null);
+      return git?.worktree
+        ? isWorkspaceRootWithin(
+            nodePath.join(git.root, nodePath.relative(git.worktree, physical)),
+            projectRoot,
+            platform,
+          )
+        : false;
+    });
+    if (!containsSource)
+      return yield* new ProjectImportError({
+        message: `This conversation ran in ${source.cwd}, outside ${project.workspaceRoot}. Choose a project whose folder contains it.`,
+      });
+    return { project, containsSource: true };
+  });
+
+  /** Runs under the global lock: everything that decides or reserves a destination, so parallel imports cannot create a project or a conversation twice. */
+  const reserveImportDestination = (
+    input: ImportProjectInput,
+    selection: Effect.Success<ReturnType<typeof resolveImportSelection>>,
+  ) =>
     imports.withLock(
       "imports",
       Effect.gen(function* () {
-        const cached = projects.get(input.projectKey);
-        if (!cached || cached.expiresAt < Date.now())
-          return yield* new ProjectImportError({
-            message: "Refresh the project list before importing.",
-          });
-        const selected = input.threadKey ? sessions.get(input.threadKey) : undefined;
-        if (
-          input.threadKey &&
-          (!selected || selected.projectKey !== input.projectKey || selected.expiresAt < Date.now())
-        ) {
-          return yield* new ProjectImportError({
-            message: "This conversation is no longer in the project preview. Refresh the list.",
-          });
-        }
-        const source = selected?.session;
+        const source = selection.session;
         let model = yield* options.orchestrationEngine.getReadModel();
         const destinations = makeProjectImportDestinations(model);
         const storedOrigin = source ? yield* options.repository.find(source.key) : undefined;
         let origin = destinations.findOrigin(storedOrigin);
         if (origin?.status === "completed")
-          return {
+          return settled({
             projectId: origin.projectId,
             threadId: origin.threadId,
             status: "already-present",
-          } satisfies ImportProjectResult;
+          });
         if (source && !origin) {
           const known = (yield* readKnownBindings(destinations)).get(
             `${source.provider}:${source.id}`,
           );
-          if (known) return { ...known, status: "already-present" } satisfies ImportProjectResult;
+          if (known) return settled({ ...known, status: "already-present" });
         }
         let importSource: ProjectImportSource | undefined;
+        let continuationAccount: ProjectImportSource | undefined;
         if (source) {
           yield* ensureProviderEnabled(source.provider, options.serverSettings);
-          const settings = yield* options.serverSettings.getSettings;
-          const sourceInstanceId = source.providerInstanceId ?? source.provider;
-          importSource = resolveProjectImportSources(settings, [source.provider], sourcePaths).find(
-            (candidate) => candidate.instanceId === sourceInstanceId,
+          importSource = yield* requireImportAccount(
+            source.provider,
+            source.providerInstanceId ?? source.provider,
           );
-          if (!importSource)
-            return yield* new ProjectImportError({
-              message:
-                "The account this conversation was found in is unavailable. Refresh the list.",
-            });
           const resolvedSource = importSource;
           const currentHome = yield* projectImportPromise(() =>
             resolveProjectImportSourceHome(resolvedSource),
@@ -396,11 +1043,22 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
               message: "The provider's storage location changed. Refresh the project list.",
             });
           }
+          continuationAccount = yield* resolveImportDestination({
+            source: importSource,
+            requested: input.destinationProviderInstanceId,
+            origin,
+            model,
+          });
         }
-        const rawRoot = input.workspaceRoot?.trim() || cached.project.workspaceRoot;
-        const expandedRoot = rawRoot.startsWith("~/")
-          ? nodePath.join(homedir(), rawRoot.slice(2))
-          : rawRoot;
+        const destination = yield* resolveExplicitDestination({
+          input,
+          model,
+          source,
+        });
+        const rawRoot =
+          destination?.project.workspaceRoot ??
+          (input.workspaceRoot?.trim() || selection.project.workspaceRoot);
+        const expandedRoot = expandImportRoot(rawRoot);
         if (!nodePath.isAbsolute(expandedRoot))
           return yield* new ProjectImportError({
             message: "Choose an absolute project folder path.",
@@ -428,7 +1086,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
           ? model.projects.find(
               (entry) => entry.id === reservedProjectId && entry.deletedAt === null,
             )
-          : yield* findExistingProject();
+          : (destination?.project ?? (yield* findExistingProject()));
         if (origin && !project)
           return yield* new ProjectImportError({
             message: "The destination project was removed while this import was pending.",
@@ -450,7 +1108,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
               type: "project.create",
               commandId: CommandId.makeUnsafe(crypto.randomUUID()),
               projectId,
-              title: cached.project.title,
+              title: selection.project.title,
               workspaceRoot,
               kind: "project",
               defaultModelSelection: null,
@@ -471,11 +1129,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
             });
         }
         if (!source)
-          return {
-            projectId: project.id,
-            threadId: null,
-            status: "project-linked",
-          } satisfies ImportProjectResult;
+          return settled({ projectId: project.id, threadId: null, status: "project-linked" });
         if (
           !options.providerService.importExternalThread ||
           !options.providerService.stopRuntimeSession
@@ -508,21 +1162,61 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
           return yield* new ProjectImportError({
             message: "The import destination was removed. Retry to create a new conversation copy.",
           });
-        const sourceAccount = importSource!;
-        const accountInstance = sourceAccount.isDefault
-          ? {}
-          : { instanceId: sourceAccount.instanceId };
+        return {
+          settled: false as const,
+          source,
+          project,
+          threadId,
+          createdAt,
+          threadExists: existingThread !== undefined,
+          sourceAccount: importSource!,
+          copyAccount: continuationAccount!,
+          containsSource: destination?.containsSource === true,
+          workspaceRoot,
+          directoryExists,
+        };
+      }),
+    );
+
+  const copyConversation = (
+    input: ImportProjectInput,
+    selection: Effect.Success<ReturnType<typeof resolveImportSelection>>,
+  ) =>
+    imports.withLock(
+      // Same identity as the already-imported check, so a repeated request waits for the first copy instead of making a second one.
+      selection.session
+        ? `conversation:${selection.session.provider}:${selection.session.id}`
+        : `project:${input.projectKey}`,
+      Effect.gen(function* () {
+        const reserved = yield* reserveImportDestination(input, selection);
+        if (reserved.settled) return reserved.result;
+        const {
+          source,
+          project,
+          threadId,
+          createdAt,
+          sourceAccount,
+          copyAccount,
+          workspaceRoot,
+          directoryExists,
+        } = reserved;
+        const accountInstance = copyAccount.isDefault ? {} : { instanceId: copyAccount.instanceId };
         const projectDefault = project.defaultModelSelection;
-        // The copy lives in the source account, so only that account's default applies.
         const modelSelection: ModelSelection =
           projectDefault?.provider === source.provider &&
-          (projectDefault.instanceId ?? projectDefault.provider) === sourceAccount.instanceId
+          (projectDefault.instanceId ?? projectDefault.provider) === copyAccount.instanceId
             ? projectDefault
             : ({
                 provider: source.provider,
                 ...accountInstance,
                 model: DEFAULT_MODEL_BY_PROVIDER[source.provider],
               } as ModelSelection);
+        const movesCopy =
+          source.provider === "claudeAgent" && copyAccount.instanceId !== sourceAccount.instanceId;
+        const copyHome =
+          copyAccount.instanceId === sourceAccount.instanceId
+            ? source.sourceHome
+            : yield* projectImportPromise(() => resolveProjectImportSourceHome(copyAccount));
         const sourceDirectoryExists = yield* projectImportPromise(() =>
           importDirectoryExists(source.cwd),
         );
@@ -532,13 +1226,11 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
         const workspace = sourceWorkingDirectory
           ? yield* projectImportPromise(() => findImportGitWorkspace(sourceWorkingDirectory))
           : null;
-        const relinkedWorkspace = !workspaceRootsEqual(
-          workspaceRoot,
-          cached.project.workspaceRoot,
-          {
+        const relinkedWorkspace =
+          !reserved.containsSource &&
+          !workspaceRootsEqual(workspaceRoot, selection.project.workspaceRoot, {
             platform: process.platform,
-          },
-        );
+          });
         const originalWorkingDirectory =
           workspace?.worktree && sourceWorkingDirectory
             ? nodePath.join(
@@ -564,7 +1256,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
             }))
             ? sourceWorkingDirectory
             : null;
-        if (!existingThread) {
+        if (!reserved.threadExists) {
           yield* options.orchestrationEngine.dispatch({
             type: "thread.create",
             commandId: CommandId.makeUnsafe(`project-import:${threadId}:create`),
@@ -581,31 +1273,61 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
             createdAt: source.createdAt,
           });
         }
-        // Always name the provider: an explicit (possibly empty) entry marks the
-        // launch options as authoritative for the copied continuation.
+        // An explicit entry marks launch options authoritative; a Claude copy resumes only when they equal its first turn's options.
         const providerOptions: ProviderStartOptions =
           source.provider === "codex"
-            ? { codex: sourceAccount.providerOptions?.codex ?? {} }
-            : { claudeAgent: sourceAccount.providerOptions?.claudeAgent ?? {} };
+            ? { codex: copyAccount.providerOptions?.codex ?? {} }
+            : {
+                claudeAgent:
+                  mergeProviderStartOptions(
+                    providerStartOptionsFromServerSettings(
+                      yield* options.serverSettings.getSettings,
+                    ),
+                    copyAccount.providerOptions,
+                  )?.claudeAgent ?? {},
+              };
         const runtimeCwd = workingDirectory ?? (directoryExists ? workspaceRoot : undefined);
-        // The ledger and native binding survive failures. Retrying the same origin
-        // resumes this frozen copy, while deterministic command IDs prevent replay.
         const importHistory = Effect.gen(function* () {
           const copied = yield* options.providerService.importExternalThread!({
             threadId,
             provider: source.provider,
             externalThreadId: source.id,
             sourceCwd: source.cwd,
+            ...(source.provider === "codex" && source.rolloutPath
+              ? { codexImportSource: { home: source.sourceHome, rolloutPath: source.rolloutPath } }
+              : {}),
             ...(runtimeCwd ? { cwd: runtimeCwd } : {}),
             modelSelection,
             runtimeMode: "approval-required",
             providerOptions,
+            ...(movesCopy ? { sourceProviderInstanceId: sourceAccount.instanceId } : {}),
           });
           const nativeId = nativeImportId(source.provider, copied.resumeCursor);
           if (!nativeId || nativeId === source.id)
             return yield* new ProjectImportError({
               message: "The provider did not create an independent conversation copy.",
             });
+          const stateDir = options.stateDir;
+          if (source.provider === "claudeAgent" && stateDir) {
+            yield* projectImportPromise(() =>
+              publishPreparedClaudeImportCopy({
+                stateDir,
+                threadId,
+                sourceConfigDir: claudeStoreOf(sourceAccount),
+                sourceSessionId: source.id,
+                sessionId: nativeId,
+              }),
+            ).pipe(Effect.uninterruptible);
+          }
+          if (movesCopy) {
+            yield* projectImportPromise(() =>
+              relocateClaudeCopy({
+                sessionId: nativeId,
+                fromConfigDir: claudeStoreOf(sourceAccount),
+                toConfigDir: claudeStoreOf(copyAccount),
+              }),
+            );
+          }
           let history = yield* options.repository.getHistory(threadId);
           if (history?.nativeId !== undefined && history.nativeId !== nativeId) {
             return yield* new ProjectImportError({
@@ -617,22 +1339,22 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
               provider: source.provider,
               threadId,
               nativeId,
-              sourceHome: source.sourceHome,
+              codexImportHome,
+              codexImportGeneration: copied.codexImportGeneration,
+              sourceHome: copyHome,
               sourceCwd: source.cwd,
               sourceCreatedAt: source.createdAt,
               providerOptions,
-              providerInstanceId: sourceAccount.instanceId,
-              ...(sourceAccount.claudeEnvironment
-                ? { claudeEnvironment: sourceAccount.claudeEnvironment }
+              providerInstanceId: copyAccount.instanceId,
+              ...(copyAccount.claudeEnvironment
+                ? { claudeEnvironment: copyAccount.claudeEnvironment }
                 : {}),
               ...(runtimeCwd ? { cwd: runtimeCwd } : {}),
             };
             let page = yield* readHistory(historyInput);
             const legacyMessages = yield* options.repository.getLegacyMessages(threadId);
             if (legacyMessages.length > 0) {
-              // Finish the old oldest-first import in its original live transcript.
-              // Mixing its persisted prefix with read-only older pages duplicates
-              // rows and can overwrite full text with Codex summary text.
+              // Finish the old oldest-first import in its live transcript; mixing it with read-only pages duplicates rows and can overwrite full text.
               const pages = [page];
               const cursors = new Set<string>();
               while (page.nextCursor) {
@@ -671,8 +1393,11 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
               provider: source.provider,
               threadId,
               nativeId,
-              providerInstanceId: sourceAccount.instanceId,
-              sourceHome: source.sourceHome,
+              ...(copied.codexImportGeneration
+                ? { codexImportGeneration: copied.codexImportGeneration }
+                : {}),
+              providerInstanceId: copyAccount.instanceId,
+              sourceHome: copyHome,
               sourceCwd: source.cwd,
               sourceCreatedAt: source.createdAt,
               ...(runtimeCwd ? { cwd: runtimeCwd } : {}),
@@ -685,8 +1410,6 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
           }
           yield* applyInitialHistoryPage(history);
         });
-        // Cleanup failure must be surfaced. It cannot be silently reported as a
-        // successful import with an unproven provider process still attached.
         yield* Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             const result = yield* Effect.exit(restore(importHistory));
@@ -701,7 +1424,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
           session: {
             threadId,
             providerName: source.provider,
-            providerInstanceId: sourceAccount.instanceId,
+            providerInstanceId: copyAccount.instanceId,
             status: "stopped",
             runtimeMode: "approval-required",
             activeTurnId: null,
@@ -724,5 +1447,16 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
         } satisfies ImportProjectResult;
       }),
     );
-  return { listProjectImports, importProject, loadProjectImportHistory };
+
+  const importProject = (input: ImportProjectInput) =>
+    imports
+      .withLock("imports", resolveImportSelection(input))
+      .pipe(Effect.flatMap((selection) => copyConversation(input, selection)));
+  return {
+    listProjectImports,
+    listProjectImportThreads,
+    findProjectImportSessions,
+    importProject,
+    loadProjectImportHistory,
+  };
 }

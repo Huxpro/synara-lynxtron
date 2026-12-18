@@ -109,11 +109,12 @@ import {
   selectPrimaryProjectRunCommand,
   upsertProjectRunCommandScripts,
 } from "@synara-web/projectRunTargets";
-import { projectScriptRuntimeEnv } from "@synara-web/projectScripts";
+import { projectScriptRuntimeEnv } from "@synara/shared/projectScripts";
 import {
   SidebarChatNewElement,
   SidebarChatSortElement,
   SidebarListSectionHeaderAddProjectElement,
+  SidebarListSectionHeaderMarkAllReadElement,
   SidebarListSectionHeaderSortElement,
   SidebarListSectionHeaderToggleProjectsElement,
 } from "~/components/SidebarListSectionHeaderElements";
@@ -127,6 +128,7 @@ import { readThreadHeaderSummaryOnce } from "../../app/threadDetailRead.lynx";
 import { withLeasedThreadDetail } from "../../app/threadDetailLease.lynx";
 import { useThreadHandoff } from "../../generated/threadHandoff.generated";
 import { toastManager } from "../ui/toast.lynx";
+import { t } from "~/i18n";
 import { useSidebarSnapshot } from "../../app/sidebarSnapshot.lynx";
 import { ArchiveIcon, ClockIcon, ChevronDownIcon, GitBranchIcon, PlusIcon } from "../../lib/icons";
 import { colorizeLynxSvg } from "../../lib/themedSvg.lynx";
@@ -167,7 +169,6 @@ import {
 import {
   buildNativeThreadHandoffMenuItems,
   fetchNativeThreadHandoffProviderContext,
-  resolveNativeContinueHandoffTargets,
   resolveNativeThreadHandoffMenuAction,
   resolveNativeThreadHandoffTargets,
 } from "../../app/threadHandoff.lynx";
@@ -184,7 +185,12 @@ import {
   sidebarTrailingClusterStatus,
 } from "./sidebarStatusGlyph.logic";
 import { useThreadSettledOverrides } from "./useThreadSettledOverrides.lynx";
-import { hasUnreadActivity as hasUnreadActivityOutsideActiveThread } from "@synara-web/components/SidebarActivityView.logic";
+import {
+  collectUnreadActivityThreads,
+  hasActivityNeedingAttention,
+  markActivityThreadsRead,
+  resolveActivityPriorityTier,
+} from "@synara-web/components/SidebarActivityView.logic";
 import folderClosedSvg from "@synara-central-icons/folder-2.svg?raw";
 import folderOpenSvg from "@synara-central-icons/folder-open-front.svg?raw";
 import pinSvg from "@synara-central-icons/pin.svg?raw";
@@ -515,6 +521,11 @@ export function Sidebar({
     );
     return (data?.kanbanThreads ?? []).filter((thread) => !studioProjectIds.has(thread.projectId));
   }, [data]);
+  // Upstream's Projects header sweep: every unread chat, whatever the list shows.
+  const unreadActivityThreads = useMemo(
+    () => collectUnreadActivityThreads(activityThreads),
+    [activityThreads],
+  );
   const pinnedThreadIdSet = useMemo(
     () =>
       new Set<ThreadId>([
@@ -531,10 +542,18 @@ export function Sidebar({
     threads: activityThreads,
     snapshotSequence: shellSnapshotSequence,
   });
-  const hasUnreadActivity = useMemo(
-    () => hasUnreadActivityOutsideActiveThread(activityThreads, activeThreadId as ThreadId | null),
-    [activeThreadId, activityThreads],
-  );
+  // Upstream: the Activity bell's dot follows Priority's tiers (another chat waiting on an
+  // answer or with unseen work), read off each row's own status pill.
+  const hasUnreadActivity = useMemo(() => {
+    const statusByThreadId = new Map(
+      (data?.threads ?? []).map((thread) => [thread.id, thread.status ?? null] as const),
+    );
+    return hasActivityNeedingAttention(
+      activityThreads,
+      activeThreadId as ThreadId | null,
+      (thread) => resolveActivityPriorityTier(statusByThreadId.get(thread.id) ?? null),
+    );
+  }, [activeThreadId, activityThreads, data]);
   const spaceActivityById = useMemo(
     () =>
       deriveSpaceActivityById({
@@ -647,11 +666,10 @@ export function Sidebar({
     const handoffTargets = handoffProviders
       ? resolveNativeThreadHandoffTargets(detail, handoffProviders)
       : [];
-    const continueHandoffTargets = resolveNativeContinueHandoffTargets(detail, handoffTargets);
     const action = (await showContextMenu(
       buildThreadContextMenuItems({
         isPinned,
-        middleItems: buildNativeThreadHandoffMenuItems(handoffTargets, continueHandoffTargets),
+        middleItems: buildNativeThreadHandoffMenuItems(handoffTargets),
         copyPathAvailable: workspaceRoot.length > 0,
         openPathInTerminalAvailable: workspaceRoot.length > 0,
         extraItems,
@@ -674,11 +692,7 @@ export function Sidebar({
       useStore.getState().markThreadUnread(thread.id as never);
       return;
     }
-    const handoffAction = resolveNativeThreadHandoffMenuAction(
-      action,
-      handoffTargets,
-      continueHandoffTargets,
-    );
+    const handoffAction = resolveNativeThreadHandoffMenuAction(action, handoffTargets);
     if (handoffAction) {
       const { destination, target } = handoffAction;
       try {
@@ -698,13 +712,13 @@ export function Sidebar({
         const title =
           destination === "this-thread"
             ? "Could not hand off this thread"
-            : "Could not create handoff thread";
+            : t("chat:toast_couldNotCreateHandoffThread");
         const description =
           cause instanceof Error
             ? cause.message
             : destination === "this-thread"
               ? "An error occurred while handing off the thread."
-              : "An error occurred while creating the handoff thread.";
+              : t("chat:toast_couldNotCreateHandoffThreadDescription");
         toastManager.add({ type: "error", title, description });
         setSpaceActionError(`${title}: ${description}`);
       }
@@ -1823,6 +1837,14 @@ export function Sidebar({
                             onActivate={toggleAllProjects}
                           />
                         ) : null}
+                        <SidebarListSectionHeaderMarkAllReadElement
+                          disabled={unreadActivityThreads.length === 0}
+                          onActivate={() =>
+                            markActivityThreadsRead(unreadActivityThreads, (threadId, readAt) =>
+                              useStore.getState().markThreadVisited(threadId, readAt),
+                            )
+                          }
+                        />
                         <SidebarListSectionHeaderSortElement
                           projectSortOrder={projectSortOrder}
                           threadSortOrder={threadSortOrder}

@@ -1001,6 +1001,8 @@ async function handleBridgeCall(
     }
     if (method === "dialogsConfirm") {
       return {
+        // The browser host shows the app's dialogs with the browser's own.
+        // oxlint-disable-next-line no-alert
         confirmed: globalThis.confirm(String(params.message ?? "")),
       };
     }
@@ -1032,6 +1034,8 @@ async function handleBridgeCall(
       return { opened: true };
     }
     if (method === "showDialog") {
+      // The browser host shows the app's dialogs with the browser's own.
+      // oxlint-disable-next-line no-alert
       globalThis.alert(String(params.message ?? ""));
       return {};
     }

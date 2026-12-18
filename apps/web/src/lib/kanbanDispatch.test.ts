@@ -2,7 +2,10 @@ import { ProjectId, ThreadId } from "@synara/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useComposerDraftStore } from "../composerDraftStore";
-import { resetComposerDraftStore } from "../composerDraftStoreTestFixtures";
+import {
+  resetComposerDraftStore,
+  stubComposerDraftBrowserStorage,
+} from "../composerDraftStoreTestFixtures";
 import { buildKanbanComposerDraftSnapshot } from "../components/kanban/kanban.logic";
 import { createPastedTextDraft } from "./composerPastedText";
 import {
@@ -90,6 +93,11 @@ function commandType(command: unknown): string {
   return (command as { type?: string }).type ?? "";
 }
 
+beforeEach(stubComposerDraftBrowserStorage);
+afterEach(() => vi.unstubAllGlobals());
+
+const noop = () => undefined;
+
 describe("kanbanDispatch failure preserves the prompt", () => {
   beforeEach(() => {
     resetComposerDraftStore();
@@ -104,7 +112,6 @@ describe("kanbanDispatch failure preserves the prompt", () => {
     useComposerDraftStore.getState().setPrompt(threadId, prompt);
     nativeApiMocks.dispatchCommand.mockImplementation(async (...args: unknown[]) => {
       const [command] = args;
-      // The goal command is accepted, then the provider fails the turn.
       if (commandType(command) === "thread.turn.start") {
         throw new Error("provider exploded");
       }
@@ -115,14 +122,13 @@ describe("kanbanDispatch failure preserves the prompt", () => {
       threadId,
       projectId,
       thread: { id: threadId, projectId } as unknown as SidebarThreadSummary,
-      defaultProvider: "codex",
+      newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
       assistantDeliveryMode: "buffered",
     });
 
     expect(result.kind).toBe("error");
     const draft = useComposerDraftStore.getState().draftsByThreadId[threadId];
     expect(draft?.prompt).toBe(prompt);
-    // Visible: the board derives the draft/unsent-prompt card from this snapshot.
     expect(buildKanbanComposerDraftSnapshot(draft ?? null)?.prompt).toBe(prompt);
   });
 });
@@ -141,8 +147,6 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
     useComposerDraftStore.getState().setPrompt(threadId, prompt);
     const thread = { id: threadId, projectId } as unknown as SidebarThreadSummary;
 
-    // Simulate the chat send holding the dispatch guard: it arms the watchdog
-    // marker and claims dispatch ownership for the turn-start RPC window.
     markPendingTurnDispatch(threadId);
     let releaseChat!: () => void;
     const chatSend = runComposerSendOnce(
@@ -158,7 +162,7 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
         threadId,
         projectId,
         thread,
-        defaultProvider: "codex",
+        newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
         assistantDeliveryMode: "buffered",
       });
       expect(deferred).toEqual({ kind: "dispatched", deferred: true });
@@ -167,7 +171,6 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
           ([command]) => commandType(command) === "thread.turn.start",
         ),
       ).toHaveLength(0);
-      // The prompt is untouched so the chat send still owns it.
       expect(useComposerDraftStore.getState().draftsByThreadId[threadId]?.prompt).toBe(prompt);
     } finally {
       clearPendingTurnDispatch(threadId);
@@ -179,7 +182,7 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
       threadId,
       projectId,
       thread,
-      defaultProvider: "codex",
+      newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
       assistantDeliveryMode: "buffered",
     });
     expect(retry).toEqual({ kind: "dispatched" });
@@ -197,16 +200,13 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
     useComposerDraftStore.getState().setPrompt(threadId, prompt);
     const thread = { id: threadId, projectId } as unknown as SidebarThreadSummary;
 
-    // After a send's turn RPC settles, the watchdog marker stays armed until
-    // stream ack or the age cap — but ownership is already released. A drop in
-    // that window is a valid follow-up, not a duplicate, and must dispatch.
     markPendingTurnDispatch(threadId);
     try {
       const result = await dispatchKanbanDraftThread({
         threadId,
         projectId,
         thread,
-        defaultProvider: "codex",
+        newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
         assistantDeliveryMode: "buffered",
       });
       expect(result.kind).toBe("dispatched");
@@ -226,7 +226,7 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
     useComposerDraftStore.getState().setPrompt(threadId, "Board dispatch settles first");
     const thread = { id: threadId, projectId } as unknown as SidebarThreadSummary;
 
-    let releaseTurnStart: () => void = () => undefined;
+    let releaseTurnStart: () => void = noop;
     const turnGate = new Promise<void>((resolve) => {
       releaseTurnStart = resolve;
     });
@@ -242,7 +242,7 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
       threadId,
       projectId,
       thread,
-      defaultProvider: "codex",
+      newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
       assistantDeliveryMode: "buffered",
     });
 
@@ -251,7 +251,6 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
       waiterDone = true;
       return settled;
     });
-    // Still gated while the board dispatch is on the wire.
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(waiterDone).toBe(false);
 
@@ -259,8 +258,6 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
     await boardPromise;
     const settled = await waiter;
     expect(waiterDone).toBe(true);
-    // The waiter learns the board outcome so it can abort instead of sending a
-    // duplicate turn.
     expect(settled).toEqual({ kind: "dispatched" });
   });
 
@@ -282,12 +279,10 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
       threadId,
       projectId,
       thread,
-      defaultProvider: "codex",
+      newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
       assistantDeliveryMode: "buffered",
     });
 
-    // The rejected dispatch resolves as its error result — never a rejection —
-    // so the waiting chat send learns the board did not dispatch and proceeds.
     const [boardResult, settled] = await Promise.all([
       boardPromise,
       waitForDraftThreadDispatchToSettle(threadId),
@@ -305,14 +300,11 @@ describe("kanbanDispatch board-vs-chat turn guard", () => {
       threadId,
       projectId,
       thread,
-      defaultProvider: "codex",
+      newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
       assistantDeliveryMode: "buffered",
     });
     expect(result.kind).toBe("dispatched");
-    // The turn may not have streamed yet; the watchdog stays armed until the
-    // stream ack or the age cap, mirroring the composer-send path.
     expect(hasPendingTurnDispatch(threadId)).toBe(true);
-    // Exclusion ended when the turn RPC settled: a later drop is a follow-up.
     clearPendingTurnDispatch(threadId);
   });
 });
@@ -370,7 +362,7 @@ describe("kanbanDispatch persisted image attachments", () => {
         threadId,
         projectId,
         thread: { id: threadId, projectId } as unknown as SidebarThreadSummary,
-        defaultProvider: "codex",
+        newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
         assistantDeliveryMode: "buffered",
       });
 
@@ -386,8 +378,6 @@ describe("kanbanDispatch persisted image attachments", () => {
         return;
       }
       expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:saved-capture.png");
-      // The staged turn carries the hydrated image — it is not silently dropped
-      // before the composer clear deletes its persisted blob.
       const stagedImages = nativeApiMocks.stagedUploads.at(-1)?.images as
         | ReadonlyArray<{ id: string; file: File }>
         | undefined;
@@ -398,6 +388,9 @@ describe("kanbanDispatch persisted image attachments", () => {
   );
 });
 
+const threadSummary = (threadId: ThreadId, projectId: ProjectId) =>
+  ({ id: threadId, projectId }) as unknown as SidebarThreadSummary;
+
 describe("kanbanDispatch oversized prompts and pasted text", () => {
   beforeEach(() => {
     resetComposerDraftStore();
@@ -406,14 +399,10 @@ describe("kanbanDispatch oversized prompts and pasted text", () => {
     nativeApiMocks.runWithDispatch.mockClear();
   });
 
-  const threadSummary = (threadId: ThreadId, projectId: ProjectId) =>
-    ({ id: threadId, projectId }) as unknown as SidebarThreadSummary;
-
   function dispatchedCommand<T>(type: string): T | undefined {
     return nativeApiMocks.dispatchCommand.mock.calls
       .map(([command]) => command as { type?: string })
-      .filter((command) => command.type === type)
-      .at(-1) as T | undefined;
+      .findLast((command) => command.type === type) as T | undefined;
   }
 
   function lastStagedFile(): { name: string; file: File } | undefined {
@@ -431,7 +420,7 @@ describe("kanbanDispatch oversized prompts and pasted text", () => {
       threadId,
       projectId,
       thread: threadSummary(threadId, projectId),
-      defaultProvider: "codex",
+      newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
       assistantDeliveryMode: "buffered",
     });
 
@@ -458,7 +447,7 @@ describe("kanbanDispatch oversized prompts and pasted text", () => {
       threadId,
       projectId,
       thread: threadSummary(threadId, projectId),
-      defaultProvider: "codex",
+      newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
       assistantDeliveryMode: "buffered",
     });
 
@@ -480,7 +469,7 @@ describe("kanbanDispatch oversized prompts and pasted text", () => {
       threadId,
       projectId,
       thread: threadSummary(threadId, projectId),
-      defaultProvider: "codex",
+      newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
       assistantDeliveryMode: "buffered",
     });
 
@@ -498,7 +487,7 @@ describe("kanbanDispatch oversized prompts and pasted text", () => {
       threadId,
       projectId,
       thread: threadSummary(threadId, projectId),
-      defaultProvider: "codex",
+      newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
       assistantDeliveryMode: "buffered",
     });
 

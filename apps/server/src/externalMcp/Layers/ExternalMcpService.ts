@@ -26,6 +26,7 @@ import { externalMcpLauncher, externalMcpShellCommand } from "../launcher.ts";
 const DEFAULT_EXPIRY_DAYS = 30;
 const PAIRING_TTL_MS = 10 * 60 * 1_000;
 const DEFAULT_RATE_LIMIT_PER_MINUTE = 60;
+const DEFAULT_ACTIVE_TASK_LIMIT = 2;
 const CREDENTIAL_PREFIX = "syn_mcp_v1_";
 const PAIRING_PREFIX = "syn_pair_v1_";
 const AUDIT_RETENTION_MS = 30 * 86_400_000;
@@ -64,9 +65,6 @@ export const makeExternalMcpService = Effect.gen(function* () {
       ),
     );
 
-  // Scope "all" resolves the allowed set from the live project projection on
-  // every verification, so projects added after the integration was created
-  // are granted automatically.
   const toVerified = (
     integration: ExternalMcpIntegrationRecord,
   ): Effect.Effect<ExternalMcpVerifiedClient, ExternalMcpError> =>
@@ -182,6 +180,13 @@ export const makeExternalMcpService = Effect.gen(function* () {
           400,
         );
       }
+      if (capabilities.includes("tasks:message") && !capabilities.includes("tasks:read")) {
+        return yield* toExternalMcpError(
+          "invalid_scope",
+          'The "tasks:message" capability requires "tasks:read".',
+          400,
+        );
+      }
       const now = new Date();
       const createdAt = now.toISOString();
       const expiresAt = new Date(
@@ -204,7 +209,7 @@ export const makeExternalMcpService = Effect.gen(function* () {
           expiresAt,
           pairingExpiresAt,
           rateLimitPerMinute: DEFAULT_RATE_LIMIT_PER_MINUTE,
-          concurrencyLimit: input.concurrencyLimit ?? null,
+          concurrencyLimit: DEFAULT_ACTIVE_TASK_LIMIT,
         })
         .pipe(
           Effect.mapError((cause) =>
@@ -251,38 +256,6 @@ export const makeExternalMcpService = Effect.gen(function* () {
             ),
       ),
     );
-
-  const updateIntegration: ExternalMcpServiceShape["updateIntegration"] = (input) =>
-    Effect.gen(function* () {
-      const updated = yield* repository
-        .updateConcurrencyLimit({
-          ...input,
-          now: new Date().toISOString(),
-        })
-        .pipe(
-          Effect.mapError((cause) =>
-            toExternalMcpError("repository_error", "Could not update the integration.", 500, cause),
-          ),
-        );
-      if (!updated) {
-        return yield* toExternalMcpError(
-          "integration_unavailable",
-          "Only an active integration can be updated.",
-          409,
-        );
-      }
-      const record = yield* repository
-        .getIntegrationById(input.integrationId)
-        .pipe(
-          Effect.mapError((cause) =>
-            toExternalMcpError("repository_error", "Could not read the integration.", 500, cause),
-          ),
-        );
-      if (!record) {
-        return yield* toExternalMcpError("integration_unavailable", "Integration not found.", 404);
-      }
-      return toView(record, yield* loadProjectsById());
-    });
 
   const revokeIntegration: ExternalMcpServiceShape["revokeIntegration"] = (integrationId) =>
     repository
@@ -473,9 +446,6 @@ export const makeExternalMcpService = Effect.gen(function* () {
         toExternalMcpError("repository_error", "Could not verify task ownership.", 500, cause),
       ),
       Effect.flatMap((task) => {
-        // Ownership does not disappear merely because compensation marked the
-        // durable task failed. If cleanup is incomplete, the issuing integration
-        // must retain read/wait authority over its stranded thread.
         if (task !== null) return Effect.void;
         if (client.capabilities.has("tasks:read-project")) {
           return snapshotQuery.getThreadShellById(ThreadId.makeUnsafe(threadId)).pipe(
@@ -579,7 +549,6 @@ export const makeExternalMcpService = Effect.gen(function* () {
 
   return {
     createIntegration,
-    updateIntegration,
     listIntegrations,
     revokeIntegration,
     refreshPairing,

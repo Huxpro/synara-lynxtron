@@ -1,8 +1,3 @@
-// FILE: ChatPaneDropOverlay.test.tsx
-// Purpose: Cover pure drop-zone helpers (hit-test and drag-payload guard) used by the overlay.
-// Layer: UI helpers test
-// Targets: getDropZoneFromPointer, isThreadDragPayloadAllowed.
-
 import { describe, expect, it } from "vitest";
 import { ThreadId } from "@synara/contracts";
 
@@ -11,6 +6,12 @@ import { getDropZoneFromPointer, isThreadDragPayloadAllowed } from "./ChatPaneDr
 const RECT = { left: 0, top: 0, width: 100, height: 100 };
 const THREAD_A = ThreadId.makeUnsafe("thread-a");
 const THREAD_B = ThreadId.makeUnsafe("thread-b");
+
+const onlyVertical = (zone: "top" | "bottom" | "left" | "right") =>
+  zone === "top" || zone === "bottom";
+
+const onlyHorizontal = (zone: "top" | "bottom" | "left" | "right") =>
+  zone === "left" || zone === "right";
 
 describe("getDropZoneFromPointer", () => {
   it("uses wide-pane regions that make left/right reliable", () => {
@@ -32,11 +33,6 @@ describe("getDropZoneFromPointer", () => {
   });
 
   it("chooses the nearest allowed edge when some directions are disabled", () => {
-    const onlyVertical = (zone: "top" | "bottom" | "left" | "right") =>
-      zone === "top" || zone === "bottom";
-    const onlyHorizontal = (zone: "top" | "bottom" | "left" | "right") =>
-      zone === "left" || zone === "right";
-
     expect(getDropZoneFromPointer(RECT, 5, 55, onlyVertical)).toBe("bottom");
     expect(getDropZoneFromPointer(RECT, 60, 5, onlyHorizontal)).toBe("right");
   });

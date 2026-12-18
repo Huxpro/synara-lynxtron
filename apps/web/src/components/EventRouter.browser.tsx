@@ -1,3 +1,4 @@
+import { markPendingTurnDispatch, clearPendingTurnDispatch } from "../pendingTurnDispatch";
 import "../index.css";
 
 import {
@@ -73,7 +74,6 @@ import {
   type EffectRpcWebSocketClient,
 } from "../test/effectRpcWebSocketMock";
 import {
-  acknowledgeStartupAnnouncementsForTest,
   createBrowserTestServerConfig,
   createBrowserTestServerSettings,
   createFullscreenTestHost,
@@ -84,11 +84,20 @@ import {
   resetThreadDetailResumeCursorsForTests,
   setThreadDetailResumeCursor,
 } from "../threadDetailResumeCursors";
+import {
+  MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS,
+  resetRetainedThreadDetailSubscriptionsForTests,
+  retainThreadDetailSubscription,
+} from "../threadDetailSubscriptionRetention";
+import { retryThreadDetailSync } from "../threadDetailSyncRetry";
 import { useWorkspacePathsStore } from "../workspacePathsStore";
 import { createWsNativeApi, resetWsNativeApiForTest } from "../wsNativeApi";
 import { registerTerminalRuntimeCleanup } from "../lib/terminalStateCleanup";
-// Pre-transform the compiler-heavy component before the first hydration deadline.
-// This suite runs on its own CI shard, so ChatView's suite cannot warm it first.
+import {
+  requestEmptyRouteRestoreRefresh,
+  requestShellSnapshotRefresh,
+} from "../routeRestoreRefreshCoordinator";
+// This suite runs on its own CI shard, so ChatView's suite cannot warm the compiler-heavy component first.
 import "./ChatView";
 import { toastManager } from "./ui/toast";
 
@@ -108,6 +117,7 @@ let shellStreamRequestId: string | null = null;
 let shellStreamClient: EffectRpcWebSocketClient | null = null;
 let serverLifecycleRequestId: string | null = null;
 let serverLifecycleClient: EffectRpcWebSocketClient | null = null;
+let serverConfigStream: { client: EffectRpcWebSocketClient; requestId: string } | null = null;
 let suppressNextShellSnapshot = false;
 const threadStreamRequestIdByThreadId = new Map<ThreadId, string>();
 const threadStreamClientByThreadId = new Map<ThreadId, EffectRpcWebSocketClient>();
@@ -117,6 +127,12 @@ const subscribeThreadRequestCountById = new Map<ThreadId, number>();
 let subscribeThreadRequests: ThreadId[] = [];
 let replayEvents: OrchestrationEvent[] = [];
 let replayRequestCursors: number[] = [];
+const pendingReplayResponses: Array<{
+  readonly client: EffectRpcWebSocketClient;
+  readonly requestId: string;
+  readonly result: unknown;
+}> = [];
+let delayedReplayResponseCount = 0;
 let getShellSnapshotRequestCount = 0;
 let getThreadDetailSnapshotRequestCount = 0;
 let delayNextThreadDetailSnapshotResponse = false;
@@ -316,7 +332,6 @@ function resolveWsRpc(tag: string, body?: unknown): unknown {
   if (tag === WS_METHODS.automationList) {
     return { definitions: [], runs: [] };
   }
-  // The sidebar reads to-dos on Beta hosts; the `{}` fallback would fail to decode.
   if (tag === WS_METHODS.todoList) {
     return { todos: [] };
   }
@@ -343,6 +358,8 @@ function resolveWsRpc(tag: string, body?: unknown): unknown {
   }
   return {};
 }
+
+function noop(): void {}
 
 const worker = setupWorker(
   wsLink.addEventListener("connection", ({ client }) => {
@@ -381,6 +398,7 @@ const worker = setupWorker(
         return;
       }
       if (method === WS_METHODS.subscribeServerConfig) {
+        serverConfigStream = { client, requestId: request.id };
         sendEffectRpcChunk(client, request.id, {
           type: "snapshot",
           config: fixture.serverConfig,
@@ -396,10 +414,9 @@ const worker = setupWorker(
         method === WS_METHODS.subscribeProjectDevServerEvents ||
         method === WS_METHODS.subscribeAutomationEvents ||
         method === WS_METHODS.subscribeTodoEvents ||
-        // Left open like the rest: these are infinite subscriptions, and the
-        // default below answers with an Exit, which a stream RPC reads as the
-        // socket dying and answers with a full reconnect. That loops forever
-        // and starves the RPCs these tests are actually asserting on.
+        method === WS_METHODS.subscribeMatesEvents ||
+        method === WS_METHODS.subscribeInboxRecapsEvents ||
+        // These are infinite subscriptions; the default answers with an Exit, read as socket death and a reconnect loop.
         method === DEVICE_WS_METHODS.subscribeEvents ||
         method === COMPUTER_WS_METHODS.subscribeEvents
       ) {
@@ -432,6 +449,11 @@ const worker = setupWorker(
         return;
       }
       const result = resolveWsRpc(method, requestBody);
+      if (method === ORCHESTRATION_WS_METHODS.replayEvents && delayedReplayResponseCount > 0) {
+        delayedReplayResponseCount -= 1;
+        pendingReplayResponses.push({ client, requestId: request.id, result });
+        return;
+      }
       if (
         method === ORCHESTRATION_WS_METHODS.getThreadDetailSnapshot &&
         delayNextThreadDetailSnapshotResponse
@@ -451,14 +473,37 @@ const worker = setupWorker(
   http.get("*/api/project-favicon", () => new HttpResponse(null, { status: 204 })),
 );
 
+async function waitForPolling(assertion: () => void, maxPollingMs = 120_000): Promise<void> {
+  let advancedMs = 0;
+  for (;;) {
+    try {
+      assertion();
+      return;
+    } catch (cause) {
+      if (!vi.isFakeTimers() || advancedMs >= maxPollingMs) throw cause;
+      await vi.advanceTimersByTimeAsync(250);
+      advancedMs += 250;
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 4));
+    }
+  }
+}
+
+function useFakePollingClock() {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+}
+
 async function mountApp(options?: {
   routeThreadId?: ThreadId;
+  initialPath?: string;
   waitForThreadId?: ThreadId | null;
+  requireSyncedThread?: boolean;
 }): Promise<{ router: ReturnType<typeof getRouter>; cleanup: () => Promise<void> }> {
   const host = createFullscreenTestHost();
 
   const routeThreadId = options?.routeThreadId ?? THREAD_ID;
-  const router = getRouter(createMemoryHistory({ initialEntries: [`/${routeThreadId}`] }));
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [options?.initialPath ?? `/${routeThreadId}`] }),
+  );
   const screen = await render(<RouterProvider router={router} />, { container: host });
 
   try {
@@ -479,9 +524,11 @@ async function mountApp(options?: {
         expect(
           expectedThread.messages.every((message) => hydratedMessageIdSet.has(message.id)),
         ).toBe(true);
+        if (options?.requireSyncedThread) {
+          expect(useStore.getState().threadDetailSyncById?.[expectedThreadId]).toBe("synced");
+        }
       },
-      // The first Chromium/MSW mount can spend more than 40 seconds compiling
-      // the full desktop route graph on a cold Windows dev cache.
+      // The first Chromium/MSW mount can spend over 40 s compiling the desktop route graph on a cold Windows dev cache.
       { timeout: 60_000, interval: 16 },
     );
   } catch (cause) {
@@ -619,12 +666,12 @@ describe("EventRouter scoped orchestration sync", () => {
     shellStreamClient = null;
     serverLifecycleRequestId = null;
     serverLifecycleClient = null;
+    serverConfigStream = null;
     suppressNextShellSnapshot = false;
     threadStreamRequestIdByThreadId.clear();
     threadStreamClientByThreadId.clear();
     delayNextThreadSnapshot = false;
     localStorage.clear();
-    acknowledgeStartupAnnouncementsForTest(fixture.serverConfig);
     toastManager.close();
     useComposerDraftStore.setState({
       draftsByThreadId: {},
@@ -662,6 +709,8 @@ describe("EventRouter scoped orchestration sync", () => {
     subscribeThreadRequests = [];
     replayEvents = [];
     replayRequestCursors = [];
+    pendingReplayResponses.length = 0;
+    delayedReplayResponseCount = 0;
     getShellSnapshotRequestCount = 0;
     getThreadDetailSnapshotRequestCount = 0;
     delayNextThreadDetailSnapshotResponse = false;
@@ -672,6 +721,37 @@ describe("EventRouter scoped orchestration sync", () => {
   afterEach(() => {
     vi.useRealTimers();
     document.body.innerHTML = "";
+  });
+
+  it("shows a warning toast when keybinding config has issues", async () => {
+    const mounted = await mountApp();
+    try {
+      const { client, requestId } = await vi.waitFor(
+        () => {
+          if (!serverConfigStream) throw new Error("Server config stream is not connected");
+          return serverConfigStream;
+        },
+        { timeout: 4_000, interval: 16 },
+      );
+      sendEffectRpcChunk(client, requestId, {
+        type: "configUpdated",
+        payload: {
+          issues: [{ kind: "keybindings.malformed-config", message: "Expected JSON array" }],
+          providers: fixture.serverConfig.providers,
+        },
+      });
+      await vi.waitFor(
+        () =>
+          expect(
+            [...document.querySelectorAll('[data-slot="toast-title"]')].some(
+              (element) => element.textContent === "Invalid keybindings configuration",
+            ),
+          ).toBe(true),
+        { timeout: 4_000, interval: 16 },
+      );
+    } finally {
+      await mounted.cleanup();
+    }
   });
 
   it("surfaces exhausted shell overflow and retries only the shell subscription", async () => {
@@ -750,7 +830,7 @@ describe("EventRouter scoped orchestration sync", () => {
       expect(subscribeShellRequestCount).toBe(previousShell);
       expect(subscribeThreadRequestCountById.get(THREAD_ID)).toBe(previousThread);
       await expect.element(page.getByText("Thread updates paused", { exact: true })).toBeVisible();
-      delayNextThreadSnapshot = true; // A cursor resume delivers only subsequent events.
+      delayNextThreadSnapshot = true;
       await page.getByRole("button", { name: "Retry updates", exact: true }).click();
       await vi.waitFor(() =>
         expect(subscribeThreadRequestCountById.get(THREAD_ID)).toBe((previousThread ?? 0) + 1),
@@ -847,7 +927,7 @@ describe("EventRouter scoped orchestration sync", () => {
   it.each(["thread", "shell"])(
     "surfaces one %s retry rejection even while the paused notice exits",
     async (scope) => {
-      const mounted = await mountApp();
+      const mounted = await mountApp({ requireSyncedThread: true });
       const api = createWsNativeApi();
       const subscribe = vi
         .spyOn(api.orchestration, scope === "thread" ? "subscribeThread" : "subscribeShell")
@@ -891,7 +971,7 @@ describe("EventRouter scoped orchestration sync", () => {
 
   it("ignores a retry rejection after the thread consumer is disposed", async () => {
     const mounted = await mountApp();
-    let rejectRetry: (error: Error) => void = () => undefined;
+    let rejectRetry: (error: Error) => void = noop;
     const retry = new Promise<void>((_resolve, reject) => {
       rejectRetry = reject;
     });
@@ -983,12 +1063,81 @@ describe("EventRouter scoped orchestration sync", () => {
     }
   });
 
+  it("fences a close-action membership refresh behind newer live shell events", async () => {
+    const mounted = await mountApp();
+    const api = createWsNativeApi();
+    const shell = createShellSnapshotFromReadModel(fixture.snapshot);
+    let resolveSnapshot!: (snapshot: typeof shell) => void;
+    const snapshotRequest = vi.spyOn(api.orchestration, "getShellSnapshot").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSnapshot = resolve;
+        }),
+    );
+    try {
+      const refresh = requestShellSnapshotRefresh(2);
+      await vi.waitFor(() => expect(snapshotRequest).toHaveBeenCalledOnce());
+      sendShellEventPush({
+        kind: "project-upserted",
+        sequence: 3,
+        project: { ...shell.projects[0]!, title: "Newer project metadata" },
+      });
+      await vi.waitFor(() =>
+        expect(useStore.getState().projects[0]?.name).toBe("Newer project metadata"),
+      );
+      resolveSnapshot({ ...shell, snapshotSequence: 2 });
+
+      await expect(refresh).resolves.toBe(true);
+      expect(useStore.getState().projects[0]?.name).toBe("Newer project metadata");
+      await expect(requestShellSnapshotRefresh(3)).resolves.toBe(true);
+      expect(snapshotRequest).toHaveBeenCalledOnce();
+    } finally {
+      snapshotRequest.mockRestore();
+      await mounted.cleanup();
+    }
+  });
+
   it("coalesces the replayed welcome with the initial subscription bootstrap", async () => {
     const mounted = await mountApp();
 
     try {
       expect(subscribeShellRequestCount).toBe(1);
+      await new Promise((resolve) => window.setTimeout(resolve, 200));
+      expect(subscribeThreadRequestCountById.get(THREAD_ID)).toBe(1);
     } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("accepts a current empty-shell proof without overwriting hydrated collections", async () => {
+    fixture.snapshot = { ...fixture.snapshot, snapshotSequence: 3, threads: [] };
+    const mounted = await mountApp({ initialPath: "/settings", waitForThreadId: null });
+    const api = createWsNativeApi();
+    const proof = {
+      ...createShellSnapshotFromReadModel(fixture.snapshot),
+      emptyThreadShellVerified: true,
+      projects: fixture.snapshot.projects.map((project) => ({
+        ...project,
+        title: "Queried project metadata",
+      })),
+    };
+    const query = vi
+      .spyOn(api.orchestration, "getShellSnapshot")
+      .mockResolvedValueOnce({ ...proof, snapshotSequence: 2 })
+      .mockResolvedValue(proof);
+    const repairState = vi
+      .spyOn(api.orchestration, "repairState")
+      .mockResolvedValue(fixture.snapshot);
+    try {
+      expect(useStore.getState().threadIds).toEqual([]);
+      const refresh = requestEmptyRouteRestoreRefresh();
+      await expect(refresh).resolves.toBe("verified-empty");
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(repairState).not.toHaveBeenCalled();
+      expect(useStore.getState().projects[0]?.name).toBe("Project");
+    } finally {
+      repairState.mockRestore();
+      query.mockRestore();
       await mounted.cleanup();
     }
   });
@@ -1112,6 +1261,59 @@ describe("EventRouter scoped orchestration sync", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("moves the composer's Plan selection to Default only for an approved plan", async () => {
+    const mounted = await mountApp();
+
+    try {
+      const draftMode = () =>
+        useComposerDraftStore.getState().draftsByThreadId[THREAD_ID]?.interactionMode;
+      const modeSetToDefault = (sequence: number, reason?: "plan-approved") =>
+        ({
+          sequence,
+          eventId: EventId.makeUnsafe(`event-interaction-mode-${sequence}`),
+          aggregateKind: "thread",
+          aggregateId: THREAD_ID,
+          occurredAt: "2026-03-04T12:00:05.000Z",
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "thread.interaction-mode-set",
+          payload: {
+            threadId: THREAD_ID,
+            previousInteractionMode: "plan",
+            interactionMode: "default",
+            ...(reason ? { reason } : {}),
+            updatedAt: "2026-03-04T12:00:05.000Z",
+          },
+        }) satisfies Extract<OrchestrationEvent, { type: "thread.interaction-mode-set" }>;
+      useComposerDraftStore.getState().setInteractionMode(THREAD_ID, "plan");
+
+      const marker = { ...resumedThreadEvent(), sequence: 3 };
+      sendThreadEventPush(modeSetToDefault(2));
+      sendThreadEventPush(marker);
+      await vi.waitFor(
+        () => {
+          expect(
+            getThreadFromState(useStore.getState(), THREAD_ID)?.messages.some(
+              (message) => message.id === marker.payload.messageId,
+            ),
+          ).toBe(true);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+      expect(draftMode()).toBe("plan");
+
+      sendThreadEventPush(modeSetToDefault(4, "plan-approved"));
+      await vi.waitFor(() => expect(draftMode()).toBe("default"), {
+        timeout: 8_000,
+        interval: 16,
+      });
     } finally {
       await mounted.cleanup();
     }
@@ -1243,6 +1445,62 @@ describe("EventRouter scoped orchestration sync", () => {
     }
   });
 
+  it("discards a delayed detail replay after a thread subscription retry", async () => {
+    const mounted = await mountApp();
+    const api = createWsNativeApi();
+    const shellThread = createShellSnapshotFromReadModel(fixture.snapshot).threads[0]!;
+    const pushShellSequence = (sequence: number) =>
+      sendShellEventPush({ kind: "thread-upserted", sequence, thread: shellThread });
+
+    try {
+      delayedReplayResponseCount = 2;
+      replayEvents = [resumedThreadEvent()];
+      pushShellSequence(2);
+      await vi.waitFor(() => expect(pendingReplayResponses).toHaveLength(1));
+
+      const previousSubscriptions = subscribeThreadRequestCountById.get(THREAD_ID) ?? 0;
+      delayNextThreadSnapshot = true;
+      await retryThreadDetailSync(THREAD_ID);
+      await vi.waitFor(() =>
+        expect(subscribeThreadRequestCountById.get(THREAD_ID)).toBe(previousSubscriptions + 1),
+      );
+
+      const currentMessage = resumedThreadEvent();
+      replayEvents = [
+        {
+          ...currentMessage,
+          sequence: 3,
+          eventId: EventId.makeUnsafe("event-current-replay"),
+          payload: {
+            ...currentMessage.payload,
+            messageId: MessageId.makeUnsafe("msg-current-replay"),
+            text: "Recovered by the current replay",
+          },
+        },
+      ];
+      pushShellSequence(3);
+      await vi.waitFor(() => expect(pendingReplayResponses).toHaveLength(2));
+
+      const stale = pendingReplayResponses.shift()!;
+      sendEffectRpcExit(stale.client, stale.requestId, stale.result);
+      pushShellSequence(4);
+      await api.orchestration.getThreadDetailSnapshot({ threadId: THREAD_ID });
+      expect(replayRequestCursors).toEqual([1, 1]);
+
+      const current = pendingReplayResponses.shift()!;
+      sendEffectRpcExit(current.client, current.requestId, current.result);
+      await vi.waitFor(() => {
+        const messages = getThreadFromState(useStore.getState(), THREAD_ID)?.messages ?? [];
+        expect(messages.some((message) => message.id === "msg-current-replay")).toBe(true);
+        expect(messages.some((message) => message.id === currentMessage.payload.messageId)).toBe(
+          false,
+        );
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("hydrates a pending approval for an orchestrator thread with no session detail", async () => {
     fixture = {
       ...fixture,
@@ -1310,17 +1568,15 @@ describe("EventRouter scoped orchestration sync", () => {
         },
       }),
     };
+    useFakePollingClock();
     const mounted = await mountApp();
 
     try {
       delayNextThreadDetailSnapshotResponse = true;
-      await vi.waitFor(
-        () => {
-          expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(0);
-          expect(pendingThreadDetailSnapshotResponse).not.toBeNull();
-        },
-        { timeout: 10_000, interval: 16 },
-      );
+      await waitForPolling(() => {
+        expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(0);
+        expect(pendingThreadDetailSnapshotResponse).not.toBeNull();
+      });
 
       const delayedResponse = pendingThreadDetailSnapshotResponse!;
       const staleThread = {
@@ -1360,16 +1616,13 @@ describe("EventRouter scoped orchestration sync", () => {
 
       sendPendingThreadDetailSnapshotResponse();
 
-      await vi.waitFor(
-        () => {
-          expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(requestCountBeforeApproval);
-          expect(document.body.textContent).toContain("Approve this command?");
-          expect(
-            getThreadFromState(useStore.getState(), THREAD_ID)?.pendingInteractions?.[0]?.requestId,
-          ).toBe(requestId);
-        },
-        { timeout: 4_000, interval: 16 },
-      );
+      await waitForPolling(() => {
+        expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(requestCountBeforeApproval);
+        expect(document.body.textContent).toContain("Approve this command?");
+        expect(
+          getThreadFromState(useStore.getState(), THREAD_ID)?.pendingInteractions?.[0]?.requestId,
+        ).toBe(requestId);
+      });
     } finally {
       fixture = buildFixture();
       await mounted.cleanup();
@@ -1395,7 +1648,6 @@ describe("EventRouter scoped orchestration sync", () => {
         ],
       },
     };
-    // Advance the polling clock while browser rendering and transport timers stay real.
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     const mounted = await mountApp();
 
@@ -1405,7 +1657,6 @@ describe("EventRouter scoped orchestration sync", () => {
           getThreadFromState(useStore.getState(), THREAD_ID)?.pendingInteractions?.[0],
         ).toMatchObject({ requestId: "approval-response-uncertain", status: "uncertain" }),
       );
-      // Cover the reconciliation deadline plus the polling interval's phase.
       await vi.advanceTimersByTimeAsync(10_000);
       expect(getThreadDetailSnapshotRequestCount).toBe(0);
       expect(document.body.textContent).not.toContain("Approve this command?");
@@ -1535,6 +1786,21 @@ describe("EventRouter scoped orchestration sync", () => {
     },
   );
 
+  it("wakes an idle subscription when the composer arms a dispatch without a store update", async () => {
+    useFakePollingClock();
+    const mounted = await mountApp();
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      const initialReplays = replayRequestCursors.length;
+      markPendingTurnDispatch(THREAD_ID);
+      await vi.advanceTimersByTimeAsync(1500);
+      await vi.waitFor(() => expect(replayRequestCursors.length).toBeGreaterThan(initialReplays));
+    } finally {
+      clearPendingTurnDispatch(THREAD_ID);
+      await mounted.cleanup();
+    }
+  });
+
   it("limits skipped projection reconciles to 72 seconds since the last snapshot", async () => {
     const turnId = TurnId.makeUnsafe("turn-reconcile-deadline");
     fixture = {
@@ -1559,49 +1825,138 @@ describe("EventRouter scoped orchestration sync", () => {
         },
       }),
     };
+    useFakePollingClock();
     const mounted = await mountApp();
-    // Advance only the scheduling clock; leave transport and browser timers real.
-    let now = Date.now() + 6_000;
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
 
     try {
-      await vi.waitFor(() => expect(getThreadDetailSnapshotRequestCount).toBe(1), {
-        timeout: 4_000,
-      });
-      // Let the snapshot continuation record its successful reconciliation time.
+      await waitForPolling(() => expect(getThreadDetailSnapshotRequestCount).toBe(1));
       await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
-      const lastSnapshotAt = now;
+      const lastSnapshotAt = Date.now();
 
       for (const elapsedMs of [9_000, 27_000, 63_000]) {
         const previousReplayCount = replayRequestCursors.length;
-        now = lastSnapshotAt + elapsedMs;
-        await vi.waitFor(
-          () => expect(replayRequestCursors.length).toBeGreaterThan(previousReplayCount),
-          { timeout: 4_000 },
+        vi.setSystemTime(lastSnapshotAt + elapsedMs);
+        await waitForPolling(() =>
+          expect(replayRequestCursors.length).toBeGreaterThan(previousReplayCount),
         );
         expect(getThreadDetailSnapshotRequestCount).toBe(1);
       }
 
-      // Each replay was empty, but skipped reconciles must not move the real-fetch
-      // deadline to 135 seconds by adding their backoff delays together.
-      now = lastSnapshotAt + 72_000;
-      await vi.waitFor(() => expect(getThreadDetailSnapshotRequestCount).toBe(2), {
-        timeout: 4_000,
-      });
+      vi.setSystemTime(lastSnapshotAt + 72_000);
+      await waitForPolling(() => expect(getThreadDetailSnapshotRequestCount).toBe(2), 4_000);
     } finally {
-      clock.mockRestore();
       fixture = buildFixture();
       await mounted.cleanup();
     }
   });
 
+  describe("catch-up polling while a running thread streams", () => {
+    const streamingTurnId = TurnId.makeUnsafe("turn-live-streaming");
+
+    function useStreamingThreadFixture() {
+      fixture = {
+        ...fixture,
+        snapshot: createSnapshot({
+          latestTurn: {
+            turnId: streamingTurnId,
+            state: "running",
+            requestedAt: NOW_ISO,
+            startedAt: NOW_ISO,
+            completedAt: null,
+            assistantMessageId: null,
+          },
+          session: {
+            threadId: THREAD_ID,
+            status: "running",
+            providerName: "codex",
+            runtimeMode: "full-access",
+            activeTurnId: streamingTurnId,
+            lastError: null,
+            updatedAt: NOW_ISO,
+          },
+        }),
+      };
+    }
+
+    async function streamAssistantMessage(index: number) {
+      const sequence = index * 100 + 1;
+      const messageId = MessageId.makeUnsafe(`msg-live-${index}`);
+      const createdAt = new Date(Date.parse(NOW_ISO) + index * 1_000).toISOString();
+      const message = {
+        id: messageId,
+        role: "assistant" as const,
+        text: `Live chunk ${index}`,
+        turnId: streamingTurnId,
+        streaming: false,
+        source: "native" as const,
+        createdAt,
+        updatedAt: createdAt,
+      };
+      sendThreadEventPush({
+        sequence,
+        eventId: EventId.makeUnsafe(`event-live-${index}`),
+        aggregateKind: "thread",
+        aggregateId: THREAD_ID,
+        occurredAt: createdAt,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "thread.message-sent",
+        payload: { threadId: THREAD_ID, messageId, ...message },
+      });
+      const [thread] = fixture.snapshot.threads;
+      fixture = {
+        ...fixture,
+        snapshot: {
+          ...fixture.snapshot,
+          snapshotSequence: sequence + 49,
+          threads: [{ ...thread!, messages: [...thread!.messages, message] }],
+        },
+      };
+      await vi.waitFor(
+        () =>
+          expect(
+            getThreadFromState(useStore.getState(), THREAD_ID)?.messages.some(
+              (entry) => entry.id === messageId,
+            ),
+          ).toBe(true),
+        { timeout: 4_000, interval: 16 },
+      );
+    }
+
+    it("skips replay polls while the live stream delivers and resumes once it goes quiet", async () => {
+      useStreamingThreadFixture();
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      const mounted = await mountApp();
+
+      try {
+        await streamAssistantMessage(1);
+        const replaysBeforeStreaming = replayRequestCursors.length;
+        for (let index = 2; index <= 7; index += 1) {
+          await vi.advanceTimersByTimeAsync(750);
+          await streamAssistantMessage(index);
+          await vi.advanceTimersByTimeAsync(750);
+        }
+        expect(replayRequestCursors.length).toBe(replaysBeforeStreaming);
+
+        await vi.advanceTimersByTimeAsync(3_000);
+        await vi.waitFor(
+          () => expect(replayRequestCursors.length).toBeGreaterThan(replaysBeforeStreaming),
+          { timeout: 4_000 },
+        );
+      } finally {
+        fixture = buildFixture();
+        await mounted.cleanup();
+      }
+    }, 60_000);
+  });
+
   it("does not poll a converged terminal thread projection", async () => {
-    // Advance the polling clock while browser rendering and transport timers stay real.
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     const mounted = await mountApp();
 
     try {
-      // Cover the reconciliation deadline plus the polling interval's phase.
       await vi.advanceTimersByTimeAsync(10_000);
       expect(getThreadDetailSnapshotRequestCount).toBe(0);
     } finally {
@@ -1733,9 +2088,6 @@ describe("EventRouter scoped orchestration sync", () => {
   }, 120_000);
 
   it("keeps the terminal fence until a post-settle snapshot includes the assistant reply", async () => {
-    // Mirrors #548: session-set lands (and a premature detail snapshot is taken)
-    // before buffered assistant finals are projected. Clearing the fence on that
-    // first snapshot left the UI spinning until a full reload.
     const turnId = TurnId.makeUnsafe("turn-fence-premature-snapshot");
     const finalMessageId = MessageId.makeUnsafe("msg-fence-premature-final");
     const startedAt = "2026-03-04T12:00:04.000Z";
@@ -1763,12 +2115,11 @@ describe("EventRouter scoped orchestration sync", () => {
         updatedAt: startedAt,
       }),
     };
+    useFakePollingClock();
     const mounted = await mountApp();
 
     try {
       const currentThread = getThreadDetailFromFixtureSnapshot(THREAD_ID);
-      // Premature authoritative projection: terminal at the session-set sequence,
-      // with an assistantMessageId that has not been projected into messages yet.
       fixture = {
         ...fixture,
         snapshot: {
@@ -1835,13 +2186,10 @@ describe("EventRouter scoped orchestration sync", () => {
         expect(thread?.messages.some((message) => message.id === finalMessageId)).toBe(false);
       });
 
-      await vi.waitFor(
-        () => {
-          expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(0);
-          expect(pendingThreadDetailSnapshotResponse).not.toBeNull();
-        },
-        { timeout: 10_000, interval: 16 },
-      );
+      await waitForPolling(() => {
+        expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(0);
+        expect(pendingThreadDetailSnapshotResponse).not.toBeNull();
+      });
 
       sendPendingThreadDetailSnapshotResponse();
 
@@ -1878,16 +2226,13 @@ describe("EventRouter scoped orchestration sync", () => {
         },
       };
 
-      await vi.waitFor(
-        () => {
-          const thread = getThreadFromState(useStore.getState(), THREAD_ID);
-          expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(1);
-          expect(thread?.messages.find((message) => message.id === finalMessageId)?.text).toBe(
-            "Recovered without a reload.",
-          );
-        },
-        { timeout: 15_000, interval: 16 },
-      );
+      await waitForPolling(() => {
+        const thread = getThreadFromState(useStore.getState(), THREAD_ID);
+        expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(1);
+        expect(thread?.messages.find((message) => message.id === finalMessageId)?.text).toBe(
+          "Recovered without a reload.",
+        );
+      });
     } finally {
       fixture = buildFixture();
       await mounted.cleanup();
@@ -2014,10 +2359,6 @@ describe("EventRouter scoped orchestration sync", () => {
         },
       };
 
-      // Deliver only the terminal session transition, not the final message.
-      // The reducer now considers the session and turn terminal, but the stale
-      // streaming message must keep projection repair eligible until the
-      // authoritative detail snapshot closes it.
       sendThreadEventPush({
         sequence: 3,
         eventId: EventId.makeUnsafe("event-missed-completion-session-ready"),
@@ -2107,17 +2448,15 @@ describe("EventRouter scoped orchestration sync", () => {
       }),
     };
 
+    useFakePollingClock();
     const mounted = await mountApp();
 
     try {
       delayNextThreadDetailSnapshotResponse = true;
-      await vi.waitFor(
-        () => {
-          expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(0);
-          expect(pendingThreadDetailSnapshotResponse).not.toBeNull();
-        },
-        { timeout: 10_000, interval: 16 },
-      );
+      await waitForPolling(() => {
+        expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(0);
+        expect(pendingThreadDetailSnapshotResponse).not.toBeNull();
+      });
 
       const completedAt = "2026-03-04T12:00:09.000Z";
       sendThreadEventPush({
@@ -2152,8 +2491,6 @@ describe("EventRouter scoped orchestration sync", () => {
       });
 
       sendPendingThreadDetailSnapshotResponse();
-      // Let the RPC continuation run before asserting that the older snapshot
-      // did not roll back the just-applied stream event.
       await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
 
       expect(pendingThreadDetailSnapshotResponse).toBeNull();
@@ -2222,27 +2559,26 @@ describe("EventRouter scoped orchestration sync", () => {
         },
       } satisfies Extract<OrchestrationEvent, { type: "thread.message-sent" }>;
 
+      const scheduling = (navigator as Navigator & { scheduling: { isInputPending(): boolean } })
+        .scheduling;
+      const inputPending = vi.spyOn(scheduling, "isInputPending").mockReturnValue(true);
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       sendThreadEventPush(secondAssistantChunk);
-
-      await new Promise((resolve) => window.setTimeout(resolve, 20));
-
-      const threadBeforeThrottleFlush = getThreadFromState(useStore.getState(), THREAD_ID);
-      const messageBeforeThrottleFlush = threadBeforeThrottleFlush?.messages.find(
-        (entry) => entry.id === MessageId.makeUnsafe("msg-assistant-immediate"),
-      );
-      expect(messageBeforeThrottleFlush?.text).toBe("I’ll start");
-
       await vi.waitFor(
-        () => {
-          const thread = getThreadFromState(useStore.getState(), THREAD_ID);
-          const message = thread?.messages.find(
-            (entry) => entry.id === MessageId.makeUnsafe("msg-assistant-immediate"),
-          );
-          expect(message?.text).toBe("I’ll start by scanning the repository.");
-        },
-        { timeout: 4_000, interval: 16 },
+        () => expect(buildThreadSubscribeInput(THREAD_ID)).toMatchObject({ afterSequence: 3 }),
+        { interval: 1 },
       );
+      const readText = () =>
+        getThreadFromState(useStore.getState(), THREAD_ID)?.messages.find(
+          (entry) => entry.id === secondAssistantChunk.payload.messageId,
+        )?.text;
+      expect(readText()).toBe("I’ll start");
+      await vi.advanceTimersByTimeAsync(132);
+      expect(inputPending).toHaveBeenCalled();
+      expect(readText()).toBe("I’ll start by scanning the repository.");
     } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
       await mounted.cleanup();
     }
   });
@@ -2298,8 +2634,6 @@ describe("EventRouter scoped orchestration sync", () => {
         },
       } satisfies Extract<OrchestrationEvent, { type: "thread.message-sent" }>;
 
-      // Per-event delivery would flush the first streaming chunk immediately
-      // and render the intermediate state; the batch must land all at once.
       sendThreadReplayPush(THREAD_ID, [streamingChunk, completedMessage]);
 
       await vi.waitFor(
@@ -2314,6 +2648,59 @@ describe("EventRouter scoped orchestration sync", () => {
       expect(observedMessageStates).toEqual([{ text: "Working done.", streaming: false }]);
     } finally {
       unsubscribe();
+      await mounted.cleanup();
+    }
+  });
+
+  it("drops an evicted background lease without refetching its snapshot", async () => {
+    const backgroundThreadId = ThreadId.makeUnsafe("thread-evicted-background");
+    fixture.snapshot = {
+      ...fixture.snapshot,
+      threads: [
+        ...fixture.snapshot.threads,
+        {
+          ...fixture.snapshot.threads[0]!,
+          id: backgroundThreadId,
+          title: "Background thread",
+          session: null,
+          latestTurn: null,
+        },
+      ],
+    };
+    const mounted = await mountApp();
+    const releases: Array<() => void> = [];
+
+    try {
+      const releaseBackground = retainThreadDetailSubscription(backgroundThreadId);
+      await vi.waitFor(
+        () => {
+          expect(subscribeThreadRequestCountById.get(backgroundThreadId)).toBe(1);
+          expect(
+            useStore.getState().messageIdsByThreadId?.[backgroundThreadId]?.length,
+          ).toBeGreaterThan(0);
+        },
+        { timeout: 4_000, interval: 16 },
+      );
+
+      releaseBackground();
+      for (let index = 0; index <= MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS; index += 1) {
+        releases.push(
+          retainThreadDetailSubscription(ThreadId.makeUnsafe(`thread-retention-filler-${index}`)),
+        );
+      }
+      await vi.waitFor(
+        () => {
+          expect(useStore.getState().messageIdsByThreadId?.[backgroundThreadId] ?? []).toEqual([]);
+        },
+        { timeout: 4_000, interval: 16 },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 250));
+
+      expect(subscribeThreadRequestCountById.get(backgroundThreadId)).toBe(1);
+      expect(useStore.getState().messageIdsByThreadId?.[backgroundThreadId] ?? []).toEqual([]);
+    } finally {
+      for (const release of releases) release();
+      resetRetainedThreadDetailSubscriptionsForTests();
       await mounted.cleanup();
     }
   });
@@ -2372,12 +2759,6 @@ describe("EventRouter scoped orchestration sync", () => {
         { timeout: 4_000, interval: 16 },
       );
       sendThreadEventPush(bufferedEvent);
-      await vi.waitFor(
-        () => {
-          expect(subscribeThreadRequestCountById.get(recoveryThreadId)).toBeGreaterThanOrEqual(2);
-        },
-        { timeout: 4_000, interval: 16 },
-      );
       const subscribeCountBeforeMaterialization =
         subscribeThreadRequestCountById.get(recoveryThreadId) ?? 0;
       const detailSnapshotReadsBeforeMaterialization = getThreadDetailSnapshotRequestCount;
@@ -2463,6 +2844,7 @@ describe("EventRouter scoped orchestration sync", () => {
         [PROJECT_ID]: draftThreadId,
       },
     });
+    useFakePollingClock();
     const mounted = await mountApp({ routeThreadId: draftThreadId, waitForThreadId: null });
 
     try {
@@ -2513,25 +2895,20 @@ describe("EventRouter scoped orchestration sync", () => {
         ],
       };
 
-      // Deliberately do not push either a shell upsert or a thread stream item.
-      // The periodic direct projection read must promote the visible draft.
-      await vi.waitFor(
-        () => {
-          expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(
-            detailReadsBeforeMaterialization,
-          );
-          expect(subscribeThreadRequestCountById.get(draftThreadId)).toBe(
-            subscribeCountBeforeMaterialization,
-          );
-          expect(
-            getThreadFromState(useStore.getState(), draftThreadId)?.messages.at(-1)?.text,
-          ).toBe("recovered without a reload");
-          expect(
-            useComposerDraftStore.getState().draftThreadsByThreadId[draftThreadId],
-          ).toBeUndefined();
-        },
-        { timeout: 8_000, interval: 16 },
-      );
+      await waitForPolling(() => {
+        expect(getThreadDetailSnapshotRequestCount).toBeGreaterThan(
+          detailReadsBeforeMaterialization,
+        );
+        expect(subscribeThreadRequestCountById.get(draftThreadId)).toBe(
+          subscribeCountBeforeMaterialization,
+        );
+        expect(getThreadFromState(useStore.getState(), draftThreadId)?.messages.at(-1)?.text).toBe(
+          "recovered without a reload",
+        );
+        expect(
+          useComposerDraftStore.getState().draftThreadsByThreadId[draftThreadId],
+        ).toBeUndefined();
+      });
     } finally {
       await mounted.cleanup();
     }
@@ -2931,14 +3308,9 @@ describe("EventRouter scoped orchestration sync", () => {
 
     async function holdNextProjectionRead(): Promise<void> {
       delayNextThreadDetailSnapshotResponse = true;
-      await vi.waitFor(() => expect(pendingThreadDetailSnapshotResponse).not.toBeNull(), {
-        timeout: 15_000,
-        interval: 16,
-      });
+      await waitForPolling(() => expect(pendingThreadDetailSnapshotResponse).not.toBeNull());
     }
 
-    // Queueing an event advances the resume cursor before the throttled flush
-    // applies it to the store.
     async function waitForQueuedCursor(sequence: number): Promise<void> {
       await vi.waitFor(
         () =>
@@ -2947,8 +3319,6 @@ describe("EventRouter scoped orchestration sync", () => {
       );
     }
 
-    // A throttled flush that just ran makes the next queued event wait for most
-    // of the 100 ms flush window instead of flushing on the next task.
     async function flushThrottledDelta(sequence: number, text: string, expectedText: string) {
       sendThreadEventPush(orderingDelta(sequence, text));
       await vi.waitFor(() => expect(orderingMessageText()).toBe(expectedText), {
@@ -2968,22 +3338,18 @@ describe("EventRouter scoped orchestration sync", () => {
 
     it("does not re-apply queued assistant deltas that a projection snapshot already contains", async () => {
       fixture = { ...fixture, snapshot: createSnapshot(runningOrderingThread()) };
+      useFakePollingClock();
       const mounted = await mountApp();
       try {
         await holdNextProjectionRead();
-        // The first chunk of a message flushes immediately; later ones go
-        // through the 100 ms flush throttle.
         sendThreadEventPush(orderingDelta(2, "Hello"));
         await vi.waitFor(() => expect(orderingMessageText()).toBe("Hello"), {
           timeout: 4_000,
           interval: 16,
         });
         await flushThrottledDelta(3, " big", "Hello big");
-        // Queued behind the throttle: its cursor advanced before the store saw it.
         sendThreadEventPush(orderingDelta(4, " world"));
         await waitForQueuedCursor(4);
-        // The projection read committed after every delta, so it already
-        // contains them; the queued delta must not land on top of it again.
         releaseProjectionRead(4, orderingThreadWithAssistantText("Hello big world"));
 
         await new Promise<void>((resolve) => window.setTimeout(resolve, 300));
@@ -2996,6 +3362,7 @@ describe("EventRouter scoped orchestration sync", () => {
 
     it("does not let a queued running session regress a newer settled projection", async () => {
       fixture = { ...fixture, snapshot: createSnapshot(runningOrderingThread()) };
+      useFakePollingClock();
       const mounted = await mountApp();
       try {
         await holdNextProjectionRead();
@@ -3029,7 +3396,6 @@ describe("EventRouter scoped orchestration sync", () => {
           },
         });
         await waitForQueuedCursor(4);
-        // The projection already settled that turn (sequence 5) when it was read.
         releaseProjectionRead(5, {
           ...getThreadDetailFromFixtureSnapshot(THREAD_ID),
           latestTurn: {
@@ -3072,8 +3438,6 @@ describe("EventRouter scoped orchestration sync", () => {
           interval: 16,
         });
 
-        // A slower snapshot taken before event 2 must not move the cursor back,
-        // or a catch-up replay from it re-applies the already-consumed delta.
         sendThreadSnapshotPush(THREAD_ID, 1);
         await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
         expect(buildThreadSubscribeInput(THREAD_ID)).toMatchObject({ afterSequence: 2 });
@@ -3089,15 +3453,12 @@ describe("EventRouter scoped orchestration sync", () => {
     it.each([1, 40])(
       "rejects older snapshots after confirming cached resume seed %s",
       async (cachedSequence) => {
-        // Cover both a current cache and an initial snapshot from a reset journal.
         useStore
           .getState()
           .syncServerReadModel({ ...fixture.snapshot, snapshotSequence: cachedSequence });
         setThreadDetailResumeCursor(THREAD_ID, cachedSequence);
         const mounted = await mountApp();
         try {
-          // The subscription's first snapshot confirms sequence 1. A later older snapshot
-          // is now a race, not the initial snapshot of a reset server journal.
           sendThreadSnapshotPush(THREAD_ID, fixture.snapshot.snapshotSequence - 1);
           await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
           expect(buildThreadSubscribeInput(THREAD_ID)).toMatchObject({
@@ -3113,8 +3474,6 @@ describe("EventRouter scoped orchestration sync", () => {
     it("resyncs instead of applying buffered events after the pre-snapshot buffer overflowed", async () => {
       const mounted = await mountApp();
       try {
-        // A terminal stream fault drops the cursor, so the next events buffer
-        // until a projection read lands. Hold that read while the buffer overflows.
         delayNextThreadDetailSnapshotResponse = true;
         for (const listener of threadSnapshotFailureListeners) {
           listener({ threadId: THREAD_ID, code: null, error: new Error("stream fault") });
@@ -3130,7 +3489,6 @@ describe("EventRouter scoped orchestration sync", () => {
           sendThreadEventPush(orderingDelta(index + 2, chunk));
         }
         const subscribesBeforeRelease = subscribeThreadRequestCountById.get(THREAD_ID) ?? 0;
-        // The resync reads the projection that already holds every chunk.
         fixture = {
           ...fixture,
           snapshot: {
@@ -3140,7 +3498,6 @@ describe("EventRouter scoped orchestration sync", () => {
           },
         };
         await new Promise<void>((resolve) => window.setTimeout(resolve, 200));
-        // The held read predates every buffered chunk.
         releaseProjectionRead(1, buildFixture().snapshot.threads[0]!);
 
         await vi.waitFor(

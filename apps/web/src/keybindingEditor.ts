@@ -1,9 +1,3 @@
-// FILE: keybindingEditor.ts
-// Purpose: Model behind Settings → Keybindings: the rows it lists, what a recorded
-//          shortcut would collide with, and the server edits each action sends.
-// Layer: UI helper
-// Depends on: the shortcut definitions, the keybinding matcher, and key capture.
-
 import {
   type KeybindingCommand,
   type KeybindingRule,
@@ -18,6 +12,7 @@ import {
   encodeKeybindingWhen,
   resolvedKeybindingRuleIdentity,
 } from "@synara/shared/keybindingRules";
+import { quickChatShortcutConflict } from "@synara/shared/quickChat";
 
 import { fixedShortcutsForPlatform } from "./fixedShortcuts";
 import {
@@ -28,6 +23,7 @@ import {
 } from "./keybindings";
 import { keybindingValueFromShortcut } from "./lib/keybindingCapture";
 import { isMacPlatform } from "./lib/utils";
+import { isQuickChatShortcutAvailable } from "./quickChatSurface";
 import {
   listShortcutEditorDefinitions,
   shortcutSheetCommandLabel,
@@ -36,16 +32,13 @@ import {
 
 export interface ShortcutEditorSource {
   keybindings: ResolvedKeybindingsConfig;
-  /** Shipped bindings; absent when the server predates the editor. */
   defaultKeybindings: ResolvedKeybindingsConfig | undefined;
   platform: string;
 }
 
 export interface ShortcutEditorBinding {
   id: string;
-  /** Rendered shortcut, e.g. "⌘N", or "⌘1–9" for a numbered family. */
   label: string;
-  /** One rule, or one per member of a numbered family in key order. */
   rules: readonly ResolvedKeybindingRule[];
 }
 
@@ -54,16 +47,13 @@ export interface ShortcutEditorRow {
   label: string;
   description: string;
   commands: readonly KeybindingCommand[];
-  /** A numbered family is rebound as one modifier combination across the keys 1–9. */
   numbered: boolean;
   bindings: readonly ShortcutEditorBinding[];
-  /** False once any of the row's commands differs from what ships. */
   isDefault: boolean;
 }
 
 export interface ShortcutEditorConflict {
   rule: ResolvedKeybindingRule;
-  /** Name of the command that holds the shortcut. */
   label: string;
 }
 
@@ -73,21 +63,17 @@ export type ShortcutRecording =
   | {
       status: "ready";
       candidates: readonly ResolvedKeybindingRule[];
-      /** Bindings of other commands the save takes the shortcut from. */
       conflicts: readonly ShortcutEditorConflict[];
     };
 
 const NUMBER_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
-// Checking two conditions together tries every combination of the names they mention;
-// past this many names it is cheaper to assume they can overlap.
+// Checking two conditions tries every combination of their names; past this many it is cheaper to assume they can overlap.
 const MAX_WHEN_NAMES = 12;
 
 function platformFacts(platform: string): Record<string, boolean> {
   return { isMac: isMacPlatform(platform) };
 }
 
-// Only one thing has keyboard focus at a time, so conditions on two different focused
-// surfaces never hold together.
 function isFocusName(name: string): boolean {
   return name.endsWith("Focus");
 }
@@ -108,12 +94,6 @@ function collectWhenNames(node: KeybindingWhenNode, names: Set<string>): void {
   }
 }
 
-/**
- * Whether some app state makes every condition true at once, given `facts` that never
- * change at runtime (the platform). Two bindings on the same key only collide when
- * their conditions can hold together: Mod+D splits a focused terminal and toggles the
- * diff panel otherwise, and those never meet. At most one `…Focus` name is true at once.
- */
 export function whenConditionsCanHoldTogether(
   conditions: ReadonlyArray<KeybindingWhenNode | undefined>,
   facts: Readonly<Record<string, boolean>>,
@@ -155,7 +135,6 @@ function appliesOnPlatform(source: ShortcutEditorSource, rule: ResolvedKeybindin
   return whenConditionsCanHoldTogether([rule.whenAst], platformFacts(source.platform));
 }
 
-/** Bindings of `command` that can fire on this platform, in precedence order. */
 function visibleRules(
   source: ShortcutEditorSource,
   command: KeybindingCommand,
@@ -195,12 +174,6 @@ function singleBinding(source: ShortcutEditorSource, rule: ResolvedKeybindingRul
   } satisfies ShortcutEditorBinding;
 }
 
-/**
- * The family's bindings when it still reads as "these modifiers plus 1–9": every
- * member has the same number of bindings, and the n-th binding of each shares its
- * modifiers and condition and sits on the member's own number key. Null once a member
- * was rebound on its own, which the editor then shows member by member.
- */
 function numberedFamilyBindings(
   source: ShortcutEditorSource,
   commands: readonly KeybindingCommand[],
@@ -247,7 +220,9 @@ function singleRow(
 }
 
 export function buildShortcutEditorRows(source: ShortcutEditorSource): ShortcutEditorRow[] {
-  return listShortcutEditorDefinitions().flatMap((definition) => {
+  return listShortcutEditorDefinitions({
+    quickChat: isQuickChatShortcutAvailable(source.platform),
+  }).flatMap((definition) => {
     if (!definition.members) return [singleRow(source, definition)];
     const bindings = numberedFamilyBindings(source, definition.commands);
     if (!bindings) return definition.members.map((member) => singleRow(source, member));
@@ -265,7 +240,6 @@ export function buildShortcutEditorRows(source: ShortcutEditorSource): ShortcutE
   });
 }
 
-/** Rows whose name, description, or shortcut contains the query. */
 export function filterShortcutEditorRows(
   rows: readonly ShortcutEditorRow[],
   query: string,
@@ -280,8 +254,6 @@ export function filterShortcutEditorRows(
   );
 }
 
-// A new binding takes the condition its command ships with, so "New thread" keeps
-// yielding to a focused terminal on Linux whichever key it moves to.
 function defaultWhenFor(
   source: ShortcutEditorSource,
   command: KeybindingCommand,
@@ -300,7 +272,6 @@ function resolvedRule(
   return { command, shortcut, ...(whenAst ? { whenAst } : {}) };
 }
 
-/** The rules saving `shortcut` would write: one, or one per number key of a family. */
 function candidateRules(
   source: ShortcutEditorSource,
   row: ShortcutEditorRow,
@@ -337,25 +308,23 @@ function isProjectScriptCommand(command: KeybindingCommand): boolean {
   return command.startsWith("script.");
 }
 
-/** Bindings that would fire on the same key press as one of `candidates`. */
 function collidingRules(
   source: ShortcutEditorSource,
   candidates: readonly ResolvedKeybindingRule[],
   ignored: readonly ResolvedKeybindingRule[],
 ): ResolvedKeybindingRule[] {
   const facts = platformFacts(source.platform);
+  const ignoredRules = new Set(ignored);
   return source.keybindings.filter(
     (existing) =>
       !isUnassignedKeybinding(existing) &&
-      !ignored.includes(existing) &&
+      !ignoredRules.has(existing) &&
       candidates.some(
         (candidate) =>
           shortcutConflictKey(candidate.shortcut, source.platform) ===
             shortcutConflictKey(existing.shortcut, source.platform) &&
           whenConditionsCanHoldTogether([candidate.whenAst, existing.whenAst], facts) &&
-          // A few shipped bindings share a key on purpose and settle it by rule order
-          // (Mod+W closes a terminal tab or the workspace panel). Putting one back is
-          // not a collision.
+          // A few shipped bindings share a key on purpose and settle it by rule order (Mod+W); putting one back is not a collision.
           !(
             candidate.command !== existing.command &&
             isShippedRule(source, candidate) &&
@@ -365,10 +334,6 @@ function collidingRules(
   );
 }
 
-/**
- * Why the first of `candidates` that lands on a fixed chord cannot have it: text
- * editing, the system, or one of Synara's own shortcuts takes that key first.
- */
 function fixedShortcutReason(
   source: ShortcutEditorSource,
   candidates: readonly ResolvedKeybindingRule[],
@@ -396,10 +361,6 @@ export function shortcutModifierHint(platform: string): string {
     : "Use Ctrl or Alt with any key, or an F-key on its own.";
 }
 
-/**
- * What saving `shortcut` for `row` would do. `replacing` is the binding being edited,
- * or null when the row gains a new one.
- */
 export function evaluateRecordedShortcut(input: {
   source: ShortcutEditorSource;
   row: ShortcutEditorRow;
@@ -436,9 +397,15 @@ export function evaluateRecordedShortcut(input: {
   }
   const fixed = fixedShortcutReason(source, candidates);
   if (fixed) return { status: "problem", message: `${fixed}. Try another.` };
+  // The quick chat shortcut is reserved in every app, not only inside Synara.
+  const systemWide = row.commands.includes("quickChat.toggle")
+    ? quickChatShortcutConflict(shortcut)
+    : null;
+  if (systemWide) return { status: "problem", message: `${systemWide} Try another.` };
 
   const colliding = collidingRules(source, candidates, replaced);
-  if (colliding.some((rule) => row.commands.includes(rule.command))) {
+  const rowCommands = new Set(row.commands);
+  if (colliding.some((rule) => rowCommands.has(rule.command))) {
     return { status: "problem", message: `${label} is already a shortcut for this command.` };
   }
   const script = colliding.find((rule) => isProjectScriptCommand(rule.command));
@@ -465,7 +432,6 @@ function keybindingRule(rule: ResolvedKeybindingRule): KeybindingRule {
   );
 }
 
-/** Takes the shortcut from whoever holds it, then gives it to the row. */
 export function shortcutSaveEdits(
   recording: Extract<ShortcutRecording, { status: "ready" }>,
   replacing: ShortcutEditorBinding | null,
@@ -489,26 +455,20 @@ export function shortcutRemoveEdits(binding: ShortcutEditorBinding): ServerKeybi
   return binding.rules.map((rule) => ({ type: "remove", rule: keybindingRule(rule) }));
 }
 
-/**
- * Bindings of other commands that resetting `row` takes back, because they now sit on
- * one of its shipped shortcuts. Each of those commands loses that shortcut, and is left
- * unassigned when it was its only one. Project script shortcuts are left alone: they are
- * edited with their project, and they keep winning the key.
- */
 export function shortcutResetTakeovers(
   source: ShortcutEditorSource,
   row: ShortcutEditorRow,
 ): ShortcutEditorConflict[] {
+  const rowCommands = new Set(row.commands);
   const shipped = (source.defaultKeybindings ?? []).filter(
-    (rule) => row.commands.includes(rule.command) && appliesOnPlatform(source, rule),
+    (rule) => rowCommands.has(rule.command) && appliesOnPlatform(source, rule),
   );
-  const ownRules = source.keybindings.filter((rule) => row.commands.includes(rule.command));
+  const ownRules = source.keybindings.filter((rule) => rowCommands.has(rule.command));
   return collidingRules(source, shipped, ownRules)
     .filter((rule) => !isProjectScriptCommand(rule.command))
     .map((rule) => ({ rule, label: commandLabel(rule.command) }));
 }
 
-/** Restores the row's shipped bindings, taking back {@link shortcutResetTakeovers} first. */
 export function shortcutResetEdits(
   source: ShortcutEditorSource,
   row: ShortcutEditorRow,

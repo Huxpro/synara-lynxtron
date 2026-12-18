@@ -2,17 +2,6 @@
   "description": "Upstream declarations the fork keeps a parallel copy of for Lynx. See apps/lynx/scripts/upstream-parallel-copies.mjs.",
   "entries": [
     {
-      "upstream": "apps/web/src/components/AppSnapWelcomeDialog.tsx",
-      "symbols": [
-        "APP_SNAP_WELCOME_STORAGE_KEY",
-        "AppSnapWelcomeStorageSchema",
-        "AppSnapWelcomeStorage",
-        "INITIAL_STORAGE"
-      ],
-      "copies": ["apps/web/src/components/AppSnapWelcomeDialog.logic.ts"],
-      "sha256": "0ee4107ac3238e0befc9a913fe541f60117729fad953bbeb988a899f9a26767f"
-    },
-    {
       "upstream": "apps/web/src/components/BrowserPanel.tsx",
       "symbols": ["browserLocalServerUrl"],
       "copies": ["packages/shared/src/localServers.ts"],
@@ -26,27 +15,24 @@
         "inlineCodeFilePath"
       ],
       "copies": ["apps/web/src/lib/markdownFileReferences.ts"],
-      "sha256": "57ecdc3056a72a7e1cef840247e97e2f06d29c369f58e8724829b8aab8a68688"
+      "sha256": "d725e158b97c63612f965a39c070488f8248272976d9081a7a08b6a0ec3468b0"
     },
     {
       "upstream": "apps/web/src/components/ChatView.tsx",
       "symbols": [],
       "fragments": [
-        "const latestTurnSettled = latestTurnSettledByProvider && !hasLiveTurnTail;",
-        "const phase = derivePhase(activeThread?.session ?? null); const isConnecting = phase === \"connecting\";",
+        "const phase = derivePhase(activeThread?.session ?? null);",
+        "const isConnecting = phase === \"connecting\";",
         "const hasLiveTurn = phase === \"running\";",
-        "const activeTurnIdForTranscript = latestTurnSettled ? null : (activeThread?.session?.activeTurnId ?? activeLatestTurnId);",
         "const isWorking = hasLiveTurn || isSendBusy || isConnecting || isRevertingCheckpoint || isAwaitingTurnStart;",
         "const activeTurnLayoutLive = isWorking || !latestTurnSettled;",
-        "const activeWorkStartedAt = hasLiveTurnTail ? (activeLatestTurn?.startedAt ?? null) : hasLiveTurn ? deriveActiveWorkStartedAt(activeLatestTurn, activeThread?.session ?? null, null) : null;",
         "const activeTurnInProgress = activeTurnLayoutLive || keepSettledActiveTurnLayout;",
-        "const providerHandoffPendingForSend = activeThread !== undefined && boundProvider !== null && selectedProvider !== boundProvider;",
-        "if (!providerHandoffPendingForSend || !handoffDisabled) { return true; }",
-        "const targetName = PROVIDER_DISPLAY_NAMES[selectedProvider] ?? selectedProvider; toastManager.add({ type: \"error\", title: `Cannot switch to ${targetName} yet`, description: \"Wait for the current turn to finish and answer any pending request, then send again.\", });",
+        "if ( !activeThread || !providerSwitchBlocked || !turnNeedsProviderHandoff({ thread: activeThread, modelSelection: target }) ) { return true; }",
+        "const targetName = target.provider === activeThread.modelSelection.provider ? (providerInstances.find((instance) => instance.instanceId === target.instanceId) ?.label ?? target.provider) : (PROVIDER_DISPLAY_NAMES[target.provider] ?? target.provider); toastManager.add({ type: \"error\", title: `Cannot switch to ${targetName} yet`, description: \"Wait for the current turn to finish and answer any pending request, then send again.\", });",
         "await continueThreadHandoff( threadForSend, selectionForSend.provider, selectionForSend.instanceId, selectionForSend, );",
-        "allowProviderHandoff: isServerThread && !isCoordinatorConversation,",
+        "allowProviderHandoff: isServerThread && (!isCoordinatorConversation || mateEngineSwitchable),",
         "title: \"Could not hand off this thread\",",
-        "title: \"Could not create handoff thread\",",
+        "title: t(\"chat:toast_couldNotCreateHandoffThread\"),",
         "setComposerDraftModelSelectionAndSticky(activeThread.id, nextModelSelection);"
       ],
       "copies": [
@@ -62,16 +48,16 @@
       "upstream": "apps/web/src/components/RestoreOrCreateChatRoute.tsx",
       "symbols": ["RestoreRouteResolverInput", "RestoreRouteResolver"],
       "copies": ["apps/web/src/components/useRestoreOrCreateChatRoute.logic.ts"],
-      "sha256": "0435a0c63d7d9cc9aa215a06180e99a83b0ca23bf86a428dd5c100aac5db357c"
+      "sha256": "383e20d05ab6b1a7e2b29e6f14dc6e6c2c92bd74733f861825a46085fe76cfd4"
     },
     {
       "upstream": "apps/web/src/components/Sidebar.tsx",
       "symbols": [],
       "fragments": [
-        "id: `handoff-here:${target.instanceId}`, label: `${target.label} in this thread`, standaloneLabel: `Handoff to ${target.label} in this thread`,",
-        "id: `handoff:${target.instanceId}`, label: continueHandoffTargets.length > 0 ? `${target.label} in a new thread` : target.label, standaloneLabel: `Handoff to ${target.label}`,",
-        "...(index === 0 && continueHandoffTargets.length > 0 ? { separatorBefore: true } : {}),",
-        "{ id: \"handoff\", label: \"Handoff\", icon: THREAD_CONTEXT_MENU_ICONS.handoff },"
+        "id: `handoff-here:${target.instanceId}`, label: t(\"workspace:inThisThread\", { value0: target.label }), standaloneLabel: t(\"workspace:handoffToInThisThread\", { value0: target.label }),",
+        "id: `handoff:${target.instanceId}`, label: t(\"workspace:inANewThread\", { value0: target.label }), standaloneLabel: t(\"workspace:handoffTo\", { value0: target.label }),",
+        "...(index === 0 ? { separatorBefore: true } : {}),",
+        "{ id: \"handoff\", label: t(\"workspace:handoff\"), icon: THREAD_CONTEXT_MENU_ICONS.handoff },"
       ],
       "copies": ["apps/lynx/src/app/threadHandoff.lynx.ts"],
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -101,8 +87,8 @@
       "upstream": "apps/web/src/components/chat/ChatHeader.tsx",
       "symbols": [],
       "fragments": [
-        "<MenuGroupLabel>Continue in this thread</MenuGroupLabel>",
-        "<MenuGroupLabel>Continue in a new thread</MenuGroupLabel>",
+        "<MenuGroupLabel>{t(\"chat:continueInThisThread\")}</MenuGroupLabel>",
+        "<MenuGroupLabel>{t(\"chat:continueInANewThread\")}</MenuGroupLabel>",
         "disabled={handoffDisabled || handoffActionTargets.length === 0}",
         "<ComposerPickerMenuPopup align=\"end\" side=\"bottom\" className=\"w-56 min-w-56\">"
       ],
@@ -113,7 +99,7 @@
       "upstream": "apps/web/src/components/chat/FileAttachmentChip.tsx",
       "symbols": ["MIME_TYPE_LABEL_BY_TYPE", "fileAttachmentTypeLabel"],
       "copies": ["apps/lynx/src/logic/fileAttachmentPresentation.ts"],
-      "sha256": "e2512e7bda41efe83f67d078db6aa3d4e292bba9a657f48e5aef53db6733808c"
+      "sha256": "14e85ddf19bf17e0a52e18e41922f370c8cfcd830cba39700d1ec905ef9e8a0e"
     },
     {
       "upstream": "apps/web/src/components/chat/FileEntryIcon.tsx",
@@ -125,22 +111,26 @@
       "upstream": "apps/web/src/components/chat/ProviderHandoffDivider.tsx",
       "symbols": ["HandoffEndpoint"],
       "fragments": [
-        "<span className=\"shrink-0\">{failed ? \"Handoff failed\" : \"Context handoff\"}</span>"
+        "<span className=\"shrink-0\"> {failed ? t(\"chat:handoffFailed\") : t(\"chat:contextHandoff\")} </span>"
       ],
       "copies": ["apps/lynx/src/app/ProviderHandoffDivider.lynx.tsx"],
-      "sha256": "3bab584c3b99b32755f3147148ab4fb5c2cf8b8381923fa0f4801220c4f80205"
+      "sha256": "4afcf0bae35b5431857776391c25da3a007b20ac35ac4753db4da5cabe7c6e50"
     },
     {
-      "upstream": "apps/web/src/components/chat/TimelineWorkEntryRow.tsx",
+      "upstream": "apps/web/src/components/chat/workDetailSections.ts",
       "symbols": ["providerModelLabel"],
       "copies": ["apps/lynx/src/app/ProviderHandoffDivider.lynx.tsx"],
-      "sha256": "58628ab0f3e72a1d8cdc4d5bff823f66121548c3342919c79dd3a44406515daa"
+      "sha256": "eb387ec8548d0e430a7a5b8d1b820caa66adc7cdb146d33ad77904236886ad4c"
     },
     {
       "upstream": "apps/web/src/components/chat/rightDockPaneMeta.tsx",
-      "symbols": ["RIGHT_DOCK_LAUNCHER_ORDER", "RIGHT_DOCK_LAUNCHER_LABELS"],
+      "symbols": [
+        "RIGHT_DOCK_LAUNCHER_ORDER",
+        "RIGHT_DOCK_LAUNCHER_LABEL_KEYS",
+        "RIGHT_DOCK_PANE_LABEL_KEYS"
+      ],
       "copies": ["apps/web/src/components/chat/rightDockLauncher.logic.ts"],
-      "sha256": "6e97f265709e9c5d34823ce022e845dd07a09c9cd46dee3cc8d5361aa488b831"
+      "sha256": "ddd4fc4a0f251313a6303a6cc42bd715c0e1499725f0fb9eb18b17643604d476"
     },
     {
       "upstream": "apps/web/src/components/chat/useChatProviderModels.ts",
@@ -155,16 +145,12 @@
       "upstream": "apps/web/src/components/chat/useChatTurnExecution.ts",
       "symbols": [],
       "fragments": [
-        "const needsProviderHandoff = isServerThread && queuedChatTurn === null && threadHasProviderLockingActivity(activeThread) && dispatchSettings.modelSelection.provider !== activeThread.modelSelection.provider;",
         "if (needsProviderHandoff && prepareProviderHandoffForSend) { await prepareProviderHandoffForSend(activeThread, dispatchSettings.modelSelection);",
-        ")?.activities.findLast((activity) => activity.kind === \"provider.handoff\")?.createdAt;",
-        "messageCreatedAt = new Date( Math.max(Date.now(), Date.parse(handoffCreatedAt ?? messageCreatedAt) + 1), ).toISOString();",
         "retryDraft.prompt.length === 0 && retryDraft.images.length === 0 && retryDraft.files.length === 0 && retryDraft.assistantSelections.length === 0 &&",
         "retryDraft.fileComments.length === 0 && retryDraft.terminalContexts.length === 0 && retryDraft.pastedTexts.length === 0 &&",
         "const stagedTurnAttachments = await turnAttachmentsPromise;"
       ],
       "copies": [
-        "apps/lynx/src/app/providerHandoffSend.logic.ts",
         "apps/lynx/src/components/composer/useComposerProviderHandoff.lynx.ts",
         "apps/lynx/src/adapters/composerDraftStore.lynx.ts",
         "apps/lynx/src/components/composer/composerDispatch.logic.ts"
@@ -224,7 +210,7 @@
         "useRefreshProviderStatusesNow"
       ],
       "copies": ["apps/lynx/src/adapters/useProviderStatusRefresh.lynx.ts"],
-      "sha256": "d31adb63f359829599230dcafec2cbb3ed0adcf91e177d7664d7b9e5ebe79bf9"
+      "sha256": "6e0d7df002db250e6e1ec45073345099a19f843b009d30c0cca6ea36868820c1"
     },
     {
       "upstream": "apps/web/src/hooks/useSidebarProjectRunController.ts",
@@ -248,7 +234,7 @@
         "CODE_REFERENCE_REGEX"
       ],
       "copies": ["apps/web/src/lib/codeFenceCore.ts"],
-      "sha256": "21933e8df98649c414a76b5e81aa8138c14758ec2abf9b8265488b4750ae6711"
+      "sha256": "ff0aaa00aff79ecaa423e06cd6e330b8e411dc06170b753e030abefca14bd919"
     },
     {
       "upstream": "apps/web/src/lib/pdf/pdfZoom.ts",
@@ -265,17 +251,22 @@
         "fitPageScale",
         "resolvePdfScale",
         "nextZoomScale",
-        "previousZoomScale",
-        "formatZoomPercent"
+        "previousZoomScale"
       ],
       "copies": ["packages/shared/src/pdfZoom.ts"],
-      "sha256": "8fc8861cd3acd2f60c1319b62f06aa28599737964f86b7fd98a9bd6cea0b6be9"
+      "sha256": "aaee9c991ee7538ef09928a42bc010321ea0ba50faf4d65b64bf209be0047ee5"
+    },
+    {
+      "upstream": "apps/web/src/lib/zoomScale.ts",
+      "symbols": ["clampZoomScale", "nextZoomStep", "previousZoomStep", "formatZoomPercent"],
+      "copies": ["packages/shared/src/pdfZoom.ts"],
+      "sha256": "94f45c0bef9b01ff6164b4d8c50387ffeadf6d1c3b4f8d2c9391b62446c5332f"
     },
     {
       "upstream": "apps/web/src/lib/pin.tsx",
       "symbols": ["pinActionLabel"],
       "copies": ["apps/web/src/lib/pin.logic.ts"],
-      "sha256": "fd81bc5d1149a0099858cf1948fbdb35682e10d4a1deb4010c323f999a1c0101"
+      "sha256": "3ebc616e4d22336329559fad3eb5b632ecc4c3ed52f3850930aaed6a18ef9029"
     },
     {
       "upstream": "apps/web/src/lib/subagentPresentation.ts",
@@ -283,7 +274,7 @@
         "SUBAGENT_ACCENT_PALETTE",
         "GENERIC_SUBAGENT_TITLES",
         "basename",
-        "fallbackSubagentLabel",
+        "fallbackAccentSeed",
         "suppressWorkerTierRole",
         "isGenericSubagentTitle",
         "parseBracketedSubagentLabel",
@@ -291,22 +282,7 @@
         "hashLabelSeed"
       ],
       "copies": ["apps/web/src/components/SidebarThreadSubagentModel.logic.ts"],
-      "sha256": "571c2bb32a0f707b925f775c8def25881878a812a83cc02ff7542d905e39fb4b"
-    },
-    {
-      "upstream": "apps/web/src/lib/usagePace.ts",
-      "symbols": [
-        "UsagePaceStatus",
-        "UsagePaceSummary",
-        "MIN_PROJECTION_ELAPSED_FRACTION",
-        "clampPercent",
-        "compactDuration",
-        "paceStatus",
-        "reserveOrDeficitText",
-        "deriveUsagePace"
-      ],
-      "copies": ["apps/lynx/src/logic/providerUsageDisplay.ts"],
-      "sha256": "21fbd27fea810bc23b420b3e53eeefaf88f094886a099b44b43393276a484645"
+      "sha256": "79c1e819a85e27742272e189ebce9aec78edbdc78e159b79dea1e16e4cc5fc46"
     },
     {
       "upstream": "apps/web/src/persistedRecord.ts",
@@ -338,6 +314,12 @@
         "apps/web/src/sessionActivity.logic.ts"
       ],
       "sha256": "8c1a928da6354c17211b983267ffcece1015d328723d631ebfc9326323ed2a45"
+    },
+    {
+      "upstream": "packages/profile-ui/src/logo.tsx",
+      "symbols": ["SYNARA_LOGO_PATHS"],
+      "copies": ["apps/lynx/src/adapters/SynaraLogo.lynx.tsx"],
+      "sha256": "ab4745c2fb8f7c0bec11830dfad23572671691f9ba995b9c30c8efb5d1758d5a"
     }
   ]
 }

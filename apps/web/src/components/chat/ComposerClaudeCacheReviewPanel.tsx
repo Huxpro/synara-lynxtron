@@ -1,16 +1,17 @@
 import type { PendingClaudeCacheReview } from "@synara/contracts";
+import { assessClaudeCache } from "@synara/shared/claudeCache";
 import { useEffect, useRef, useState } from "react";
 import { DiagnosticReportAction } from "../DiagnosticReportAction";
 import { diagnosticIssueReason, reportHandledIssue } from "~/lib/rendererErrorDiagnostics";
 import { formatContextWindowTokens } from "~/lib/contextWindow";
 import { cn } from "~/lib/utils";
+import { formatCacheDuration } from "./ClaudeCacheDetails";
 import { ComposerChoiceRow } from "./ComposerChoiceRow";
 import { COMPOSER_INPUT_SURFACE_CLASS_NAME } from "./composerPickerStyles";
+import { useTranslation } from "~/i18n";
 
-export type ClaudeCacheReviewDecision = "continue" | "compact" | "cancel";
+export type ClaudeCacheReviewDecision = "continue" | "compact" | "cancel" | "never";
 
-// An accepted choice is already visible in the transcript (compaction progress
-// or the resumed turn), so the panel only returns if the review fails.
 export function isClaudeCacheReviewPanelVisible(review: PendingClaudeCacheReview): boolean {
   return review.status !== "responding" && review.status !== "compacting";
 }
@@ -29,6 +30,8 @@ export function ComposerClaudeCacheReviewPanel({
     decision: ClaudeCacheReviewDecision,
   ) => Promise<void>;
 }) {
+  const { t } = useTranslation();
+
   const submittedReviewRef = useRef<PendingClaudeCacheReview | null>(null);
   const [submittedReview, setSubmittedReview] = useState<PendingClaudeCacheReview | null>(null);
   const reportGenerationRef = useRef(0);
@@ -52,12 +55,21 @@ export function ComposerClaudeCacheReviewPanel({
   const actionable = review.status === "pending" || review.status === "failed";
   const disabled = !actionable || submittedReview === review;
   const contextTokens = review.assessment.contextTokens;
+  const idleSeconds = assessClaudeCache(
+    review.assessment,
+    Date.parse(review.createdAt),
+  ).idleSeconds;
   const title =
     review.status === "uncertain"
-      ? "Request status is uncertain"
+      ? t("chat:requestStatusIsUncertain")
       : isCompactionRequest
-        ? "Compaction will read the expired context"
-        : "Claude's prompt cache likely expired";
+        ? t("chat:compactionWillReadTheExpiredContext")
+        : idleSeconds !== undefined && contextTokens !== undefined
+          ? t("chat:thisSessionIsOldAndTokens", {
+              value0: formatCacheDuration(idleSeconds),
+              value1: formatContextWindowTokens(contextTokens),
+            })
+          : t("chat:claudeSPromptCacheLikelyExpired");
 
   const respondOnce = (decision: ClaudeCacheReviewDecision) => {
     if (disabled || submittedReviewRef.current === review) return;
@@ -73,7 +85,7 @@ export function ComposerClaudeCacheReviewPanel({
       submittedReviewRef.current = null;
       setSubmittedReview(null);
       setDispatchError(
-        error instanceof Error ? error.message : "Could not submit this choice. Try again.",
+        error instanceof Error ? error.message : t("chat:couldNotSubmitThisChoiceTryAgain"),
       );
       void reportHandledIssue({
         code: "claude.cache.request-failed",
@@ -90,21 +102,23 @@ export function ComposerClaudeCacheReviewPanel({
 
   return (
     <section
-      aria-label="Claude cache review"
+      aria-label={t("chat:claudeCacheReview")}
       aria-busy={submittedReview === review}
       className={cn(COMPOSER_INPUT_SURFACE_CLASS_NAME, "overflow-hidden px-3.5 py-3")}
     >
-      <p className="text-ui-lg font-medium leading-snug text-foreground/90">{title}</p>
+      <p className="text-ui-lg font-medium leading-snug text-foreground">{title}</p>
       <p className="mt-1.5 text-ui leading-relaxed text-muted-foreground">
         {review.status === "uncertain"
-          ? "Claude may have accepted the request. Sending is paused until its status can be confirmed."
-          : `Your message is saved and on hold. Continuing may reprocess ${contextTokens === undefined ? "the conversation's context" : `about ${formatContextWindowTokens(contextTokens)} tokens`}.`}
+          ? t("chat:claudeMayHaveAcceptedTheRequestSendingIsPaused")
+          : isCompactionRequest
+            ? t("chat:yourMessageIsSavedAndOnHoldContinuingMay", {
+                value0:
+                  contextTokens === undefined
+                    ? t("chat:theConversationSContext")
+                    : `about ${formatContextWindowTokens(contextTokens)} tokens`,
+              })
+            : t("chat:resumingTheFullSessionWillConsumeASubstantialPortion")}
       </p>
-      {actionable ? (
-        <p className="mt-1.5 text-ui leading-relaxed text-muted-foreground">
-          Compacting also processes the full history once. Later requests use its summary.
-        </p>
-      ) : null}
       {review.error || dispatchError ? (
         <p role="alert" className="mt-2 text-ui leading-relaxed text-destructive">
           {dispatchError ?? review.error}
@@ -115,33 +129,46 @@ export function ComposerClaudeCacheReviewPanel({
         <DiagnosticReportAction key={diagnostic.id} id={diagnostic.id} />
       ) : null}
       <div className="mt-2.5 space-y-0.5">
-        <ComposerChoiceRow
-          shortcut={null}
-          label={isCompactionRequest ? "Compact this conversation" : "Continue with full context"}
-          description={
-            isCompactionRequest
-              ? "Process the existing history and save its summary"
-              : "Send the saved message with the existing history"
-          }
-          disabled={disabled}
-          onSelect={() => respondOnce("continue")}
-        />
-        {!isCompactionRequest ? (
+        {isCompactionRequest ? (
           <ComposerChoiceRow
             shortcut={null}
-            label="Compact, then send"
-            description={
-              compactDisabledReason ??
-              "Summarize this conversation before sending the saved message"
-            }
-            disabled={disabled || compactDisabledReason !== null}
-            onSelect={() => respondOnce("compact")}
+            label={t("chat:compactThisConversation")}
+            description={t("chat:processTheExistingHistoryAndSaveItsSummary")}
+            disabled={disabled}
+            onSelect={() => respondOnce("continue")}
           />
-        ) : null}
+        ) : (
+          <>
+            <ComposerChoiceRow
+              shortcut={null}
+              label={t("chat:resumeFromSummaryRecommended")}
+              tone="primary"
+              description={
+                compactDisabledReason ?? t("chat:summarizeThisSessionThenSendYourMessage")
+              }
+              disabled={disabled || compactDisabledReason !== null}
+              onSelect={() => respondOnce("compact")}
+            />
+            <ComposerChoiceRow
+              shortcut={null}
+              label={t("chat:resumeFullSessionAsIs")}
+              description={t("chat:sendYourMessageWithTheFullHistory")}
+              disabled={disabled}
+              onSelect={() => respondOnce("continue")}
+            />
+            <ComposerChoiceRow
+              shortcut={null}
+              label={t("chat:donTAskMeAgain")}
+              description={t("chat:resumeAsIsNowAndStopAskingTurnIt")}
+              disabled={disabled}
+              onSelect={() => respondOnce("never")}
+            />
+          </>
+        )}
         <ComposerChoiceRow
           shortcut={null}
-          label="Cancel this send"
-          description="Keep this conversation without sending the held message"
+          label={t("chat:cancelThisSend")}
+          description={t("chat:keepYourMessageWithoutSendingIt")}
           disabled={disabled}
           onSelect={() => respondOnce("cancel")}
         />

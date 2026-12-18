@@ -1,12 +1,3 @@
-// FILE: DockPaneHeader.tsx
-// Purpose: Title bar for lightweight right-dock panes (e.g. source control) — a title,
-//          an optional leading icon, action cluster, and the standard chrome close affordance.
-//          Shares the standard chrome-bar row (CHAT_SURFACE_HEADER_ROW_CLASS_NAME — height
-//          + bottom hairline) and the chrome button footprint (DOCK_HEADER_ICON_BUTTON_CLASS)
-//          with the tab strip and the DiffPanelShell/BrowserPanel headers so every dock
-//          surface lines up.
-// Layer: Chat right-dock UI primitives
-
 import { type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
@@ -16,6 +7,7 @@ import {
   CHAT_SURFACE_HEADER_ROW_CLASS_NAME,
   DOCK_HEADER_ICON_BUTTON_CLASS,
 } from "./chatHeaderControls";
+import { useTranslation } from "~/i18n";
 
 export function DockPaneHeader(props: {
   title: ReactNode;
@@ -23,9 +15,10 @@ export function DockPaneHeader(props: {
   actions?: ReactNode;
   onClose?: (() => void) | undefined;
   closeLabel?: string;
-  /** Embedded in a shell that already owns the header height, padding, and divider. */
   variant?: "standalone" | "embedded";
 }) {
+  const { t } = useTranslation();
+
   return (
     <header
       className={cn(
@@ -49,7 +42,7 @@ export function DockPaneHeader(props: {
           <IconButton
             size="icon-xs"
             variant="chrome"
-            label={props.closeLabel ?? "Close panel"}
+            label={props.closeLabel ?? t("chat:closePanel")}
             className={DOCK_HEADER_ICON_BUTTON_CLASS}
             onClick={props.onClose}
           >

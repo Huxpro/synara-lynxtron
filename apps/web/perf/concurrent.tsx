@@ -1,5 +1,3 @@
-// Production-component probe; synthetic store ingress, no providers or WebSocket.
-// Fixed history and delta cadence PER thread. See concurrent-runner.mjs for paired runs.
 import "../src/index.css";
 import { MessageId, ThreadId, TurnId } from "@synara/contracts";
 import { Profiler, useMemo, useRef } from "react";
@@ -58,6 +56,11 @@ const queryClient = new QueryClient({
 let commits = 0;
 let renderMs = 0;
 let hookRenders = 0;
+// Module helper: the render counter is a profiling side channel, and React Compiler
+// cannot lower a global `++` inside the component.
+function recordHookRender(): void {
+  hookRenders += 1;
+}
 let removedCodeBlocks = 0;
 const observer = new MutationObserver((records) => {
   for (const record of records)
@@ -77,7 +80,7 @@ function Panel({ index }: { index: number }) {
     promptRef,
     setComposerDraftPrompt: () => {},
   });
-  hookRenders++;
+  recordHookRender();
   return (
     <section
       style={{ width: `${100 / panels}%`, height: "100vh", overflow: "auto" }}
@@ -146,7 +149,7 @@ async function run(batches = 60) {
     flushMs += performance.now() - flushStart;
     await sleep(Math.max(0, startedAt + (batch + 1) * 100 - performance.now()));
   }
-  await sleep(300); // trailing presentation updates are part of measured work
+  await sleep(300);
   return {
     count,
     mode,

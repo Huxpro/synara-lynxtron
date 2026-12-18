@@ -159,9 +159,9 @@ export interface LynxNavigator {
   /** backed for text (host clipboard); `write`/`read*` are absent. */
   readonly clipboard: { readonly writeText: (value: string) => Promise<void> };
   /** absent: no worker pool on Lynx; upstream falls back to its default. */
-  readonly hardwareConcurrency: undefined;
+  readonly hardwareConcurrency: number | undefined;
   /** absent: capture goes through the Lynx voice recorder port. */
-  readonly mediaDevices: undefined;
+  readonly mediaDevices: MediaDevices | undefined;
 }
 
 export const navigator: LynxNavigator = {
@@ -256,8 +256,8 @@ export interface LynxDocument {
   /** inert: no DOM tree. */
   readonly documentElement: LynxRootElement;
   readonly activeElement: null;
-  /** inert: a Lynxtron window has no page-visibility lifecycle. */
-  readonly visibilityState: "visible";
+  /** inert: a Lynxtron window has no page-visibility lifecycle; always "visible". */
+  readonly visibilityState: "visible" | "hidden";
   readonly hidden: false;
   readonly hasFocus: () => boolean;
   /** inert: Lynx has no source for document-level DOM events. */

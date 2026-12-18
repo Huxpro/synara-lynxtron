@@ -24,21 +24,36 @@ import {
 } from "../../agentGateway/Services/AgentGatewayCredentials.ts";
 import type { AgentGatewayMcpFetch } from "../../agentGateway/mcpInjection.ts";
 import { SYNARA_COMPUTER_TOOL_NAMES } from "../../agentGateway/computerToolPermission.ts";
-import { ServerConfig } from "../../config.ts";
+import { deriveServerPaths, ServerConfig } from "../../config.ts";
 import { PiAdapter, type PiAdapterShape } from "../Services/PiAdapter.ts";
-import { makePiAdapterLive } from "./PiAdapter.ts";
+import { makePiAdapterLive, makePiBuiltInExtensionFactories } from "./PiAdapter.ts";
+
+vi.mock("../piSdkImports.ts", async (importOriginal) => {
+  const loader = await importOriginal<typeof import("../piSdkImports.ts")>();
+  const importAi = loader.makePiPackageImporter(
+    import.meta.resolve("@earendil-works/pi-coding-agent"),
+  );
+  return {
+    ...loader,
+    resolvePiInstallation: async () => ({
+      importPackage: (specifier: string) =>
+        specifier === "@earendil-works/pi-coding-agent"
+          ? import("@earendil-works/pi-coding-agent")
+          : importAi(specifier),
+    }),
+  };
+});
 
 const captured = vi.hoisted(() => ({
   sessions: [] as AgentSession[],
   modelSystemPrompts: [] as string[],
   modelTools: [] as Tool[][],
   extensions: [] as InlineExtension[],
+  resourceLoaderOptions: [] as unknown[],
   events: [] as AgentSessionEvent[],
   stream: undefined as StreamFn | undefined,
 }));
 
-// Keep the real SDK session, agent loop, retry timers and cancellation. Replace
-// only model transport, and keep session files inside the test's isolated cwd.
 vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
   const sdk = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
   return {
@@ -51,11 +66,13 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
     },
     createAgentSessionServices: async (
       options: Parameters<typeof sdk.createAgentSessionServices>[0],
-    ) =>
-      sdk.createAgentSessionServices({
+    ) => {
+      captured.resourceLoaderOptions.push(options.resourceLoaderOptions);
+      return sdk.createAgentSessionServices({
         ...options,
         resourceLoaderOptions: { extensionFactories: captured.extensions },
-      }),
+      });
+    },
     createAgentSessionFromServices: async (
       input: Parameters<typeof sdk.createAgentSessionFromServices>[0],
     ) => {
@@ -76,6 +93,7 @@ afterEach(() => {
   captured.modelSystemPrompts.length = 0;
   captured.modelTools.length = 0;
   captured.extensions.length = 0;
+  captured.resourceLoaderOptions.length = 0;
   captured.events.length = 0;
   captured.stream = undefined;
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -240,6 +258,23 @@ async function send(adapter: PiAdapterShape) {
   return Effect.runPromise(adapter.sendTurn({ threadId, input: "Test this turn" }));
 }
 
+it("keeps idle snapshot activity stable across reads and advances it on completed work", async () => {
+  responses("success");
+  await withAdapter(async (adapter, events) => {
+    const before = (await Effect.runPromise(adapter.listSessions()))[0]!;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((await Effect.runPromise(adapter.listSessions()))[0]?.updatedAt).toBe(before.updatedAt);
+    await send(adapter);
+    await waitFor(() => expect(completions(events)).toHaveLength(1));
+    const completed = (await Effect.runPromise(adapter.listSessions()))[0]!;
+    expect(Date.parse(completed.updatedAt)).toBeGreaterThan(Date.parse(before.updatedAt));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((await Effect.runPromise(adapter.listSessions()))[0]?.updatedAt).toBe(
+      completed.updatedAt,
+    );
+  });
+});
+
 it("passes the current Pi system prompt and tools to the model stream", async () => {
   responses("success");
   await withAdapter(async (adapter, events) => {
@@ -247,6 +282,150 @@ it("passes the current Pi system prompt and tools to the model stream", async ()
     await waitFor(() => expect(completions(events)).toHaveLength(1));
     expect(captured.modelSystemPrompts[0]).toBeTruthy();
     expect(captured.modelTools[0]?.some((tool) => tool.name === "read")).toBe(true);
+  });
+});
+
+it("supplies Pi CLI built-in extension factories to SDK sessions", async () => {
+  await withAdapter(async () => {
+    expect(captured.resourceLoaderOptions.at(-1)).toMatchObject({
+      extensionFactories: [
+        expect.objectContaining({
+          name: "codemode",
+          factory: expect.any(Function),
+          replaceable: true,
+          builtin: true,
+        }),
+        expect.objectContaining({
+          name: "tool-search",
+          factory: expect.any(Function),
+          replaceable: true,
+          builtin: true,
+        }),
+        expect.objectContaining({
+          name: "mcp",
+          factory: expect.any(Function),
+          replaceable: true,
+          builtin: true,
+        }),
+      ],
+    });
+  });
+});
+
+it("connects configured MCP servers in SDK sessions", async () => {
+  const mcpHome = mkdtempSync(path.join(tmpdir(), "synara-pi-mcp-home-"));
+  dirs.push(mcpHome);
+  const serverPath = path.join(mcpHome, "fake-mcp-server.mjs");
+  writeFileSync(
+    serverPath,
+    `let pending = "";
+process.stdin.on("data", (chunk) => {
+  pending += chunk;
+  for (;;) {
+    const newline = pending.indexOf("\\n");
+    if (newline < 0) return;
+    const line = pending.slice(0, newline).trim();
+    pending = pending.slice(newline + 1);
+    if (!line) continue;
+    const message = JSON.parse(line);
+    const respond = (result) => {
+      if (message.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");
+    };
+    if (message.method === "initialize") {
+      respond({
+        protocolVersion: message.params?.protocolVersion ?? "2025-06-18",
+        capabilities: { tools: {} },
+        serverInfo: { name: "probe", version: "0.1.0" },
+      });
+    } else if (message.method === "tools/list") {
+      respond({
+        tools: [{
+          name: "echo",
+          description: "Echo text",
+          inputSchema: { type: "object", properties: { text: { type: "string" } } },
+        }],
+      });
+    } else if (message.method === "ping") {
+      respond({});
+    }
+  }
+});
+`,
+  );
+  writeFileSync(
+    path.join(mcpHome, "mcp.json"),
+    JSON.stringify({
+      mcpServers: {
+        probe: {
+          command: process.execPath,
+          args: [serverPath],
+          exposure: "direct",
+        },
+      },
+    }),
+  );
+  vi.stubEnv("PI_CODING_AGENT_DIR", mcpHome);
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  captured.extensions.push(...makePiBuiltInExtensionFactories(sdk));
+  responses("success");
+
+  await withAdapter(async (adapter, events) => {
+    await send(adapter);
+    await waitFor(() => expect(completions(events)).toHaveLength(1));
+    expect(captured.modelTools[0]?.some((tool) => tool.name === "mcp__probe__echo")).toBe(true);
+  });
+});
+
+it("delivers the first prepared image to the real Pi model stream without a resend", async () => {
+  responses("success");
+  const modelStream = captured.stream!;
+  const providerInputs: unknown[] = [];
+  captured.stream = (model, context, options) => {
+    providerInputs.push(context.messages.filter((message) => message.role === "user"));
+    return modelStream(model, context, options);
+  };
+  await withAdapter(async (adapter, events, cwd) => {
+    const image = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const { attachmentsDir } = await Effect.runPromise(
+      deriveServerPaths(path.join(cwd, "server"), undefined).pipe(
+        Effect.provide(NodeServices.layer),
+      ),
+    );
+    writeFileSync(path.join(attachmentsDir, "pi-first-image.png"), image);
+    await Effect.runPromise(
+      adapter.sendTurn({
+        threadId,
+        input: "Inspect this pixel",
+        attachments: [
+          {
+            type: "image",
+            id: "pi-first-image",
+            name: "pixel.png",
+            mimeType: "image/png",
+            sizeBytes: image.byteLength,
+          },
+        ],
+      }),
+    );
+    await waitFor(() => expect(completions(events)).toHaveLength(1));
+    expect(providerInputs).toHaveLength(1);
+    expect(providerInputs[0]).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: "user",
+          content: expect.arrayContaining([
+            expect.objectContaining({
+              type: "image",
+              data: image.toString("base64"),
+              mimeType: "image/png",
+            }),
+          ]),
+        }),
+      ]),
+    );
   });
 });
 
@@ -785,7 +964,6 @@ it("aborts a turn interrupted while its prompt is still committing", async () =>
     });
     const turn = await send(adapter);
     await waitFor(() => expect(spy).toHaveBeenCalled());
-    // prompt() is gated in preflight — nothing exists for abort() to reach.
     expect(session.isStreaming).toBe(false);
     await Effect.runPromise(adapter.interruptTurn(threadId, turn.turnId));
     releasePrompt();
@@ -837,7 +1015,7 @@ it("rejects steering into an untracked SDK run instead of orphaning a queued tur
   await withAdapter(async (adapter, events) => {
     const session = captured.sessions[0]!;
     const streamingSpy = vi.spyOn(session, "isStreaming", "get").mockReturnValue(true);
-    const steerSpy = vi.spyOn(session, "steer").mockResolvedValue(undefined);
+    const steerSpy = vi.spyOn(session, "steer").mockResolvedValue("queued");
     const promptSpy = vi.spyOn(session, "prompt");
     const outcome = await Effect.runPromise(
       adapter.steerTurn!({ threadId, input: "Fresh turn during untracked run" }).pipe(
@@ -858,7 +1036,6 @@ it("rejects steering into an untracked SDK run instead of orphaning a queued tur
 });
 
 it("keeps the turn alive through SDK overflow compaction and its continuation", async () => {
-  // Pi summarizes history and the split-turn prefix separately before retrying.
   const calls = responses("success", "overflow", "success", "success", "success");
   await withAdapter(async (adapter, events) => {
     await send(adapter);
@@ -917,6 +1094,35 @@ it("does not let an old prompt rejection settle a replacement session's turn", a
     expect(completions(events)[0]?.turnId).toBe(next.turnId);
     expect(events.filter((event) => event.type === "runtime.error")).toHaveLength(0);
     expect(oldTurn.turnId).not.toBe(next.turnId);
+  });
+});
+
+it("retains a failed-stop context without reporting a live session", async () => {
+  responses("success");
+  await withAdapter(async (adapter) => {
+    const dispose = vi.spyOn(captured.sessions[0]!, "dispose").mockImplementationOnce(() => {
+      throw new Error("runtime disposal failed");
+    });
+    expect(await Effect.runPromise(adapter.hasSession(threadId))).toBe(true);
+    expect(await Effect.runPromise(adapter.hasSession(ThreadId.makeUnsafe("missing")))).toBe(false);
+    expect(await Effect.runPromise(adapter.hasRetainedSession!(threadId))).toBe(true);
+    expect(
+      await Effect.runPromise(adapter.hasRetainedSession!(ThreadId.makeUnsafe("missing"))),
+    ).toBe(false);
+
+    const stopped = await Effect.runPromise(Effect.result(adapter.stopSession(threadId)));
+    expect(stopped._tag).toBe("Failure");
+    expect(await Effect.runPromise(adapter.listSessions())).toMatchObject([
+      { threadId, status: "closed" },
+    ]);
+    expect(await Effect.runPromise(adapter.hasSession(threadId))).toBe(false);
+    expect(await Effect.runPromise(adapter.hasRetainedSession!(threadId))).toBe(true);
+
+    await Effect.runPromise(adapter.stopSession(threadId));
+    expect(dispose).toHaveBeenCalledTimes(2);
+    expect(await Effect.runPromise(adapter.listSessions())).toEqual([]);
+    expect(await Effect.runPromise(adapter.hasSession(threadId))).toBe(false);
+    expect(await Effect.runPromise(adapter.hasRetainedSession!(threadId))).toBe(false);
   });
 });
 
@@ -1070,8 +1276,6 @@ it.each(["request failure", "empty catalog", "ordinary-only catalog"] as const)(
     expect(modelCalls()).toBe(0);
     expect(credentials.revokeSessionToken).toHaveBeenCalledExactlyOnceWith("lease-1");
 
-    // Ordinary chats retain the existing fallback and do not acquire Computer
-    // descriptors merely because gateway registration failed or was partial.
     await withAdapter(
       async (adapter, events) => {
         await send(adapter);
@@ -1120,7 +1324,6 @@ it.each(["success", "failure", "cancel", "rejection"] as const)(
             "lease-1",
             turn.turnId,
           );
-          // Interrupt already revoked this lease; terminal retirement is idempotent.
           expect(credentials.retireSessionTurn).not.toHaveBeenCalled();
         } else {
           expect(credentials.retireSessionTurn).toHaveBeenCalledExactlyOnceWith(
@@ -1296,8 +1499,6 @@ it("keeps Computer schemas out of idle model requests and refreshes them on resu
         }
         await send(adapter);
         await waitFor(() => expect(completions(events)).toHaveLength(index + 1));
-        // This is the real SDK's model request, after tool installation and
-        // credential rotation, rather than the gateway's tools/list response.
         const modelTools = captured.modelTools.at(-1)!;
         const computerTools = modelTools.filter((tool) => tool.name.startsWith("computer_"));
         const descriptorCharacters = computerTools

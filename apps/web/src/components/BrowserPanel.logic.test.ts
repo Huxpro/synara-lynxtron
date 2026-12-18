@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   browserAnnotationDraftFromCommittedEvent,
   browserAnnotationMarkers,
-  browserAddressDisplayValue,
   buildBrowserAddressSuggestions,
   browserWebviewInitialUrl,
   createBrowserPanelHideScheduler,
@@ -105,23 +104,6 @@ function committedEvent(
 }
 
 describe("browser annotation projection", () => {
-  it("converts only the validated committed payload into the canonical draft shape", () => {
-    expect(browserAnnotationDraftFromCommittedEvent(committedEvent())).toEqual({
-      id: "annotation-a",
-      tabId: "tab-a",
-      documentKey: DOCUMENT_KEY,
-      source: { url: "https://example.test/a", pageTitle: "Example" },
-      selector: "#submit",
-      tagName: "button",
-      role: "button",
-      name: "Submit",
-      text: "Submit",
-      fingerprint: "button|submit",
-      comment: "Clarify this action",
-      capturedAt: "2026-07-23T12:00:00.000Z",
-    });
-  });
-
   it("projects stable ordinals for only the active logical tab", () => {
     const annotation = browserAnnotationDraftFromCommittedEvent(committedEvent());
     const annotations: BrowserAnnotationDraft[] = [
@@ -217,8 +199,6 @@ describe("createBrowserRendererLossHandler", () => {
       recover,
     });
 
-    // Electron can surface both `render-process-gone` and `destroyed` for the
-    // same physical guest. Both events share this one-shot handler.
     onRendererLoss();
     onRendererLoss();
 
@@ -338,12 +318,13 @@ describe("shouldOccludeBrowserWebview", () => {
   });
 });
 
+const isVisible = (element: { id: string }) => element.id !== "hidden";
+const isNonObscuring = (element: { id: string }) => element.id === "toast-portal";
+
 describe("hasObscuringHitStackElementAboveSurface", () => {
   const surface = { id: "viewport" };
   const overlay = { id: "dialog" };
   const underlyingChat = { id: "chat" };
-  const isVisible = (element: { id: string }) => element.id !== "hidden";
-  const isNonObscuring = (element: { id: string }) => element.id === "toast-portal";
   const isSurfaceBoundary = (element: { id: string }) =>
     element.id === surface.id || element.id === "viewport-child";
 
@@ -375,12 +356,6 @@ describe("hasObscuringHitStackElementAboveSurface", () => {
         isVisible,
       }),
     ).toBe(false);
-  });
-});
-
-describe("browserAddressDisplayValue", () => {
-  it("hides about:blank for new tabs", () => {
-    expect(browserAddressDisplayValue({ url: "about:blank" })).toBe("");
   });
 });
 

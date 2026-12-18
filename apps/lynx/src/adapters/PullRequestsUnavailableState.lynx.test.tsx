@@ -32,7 +32,7 @@ describe("Pull Requests unavailable state fidelity", () => {
       "Run gh auth login before retrying.",
     );
 
-    fireEvent.tap(elementTree.root?.querySelector(".LxButton")!);
+    fireEvent.tap(elementTree.root!.querySelector(".LxButton")!);
     expect(retries).toBe(1);
   });
 

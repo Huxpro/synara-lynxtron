@@ -1,4 +1,4 @@
-import { createContext, Fragment, useContext, useState, type ReactNode } from "@lynx-js/react";
+import { createContext, useContext, useState, type ReactNode } from "@lynx-js/react";
 
 import { disclosureContentClassName, useLynxDisclosurePresence } from "../../platform/motion.lynx";
 import { cx, renderSlot, textContent } from "./shared.lynx";
@@ -77,7 +77,7 @@ export function TooltipPopup(props: {
 }
 
 export function TooltipProvider(props: { children?: ReactNode }) {
-  return <Fragment>{props.children}</Fragment>;
+  return <>{props.children}</>;
 }
 
 export const TooltipCreateHandle = undefined;

@@ -1,3 +1,5 @@
+import { delimiter } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -88,6 +90,13 @@ describe("browser comparison launcher", () => {
       SYNARA_NO_BROWSER: "1",
       SYNARA_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
     });
+    // dev-runner finds the workspace's turbo without a global install.
+    expect(
+      isolatedServerEnvironment(
+        { PATH: "/bin" },
+        { home: "/run/home", portOffset: 731, binDirectory: "/repo/node_modules/.bin" },
+      ).PATH,
+    ).toBe(["/repo/node_modules/.bin", "/bin"].join(delimiter));
   });
 
   it("starts a headless Chromium with a profile and port of its own", () => {

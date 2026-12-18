@@ -1,11 +1,10 @@
-// FILE: profileStatsArchive.test.ts
-// Purpose: Coverage for the snapshot-then-purge flow: purging a thread must
-// free its rows while leaving every Profile stat unchanged.
-// Layer: Server stats tests
-// Exports: Vitest coverage for ProfileStatsArchive.
-
+import { antigravitySessionDigest } from "./provider/antigravityCli";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { MessageId, ThreadId, TurnId } from "@synara/contracts";
+import { MessageId, ThreadId, TurnId, type AutomationRunStatus } from "@synara/contracts";
+import {
+  AUTOMATION_RUN_TRANSITIONS,
+  isTerminalAutomationRunStatus,
+} from "@synara/shared/automationRunLifecycle";
 import { Effect, Layer } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -20,7 +19,15 @@ import {
 } from "./checkpointing/Utils";
 import { ServerConfig } from "./config";
 import { SqlitePersistenceMemory } from "./persistence/Layers/Sqlite";
-import { PROVIDER_COMMAND_REACTOR_CONSUMER } from "./persistence/Services/OrchestrationEventDeliveries";
+import {
+  ORCHESTRATION_EVENT_DELIVERY_TRANSITIONS,
+  PROVIDER_COMMAND_REACTOR_CONSUMER,
+  type OrchestrationEventDeliveryState,
+} from "./persistence/Services/OrchestrationEventDeliveries";
+import {
+  QUEUED_TURN_PROMOTION_TRANSITIONS,
+  type QueuedTurnPromotionState,
+} from "./persistence/Services/QueuedTurnPromotions";
 import { ProfileStatsQuery, ProfileStatsQueryLive } from "./profileStats";
 import {
   aggregateThreadTurnSnapshotRows,
@@ -29,8 +36,11 @@ import {
   ProfileStatsArchiveLive,
 } from "./profileStatsArchive";
 
+import { makeUsageAnalyticsQuery } from "./usageAnalyticsStats";
+
 interface DeletedCheckpointRefCall {
   readonly cwd: string;
+  readonly liveThreadId?: string;
   readonly checkpointRefs: ReadonlyArray<string>;
 }
 
@@ -41,6 +51,7 @@ function recordDeletedCheckpointRefs(
 ) {
   deletedCheckpointRefCalls.push({
     cwd: input.cwd,
+    ...(input.liveThreadId === undefined ? {} : { liveThreadId: input.liveThreadId }),
     checkpointRefs: input.checkpointRefs.map((checkpointRef) => String(checkpointRef)),
   });
 }
@@ -265,6 +276,45 @@ const acknowledgeProviderCommandJournal = (sql: SqlClient.SqlClient) =>
   `;
 
 describe("ProfileStatsArchive", () => {
+  it("archives the deduplication digest before removing an Antigravity runtime row", async () => {
+    await runArchiveTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const archive = yield* ProfileStatsArchive;
+        yield* seedTwoThreadsWithActivity;
+        yield* acknowledgeProviderCommandJournal(sql);
+        yield* sql`
+          UPDATE projection_threads
+          SET model_selection_json = '{"provider":"antigravity","model":"gemini-4-neon"}'
+          WHERE thread_id = 'thread-purge'
+        `;
+        yield* sql`
+          UPDATE projection_thread_activities
+          SET payload_json = json_set(payload_json, '$.provider', 'antigravity')
+          WHERE thread_id = 'thread-purge'
+        `;
+        yield* sql`
+          INSERT INTO provider_session_runtime
+            (thread_id, provider_name, adapter_key, runtime_mode, status, last_seen_at, resume_cursor_json)
+          VALUES (
+            'thread-purge', 'antigravity', 'antigravity', 'full-access', 'stopped',
+            '2026-06-14T10:00:00.000Z', '{"sessionId":"purge-claim"}'
+          )
+        `;
+
+        expect(yield* archive.purgeThreadWithStatsSnapshot({ threadId: "thread-purge" })).toBe(
+          true,
+        );
+        const snapshot = yield* sql<{ digest: string }>`
+          SELECT DISTINCT antigravity_session_digest AS digest
+          FROM profile_stats_deleted_tokens
+          WHERE thread_id = 'thread-purge' AND provider = 'antigravity'
+        `;
+        expect(snapshot).toEqual([{ digest: antigravitySessionDigest("purge-claim") }]);
+      }),
+    );
+  });
+
   it("snapshots reasoning from canonical model option rows", () => {
     expect(
       aggregateThreadTurnSnapshotRows(
@@ -355,7 +405,6 @@ describe("ProfileStatsArchive", () => {
           `;
         }
         const before = yield* stats.getProfileTokenStats({ utcOffsetMinutes: 0 });
-        // Legacy 1,500 + session A 2,000 + session B 2,000 + used-only C 1,000.
         expect(before.lifetimeTotalTokens).toBe(6_500);
         expect(yield* archive.purgeThreadWithStatsSnapshot({ threadId: "thread-purge" })).toBe(
           true,
@@ -560,8 +609,6 @@ describe("ProfileStatsArchive", () => {
         const archive = yield* ProfileStatsArchive;
         yield* seedTwoThreadsWithActivity;
         yield* acknowledgeProviderCommandJournal(sql);
-        // Independent child threads are real work. Only provider-native mirrors
-        // are excluded from Claude result accounting.
         yield* sql`
           UPDATE projection_threads
           SET parent_thread_id = 'thread-keep', creation_source = 'synara_mcp'
@@ -672,7 +719,7 @@ describe("ProfileStatsArchive", () => {
     );
   });
 
-  it("leaves Claude results of automation dispatches out of the archive", async () => {
+  it("retains automated Claude tokens for Analytics while keeping Profile user-only", async () => {
     await runArchiveTest(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -704,15 +751,29 @@ describe("ProfileStatsArchive", () => {
             100, '2026-06-13T18:45:00Z')
         `;
 
+        const analytics = yield* makeUsageAnalyticsQuery();
+        const window = { from: "2026-06-13T00:00:00.000Z", to: "2026-06-14T00:00:00.000Z" };
         const before = yield* stats.getProfileTokenStats({ utcOffsetMinutes: 330 });
+        const automatedTokens = (yield* analytics.getUsageAnalytics(window)).tokens.filter(
+          (row) => row.origin === "automation",
+        );
+        expect(automatedTokens).toEqual([
+          expect.objectContaining({
+            provider: "claudeAgent",
+            tokens: 7_000,
+            projectId: "project-archive",
+          }),
+        ]);
         yield* archive.purgeThreadWithStatsSnapshot({
           threadId: ThreadId.makeUnsafe("thread-purge"),
         });
 
         expect(yield* stats.getProfileTokenStats({ utcOffsetMinutes: 330 })).toEqual(before);
         expect(
-          yield* sql`SELECT tokens FROM profile_stats_deleted_tokens WHERE tokens = 7000`,
-        ).toEqual([]);
+          (yield* analytics.getUsageAnalytics(window)).tokens.filter(
+            (row) => row.origin === "automation",
+          ),
+        ).toEqual(automatedTokens);
       }),
     );
   });
@@ -778,8 +839,6 @@ describe("ProfileStatsArchive", () => {
             model: "anthropic/claude-sonnet-4-6",
           }),
         );
-        // Half-hour offset: the 18:45Z token activity lands on the NEXT local
-        // day for +05:30, so this catches any archive-side day re-bucketing drift.
         const statsBeforeIst = yield* statsQuery.getProfileStats({ utcOffsetMinutes: 330 });
         const tokenStatsBeforeIst = yield* statsQuery.getProfileTokenStats({
           utcOffsetMinutes: 330,
@@ -788,7 +847,6 @@ describe("ProfileStatsArchive", () => {
         const purged = yield* archive.purgeThreadWithStatsSnapshot({ threadId: "thread-purge" });
         expect(purged).toBe(true);
 
-        // Every row the purged thread owned is gone.
         const remaining = yield* sql<{
           readonly threads: number;
           readonly messages: number;
@@ -827,6 +885,7 @@ describe("ProfileStatsArchive", () => {
         expect(deletedCheckpointRefCalls).toEqual([
           {
             cwd: "/work/archive",
+            liveThreadId: "thread-purge",
             checkpointRefs: [
               "refs/historical/checkpoints/dGhyZWFkLXB1cmdl/turn/1",
               String(
@@ -884,7 +943,6 @@ describe("ProfileStatsArchive", () => {
         `;
         expect(remainingActivities[0]?.count).toBe(0);
 
-        // The Profile numbers do not move: the archive snapshot replaces the rows.
         const statsAfter = yield* statsQuery.getProfileStats({ utcOffsetMinutes: 0 });
         const tokenStatsAfter = yield* statsQuery.getProfileTokenStats({ utcOffsetMinutes: 0 });
         expect(statsAfter.activity).toEqual(statsBefore.activity);
@@ -903,7 +961,6 @@ describe("ProfileStatsArchive", () => {
         expect(statsAfterIst.activeHours).toEqual(statsBeforeIst.activeHours);
         expect(tokenStatsAfterIst).toEqual(tokenStatsBeforeIst);
 
-        // Re-purging an already purged thread is a no-op.
         const purgedAgain = yield* archive.purgeThreadWithStatsSnapshot({
           threadId: "thread-purge",
         });
@@ -914,7 +971,7 @@ describe("ProfileStatsArchive", () => {
     );
   });
 
-  it("deletes terminal gateway plans and redacts live recovery plans with a purged caller", async () => {
+  it("retains only live gateway recovery evidence for a purged caller", async () => {
     await runArchiveTest(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -953,19 +1010,20 @@ describe("ProfileStatsArchive", () => {
           INSERT INTO agent_gateway_operations (
             operation_id, caller_thread_id, caller_turn_id, operation_kind,
             request_id, fingerprint, requested_count, plan_json, status,
-            result_json, error_json, created_at, updated_at
+            result_json, error_json, resume_context_json, created_at, updated_at
           ) VALUES
             (
               'operation-terminal', 'thread-purge', 'turn-purge-terminal', 'create_threads',
               'terminal-request', 'terminal-fingerprint', 1,
               '[{"spec":{"prompt":"private terminal prompt"}}]', 'completed',
-              '{"workspaceRoot":"/private/result"}', NULL,
+              '{"workspaceRoot":"/private/result"}', NULL, NULL,
               '2026-06-14T10:05:00.000Z', '2026-06-14T10:05:00.000Z'
             ),
             (
               'operation-live', 'thread-purge', 'turn-purge-live', 'create_threads',
               'private-request-id', 'private-fingerprint', 1,
               ${livePlan}, 'dispatching', NULL, '{"path":"/private/error"}',
+              '{"provider":"codex","instanceId":"private-profile","runtimeMode":"full-access","latestUserMessageAt":"2026-06-14T10:06:00.000Z"}',
               '2026-06-14T10:06:00.000Z', '2026-06-14T10:06:00.000Z'
             )
         `;
@@ -983,13 +1041,15 @@ describe("ProfileStatsArchive", () => {
           readonly status: string;
           readonly resultJson: string | null;
           readonly errorJson: string | null;
+          readonly resumeContextJson: string | null;
           readonly callerPurgedAt: string | null;
         }>`
           SELECT
             operation_id AS "operationId", caller_thread_id AS "callerThreadId",
             caller_turn_id AS "callerTurnId", request_id AS "requestId", fingerprint,
             plan_json AS "planJson", status, result_json AS "resultJson",
-            error_json AS "errorJson", caller_purged_at AS "callerPurgedAt"
+            error_json AS "errorJson", resume_context_json AS "resumeContextJson",
+            caller_purged_at AS "callerPurgedAt"
           FROM agent_gateway_operations
           WHERE operation_id = 'operation-live'
         `;
@@ -1003,6 +1063,7 @@ describe("ProfileStatsArchive", () => {
           status: "dispatching",
           resultJson: null,
           errorJson: null,
+          resumeContextJson: null,
           callerPurgedAt: expect.any(String),
         });
         const retainedCallerIds = yield* sql<{ readonly count: number }>`
@@ -1080,6 +1141,19 @@ describe("ProfileStatsArchive", () => {
         `;
         expect(retained[0]).toEqual({ threads: 1, deliveries: 1 });
 
+        for (const state of Object.keys(
+          ORCHESTRATION_EVENT_DELIVERY_TRANSITIONS,
+        ) as OrchestrationEventDeliveryState[]) {
+          yield* sql`
+            UPDATE orchestration_event_deliveries SET state = ${state}
+            WHERE consumer_name = ${PROVIDER_COMMAND_REACTOR_CONSUMER}
+              AND event_sequence = ${sourceSequence}
+          `;
+          expect(yield* archive.hasThreadPurgeFence({ threadId: "thread-purge" }), state).toBe(
+            ORCHESTRATION_EVENT_DELIVERY_TRANSITIONS[state].length > 0,
+          );
+        }
+
         yield* sql`
           UPDATE orchestration_event_deliveries
           SET state = 'succeeded', completed_at = '2026-07-14T00:00:01.000Z',
@@ -1098,6 +1172,22 @@ describe("ProfileStatsArchive", () => {
             '2026-07-14T00:00:00.000Z', '2026-07-14T00:00:01.000Z',
             '2026-07-14T00:00:01.000Z'
           )
+        `;
+
+        for (const state of Object.keys(
+          QUEUED_TURN_PROMOTION_TRANSITIONS,
+        ) as QueuedTurnPromotionState[]) {
+          yield* sql`
+            UPDATE queued_turn_promotions SET state = ${state}
+            WHERE queued_event_sequence = ${sourceSequence}
+          `;
+          expect(yield* archive.hasThreadPurgeFence({ threadId: "thread-purge" }), state).toBe(
+            QUEUED_TURN_PROMOTION_TRANSITIONS[state].length > 0,
+          );
+        }
+        yield* sql`
+          UPDATE queued_turn_promotions SET state = 'promoted'
+          WHERE queued_event_sequence = ${sourceSequence}
         `;
 
         expect(yield* archive.hasThreadPurgeFence({ threadId: "thread-purge" })).toBe(false);
@@ -1273,6 +1363,7 @@ describe("ProfileStatsArchive", () => {
         expect(deletedCheckpointRefCalls).toEqual([
           {
             cwd: "/work/message-checkpoint",
+            liveThreadId: "thread-message-checkpoint",
             checkpointRefs: [
               String(
                 checkpointRefForThreadMessageStart(
@@ -1620,6 +1711,21 @@ describe("ProfileStatsArchive", () => {
             '2026-06-13T09:00:10.000Z'
           )
         `;
+        const sweptStatuses = Object.keys(AUTOMATION_RUN_TRANSITIONS) as AutomationRunStatus[];
+        for (const status of sweptStatuses) {
+          yield* sql`
+            INSERT INTO automation_runs (
+              run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status,
+              scheduled_for, permission_snapshot_json, created_at, updated_at
+            )
+            VALUES (
+              ${`run-automation-purge-${status}`}, 'automation-purge', 'project-automation-purge',
+              'thread-automation-purge', NULL, 'manual', ${status},
+              '2026-06-13T09:00:00.000Z', '{}',
+              '2026-06-13T09:00:00.000Z', '2026-06-13T09:00:10.000Z'
+            )
+          `;
+        }
 
         const purged = yield* archive.purgeThreadWithStatsSnapshot({
           threadId: "thread-automation-purge",
@@ -1668,6 +1774,14 @@ describe("ProfileStatsArchive", () => {
           severity: "warning",
           summary: "Automation run was interrupted because its thread was deleted.",
         });
+        for (const status of sweptStatuses) {
+          const swept = yield* sql<{ readonly status: string }>`
+            SELECT status FROM automation_runs WHERE run_id = ${`run-automation-purge-${status}`}
+          `;
+          expect(swept[0]?.status, status).toBe(
+            isTerminalAutomationRunStatus(status) ? status : "interrupted",
+          );
+        }
       }),
     );
   });
@@ -1738,9 +1852,6 @@ describe("ProfileStatsArchive", () => {
               '{"threadId":"thread-retention","deletedAt":"2026-06-15T09:00:00.000Z"}', '{}'
             )
         `;
-        // The purge fence blocks while provider-intent events (thread.deleted
-        // included) are still unconsumed; a real sweep only runs after the
-        // reactor has acked them.
         yield* acknowledgeProviderCommandJournal(sql);
 
         const statsBefore = yield* statsQuery.getProfileStats({ utcOffsetMinutes: 0 });
@@ -1779,7 +1890,6 @@ describe("ProfileStatsArchive", () => {
         `;
         expect(tombstones.map((row) => row.threadId)).toEqual(["thread-manual"]);
 
-        // Lifetime totals survive: retention rows stay live, manual work is archived.
         const statsAfter = yield* statsQuery.getProfileStats({ utcOffsetMinutes: 0 });
         expect(statsAfter.activity.totalPromptsSent).toBe(2);
         expect(statsAfter.activity.totalThreads).toBe(3);

@@ -83,6 +83,12 @@ Opening a file or source match sends it to the current task's file pane. Content
   `mod+alt+1`…`9` to jump. See [Features on main](/docs/reference/main-preview).
 </Callout>
 
+## Quick chat on macOS
+
+**Shift–Command–Space** opens [Quick chat](/docs/features/composer#quick-chat-and-mini-chat-on-mac) from any app while Synara is running. It takes precedence over editor parameter hints. Change or remove **Quick chat** under **Settings → Keyboard shortcuts**. Use a combination with Command or Control that macOS and other apps leave free. If registration fails, choose another combination. This global shortcut is unavailable on Windows and Linux.
+
+Source evidence: Synara v2.4.0 `KEYBINDINGS.md` and `packages/shared/src/quickChat.ts`.
+
 ## Custom keybindings
 
 A settings panel lets you explore and remap shortcuts. For full control, Synara reads user overrides from:
@@ -103,3 +109,15 @@ The file contains an ordered JSON array. The last matching rule whose `when` exp
 ```
 
 Supported context keys currently include `terminalFocus`, `terminalOpen`, and `composerFocus`. Expressions support `!`, `&&`, `||`, and parentheses. Invalid rules are ignored and logged by the local server.
+
+## Next chat needing attention
+
+`mod+alt+a` runs `chat.attention.next`: cycle through chats waiting for approval, answers or plan review, then unseen results and reminders. It uses the same attention tiers as Activity. The default binding is available outside focused terminals, or on macOS. Customize it through the normal keybindings settings.
+
+Source evidence: feature head `4b2441d`; `apps/web/src/keybindings.ts`, `apps/server/src/keybindings.ts` and `apps/web/src/components/Sidebar.tsx`.
+
+## Close the current chat or dock terminal
+
+In Stable 1.0.8 and later, **mod+w** closes the focused chat tab or dock terminal. Closing a chat tab does not cancel the agent. Terminal workspace panels keep their existing close behavior.
+
+Stable 1.0.9 and later offer configurable native-editor commands: **F1** commands, **F12** definition, **Shift+F12** references, **F2** rename, **mod+.** quick fixes, **F5** debug launch and **F9** breakpoint. See [workspace editor](/docs/features/workspace-editor#native-editor-and-javascript-debugger) for supported languages and execution limits.

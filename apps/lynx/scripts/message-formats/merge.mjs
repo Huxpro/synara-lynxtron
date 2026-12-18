@@ -6,7 +6,7 @@ import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 const [dir, prefix] = process.argv.slice(2);
 const files = readdirSync(dir)
   .filter((f) => f.startsWith(prefix + ".") && f.endsWith(".raw"))
-  .sort((a, b) => Number(a.split(".").at(-2)) - Number(b.split(".").at(-2)));
+  .toSorted((a, b) => Number(a.split(".").at(-2)) - Number(b.split(".").at(-2)));
 const merged = {
   rows: new Map(),
   texts: new Map(),
@@ -19,7 +19,7 @@ for (const f of files) {
   let d;
   try {
     d = JSON.parse(JSON.parse(readFileSync(`${dir}/${f}`, "utf8").trim()));
-  } catch (e) {
+  } catch {
     console.error("bad", f);
     continue;
   }
@@ -47,7 +47,7 @@ for (const f of files) {
     if (!merged.buttons.has(k)) merged.buttons.set(k, t);
   }
 }
-const sort = (m) => [...m.values()].sort((a, b) => a.y - b.y || a.x - b.x);
+const sort = (m) => [...m.values()].toSorted((a, b) => a.y - b.y || a.x - b.x);
 const out = {
   client: merged.client,
   extras: merged.extras,

@@ -1,29 +1,29 @@
-// FILE: providerModelPrefetch.ts
-// Purpose: Warm provider model discovery and composer capabilities into the
-//          React Query cache before a new thread mounts ChatView, so the
-//          composer can skip the "Loading models" skeleton and capability
-//          round-trips on the common new-thread path.
-// Layer: Web lib
-// Exports: resolve + prefetch helpers that mirror ChatView's listModels query keys.
-
 import type {
   ProviderInstanceId,
   ProviderKind,
   ServerProviderStatus,
   ServerSettings,
 } from "@synara/contracts";
-import type { QueryClient } from "@tanstack/react-query";
+import type { Query, QueryClient } from "@tanstack/react-query";
 
 import {
   getProviderInstanceOptions,
   getProviderStartOptions,
+  newChatDefaultInstanceIdFor,
+  resolveSelectableProviderInstanceId,
   type AppSettings,
+  type NewChatDefault,
 } from "../appSettings";
 import { isProviderKind } from "../providerOrdering";
 import type { DraftThreadEnvMode } from "../composerDraftDomain";
-import { findProviderStatus, resolveAvailableProviderPreference } from "./providerAvailability";
+import {
+  findUsableProviderStatus,
+  providerStatusInstanceKey,
+  resolveAvailableProviderPreference,
+} from "./providerAvailability";
 import { resolveProviderDiscoveryCwd } from "./providerDiscovery";
 import {
+  hasForegroundProviderModelDiscovery,
   prioritizeProviderModelDiscovery,
   providerAgentsQueryOptions,
   providerComposerCapabilitiesQueryOptions,
@@ -33,7 +33,6 @@ import {
 
 export type ProviderModelPrefetchSettings = Pick<
   AppSettings,
-  | "defaultProvider"
   | "claudeBinaryPath"
   | "cursorBinaryPath"
   | "cursorApiEndpoint"
@@ -58,15 +57,11 @@ export type ProviderModelPrefetchSettings = Pick<
       | "openCodeExperimentalWebSockets"
       | "openCodeServerUrl"
       | "providerInstances"
+      | "disabledProviders"
     >
   >;
 
-/**
- * Providers whose model catalogs are runtime-discovered (not static) and thus
- * need warming before the picker can show anything beyond the static fallback.
- * Droid is excluded: its discovery spins a disposable ACP session per model,
- * so it warms only on explicit new-thread intent.
- */
+/** Droid discovery spins a disposable ACP session per model, so it warms only on explicit new-thread intent. */
 export const NEW_THREAD_MODEL_PREFETCH_PROVIDERS: ReadonlyArray<Exclude<ProviderKind, "droid">> = [
   "codex",
   "claudeAgent",
@@ -76,18 +71,16 @@ export const NEW_THREAD_MODEL_PREFETCH_PROVIDERS: ReadonlyArray<Exclude<Provider
   "opencode",
   "pi",
   "devin",
-  // One global `omp models` spawn, not per-model sessions like Droid — safe to
-  // keep warm across hover/mount prefetches.
   "omp",
 ];
 
-/** Warm results stay fresh for 30 minutes; the interactive staleTime is 15min. */
 export const NEW_THREAD_MODEL_PREFETCH_STALE_TIME_MS = 30 * 60_000;
 
-/** Retain warmed catalogs as long as the server's stale-while-revalidate window. */
 export const NEW_THREAD_MODEL_PREFETCH_GC_TIME_MS = 24 * 60 * 60_000;
 
 const EMPTY_PROVIDER_STATUSES: readonly ServerProviderStatus[] = [];
+
+const passiveModelPrefetches = new WeakMap<Query, Promise<void>>();
 
 function providerStartOptionsForInstance(
   settings: ProviderModelPrefetchSettings,
@@ -140,22 +133,14 @@ export function resolveNewThreadModelPrefetchProvider(input: {
 }
 
 export function resolveNewThreadModelPrefetchCwd(input: {
-  /** options.worktreePath from the new-thread call (only meaningful with hasExplicitWorktreePath). */
   worktreePath?: string | null | undefined;
-  /** True when the caller passed options.worktreePath (even as null) — explicit intent always wins. */
   hasExplicitWorktreePath?: boolean;
-  /** options.fresh — a forced-fresh thread never inherits the stored draft's worktree. */
   fresh?: boolean;
-  /** options.envMode — "local" clears the draft worktree unless one is passed explicitly. */
   envMode?: DraftThreadEnvMode | null;
   draftWorktreePath?: string | null | undefined;
   projectCwd?: string | null | undefined;
   serverCwd?: string | null | undefined;
 }): string | null {
-  // Mirrors the new thread's real worktree resolution:
-  // - buildDraftThreadContextPatch (threadBootstrap): explicit worktreePath wins,
-  //   envMode "local" without an explicit worktree clears it.
-  // - createFreshDraftThreadSeed: fresh seeds ignore the stored draft entirely.
   let worktreePath: string | null;
   if (input.hasExplicitWorktreePath === true) {
     worktreePath = input.worktreePath ?? null;
@@ -173,10 +158,6 @@ export function resolveNewThreadModelPrefetchCwd(input: {
   });
 }
 
-/**
- * Build the same listModels query options ChatView uses for a provider, so a
- * prefetch lands on the exact cache key the composer will read on mount.
- */
 export function providerModelsPrefetchQueryOptions(input: {
   provider: ProviderKind;
   instanceId?: ProviderInstanceId;
@@ -266,8 +247,7 @@ export function providerModelsPrefetchQueryOptions(input: {
         priority,
       });
     case "omp":
-      // OMP's catalog is global (`omp models` is not project-scoped), so the
-      // prefetch lands on the cwd-agnostic key the startup warmer writes.
+      // OMP's catalog is global, so the prefetch lands on the cwd-agnostic key the startup warmer writes.
       return providerModelsQueryOptions({
         provider: "omp",
         instanceId,
@@ -314,6 +294,7 @@ export function prefetchProviderModelsForNewThread(
     providers?: ReadonlyArray<ProviderKind>;
     foregroundProvider?: ProviderKind;
     foregroundInstanceId?: ProviderInstanceId;
+    passive?: boolean;
   },
 ): void {
   const cwd = input.cwd ?? null;
@@ -333,7 +314,11 @@ export function prefetchProviderModelsForNewThread(
       cwd,
       priority: provider === (input.foregroundProvider ?? providers[0]) ? "prefetch" : "background",
     });
-    void queryClient.prefetchQuery({
+    const query = queryClient
+      .getQueryCache()
+      .find({ queryKey: modelsOptions.queryKey, exact: true });
+    const wasPending = query !== undefined && query.state.fetchStatus !== "idle";
+    const prefetch = queryClient.prefetchQuery({
       ...modelsOptions,
       ...(provider === "codex" || provider === "claudeAgent" ? { retry: 0 } : {}),
       staleTime:
@@ -343,7 +328,21 @@ export function prefetchProviderModelsForNewThread(
       gcTime: NEW_THREAD_MODEL_PREFETCH_GC_TIME_MS,
     });
 
-    // Agent/mode lists ride along for providers that surface them next to models.
+    if (input.passive && !wasPending) {
+      const started = queryClient.getQueryCache().find({
+        queryKey: modelsOptions.queryKey,
+        exact: true,
+      });
+      if (started && started.state.fetchStatus !== "idle") {
+        passiveModelPrefetches.set(started, prefetch);
+        void prefetch.then(() => {
+          if (passiveModelPrefetches.get(started) === prefetch) {
+            passiveModelPrefetches.delete(started);
+          }
+        });
+      }
+    }
+
     const agentsOptions = providerAgentsPrefetchQueryOptions({
       provider,
       instanceId,
@@ -359,10 +358,7 @@ export function prefetchProviderModelsForNewThread(
       });
     }
 
-    // Composer capabilities gate composer affordances on ChatView mount; the query
-    // has staleTime Infinity, so this costs one IPC per provider per session.
-    // retry: 0 keeps a failing capabilities probe from multiplying per hover —
-    // ChatView's own mount query still retries by its defaults if it refetches.
+    // retry: 0 keeps a failing capabilities probe from multiplying per hover; ChatView's own mount query still retries.
     void queryClient.prefetchQuery({
       ...providerComposerCapabilitiesQueryOptions(provider, instanceId),
       retry: 0,
@@ -371,11 +367,6 @@ export function prefetchProviderModelsForNewThread(
   }
 }
 
-/**
- * Warm Droid's model catalog on explicit new-thread intent only. Droid
- * discovery spins a disposable ACP session per model (expensive), so it must
- * never run from idle project focus.
- */
 export function prefetchDroidModelsForNewThread(
   queryClient: QueryClient,
   input: {
@@ -403,22 +394,15 @@ export function prefetchDroidModelsForNewThread(
   });
 }
 
-/**
- * Warm every visible provider for the next new thread: the selected provider
- * first, hidden/disabled/confirmed-uninstalled providers skipped, Droid only on
- * explicit intent. Provider availability mirrors the model picker on main
- * (#652): the picker lists only `status.available` providers, so warming a
- * provider that is confirmed absent would only produce failing spawns.
- */
+/** Warming every installed provider started their CLIs and one opencode serve per folder for a thread that uses one (#652). */
 export function prefetchModelsForNewThread(
   queryClient: QueryClient,
   input: {
     settings: ProviderModelPrefetchSettings;
+    newChatDefault: NewChatDefault;
     serverSettings?: ServerSettings | null;
     hiddenProviders?: ReadonlyArray<ProviderKind>;
-    /** Normalized provider health (custom binary paths applied), see useProviderStatusesForLocalConfig. */
     providerStatuses?: readonly ServerProviderStatus[] | null;
-    /** True once the server config's provider statuses have been reconciled (#652). */
     statusesReconciled?: boolean;
     providerOrder?: readonly ProviderKind[];
     providerOverride?: ProviderKind | null;
@@ -433,14 +417,19 @@ export function prefetchModelsForNewThread(
     fresh?: boolean;
     envMode?: DraftThreadEnvMode | null;
     includeDroid?: boolean;
+    passive?: boolean;
   },
 ): void {
-  const configuredProviderInstances = getProviderInstanceOptions({
+  const instanceSettings = {
     codexAccounts: input.settings.codexAccounts ?? [],
     codexHomePath: input.settings.codexHomePath ?? "",
     selectedCodexAccountId: input.settings.selectedCodexAccountId ?? "default",
     providerInstances: input.settings.providerInstances ?? {},
-  });
+    ...(input.settings.disabledProviders
+      ? { disabledProviders: input.settings.disabledProviders }
+      : {}),
+  };
+  const configuredProviderInstances = getProviderInstanceOptions(instanceSettings);
   const resolveProviderForInstanceId = (instanceId: ProviderInstanceId): ProviderKind | null =>
     configuredProviderInstances.find((instance) => instance.instanceId === instanceId)?.provider ??
     null;
@@ -449,32 +438,50 @@ export function prefetchModelsForNewThread(
     draftActiveProvider: input.draftActiveProvider,
     stickyActiveProvider: input.stickyActiveProvider,
     projectDefaultProvider: input.projectDefaultProvider,
-    defaultProvider: input.settings.defaultProvider,
+    defaultProvider: input.newChatDefault.defaultProvider,
     resolveProviderForInstanceId,
   });
-  const preferredInstanceId = (() => {
-    if (input.providerOverride) return input.providerOverride;
-    for (const instanceId of [input.draftActiveProvider, input.stickyActiveProvider]) {
-      if (instanceId && resolveProviderForInstanceId(instanceId) === resolvedProvider) {
-        return instanceId;
-      }
-    }
-    return resolvedProvider;
-  })();
-  // ChatView resolves the new thread's provider with the same availability
-  // preference (resolveAvailableProviderPreference) once statuses are reconciled,
-  // so the warm-first provider is the one the composer will actually show.
+  const preferredInstanceId = input.providerOverride
+    ? undefined
+    : ([input.draftActiveProvider, input.stickyActiveProvider].find(
+        (instanceId) => instanceId && resolveProviderForInstanceId(instanceId) === resolvedProvider,
+      ) ??
+      newChatDefaultInstanceIdFor(
+        input.newChatDefault,
+        resolvedProvider,
+        input.projectDefaultProvider,
+      ) ??
+      undefined);
+  // ChatView resolves the provider with the same availability preference once statuses reconcile, so the warmed one is what shows.
   const selectedProvider =
-    input.statusesReconciled === true
+    input.providerOverride ??
+    (input.statusesReconciled === true
       ? resolveAvailableProviderPreference({
           preferredProvider: resolvedProvider,
           statuses: input.providerStatuses ?? EMPTY_PROVIDER_STATUSES,
           providerOrder: input.providerOrder ?? [],
           hiddenProviders: input.hiddenProviders ?? [],
         })
-      : resolvedProvider;
-  const selectedProviderInstanceId =
-    selectedProvider === resolvedProvider ? preferredInstanceId : selectedProvider;
+      : resolvedProvider);
+  const requestedInstanceId =
+    selectedProvider === resolvedProvider ? preferredInstanceId : undefined;
+  const configuredInstanceId = resolveSelectableProviderInstanceId(
+    instanceSettings,
+    selectedProvider,
+    requestedInstanceId,
+  );
+  const fallback =
+    input.statusesReconciled && requestedInstanceId !== configuredInstanceId
+      ? findUsableProviderStatus(
+          input.providerStatuses ?? EMPTY_PROVIDER_STATUSES,
+          selectedProvider,
+          configuredInstanceId,
+          configuredProviderInstances,
+        )
+      : null;
+  const selectedProviderInstanceId = fallback
+    ? providerStatusInstanceKey(fallback)
+    : configuredInstanceId;
   const cwd = resolveNewThreadModelPrefetchCwd({
     worktreePath: input.worktreePath ?? null,
     hasExplicitWorktreePath: input.hasExplicitWorktreePath === true,
@@ -484,67 +491,26 @@ export function prefetchModelsForNewThread(
     projectCwd: input.projectCwd,
     serverCwd: input.serverCwd,
   });
-  const hiddenProviderSet = new Set(input.hiddenProviders ?? []);
-  const statusesReconciled = input.statusesReconciled === true;
-  const providerStatuses = input.providerStatuses ?? EMPTY_PROVIDER_STATUSES;
-  const isProviderWarmable = (provider: ProviderKind): boolean => {
-    // Mirrors useProviderModelCatalog.shouldDiscoverProvider exactly:
-    // the enabled flag short-circuits even the selected provider, then the
-    // selected provider always wins, then hidden providers are skipped.
-    if (input.serverSettings?.providers[provider]?.enabled === false) {
-      return false;
-    }
-    // ChatView's useProviderModelCatalog always discovers the selected provider
-    // (even hidden/unavailable — the picker preserves it as protected), so the
-    // warm must too, or mount re-runs discovery with the loading state this
-    // prefetch exists to remove.
-    if (provider === selectedProvider) {
-      return true;
-    }
-    if (hiddenProviderSet.has(provider)) {
-      return false;
-    }
-    // The picker only lists installed providers once statuses are reconciled.
-    // A confirmed-unavailable provider would only produce a failing spawn, so
-    // skip it; unresolved statuses stay warmable (safe default).
-    if (statusesReconciled) {
-      const status = findProviderStatus(
-        providerStatuses,
-        provider,
-        provider === selectedProvider ? selectedProviderInstanceId : provider,
-      );
-      if (status !== null && status.available === false) {
-        return false;
-      }
-    }
-    return true;
-  };
-  const providers = NEW_THREAD_MODEL_PREFETCH_PROVIDERS.filter(isProviderWarmable);
-  const orderedProviders =
-    selectedProvider === "droid" || !isProviderWarmable(selectedProvider)
-      ? providers
-      : [selectedProvider, ...providers.filter((provider) => provider !== selectedProvider)];
+  // useProviderModelCatalog always discovers the selected provider, hidden or unavailable, so the warm must too or mount shows loading again.
+  const selectedProviderWarmable =
+    input.serverSettings?.providers[selectedProvider]?.enabled !== false;
+  const providers = NEW_THREAD_MODEL_PREFETCH_PROVIDERS.filter(
+    (provider) => provider === selectedProvider && selectedProviderWarmable,
+  );
   const shouldWarmSelectedDroid =
-    input.includeDroid === true && selectedProvider === "droid" && isProviderWarmable("droid");
-  const desiredModelQueryKeys = orderedProviders.map(
+    input.includeDroid === true && selectedProvider === "droid" && selectedProviderWarmable;
+  const desiredModelQueryKeys = [
+    ...providers,
+    ...(shouldWarmSelectedDroid ? (["droid"] as const) : []),
+  ].map(
     (provider) =>
       providerModelsPrefetchQueryOptions({
         provider,
-        instanceId: provider === selectedProvider ? selectedProviderInstanceId : provider,
-        settings: input.settings,
-        cwd,
-      }).queryKey,
-  );
-  if (shouldWarmSelectedDroid) {
-    desiredModelQueryKeys.push(
-      providerModelsPrefetchQueryOptions({
-        provider: "droid",
         instanceId: selectedProviderInstanceId,
         settings: input.settings,
         cwd,
       }).queryKey,
-    );
-  }
+  );
   const selectedModelQueryKey = desiredModelQueryKeys.find(
     (queryKey) => queryKey[2] === selectedProvider,
   );
@@ -552,19 +518,26 @@ export function prefetchModelsForNewThread(
     prioritizeProviderModelDiscovery(selectedModelQueryKey, "prefetch");
   }
 
-  // Hovering another project supersedes only inactive model prefetches. Active
-  // composer queries and exact-key prefetches keep running. Include both
-  // fetching and offline-paused queries so stale hover work cannot revive on
-  // reconnect and consume native admission.
+  const passive = input.passive === true;
+  const isDesired = (queryKey: readonly unknown[]) =>
+    desiredModelQueryKeys.some(
+      (desired) =>
+        queryKey.length === desired.length &&
+        queryKey.every((value, index) => Object.is(value, desired[index])),
+    );
+  if (!passive) {
+    for (const queryKey of desiredModelQueryKeys) {
+      const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+      if (query) passiveModelPrefetches.delete(query);
+    }
+  }
   void queryClient.cancelQueries({
     queryKey: providerDiscoveryQueryKeys.modelsAll,
     type: "inactive",
     predicate: (query) =>
-      !desiredModelQueryKeys.some(
-        (queryKey) =>
-          query.queryKey.length === queryKey.length &&
-          query.queryKey.every((value, index) => Object.is(value, queryKey[index])),
-      ),
+      (!passive || passiveModelPrefetches.has(query)) &&
+      !hasForegroundProviderModelDiscovery(query.queryKey) &&
+      !isDesired(query.queryKey),
   });
 
   if (shouldWarmSelectedDroid) {
@@ -577,8 +550,9 @@ export function prefetchModelsForNewThread(
   prefetchProviderModelsForNewThread(queryClient, {
     settings: input.settings,
     cwd,
-    providers: orderedProviders,
+    providers,
     foregroundProvider: selectedProvider,
     foregroundInstanceId: selectedProviderInstanceId,
+    passive,
   });
 }

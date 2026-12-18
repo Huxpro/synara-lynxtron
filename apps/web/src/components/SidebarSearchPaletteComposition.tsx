@@ -313,7 +313,7 @@ function ProviderIcon(props: { provider: ProviderKind }) {
 }
 
 function threadMatchLabel(input: {
-  matchKind: "message" | "project" | "title";
+  matchKind: "message" | "project" | "title" | "host";
   messageMatchCount: number;
 }): string | null {
   if (input.matchKind === "message") {
@@ -321,6 +321,9 @@ function threadMatchLabel(input: {
   }
   if (input.matchKind === "project") {
     return "Project match";
+  }
+  if (input.matchKind === "host") {
+    return "Computer match";
   }
   return null;
 }

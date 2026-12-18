@@ -1,11 +1,3 @@
-// FILE: GitHubInboxAgentActions.browser.tsx
-// Purpose: Browser coverage for the inbox's agent actions, composed the way the route composes
-//          them: Send to agent (pull request and issue) up to the draft thread's card, the
-//          project picker when a repository belongs to two projects, and Ask (the standalone
-//          side chat in the inbox dock: create, reuse, follow the selection, expiry, Escape,
-//          and the shortcut). The embedded chat is stubbed; ChatView has its own coverage.
-// Layer: GitHub inbox test
-
 import "../../index.css";
 
 import {
@@ -28,12 +20,13 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { page, userEvent } from "vitest/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render } from "vitest-browser-react";
 
 import { useComposerDraftStore } from "~/composerDraftStore";
+import { SidebarProvider } from "~/components/ui/sidebar";
 import { ToastProvider, toastManager } from "~/components/ui/toast";
 import { getSidechatCreator } from "~/lib/sidechatCreatorRegistry";
 import { gitQueryKeys } from "~/lib/gitReactQuery";
@@ -49,12 +42,12 @@ const handleNewThread = vi.fn();
 vi.mock("~/hooks/useHandleNewThread", () => ({
   useHandleNewThread: () => ({ handleNewThread }),
 }));
-// The dock's embedded chat is a full ChatView; stand it in with the thread it would show.
 vi.mock("~/components/chat/ChatThreadSurfacePrimitives", () => ({
   DeferredChatView: ({ threadId }: { threadId: string }) => (
     <div data-testid="dock-sidechat">{threadId}</div>
   ),
   noopChatSurfaceAction: () => undefined,
+  EMBEDDED_CHAT_PANEL_STATE: {},
 }));
 
 import { GitHubInbox } from "./GitHubInbox";
@@ -119,7 +112,6 @@ const PULL_REQUEST_41: GitHubInboxItem = {
   viewerInvolvement: { authored: false, assigned: false, involved: false },
 };
 
-// One repository, two projects: Send to agent asks which one.
 const ISSUE_42: GitHubInboxItem = {
   kind: "issue",
   projectId: projectA,
@@ -335,16 +327,17 @@ function installNativeApi() {
 
 let setSearchFromTest: (patch: GitHubInboxSearchPatch) => void = () => undefined;
 
-// The route's composition: the inbox body, its Ask hook, and the dock beside the inset.
 function Harness({ initialSearch }: { initialSearch: GitHubInboxSearch }) {
   const [search, setSearch] = useState(initialSearch);
   const update = (patch: GitHubInboxSearchPatch) =>
     setSearch((previous) => mergeGitHubInboxSearch(previous, patch));
-  setSearchFromTest = update;
+  useLayoutEffect(() => {
+    setSearchFromTest = update;
+  });
   const selection = githubInboxSelection(search);
   const sidechat = useGitHubInboxSidechat(selection);
   return (
-    <div className="flex h-screen w-screen">
+    <SidebarProvider className="h-screen w-screen">
       <div className="flex min-w-0 flex-1 flex-col">
         <GitHubInbox
           search={search}
@@ -361,7 +354,7 @@ function Harness({ initialSearch }: { initialSearch: GitHubInboxSearch }) {
           onNewSidechat={sidechat.newSidechat}
         />
       ) : null}
-    </div>
+    </SidebarProvider>
   );
 }
 
@@ -402,7 +395,6 @@ const PULL_REQUEST_SEARCH: GitHubInboxSearch = {
   number: 41,
 };
 
-// The page's Ask is the floating composer; its "+" menu opens the side chat without sending.
 async function openSideChat() {
   await page.getByRole("button", { name: "More ways to use this item" }).click();
   await page.getByRole("menuitem", { name: "Open side chat" }).click();
@@ -418,7 +410,7 @@ function shownSidechat(): string | null {
 
 beforeEach(async () => {
   localStorage.clear();
-  useProjectEnvironmentStore.setState({ envModeByProjectId: {} });
+  useProjectEnvironmentStore.setState(useProjectEnvironmentStore.getInitialState(), true);
   createdSidechats.length = 0;
   expiredSidechatIds.clear();
   dispatchCommand.mockClear();
@@ -433,7 +425,6 @@ beforeEach(async () => {
     stickyModelSelectionByProvider: {},
     stickyActiveProvider: null,
   });
-  // Drop the side chats an earlier test created.
   useStore.setState(initialState);
   useStore.setState({
     projects: [project(projectA, "Alpha"), project(projectB, "Beta")],
@@ -473,7 +464,6 @@ describe("Send to agent", () => {
     await mount(ISSUE_SEARCH);
     await expect.element(page.getByRole("heading", { name: "Crash on launch" })).toBeVisible();
 
-    // The repository belongs to Alpha and Beta, so the button asks which project.
     await page.getByRole("button", { name: "Send to agent: choose project" }).click();
     await page.getByRole("menuitem", { name: "Beta" }).click();
 
@@ -578,6 +568,8 @@ describe("Send to agent", () => {
   );
 });
 
+let finishCreation: () => void = () => undefined;
+
 describe("Ask", () => {
   it("opens a standalone side chat in the inbox dock and reuses it on the next Ask", async () => {
     await mount(ISSUE_SEARCH);
@@ -609,10 +601,8 @@ describe("Ask", () => {
     const card =
       useComposerDraftStore.getState().draftsByThreadId[sidechatId]?.pullRequestContexts[0];
     expect(card).toMatchObject({ itemKind: "issue", prNumber: 42 });
-    // Nothing is sent: the user writes the question.
     expect(dispatchCommand.mock.calls.map(([command]) => command.type)).toEqual(["thread.create"]);
 
-    // The composer returns once the dock is closed; opening again reuses the live side chat.
     useRightDockStore.getState().setDockOpen(GITHUB_INBOX_DOCK_HOST_ID, false);
     await openSideChat();
     await expect.poll(shownSidechat).toBe(sidechatId);
@@ -624,7 +614,6 @@ describe("Ask", () => {
     await mount(ISSUE_SEARCH);
     await page.getByRole("button", { name: "Project: Alpha" }).click();
     await page.getByRole("menuitemradio", { name: "Beta" }).click();
-    let finishCreation: () => void = () => undefined;
     dispatchCommand.mockImplementationOnce((command) => {
       if (command.type === "thread.create") createdSidechats.push(command);
       return new Promise((resolve) => {
@@ -697,8 +686,6 @@ describe("Ask", () => {
     const sidechatId = createdSidechats[0]!.threadId;
     await expect.poll(shownSidechat).toBe(sidechatId);
     expect(inboxDock().open).toBe(true);
-    // The question waits in the side chat's queue, with the item's card, for the destination
-    // chat to send through its normal first-send path; nothing else is dispatched here.
     const queued = useComposerDraftStore.getState().draftsByThreadId[sidechatId]?.queuedTurns;
     expect(queued).toHaveLength(1);
     expect(queued?.[0]).toMatchObject({
@@ -712,7 +699,6 @@ describe("Ask", () => {
       { itemKind: "issue", prNumber: 42 },
     ]);
     expect(dispatchCommand.mock.calls.map(([command]) => command.type)).toEqual(["thread.create"]);
-    // The dock's own composer takes over.
     expect(document.querySelector("[data-github-item-composer]")).toBeNull();
   });
 
@@ -779,9 +765,9 @@ describe("Ask", () => {
     await expect.poll(() => inboxDock().open).toBe(false);
 
     await expect.element(page.getByTestId("dock-sidechat")).not.toBeInTheDocument();
-    const details = page.getByRole("complementary", { name: "Details" });
-    await expect.element(details).toBeVisible();
-    await details.getByRole("button", { name: "Crash on launch", exact: true }).click();
+    const threads = page.getByRole("region", { name: "Threads" });
+    await expect.element(threads).toBeVisible();
+    await threads.getByRole("button", { name: "Crash on launch", exact: true }).click();
     await expect.poll(() => inboxDock().open).toBe(true);
     await expect.poll(shownSidechat).toBe(sidechatId);
   });
@@ -808,7 +794,6 @@ describe("Ask", () => {
     await expect.poll(() => useStore.getState().sidebarThreadSummaryById[threadId]).toBeDefined();
     expect(inboxDock().open).toBe(false);
     expect(shownSidechat()).toBeNull();
-    // The completed side chat remains available on the issue it belongs to.
     setSearchFromTest(ISSUE_SEARCH);
     await openSideChat();
     await expect.poll(shownSidechat).toBe(threadId);
@@ -822,7 +807,6 @@ describe("Ask", () => {
     const issueSidechatId = createdSidechats[0]!.threadId;
     await expect.poll(shownSidechat).toBe(issueSidechatId);
 
-    // No side chat for the pull request yet: the dock closes and its floating composer returns.
     setSearchFromTest(PULL_REQUEST_SEARCH);
     await expect.poll(() => inboxDock().open).toBe(false);
     expect(shownSidechat()).toBeNull();
@@ -830,7 +814,6 @@ describe("Ask", () => {
       .element(page.getByRole("textbox", { name: "Ask about this pull request" }))
       .toBeVisible();
 
-    // Back on the issue, the (closed) dock points at its side chat again.
     setSearchFromTest(ISSUE_SEARCH);
     await expect
       .poll(() => inboxDock().panes.find((pane) => pane.kind === "sidechat")?.threadId ?? null)
@@ -856,7 +839,6 @@ describe("Ask", () => {
 
     expiredSidechatIds.add(expiredId);
     useStore.getState().syncServerShellSnapshot(shellSnapshot());
-    // The expired notice's "Start new" reaches the inbox through the creator registry.
     const startNew = getSidechatCreator(expiredId as ThreadId);
     expect(startNew).toBeDefined();
     await startNew!();

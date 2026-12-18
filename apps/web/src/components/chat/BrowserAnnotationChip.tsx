@@ -1,6 +1,3 @@
-// FILE: BrowserAnnotationChip.tsx
-// Purpose: Render one compact browser DOM annotation consistently in the composer and transcript.
-
 import { type ComponentPropsWithoutRef } from "react";
 
 import type { BrowserAnnotationDraft } from "~/lib/browserAnnotations";
@@ -9,6 +6,7 @@ import { cn } from "~/lib/utils";
 import { COMPOSER_ATTACHMENT_CHIP_CLASS_NAME } from "../composerInlineChip";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { AttachmentRemoveButton } from "./AttachmentRemoveButton";
+import { useTranslation } from "~/i18n";
 
 interface BrowserAnnotationChipProps extends Omit<
   ComponentPropsWithoutRef<"span">,
@@ -26,9 +24,11 @@ export function BrowserAnnotationChip({
   className,
   ...rest
 }: BrowserAnnotationChipProps) {
+  const { t } = useTranslation();
+
   const label = formatBrowserAnnotationLabel(annotation);
   const pageLabel = annotation.source.pageTitle || annotation.source.url;
-  const removeLabel = `Remove browser annotation ${annotation.ordinal}`;
+  const removeLabel = t("computer:removeBrowserAnnotation", { value0: annotation.ordinal });
   const trigger =
     variant === "list" ? (
       <span
@@ -37,7 +37,11 @@ export function BrowserAnnotationChip({
           onRemove && "pr-8",
           className,
         )}
-        aria-label={`Browser annotation ${annotation.ordinal}: ${label}, ${pageLabel}`}
+        aria-label={t("computer:browserAnnotation", {
+          value0: annotation.ordinal,
+          value1: label,
+          value2: pageLabel,
+        })}
         data-testid="browser-annotation-chip"
         {...rest}
       >
@@ -66,7 +70,11 @@ export function BrowserAnnotationChip({
           onRemove && "pr-5",
           className,
         )}
-        aria-label={`Browser annotation ${annotation.ordinal}: ${label}, ${pageLabel}`}
+        aria-label={t("computer:browserAnnotation", {
+          value0: annotation.ordinal,
+          value1: label,
+          value2: pageLabel,
+        })}
         data-testid="browser-annotation-chip"
         {...rest}
       >
@@ -97,7 +105,7 @@ export function BrowserAnnotationChip({
             #{annotation.ordinal} · {label}
           </p>
           <p className="text-ui-sm text-muted-foreground">{pageLabel}</p>
-          <p className="break-all font-mono text-ui-xs text-muted-foreground/80">
+          <p className="break-all font-mono text-ui-xs text-[var(--color-text-foreground-tertiary)]">
             {annotation.selector}
           </p>
         </div>

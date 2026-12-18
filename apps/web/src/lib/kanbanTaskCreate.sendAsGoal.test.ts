@@ -1,8 +1,3 @@
-// FILE: kanbanTaskCreate.sendAsGoal.test.ts
-// Purpose: Verifies create-and-send routes through the goal dispatch variant only
-//          when the dialog's "send as goal" toggle is on (default off).
-// Layer: Web Kanban lib tests
-
 import { ProjectId } from "@synara/contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -38,7 +33,7 @@ const BASE_INPUT = {
   runtimeMode: "approval-required",
   interactionMode: "debug",
   envMode: "local",
-  defaultProvider: "codex",
+  newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
   assistantDeliveryMode: "buffered",
 } as const;
 
@@ -60,7 +55,7 @@ describe("createAndSendKanbanTask send-as-goal routing", () => {
       expect.objectContaining({
         projectId: BASE_INPUT.projectId,
         thread: null,
-        defaultProvider: "codex",
+        newChatDefault: { defaultProvider: "codex", defaultProviderInstanceId: null },
         assistantDeliveryMode: "buffered",
       }),
     );

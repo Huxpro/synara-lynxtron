@@ -3,6 +3,7 @@ import { Schema } from "effect";
 import { SynaraCreateThreadSpec } from "./agentGateway";
 import {
   IsoDateTime,
+  CommandId,
   MessageId,
   NonNegativeInt,
   ProjectId,
@@ -13,6 +14,10 @@ import {
 import { ChatAttachment, RuntimeMode } from "./orchestration";
 
 export const NEW_HUB_MAX_CONCURRENT_WORKERS = 3;
+
+export const HUB_TASK_KEY_MAX_LENGTH = 128;
+export const HUB_TASK_KEY_PATTERN = /^[a-z0-9][a-z0-9._:-]*$/;
+const HubWorkTaskKey = TrimmedNonEmptyString.check(Schema.isMaxLength(HUB_TASK_KEY_MAX_LENGTH));
 
 export const HubWorkState = Schema.Literals([
   "queued",
@@ -53,6 +58,9 @@ export const HubWorkItem = Schema.Struct({
   revision: NonNegativeInt,
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
+  taskKey: Schema.optional(HubWorkTaskKey),
+  routingReason: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
+  delegationTurnId: Schema.optional(TurnId),
 });
 export type HubWorkItem = typeof HubWorkItem.Type;
 
@@ -70,16 +78,16 @@ export type HubWorkSourceMessage = typeof HubWorkSourceMessage.Type;
 export const HubWorkRecord = Schema.Struct({
   ...HubWorkItem.fields,
   projectId: ProjectId,
-  delegationTurnId: Schema.optional(TurnId),
   targetProjectId: ProjectId,
   requestId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
   scopeKey: TrimmedNonEmptyString,
   fingerprint: TrimmedNonEmptyString,
   taskIndex: NonNegativeInt,
+  taskKey: Schema.optional(HubWorkTaskKey),
+  taskFingerprint: Schema.optional(TrimmedNonEmptyString),
+  routingReason: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
   creationSpec: Schema.Struct({
     ...SynaraCreateThreadSpec.fields,
-    // Snapshot the coordinator mode at submission, including Auto, without
-    // exposing additional explicit modes on the MCP creation input.
     inheritedRuntimeMode: Schema.optional(RuntimeMode),
   }),
   sourceMessages: Schema.Array(HubWorkSourceMessage),
@@ -89,6 +97,12 @@ export const HubWorkRecord = Schema.Struct({
   admissionMessageId: Schema.NullOr(MessageId),
   admissionPreviousState: Schema.NullOr(HubWorkState),
   admissionPreviousSlotHeld: Schema.Boolean,
+  overlappingFollowups: Schema.optional(
+    Schema.Array(
+      Schema.Struct({ commandId: CommandId, messageId: MessageId, admittedAt: IsoDateTime }),
+    ),
+  ),
+  recapSettledAt: Schema.optional(IsoDateTime),
   revision: NonNegativeInt,
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -109,5 +123,19 @@ export function hubWorkItem(record: HubWorkRecord): HubWorkItem {
     revision: record.revision,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
+    ...(record.taskKey !== undefined ? { taskKey: record.taskKey } : {}),
+    ...(record.routingReason !== undefined ? { routingReason: record.routingReason } : {}),
+    ...(record.delegationTurnId !== undefined ? { delegationTurnId: record.delegationTurnId } : {}),
   };
+}
+
+export function hubWorkLogicalTaskKey(record: {
+  readonly taskKey?: string | undefined;
+  readonly taskIndex: number;
+}): string {
+  return record.taskKey ?? hubWorkPositionalTaskKey(record.taskIndex);
+}
+
+export function hubWorkPositionalTaskKey(position: number): string {
+  return `task:${position}`;
 }

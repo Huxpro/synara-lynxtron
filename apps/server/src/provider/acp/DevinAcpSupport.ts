@@ -1,12 +1,3 @@
-/**
- * Devin ACP support - builds the Devin CLI stdio command and resolves auth.
- *
- * Devin speaks the Agent Client Protocol over stdio via `devin acp`, launched
- * by an ACP-aware host as a subprocess. Credentials come from WINDSURF_API_KEY
- * when set, otherwise from the API key stored by `devin auth login`.
- *
- * @module DevinAcpSupport
- */
 import { readFile } from "node:fs/promises";
 import nodePath from "node:path";
 
@@ -18,6 +9,12 @@ import { ChildProcessSpawner } from "effect/unstable/process";
 
 import { buildProviderChildEnvironment } from "../../providerChildEnvironment.ts";
 import { isLoopbackHost } from "../../startupAccess.ts";
+import { normalizeProviderProcessEnvironment } from "../providerProcessEnv.ts";
+import {
+  collectSessionConfigOptionValues,
+  extractModelConfigId,
+  findSessionConfigOption,
+} from "./AcpRuntimeModel.ts";
 import {
   AcpSessionRuntime,
   type AcpSessionRuntimeOptions,
@@ -27,6 +24,8 @@ import {
 import {
   commandExistsOnPath,
   type ProviderBinaryResolutionOptions,
+  resolvePosixBinaryAtPaths,
+  resolvePosixUserLocalBinary,
   resolveWindowsLocalAppDataBinary,
 } from "../providerBinaryResolution.ts";
 
@@ -43,7 +42,6 @@ export interface DevinAcpRuntimeInput extends Omit<
   readonly childProcessSpawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
   readonly devinSettings: DevinAcpRuntimeSettings | null | undefined;
   readonly runtimeMode: RuntimeMode;
-  readonly sessionConfig?: { readonly childEnvironment: NodeJS.ProcessEnv };
 }
 
 const DEVIN_API_KEY_AUTH_METHOD_IDS = new Set([
@@ -64,6 +62,10 @@ const DEVIN_INTERACTIVE_AUTH_METHOD_IDS = new Set([
 // that some secret/credential injectors provide.
 const DEVIN_API_KEY_ENV_KEYS = ["WINDSURF_API_KEY", "DEVIN_API_KEY", "windsurf_api_key"] as const;
 const DEVIN_API_SERVER_URL_ENV_KEYS = ["WINDSURF_API_SERVER_URL", "DEVIN_API_SERVER_URL"] as const;
+const DEVIN_AUTH_ENV_KEYS: ReadonlySet<string> = new Set([
+  ...DEVIN_API_KEY_ENV_KEYS,
+  ...DEVIN_API_SERVER_URL_ENV_KEYS,
+]);
 const DEVIN_COMPACT_COMMAND_NAME = "compact";
 const DEVIN_COMPACT_PROMPT = "/compact";
 
@@ -102,9 +104,9 @@ export interface DevinAcpCredentials {
 
 export interface DevinAcpAuthInput {
   readonly apiKey?: string;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
-/** Host auth metadata sent in the ACP authenticate request for Devin. */
 export type DevinAcpAuthenticateMeta = {
   headless: boolean;
   api_key?: string;
@@ -138,6 +140,7 @@ const WINDOWS_DEVIN_RELATIVE_PATHS = [
   ["devin", "cli", "bin", "devin.exe"],
   ["devin", "bin", "devin.exe"],
 ] as const;
+const POSIX_DEVIN_SYSTEM_PATHS = ["/opt/homebrew/bin/devin", "/usr/local/bin/devin"] as const;
 
 export function resolveDevinBinaryPath(
   binaryPath?: string | null | undefined,
@@ -146,7 +149,12 @@ export function resolveDevinBinaryPath(
   const trimmed = binaryPath?.trim();
   if (trimmed && trimmed !== "devin") return trimmed;
   if (commandExistsOnPath("devin", options)) return "devin";
-  return resolveWindowsLocalAppDataBinary(WINDOWS_DEVIN_RELATIVE_PATHS, options) ?? "devin";
+  return (
+    resolveWindowsLocalAppDataBinary(WINDOWS_DEVIN_RELATIVE_PATHS, options) ??
+    resolvePosixUserLocalBinary("devin", options) ??
+    resolvePosixBinaryAtPaths(POSIX_DEVIN_SYSTEM_PATHS, options) ??
+    "devin"
+  );
 }
 
 export function getDevinApiServerUrlEnv(env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -157,6 +165,21 @@ export function getDevinApiServerUrlEnv(env: NodeJS.ProcessEnv = process.env): s
     }
   }
   return undefined;
+}
+
+function resolveDevinAcpEnvironment(
+  configured: DevinAcpRuntimeSettings["environment"],
+): NodeJS.ProcessEnv {
+  if (configured === undefined) return process.env;
+  const selected = normalizeProviderProcessEnvironment(configured);
+  const env = { ...process.env };
+  if (Object.keys(selected).some((name) => DEVIN_AUTH_ENV_KEYS.has(name))) {
+    // The ACP spawner overlays this environment on the base again, so use empty overrides.
+    for (const name of Object.keys(env)) {
+      if (DEVIN_AUTH_ENV_KEYS.has(name.toUpperCase())) env[name] = "";
+    }
+  }
+  return Object.assign(env, selected);
 }
 
 function parseDevinTomlString(rawValue: string): string | undefined {
@@ -181,7 +204,6 @@ function parseDevinTomlString(rawValue: string): string | undefined {
   return parsed || undefined;
 }
 
-/** Parse only the stable credential fields Devin writes to its TOML store. */
 export function parseDevinCredentialsToml(raw: string): DevinAcpCredentials | undefined {
   let apiKey: string | undefined;
   let apiServerUrl: string | undefined;
@@ -239,12 +261,7 @@ export type DevinApiServerUrlValidation =
   | { readonly kind: "url"; readonly url: string }
   | { readonly kind: "rejected"; readonly reason: DevinApiServerUrlRejection };
 
-/**
- * Validate a configured/stored Devin API server URL before any credential is
- * attached to auth metadata. Only HTTPS is allowed, except explicit HTTP on the
- * local loopback; URLs that are malformed, embed credentials, use an unsafe
- * scheme, or point insecure HTTP at a non-loopback host are rejected.
- */
+/** Validate before attaching credentials: HTTPS only (HTTP only on loopback), no embedded credentials. */
 export function validateDevinApiServerUrl(raw: string | undefined): DevinApiServerUrlValidation {
   const candidate = raw?.trim();
   if (!candidate) {
@@ -254,8 +271,6 @@ export function validateDevinApiServerUrl(raw: string | undefined): DevinApiServ
   try {
     parsed = new URL(candidate);
   } catch (error) {
-    // A malformed URL is a typed rejection, not a swallowed failure: it surfaces
-    // as a sanitized auth error so credentials are never attached to a bad endpoint.
     if (error instanceof TypeError) {
       return { kind: "rejected", reason: "malformed" };
     }
@@ -312,9 +327,6 @@ export function runDevinAcpCompactionCommand(
       (command) => command.name.trim().toLowerCase() === DEVIN_COMPACT_COMMAND_NAME,
     );
 
-    // Devin advertises its slash commands over ACP. Reject a definitive
-    // non-support signal, but keep the direct prompt path when the list is
-    // empty so older builds keep working.
     if (commands.length > 0 && !compactAvailable) {
       return yield* new AcpErrors.AcpRequestError({
         code: -32601,
@@ -336,8 +348,6 @@ export function buildDevinAcpSpawnInput(
   runtimeMode: RuntimeMode,
   childEnvironment?: NodeJS.ProcessEnv,
 ): AcpSpawnInput {
-  // Devin's permission prompts surface through ACP request_permission events;
-  // the session itself needs no permission-mode flag to keep that flow intact.
   void runtimeMode;
   const args = ["acp"];
   const model = devinSettings?.model?.trim();
@@ -345,11 +355,13 @@ export function buildDevinAcpSpawnInput(
     args.push("--model", model);
   }
 
-  // The Devin ACP server expects `WINDSURF_API_KEY`. If only the lowercase
-  // variant is present, normalize it to the canonical key for the child.
-  const baseEnv = childEnvironment ?? process.env;
+  const baseEnv = childEnvironment ?? resolveDevinAcpEnvironment(devinSettings?.environment);
   const apiKey = getDevinApiKeyEnv(baseEnv);
-  const overrides: NodeJS.ProcessEnv = apiKey ? { WINDSURF_API_KEY: apiKey } : {};
+  const apiServerUrl = getDevinApiServerUrlEnv(baseEnv);
+  const overrides: NodeJS.ProcessEnv = {
+    ...(apiKey ? { WINDSURF_API_KEY: apiKey } : {}),
+    ...(apiServerUrl ? { WINDSURF_API_SERVER_URL: apiServerUrl } : {}),
+  };
 
   return {
     command: resolveDevinBinaryPath(devinSettings?.binaryPath, { env: baseEnv }),
@@ -377,7 +389,7 @@ export const resolveDevinAcpAuthMethodId = (
 ): Effect.Effect<string, AcpErrors.AcpError> =>
   Effect.gen(function* () {
     const authMethodIds = availableAuthMethodIds(initializeResult);
-    const hasApiKey = (input.apiKey?.trim() || getDevinApiKeyEnv()) !== undefined;
+    const hasApiKey = (input.apiKey?.trim() || getDevinApiKeyEnv(input.env)) !== undefined;
     if (hasApiKey) {
       const apiKeyMethod = [...authMethodIds].find((methodId) =>
         DEVIN_API_KEY_AUTH_METHOD_IDS.has(methodId),
@@ -385,9 +397,7 @@ export const resolveDevinAcpAuthMethodId = (
       if (apiKeyMethod) {
         return apiKeyMethod;
       }
-      // Devin 3000.3.x advertises only `devin-browser` even when the ACP host
-      // supplies a valid API key. The CLI still accepts the canonical
-      // `windsurf-api-key` method with `_meta.api_key`, so keep auth headless.
+      // Devin 3000.3.x advertises only devin-browser even with a valid API key; the CLI still accepts windsurf-api-key via _meta.api_key.
       if (authMethodIds.has("devin-browser")) {
         return DEVIN_PRIMARY_API_KEY_AUTH_METHOD_ID;
       }
@@ -395,8 +405,6 @@ export const resolveDevinAcpAuthMethodId = (
     if (authMethodIds.has(DEVIN_CACHED_TOKEN_AUTH_METHOD_ID)) {
       return DEVIN_CACHED_TOKEN_AUTH_METHOD_ID;
     }
-    // Devin also accepts `devin auth login` stored credentials. Prefer any
-    // advertised non-interactive method before giving up.
     const nonInteractive = [...authMethodIds].find(
       (methodId) => !DEVIN_INTERACTIVE_AUTH_METHOD_IDS.has(methodId),
     );
@@ -422,16 +430,14 @@ export const makeDevinAcpRuntime = (
   input: DevinAcpRuntimeInput,
 ): Effect.Effect<AcpSessionRuntimeShape, AcpErrors.AcpError, Scope.Scope> =>
   Effect.gen(function* () {
-    const providerEnvironment = {
-      ...process.env,
-      ...(input.devinSettings?.environment ?? {}),
-    };
+    const providerEnvironment = resolveDevinAcpEnvironment(input.devinSettings?.environment);
     const storedCredentials = yield* Effect.tryPromise(() =>
       readDevinStoredCredentials(providerEnvironment),
     ).pipe(Effect.orElseSucceed(() => undefined));
-    const authenticateMeta = yield* buildDevinAcpAuthenticateMeta(
-      storedCredentials ? { credentials: storedCredentials } : {},
-    );
+    const authenticateMeta = yield* buildDevinAcpAuthenticateMeta({
+      env: providerEnvironment,
+      ...(storedCredentials ? { credentials: storedCredentials } : {}),
+    });
     const apiKey = authenticateMeta.api_key;
     const acpContext = yield* Layer.build(
       AcpSessionRuntime.layer({
@@ -440,15 +446,23 @@ export const makeDevinAcpRuntime = (
           input.devinSettings,
           input.cwd,
           input.runtimeMode,
-          input.sessionConfig?.childEnvironment ?? providerEnvironment,
+          providerEnvironment,
         ),
+        // Devin may advertise only browser login while native login is active; unauthed setup can succeed with an empty model list and fail on prompt.
         authPolicy: "on-demand",
         resolveAuthMethodId: (initializeResult) =>
-          resolveDevinAcpAuthMethodId(initializeResult, { ...(apiKey ? { apiKey } : {}) }),
-        validateInitializeResult: (initializeResult) =>
-          resolveDevinAcpAuthMethodId(initializeResult, { ...(apiKey ? { apiKey } : {}) }).pipe(
-            Effect.asVoid,
-          ),
+          resolveDevinAcpAuthMethodId(initializeResult, {
+            env: providerEnvironment,
+            ...(apiKey ? { apiKey } : {}),
+          }),
+        authSetupHeuristic: (initializeResult, session) => {
+          if (!apiKey || !initializeResult.authMethods?.length) return false;
+          const model = findSessionConfigOption(
+            session.configOptions,
+            extractModelConfigId(session) ?? "",
+          );
+          return model?.type === "select" && collectSessionConfigOptionValues(model).length === 0;
+        },
         authenticateMeta,
         normalizeIncomingMessage: normalizeDevinGetOutputToolCall,
       }).pipe(

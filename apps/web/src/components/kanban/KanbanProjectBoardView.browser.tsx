@@ -1,19 +1,23 @@
-// Real-chromium render of the v2 attention-first board over seeded state.
 import "../../index.css";
 
 import { page } from "vitest/browser";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
-vi.mock("~/appSettings", () => ({
-  useAppSettings: () => ({
-    settings: { defaultProvider: "codex", sidebarProjectSortOrder: "manual" },
-    setSetting: vi.fn(),
-  }),
-  getProviderInstanceOptions: () => [{ instanceId: "codex", provider: "codex" }],
-  getProviderStartOptions: () => [],
-  resolveAssistantDeliveryMode: () => "default",
-}));
+vi.mock("~/appSettings", async (importOriginal) => {
+  const appSettings = await importOriginal<typeof import("~/appSettings")>();
+  const settings = appSettings.AppSettingsSchema.makeUnsafe({
+    defaultProvider: "codex",
+    sidebarProjectSortOrder: "manual",
+  });
+  return {
+    ...appSettings,
+    useAppSettings: () => ({ settings, setSetting: vi.fn() }),
+    getProviderInstanceOptions: () => [{ instanceId: "codex", provider: "codex" }],
+    getProviderStartOptions: () => [],
+    resolveAssistantDeliveryMode: () => "default",
+  };
+});
 vi.mock("~/hooks/useProviderStatusesForLocalConfig", () => ({
   useProviderStatusesForLocalConfig: () => [READY_CODEX_STATUS],
 }));
@@ -34,8 +38,6 @@ vi.mock("../../lib/kanbanDispatch", () => ({
   }),
 }));
 
-// Keep the page owner and its board controls real; replace unrelated route chrome
-// and remote/data owners so the mode interaction does not require a running server.
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-router")>()),
   useNavigate: () => vi.fn(),
@@ -64,7 +66,7 @@ vi.mock("./useKanbanBoard", () => ({
 }));
 
 import type { ServerProviderStatus, ThreadId } from "@synara/contracts";
-import { KANBAN_ATTENTION_LABELS, KANBAN_COLUMN_V2_LABELS } from "@synara/shared/kanban";
+import { KANBAN_COLUMN_V2_LABELS } from "@synara/shared/kanban";
 import { dispatchKanbanDraftCardAsGoal } from "../../lib/kanbanDispatch";
 import { KanbanProjectBoardView } from "./KanbanProjectBoardView";
 import { buildKanbanBoard, type KanbanCard, type KanbanProjectBoard } from "./kanban.logic";
@@ -75,8 +77,6 @@ import type { KanbanCardContextMenuController } from "./useKanbanCardContextMenu
 
 const dispatchAsGoalMock = vi.mocked(dispatchKanbanDraftCardAsGoal);
 
-// A usable provider status: with no usable status the drop handler toasts
-// "Provider status is still loading" and never reaches the dispatch call.
 const READY_CODEX_STATUS: ServerProviderStatus = {
   instanceId: "codex",
   driver: "codex",
@@ -128,10 +128,6 @@ const board = {
   hiddenCount: 0,
 } satisfies KanbanProjectBoard;
 
-/**
- * The inner card `<button>` for a draft title. (A plain role query is ambiguous:
- * the sortable wrapper `li` also carries `role="button"`.)
- */
 function findCardButton(titleSnippet: string): HTMLButtonElement | null {
   const match = [...document.querySelectorAll("li button")].find((candidate) =>
     candidate.textContent?.includes(titleSnippet),
@@ -139,13 +135,22 @@ function findCardButton(titleSnippet: string): HTMLButtonElement | null {
   return (match ?? null) as HTMLButtonElement | null;
 }
 
-/**
- * Drives a dnd-kit PointerSensor drag with synthetic pointer events: pointerdown
- * on the card (the sortable `li` picks it up through bubbling), then moves and
- * pointerup which bubble up to the owner document where the sensor listens.
- * Moves walk past the 6px activation constraint and land over the target
- * column's droppable list; collision is coordinate-based.
- */
+// Real drags space input across frames; a synchronous burst delivers every event before any effect runs, so collisions never compute.
+const frame = () => new Promise((resolve) => window.setTimeout(resolve, 16));
+
+const pointerEvent = (type: "pointerdown" | "pointermove" | "pointerup", x: number, y: number) =>
+  new PointerEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    clientX: x,
+    clientY: y,
+    button: 0,
+    buttons: type === "pointerup" ? 0 : 1,
+    pointerId: 1,
+    isPrimary: true,
+    pointerType: "mouse",
+  });
+
 async function dragCardOntoColumn(titleSnippet: string, columnHeading: string) {
   const source = findCardButton(titleSnippet);
   if (!source) {
@@ -164,22 +169,6 @@ async function dragCardOntoColumn(titleSnippet: string, columnHeading: string) {
   const fromY = from.y + from.height / 2;
   const toX = to.x + to.width / 2;
   const toY = to.y + to.height / 2;
-  const pointerEvent = (type: "pointerdown" | "pointermove" | "pointerup", x: number, y: number) =>
-    new PointerEvent(type, {
-      bubbles: true,
-      cancelable: true,
-      clientX: x,
-      clientY: y,
-      button: 0,
-      buttons: type === "pointerup" ? 0 : 1,
-      pointerId: 1,
-      isPrimary: true,
-      pointerType: "mouse",
-    });
-  // Real drags space input across frames, letting React flush the measure /
-  // collision effects between events. A synchronous burst would deliver every
-  // event before any effect runs, so collisions (and `over`) never compute.
-  const frame = () => new Promise((resolve) => window.setTimeout(resolve, 16));
   source.dispatchEvent(pointerEvent("pointerdown", fromX, fromY));
   await frame();
   const steps = 8;
@@ -208,7 +197,6 @@ describe("KanbanProjectBoardView v2 (browser)", () => {
   it("lets users select Classic in the page header and remembers it on remount", async () => {
     const screen = await render(<KanbanView projectId="project-1" />);
     try {
-      // Immediate lookup makes the missing-control regression fail without a timeout.
       expect(page.getByRole("button", { name: "Classic", exact: true }).elements()).toHaveLength(1);
       await page.getByRole("button", { name: "Classic", exact: true }).click();
       expect(useKanbanUiStore.getState().kanbanViewMode).toBe("classic");
@@ -304,8 +292,6 @@ describe("KanbanProjectBoardView v2 (browser)", () => {
       ).toHaveLength(0);
       await page.getByRole("button", { name: "Show fewer", exact: true }).click();
       expect(document.querySelectorAll("li button").length).toBe(30);
-      // Leaving the review filter restores the ordinary column's thirty-card
-      // cap and its own reveal, rather than removing that existing safeguard.
       await page.getByRole("checkbox", { name: "Needs review" }).click();
       expect(
         [...document.querySelectorAll("li button")].filter((button) =>
@@ -317,49 +303,6 @@ describe("KanbanProjectBoardView v2 (browser)", () => {
     } finally {
       await screen.unmount();
     }
-  });
-
-  it("renders the four-column attention-first layout with pills and filter", async () => {
-    await render(
-      <KanbanProjectBoardView
-        board={board}
-        onOpenCard={vi.fn()}
-        onNewTask={vi.fn()}
-        prByThreadId={new Map()}
-        nowMs={NOW_MS}
-        viewMode="v2"
-      />,
-    );
-
-    for (const label of Object.values(KANBAN_COLUMN_V2_LABELS)) {
-      await expect.element(page.getByRole("heading", { name: label })).toBeVisible();
-    }
-    for (const cardTitle of ["Card draft-1", "Card live-1", "Card awaiting-1", "Card done-1"]) {
-      await expect.element(page.getByText(cardTitle)).toBeVisible();
-    }
-    await expect
-      .element(page.getByText(KANBAN_ATTENTION_LABELS["awaiting-approval"]))
-      .toBeVisible();
-    await expect.element(page.getByText("Needs review")).toBeVisible();
-  });
-
-  it("keeps classic mode at three columns without the awaiting-you column", async () => {
-    const { unmount } = await render(
-      <KanbanProjectBoardView
-        board={{ ...board, awaitingYou: [] }}
-        onOpenCard={vi.fn()}
-        onNewTask={vi.fn()}
-        prByThreadId={new Map()}
-        nowMs={NOW_MS}
-        viewMode="classic"
-      />,
-    );
-
-    for (const label of ["Draft", "In Progress"] as const) {
-      await expect.element(page.getByRole("heading", { name: label })).toBeVisible();
-    }
-    expect(document.body.textContent).not.toContain(KANBAN_COLUMN_V2_LABELS.awaitingYou);
-    await unmount();
   });
 
   it("dispatches a draft drop on In Progress WITH the goal variant", async () => {
@@ -429,7 +372,6 @@ describe("KanbanProjectBoardView v2 (browser)", () => {
         await expect.poll(() => dispatchAsGoalMock.mock.calls.length).toBe(1);
         expect(dispatchAsGoalMock).toHaveBeenCalledWith(expect.objectContaining({ card }));
 
-        // A menu left open while another send starts must not queue a second turn.
         useKanbanUiStore.getState().markOptimisticDispatch(card.threadId, {
           projectId: card.projectId,
           title: card.title,
@@ -439,7 +381,6 @@ describe("KanbanProjectBoardView v2 (browser)", () => {
           droppedAtMs: NOW_MS,
         });
         moves?.[0]?.onMove();
-        // Let the ready provider's asynchronous availability check finish too.
         await new Promise((resolve) => window.setTimeout(resolve, 0));
         expect(dispatchAsGoalMock).toHaveBeenCalledOnce();
         findCardButton("Menu goal card")?.dispatchEvent(
@@ -499,7 +440,6 @@ describe("KanbanProjectBoardView v2 (browser)", () => {
         makeCard("key-2", "draft", { cardId: "draft:key-2", title: "Key card two" }),
       ],
     } satisfies KanbanProjectBoard;
-    // Start from a clean slate: earlier tests may have stored an order.
     const reorderProjectId = "project-1" as KanbanProjectBoard["projectId"];
     useKanbanUiStore.getState().setDraftOrder(reorderProjectId, ["draft:key-1", "draft:key-2"]);
     const { unmount } = await render(

@@ -3,6 +3,7 @@ import { Data, Effect, ServiceMap } from "effect";
 import type {
   FilesystemBrowseInput,
   FilesystemBrowseResult,
+  FilesystemCreateFolderInput,
   ProjectDiscoverScriptsInput,
   ProjectDiscoverScriptsResult,
   ProjectListDirectoriesInput,
@@ -11,6 +12,8 @@ import type {
   ProjectPrewarmSearchIndexResult,
   ProjectResolveWorkspaceFileReferencesInput,
   ProjectResolveWorkspaceFileReferencesResult,
+  ProjectResolveEntryInput,
+  ProjectResolveEntryResult,
   ProjectSearchContentInput,
   ProjectSearchContentResult,
   ProjectSearchEntriesInput,
@@ -23,13 +26,15 @@ export interface WorkspaceEntriesShape {
   readonly browse: (
     input: FilesystemBrowseInput,
   ) => Effect.Effect<FilesystemBrowseResult, WorkspaceEntriesError>;
+  readonly createFolder: (
+    input: FilesystemCreateFolderInput,
+  ) => Effect.Effect<string, WorkspaceEntriesError>;
   readonly search: (
     input: ProjectSearchEntriesInput,
   ) => Effect.Effect<ProjectSearchEntriesResult, WorkspaceEntriesError>;
   readonly searchContent: (
     input: ProjectSearchContentInput,
   ) => Effect.Effect<ProjectSearchContentResult, WorkspaceEntriesError>;
-  // Fire-and-forget index warm-up; resolves before the build completes.
   readonly prewarmSearchIndex: (
     input: ProjectPrewarmSearchIndexInput,
   ) => Effect.Effect<ProjectPrewarmSearchIndexResult, WorkspaceEntriesError>;
@@ -42,8 +47,6 @@ export interface WorkspaceEntriesShape {
   readonly searchLocal: (
     input: ProjectSearchLocalEntriesInput,
   ) => Effect.Effect<ProjectSearchLocalEntriesResult, WorkspaceEntriesError>;
-  // Resolve a bare/partial workspace-relative reference (basename or tail path)
-  // to a unique tracked file's path, or null when zero/multiple files match.
   readonly resolveFileBySuffix: (input: {
     readonly cwd: string;
     readonly relativePath: string;
@@ -51,6 +54,9 @@ export interface WorkspaceEntriesShape {
   readonly resolveFileReferences: (
     input: ProjectResolveWorkspaceFileReferencesInput,
   ) => Effect.Effect<ProjectResolveWorkspaceFileReferencesResult, WorkspaceEntriesError>;
+  readonly resolveEntry: (
+    input: ProjectResolveEntryInput,
+  ) => Effect.Effect<ProjectResolveEntryResult, WorkspaceEntriesError>;
   readonly invalidate: (cwd: string) => Effect.Effect<void, never>;
 }
 

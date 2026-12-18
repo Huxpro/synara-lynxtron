@@ -1,7 +1,3 @@
-// FILE: store.ts
-// Purpose: Public Zustand facade for normalized orchestration state and local UI actions.
-// Exports: Stable store API plus pure transitions re-exported from focused modules.
-
 import { Fragment, type ReactNode, createElement, useEffect } from "react";
 import {
   type OrchestrationEvent,
@@ -79,17 +75,22 @@ export function markThreadVisited(
 ): AppState {
   const at = visitedAt ?? new Date().toISOString();
   const visitedAtMs = Date.parse(at);
-  return applyThreadUpdate(state, threadId, (thread) => {
-    const previousVisitedAtMs = thread.lastVisitedAt ? Date.parse(thread.lastVisitedAt) : NaN;
-    if (
-      Number.isFinite(previousVisitedAtMs) &&
-      Number.isFinite(visitedAtMs) &&
-      previousVisitedAtMs >= visitedAtMs
-    ) {
-      return thread;
-    }
-    return { ...thread, lastVisitedAt: at };
-  });
+  return applyThreadUpdate(
+    state,
+    threadId,
+    (thread) => {
+      const previousVisitedAtMs = thread.lastVisitedAt ? Date.parse(thread.lastVisitedAt) : NaN;
+      if (
+        Number.isFinite(previousVisitedAtMs) &&
+        Number.isFinite(visitedAtMs) &&
+        previousVisitedAtMs >= visitedAtMs
+      ) {
+        return thread;
+      }
+      return { ...thread, lastVisitedAt: at };
+    },
+    { recomputeSummarySignals: false },
+  );
 }
 
 export function markThreadUnread(state: AppState, threadId: ThreadId): AppState {
@@ -282,12 +283,14 @@ export function setThreadWorkspace(
   });
 }
 
-// ── Zustand store ────────────────────────────────────────────────────
-
 interface AppStore extends AppState {
   syncServerShellSnapshot: (snapshot: OrchestrationShellSnapshot) => void;
   syncServerThreadDetail: (thread: ReadModelThread) => void;
-  syncServerThreadDetailHotPath: (thread: ReadModelThread, snapshotSequence?: number) => void;
+  syncServerThreadDetailHotPath: (
+    thread: ReadModelThread,
+    snapshotSequence?: number,
+    historyRevisionSequence?: number,
+  ) => void;
   syncServerReadModel: (readModel: OrchestrationReadModel) => void;
   applyShellEvent: (event: OrchestrationShellStreamEvent) => void;
   applyOrchestrationEvents: (events: ReadonlyArray<OrchestrationEvent>) => void;
@@ -319,8 +322,10 @@ export const useStore = create<AppStore>((set) => ({
   ...readPersistedState(initialState),
   syncServerShellSnapshot: (snapshot) => set((state) => syncServerShellSnapshot(state, snapshot)),
   syncServerThreadDetail: (thread) => set((state) => syncServerThreadDetail(state, thread)),
-  syncServerThreadDetailHotPath: (thread, snapshotSequence) =>
-    set((state) => syncServerThreadDetailHotPath(state, thread, snapshotSequence)),
+  syncServerThreadDetailHotPath: (thread, snapshotSequence, historyRevisionSequence) =>
+    set((state) =>
+      syncServerThreadDetailHotPath(state, thread, snapshotSequence, historyRevisionSequence),
+    ),
   syncServerReadModel: (readModel) => set((state) => syncServerReadModel(state, readModel)),
   applyShellEvent: (event) => set((state) => applyShellEvent(state, event)),
   applyOrchestrationEvents: (events) => set((state) => applyOrchestrationEvents(state, events)),
@@ -332,9 +337,6 @@ export const useStore = create<AppStore>((set) => ({
     ),
   evictThreadDetail: (threadId) =>
     set((state) => evictThreadDetailFromClientState(state, threadId)),
-  // Dropping a batch of leases evicts several threads at once. Every store update
-  // re-runs the retention reconcile, so folding them into one write keeps that at
-  // a single pass instead of one per thread.
   evictThreadDetails: (threadIds) =>
     set((state) => {
       let nextState: AppState = state;
@@ -377,9 +379,6 @@ export const useStore = create<AppStore>((set) => ({
     set((state) => setThreadWorkspace(state, threadId, patch)),
 }));
 
-// Persist state changes with debouncing to avoid localStorage thrashing.
-// Project snapshots only depend on `state.projects` (immutable — every project mutation
-// produces a new array), so skip them on the streaming hot path where only thread slices move.
 let lastRememberedProjects: readonly Project[] | undefined;
 useStore.subscribe((state) => {
   if (state.projects !== lastRememberedProjects) {
@@ -389,7 +388,6 @@ useStore.subscribe((state) => {
   debouncedPersistState.maybeExecute(state);
 });
 
-// Flush pending writes synchronously before page unload to prevent data loss.
 if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", () => {
     persistAppStateNow();

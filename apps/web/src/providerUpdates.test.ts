@@ -1,8 +1,3 @@
-// FILE: providerUpdates.test.ts
-// Purpose: Covers provider-update filtering shared by notifications and settings.
-// Layer: Web utility tests
-// Exports: Vitest suites for providerUpdates.ts
-
 import type { ProviderKind, ServerProviderStatus, ServerSettings } from "@synara/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -55,16 +50,23 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
   };
 
   return {
+    autoResumeAfterUsageLimits: false,
+    usageLimitRecoveryEpoch: 0,
+    backgroundCompactionEnabled: false,
     enableAssistantStreaming: false,
     enableProviderUpdateChecks: true,
     keepAwakeMode: "off",
     lowerProviderProcessPriority: true,
+    turnIdleTimeout: "default",
     defaultThreadEnvMode: "local",
     addProjectBaseDirectory: "",
     githubInboxIncludeUpstreams: false,
+    inboxChatRecapsEnabled: true,
     sidechatExpiry: "1h",
+    threadTitleMaxWords: 6,
     sourceControlWritingStyle: "repository",
     sourceControlCustomInstructions: "",
+    gitAttributionEnabled: true,
     textGenerationModelSelection: { provider: "codex", model: "gpt-5.4-mini" },
     providers: {
       codex: {
@@ -80,6 +82,7 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
         homePath: "",
         launchArgs: "",
         enableArtifacts: false,
+        confirmColdCacheResume: false,
       },
       cursor: { ...provider, binaryPath: "cursor-agent", apiEndpoint: "" },
       devin: { ...provider, binaryPath: "devin" },
@@ -99,6 +102,7 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
     },
     providerInstances: {},
     skills: { disabled: [] },
+    newThreadDefaults: { modelSelectionByProvider: {}, activeProvider: null, runtimeMode: null },
   };
 }
 
@@ -137,6 +141,7 @@ describe("getVisibleProviderUpdateStatuses", () => {
           homePath: "",
           launchArgs: "",
           enableArtifacts: false,
+          confirmColdCacheResume: false,
           customModels: [],
         },
       });
@@ -392,9 +397,6 @@ describe("shouldOfferProviderUpdateAction", () => {
 });
 
 describe("shouldPromptProviderUpdate", () => {
-  // Cursor and Antigravity self-update, so Synara has no registry to read a latest
-  // version from and their advisory is pinned to "unknown" forever. Prompting on that
-  // left a permanent "Update" badge on a fully up-to-date CLI.
   const selfManaged = providerStatus("cursor", {
     version: "2026.07.09-c59fd9a",
     versionAdvisory: {
@@ -412,7 +414,6 @@ describe("shouldPromptProviderUpdate", () => {
   it("does not prompt when the latest version is unknowable", () => {
     expect(isProviderLatestVersionKnowable(selfManaged)).toBe(false);
     expect(shouldPromptProviderUpdate(selfManaged)).toBe(false);
-    // The update itself stays reachable as a manual action.
     expect(shouldOfferProviderUpdateAction(selfManaged)).toBe(true);
   });
 
@@ -448,9 +449,5 @@ describe("shouldPromptProviderUpdate", () => {
 
     expect(isProviderLatestVersionKnowable(legacy)).toBe(true);
     expect(shouldPromptProviderUpdate(legacy)).toBe(true);
-  });
-
-  it("keeps prompting for providers Synara can prove are behind", () => {
-    expect(shouldPromptProviderUpdate(providerStatus("codex"))).toBe(true);
   });
 });

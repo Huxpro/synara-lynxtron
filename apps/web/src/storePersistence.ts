@@ -1,6 +1,4 @@
-// FILE: storePersistence.ts
-// Purpose: Persists project-only renderer preferences without depending on the Zustand facade.
-// Exports: Persistence I/O plus read-only remembered project UI state.
+import { executionStorage } from "./lib/hosts/executionStorage";
 
 import { normalizeWorkspaceRootForComparison } from "@synara/shared/threadWorkspace";
 
@@ -8,7 +6,6 @@ import { parseProjectAppearance, type ProjectAppearance } from "./lib/projectApp
 import type { AppState } from "./storeState";
 import type { Project } from "./types";
 import { isBrowser } from "~/platform/env";
-import { webStorage } from "~/platform/storage";
 
 export const PERSISTED_STATE_KEY = "synara:renderer-state:v8";
 const persistedExpandedProjectCwds = new Set<string>();
@@ -57,12 +54,10 @@ function resetRememberedProjectState(): void {
   persistedProjectNamesByCwd.clear();
   persistedProjectAppearanceByCwd.clear();
   persistedExpandedProjectCwdsDefined = false;
+  lastPersistedProjectsRef = null;
+  lastPersistedProjectsPayload = null;
 }
 
-/**
- * Retains preferences only for the authoritative snapshot's workspace roots.
- * Callers pass normalized keys (`projectCwdKey`).
- */
 export function resetStaleRememberedProjectState(incomingCwdKeys: ReadonlySet<string>): void {
   if (incomingCwdKeys.size === 0) {
     resetRememberedProjectState();
@@ -74,9 +69,7 @@ export function resetStaleRememberedProjectState(incomingCwdKeys: ReadonlySet<st
     ...persistedProjectNamesByCwd.keys(),
     ...persistedProjectAppearanceByCwd.keys(),
   ]);
-  // An all-collapsed legacy payload has no identities to compare. Preserve it
-  // for the first non-empty snapshot; remembering that snapshot upgrades it to
-  // modern per-project state. An authoritative empty snapshot expires it above.
+  // An all-collapsed legacy payload has no identities to compare; keep it for the first non-empty snapshot.
   if (persistedExpandedProjectCwdsDefined && rememberedCwdKeys.size === 0) {
     return;
   }
@@ -92,7 +85,6 @@ export function resetStaleRememberedProjectState(incomingCwdKeys: ReadonlySet<st
     resetRememberedProjectState();
     return;
   }
-  // Close gaps left by removals so unknown projects sort after retained ones.
   const orderedCwds = [...persistedProjectOrderByCwd].toSorted((a, b) => a[1] - b[1]);
   for (const [index, [cwdKey]] of orderedCwds.entries()) {
     persistedProjectOrderByCwd.set(cwdKey, index);
@@ -109,9 +101,7 @@ export function rememberProjectState(
     } else {
       persistedExpandedProjectCwds.delete(cwdKey);
     }
-    // Callers pass the full ordered project list, so the array position is the
-    // current order. Re-index known projects too, or the remembered order would
-    // drift after reorderProjects.
+    // Re-index known projects too, or the remembered order drifts after reorderProjects.
     persistedProjectOrderByCwd.set(cwdKey, index);
     const localName = project.localName?.trim() ?? "";
     if (localName.length > 0) {
@@ -141,13 +131,11 @@ export function forgetProjectState(cwd: string): void {
 export function readPersistedState(initialState: AppState): AppState {
   if (!isBrowser()) return initialState;
   try {
-    const raw = webStorage.getItem(PERSISTED_STATE_KEY);
+    const raw = executionStorage.getItem(PERSISTED_STATE_KEY);
     if (!raw) {
       resetRememberedProjectState();
       return initialState;
     }
-    // SAFETY: localStorage is only writable by same-origin scripts. We validate the
-    // persisted shape below, discarding any malformed entries and falling back to defaults.
     const parsed = JSON.parse(raw) as {
       expandedProjectCwds?: string[];
       projectOrderCwds?: string[];
@@ -198,8 +186,12 @@ export function readPersistedState(initialState: AppState): AppState {
   }
 }
 
+let lastPersistedProjectsRef: AppState["projects"] | null = null;
+let lastPersistedProjectsPayload: string | null = null;
+
 export function persistState(state: AppState): void {
   if (!isBrowser() || !state.threadsHydrated) return;
+  if (state.projects === lastPersistedProjectsRef) return;
   try {
     const projectNamesByCwd: Record<string, string> = {};
     const projectAppearanceByCwd: Record<string, ProjectAppearance> = {};
@@ -212,20 +204,20 @@ export function persistState(state: AppState): void {
         projectAppearanceByCwd[projectCwdKey(project.cwd)] = project.appearance;
       }
     }
-    webStorage.setItem(
-      PERSISTED_STATE_KEY,
-      JSON.stringify({
-        expandedProjectCwds: state.projects
-          .filter((project) => project.expanded)
-          .map((project) => projectCwdKey(project.cwd)),
-        projectOrderCwds: state.projects.map((project) => projectCwdKey(project.cwd)),
-        projectNamesByCwd,
-        projectAppearanceByCwd,
-      }),
-    );
+    const payload = JSON.stringify({
+      expandedProjectCwds: state.projects
+        .filter((project) => project.expanded)
+        .map((project) => projectCwdKey(project.cwd)),
+      projectOrderCwds: state.projects.map((project) => projectCwdKey(project.cwd)),
+      projectNamesByCwd,
+      projectAppearanceByCwd,
+    });
+    if (payload !== lastPersistedProjectsPayload) {
+      executionStorage.setItem(PERSISTED_STATE_KEY, payload);
+      lastPersistedProjectsPayload = payload;
+    }
+    lastPersistedProjectsRef = state.projects;
   } catch (error) {
-    // Quota/private-mode storage failures are not actionable in the UI; log at
-    // debug level so they are observable in devtools without breaking chat UX.
     console.debug("Failed to persist renderer state", error);
   }
 }
@@ -241,7 +233,7 @@ export interface PersistedProjectExpansionState {
 
 function readPersistedProjectUiStateDocument(): PersistedProjectUiStateDocument | null {
   if (!isBrowser()) return null;
-  const raw = webStorage.getItem(PERSISTED_STATE_KEY);
+  const raw = executionStorage.getItem(PERSISTED_STATE_KEY);
   if (!raw) return null;
   const parsed = JSON.parse(raw) as unknown;
   return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
@@ -275,7 +267,7 @@ export function persistProjectExpansionState(
   if (!isBrowser()) return;
   try {
     const current = readPersistedProjectUiStateDocument() ?? {};
-    webStorage.setItem(
+    executionStorage.setItem(
       PERSISTED_STATE_KEY,
       JSON.stringify({
         ...current,

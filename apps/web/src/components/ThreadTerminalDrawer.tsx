@@ -1,4 +1,3 @@
-// One terminal viewport per chat or dock scope. The owning surface supplies its header.
 import { useEffect, useRef } from "react";
 import { type ThreadId } from "@synara/contracts";
 import { type TerminalActivityState, type TerminalCliKind } from "@synara/shared/terminalThreads";
@@ -7,6 +6,7 @@ import { readNativeApi } from "~/nativeApi";
 import { useTerminalStateStore } from "~/terminalStateStore";
 import { disposeAndCloseTerminalSession } from "./terminal/terminalSession";
 import TerminalViewport from "./terminal/TerminalViewport";
+import { useTranslation } from "~/i18n";
 
 interface ThreadTerminalDrawerProps {
   threadId: ThreadId;
@@ -31,6 +31,8 @@ interface ThreadTerminalDrawerProps {
 }
 
 export default function ThreadTerminalDrawer(props: ThreadTerminalDrawerProps) {
+  const { t } = useTranslation();
+
   const { threadId, activeTerminalId } = props;
   const retiring = useRef(new Set<string>());
   const retiredTerminalIds = useTerminalStateStore(
@@ -44,7 +46,6 @@ export default function ThreadTerminalDrawer(props: ThreadTerminalDrawerProps) {
       const key = `${threadId}::${terminalId}`;
       if (retiring.current.has(key)) continue;
       retiring.current.add(key);
-      // Busy or unverifiable legacy sessions stay pending until the next mount.
       void disposeAndCloseTerminalSession({
         api,
         threadId,
@@ -64,7 +65,7 @@ export default function ThreadTerminalDrawer(props: ThreadTerminalDrawerProps) {
 
   return (
     <aside
-      aria-label="Terminal"
+      aria-label={t("workspace:viewportPane_terminal")}
       className="thread-terminal-drawer relative flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden app-content-surface"
     >
       <TerminalViewport

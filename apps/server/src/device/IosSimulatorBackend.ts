@@ -1,21 +1,3 @@
-/**
- * IosSimulatorBackend - the one DeviceBackend implementation today.
- *
- * Split by capability:
- *
- * - Discovery, boot/shutdown, install/launch/openurl, screenshots, and screen
- *   recordings go through `xcrun simctl`, which is public, stable, and needs
- *   no permissions.
- * - Input injection, the accessibility tree, and the video stream need private
- *   CoreSimulator/SimulatorKit APIs, so they go through the native helper
- *   (see `helperClient.ts`), compiled on demand against the user's Xcode.
- *
- * Availability is modelled rather than inferred from errors: the pane renders a
- * checklist (`DeviceAvailability`) instead of a stack trace, so every probe
- * here maps onto exactly one setup step.
- *
- * @module device/IosSimulatorBackend
- */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { constants as fsConstants, existsSync } from "node:fs";
 import { access, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -32,7 +14,6 @@ import type {
   DeviceInstallAppResult,
   DeviceKeyModifier,
   DeviceLaunchAppResult,
-  DeviceScreenshotResult,
   DeviceSetupStep,
   DeviceStartRecordingResult,
   DeviceStopRecordingResult,
@@ -51,12 +32,23 @@ import {
 import { runProcess, type ProcessRunResult } from "../processRunner.ts";
 import {
   DeviceBackendError,
+  fitDeviceMessage,
   type DeviceBackend,
+  type DeviceConfiguration,
   type DeviceFrameListener,
+  type DeviceInputOptions,
   type DeviceKeyEvent,
+  type DeviceLaunchOptions,
   type DeviceListOptions,
+  type DeviceLogQuery,
+  type DeviceLogResult,
+  type DeviceScreenshotCapture,
   type DeviceSwipeGesture,
+  type DeviceTapOptions,
+  type DeviceTouchPhase,
+  type DeviceTypeTextOutcome,
 } from "./DeviceBackend.ts";
+import { readCrashReports, unifiedLogArguments, tailLines } from "./deviceLogs.ts";
 import { readDeviceTypeCatalogue, type DeviceTypeCatalogue } from "./deviceTypeCatalogue.ts";
 import {
   availabilityFromProbe,
@@ -72,28 +64,22 @@ import {
 } from "./helperSandbox.ts";
 
 const SIMCTL_TIMEOUT_MS = 30_000;
-/** How long one `simctl list devices` answer serves repeat callers; see listDevicesUnchecked. */
 const DEVICE_LIST_CACHE_MS = 1_500;
-/** How long the machine-wide `xcode-select -p` answer is reused; see xcodeSelectPath. */
 const XCODE_SELECT_CACHE_MS = 15_000;
 const BOOT_TIMEOUT_MS = 120_000;
+const HELPER_IDLE_MS = 2 * 60_000;
+const HELPER_UNATTACHED_IDLE_MS = 5_000;
 const RECORDING_START_TIMEOUT_MS = 10_000;
 const RECORDING_STOP_GRACE_MS = 15_000;
 const RECORDING_KILL_GRACE_MS = 1_000;
 const MAX_RECORDING_STDERR_LENGTH = 64 * 1024;
-/** Screenshots are PNG on stdout-adjacent temp files; cap what we will read. */
 const MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024;
+/** The helper types about 36 ms per key under a shared 15 s RPC deadline; a long string sent whole timed out and was typed twice. */
+const TEXT_CHUNK_LENGTH = 120;
 
 export const DEVICE_HELPER_CACHE_ROOT = path.join(homedir(), ...DEVICE_HELPER_CACHE_SEGMENTS);
 
-/**
- * Resolve the helper sources in both execution layouts.
- *
- * Source modules live under `src/device`, while tsdown collapses the server into
- * `dist/index.*` and the build copies the helper beside that bundle. Checking
- * the bundled layout first makes packaged desktop and published CLI builds use
- * their staged asset without changing the development path.
- */
+/** tsdown collapses the server into dist/index.* and the build copies the helper beside it, so check the bundled layout first. */
 export function resolveDeviceHelperSourceDir(
   moduleDirectory: string,
   sourceExists: (candidate: string) => boolean = (candidate) =>
@@ -115,9 +101,7 @@ export type SpawnRecordingProcess = (
 ) => ChildProcessWithoutNullStreams;
 
 export interface IosSimulatorBackendOptions {
-  /** Overridden in tests; defaults to `process.platform`. */
   readonly platform?: NodeJS.Platform;
-  /** Absolute path to `apps/server/native/device-helper`. */
   readonly helperSourceDir?: string;
   readonly helperCacheRoot?: string;
   readonly run?: typeof runProcess;
@@ -125,17 +109,13 @@ export interface IosSimulatorBackendOptions {
     binaryPath: string,
     env?: NodeJS.ProcessEnv,
     launch?: HelperSandboxCommand,
+    onExit?: (reason: string) => void,
   ) => HelperClient;
-  /** Keeps the long-lived simctl process controllable in tests. */
   readonly spawnProcess?: SpawnRecordingProcess;
-  /** Tests isolate output without changing the user's normal save location. */
   readonly recordingDirectory?: string;
   readonly now?: () => number;
-  /** Overridden in tests to exercise DEVELOPER_DIR without mutating process.env. */
   readonly processEnv?: NodeJS.ProcessEnv;
-  /** Overridden in tests to simulate `/Applications` without touching the disk. */
   readonly listApplications?: () => Promise<readonly string[]>;
-  /** Overridden alongside listApplications to control which bundles look real. */
   readonly xcodeBundleUsable?: (developerDir: string) => Promise<boolean>;
 }
 
@@ -167,7 +147,6 @@ function mapSimctlState(raw: unknown): DeviceDescriptor["state"] {
   }
 }
 
-/** `com.apple.CoreSimulator.SimRuntime.iOS-26-0` -> `iOS 26.0`. */
 function formatRuntimeIdentifier(identifier: string): string {
   const tail = identifier.split(".").pop() ?? identifier;
   const match = /^([A-Za-z]+)-(.+)$/u.exec(tail);
@@ -175,11 +154,6 @@ function formatRuntimeIdentifier(identifier: string): string {
   return `${match[1]} ${match[2]!.replace(/-/gu, ".")}`;
 }
 
-/**
- * Parse `simctl list devices --json`. Unavailable devices (runtime deleted,
- * profile missing) are dropped: showing them in the picker only produces boots
- * that fail.
- */
 export function parseSimctlDevices(
   json: string,
   catalogue: DeviceTypeCatalogue = new Map(),
@@ -214,11 +188,7 @@ export function parseSimctlDevices(
         name,
         runtime,
         state: mapSimctlState(raw.state),
-        // Discovery cannot attribute a boot; DeviceManager overrides the ones
-        // it booted itself.
         bootSource: "user",
-        // Known from the device type profile, so the pane can draw the right
-        // chassis the moment a device is picked rather than after it streams.
         ...(deviceType ? { family: deviceType.family, geometry: deviceType.geometry } : {}),
       });
     }
@@ -230,13 +200,6 @@ export function hasBootableIosRuntime(devices: readonly DeviceDescriptor[]): boo
   return devices.length > 0;
 }
 
-/**
- * Order `/Applications` entries into Xcode bundle candidates, stable first.
- *
- * Stable `Xcode.app` wins when present because it is the predictable default;
- * a beta or versioned install (`Xcode-beta.app`, `Xcode-27.0.app`) is only
- * picked when it is the sole full Xcode on the machine. Exported for tests.
- */
 export function orderXcodeAppCandidates(entries: readonly string[]): readonly string[] {
   return entries
     .filter((name) => name.startsWith("Xcode") && name.endsWith(".app"))
@@ -267,6 +230,19 @@ export async function selectRecordingDirectory(
   return fallback;
 }
 
+interface SimulatorHelperSession {
+  readonly udid: string;
+  client: HelperClient | null;
+  interruptCompile: ((error: DeviceBackendError) => void) | null;
+  pending: Promise<void> | null;
+  inputPending: Promise<void> | null;
+  shutdown: Promise<void> | null;
+  streamingUdid: string | null;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  pendingTouchMove: { readonly x: number; readonly y: number } | null;
+  touchMoveInFlight: boolean;
+}
+
 export class IosSimulatorBackend implements DeviceBackend {
   readonly platform = "ios-simulator" as const;
 
@@ -278,42 +254,41 @@ export class IosSimulatorBackend implements DeviceBackend {
     binaryPath: string,
     env?: NodeJS.ProcessEnv,
     launch?: HelperSandboxCommand,
+    onExit?: (reason: string) => void,
   ) => HelperClient;
-  /** One warning per backend when the helper runs unconfined. */
+  private readonly helperSessions = new Map<string, SimulatorHelperSession>();
+  private readonly streamInterruptedListeners = new Set<(udid: string, reason: string) => void>();
   private warnedUnsandboxed = false;
   private readonly spawnProcess: SpawnRecordingProcess;
   private readonly recordingDirectoryOverride: string | undefined;
   private readonly now: () => number;
-  /** Injected so a test can set DEVELOPER_DIR without touching the real process. */
   private readonly processEnv: NodeJS.ProcessEnv;
   private readonly listApplications: () => Promise<readonly string[]>;
   private readonly xcodeBundleUsable: (developerDir: string) => Promise<boolean>;
 
-  /** Geometry learned from helper attachments, keyed by udid. */
   private readonly deviceGeometry = new Map<string, DeviceGeometry>();
-  /**
-   * Screen geometry and product family per device type, read from the installed
-   * simulator profiles. Cached for the process lifetime and shared by concurrent
-   * callers: it only changes when a runtime is installed, and rebuilding it on
-   * every listing would spawn a hundred processes per picker open.
-   */
+  /** Cached for the process lifetime: it only changes when a runtime is installed, and rebuilding per listing spawns about a hundred processes. */
   private deviceTypes: Promise<DeviceTypeCatalogue> | null = null;
-  /** One `/Applications` scan per process; see discoverXcodeDeveloperDir. */
   private xcodeDiscovery: Promise<string | null> | null = null;
   private xcodeSelectCache: {
     readonly resolvedAtMs: number;
     readonly developerDir: Promise<string | null>;
   } | null = null;
+  private xcodeBuildKeyCache: {
+    readonly developerDir: string | undefined;
+    readonly resolvedAtMs: number;
+    readonly key: Promise<string>;
+  } | null = null;
   private deviceListCache: {
     readonly listedAtMs: number;
     readonly devices: Promise<readonly DeviceDescriptor[]>;
   } | null = null;
-  private helper: HelperClient | null = null;
   private helperBuildFailure: string | null = null;
   private helperCompilation: Promise<string> | null = null;
-  /** Keyed on the binary so a rebuilt helper is re-probed rather than assumed. */
   private helperProbe: { binaryPath: string; result: HelperProbeResult } | null = null;
   private readonly recordings = new Map<string, ActiveRecording>();
+  private readonly keyboardLayouts = new Map<string, Promise<boolean>>();
+  private readonly executables = new Map<string, Promise<string | null>>();
   private readonly recordingStarts = new Map<string, Promise<DeviceStartRecordingResult>>();
   private readonly recordingStops = new Map<string, Promise<DeviceStopRecordingResult>>();
   private readonly reservedRecordingPaths = new Set<string>();
@@ -333,7 +308,8 @@ export class IosSimulatorBackend implements DeviceBackend {
     this.run = options.run ?? runProcess;
     this.makeHelperClient =
       options.makeHelperClient ??
-      ((binaryPath, env, launch) => new HelperClient({ binaryPath, env, launch }));
+      ((binaryPath, env, launch, onExit) =>
+        new HelperClient({ binaryPath, env, launch, ...(onExit ? { onExit } : {}) }));
     this.spawnProcess =
       options.spawnProcess ??
       ((command, args) => spawn(command, [...args], { stdio: "pipe", windowsHide: true }));
@@ -343,15 +319,12 @@ export class IosSimulatorBackend implements DeviceBackend {
     this.xcodeBundleUsable =
       options.xcodeBundleUsable ??
       ((developerDir) =>
-        // `xcrun` is what every downstream command needs; its presence is what
-        // separates a full Xcode from a leftover or half-deleted bundle.
+        // xcrun is what every downstream command needs; its presence separates a full Xcode from a leftover or half-deleted bundle.
         access(path.join(developerDir, "usr", "bin", "xcrun")).then(
           () => true,
           () => false,
         ));
   }
-
-  // ── Availability ───────────────────────────────────────────────────
 
   async availability(): Promise<DeviceAvailability> {
     if (this.osPlatform !== "darwin") {
@@ -396,8 +369,6 @@ export class IosSimulatorBackend implements DeviceBackend {
       detail: runtimeInstalled ? undefined : "xcodebuild -downloadPlatform iOS",
     });
 
-    // The helper is only built at first attach, so this step reports the cache
-    // rather than forcing a compile during a routine availability probe.
     const helperBuilt = runtimeInstalled ? await this.cachedHelperPath().then(Boolean) : false;
     steps.push({
       id: "build-device-helper",
@@ -410,28 +381,16 @@ export class IosSimulatorBackend implements DeviceBackend {
       return { kind: "setup-required", steps };
     }
 
-    // Setup is complete, so the remaining question is whether the private
-    // symbols the helper needs still exist on this Xcode. A failure there is
-    // degraded, not setup-required: nothing is left for the user to install.
     const probe = await this.probeHelperCapabilities();
     return probe === null ? { kind: "available" } : availabilityFromProbe(probe);
   }
 
-  /**
-   * Run the built helper's per-capability preflight.
-   *
-   * Cached for the process lifetime, keyed on the helper binary path: the
-   * answer only changes when the toolchain does, and a new toolchain produces a
-   * different cache key and therefore a different path. Returns null when no
-   * helper is built yet, since there is nothing to probe.
-   */
   private async probeHelperCapabilities(): Promise<HelperProbeResult | null> {
     const binaryPath = await this.cachedHelperPath();
     if (binaryPath === null) return null;
     if (this.helperProbe?.binaryPath === binaryPath) return this.helperProbe.result;
 
-    // Confined exactly like the real run: a preflight under looser privileges
-    // would report capabilities the sandboxed helper cannot actually deliver.
+    // Confined exactly like the real run: a preflight under looser privileges would report capabilities the sandboxed helper lacks.
     const env = await this.toolchainEnv();
     const launch = await this.sandboxFor([binaryPath, "--probe"], env);
     const result = await this.run(launch.command, [...launch.args], {
@@ -440,8 +399,6 @@ export class IosSimulatorBackend implements DeviceBackend {
       env,
     }).catch(() => null);
 
-    // A helper that will not launch is reported through the same shape, so
-    // callers have one path to handle rather than two.
     const probe: HelperProbeResult =
       result === null
         ? {
@@ -456,20 +413,14 @@ export class IosSimulatorBackend implements DeviceBackend {
     return probe;
   }
 
-  /**
-   * Throw when `capability` is broken on this machine, naming it and the Xcode
-   * it broke on. Operations backed by a working capability never call this, so
-   * one missing symbol cannot take the rest of the pane down.
-   */
   async assertCapability(capability: DeviceCapabilityId): Promise<void> {
-    const probe = await this.probeHelperCapabilities();
+    // Reuse the cached probe result on the hot input/stream path so taps and drags never stall every 15s on xcode-select/xcodebuild.
+    const probe = this.helperProbe?.result ?? (await this.probeHelperCapabilities());
     if (probe === null) return;
     const status = probe.capabilities.find((entry) => entry.id === capability);
     if (!status || status.ok) return;
     throw new DeviceBackendError(capabilityUnavailableMessage(status, probe.toolchain));
   }
-
-  // ── Discovery and lifecycle ────────────────────────────────────────
 
   async listDevices(options: DeviceListOptions = {}): Promise<readonly DeviceDescriptor[]> {
     const devices = await this.listDevicesUnchecked();
@@ -479,9 +430,8 @@ export class IosSimulatorBackend implements DeviceBackend {
   }
 
   async boot(udid: string): Promise<DeviceDescriptor> {
+    this.keyboardLayouts.delete(udid);
     const result = await this.simctl(["boot", udid], { timeoutMs: BOOT_TIMEOUT_MS });
-    // Booting an already-booted device is success, not failure: the pane and an
-    // agent can race on the same device and neither should see an error.
     if (result.code !== 0 && !/current state: Booted/iu.test(result.stderr)) {
       throw this.simctlError("boot", result);
     }
@@ -493,16 +443,19 @@ export class IosSimulatorBackend implements DeviceBackend {
   }
 
   async shutdown(udid: string): Promise<void> {
-    await this.stopRecordingForLifecycle(udid);
-    await this.detachStream(udid);
-    // The helper outlives the simulator, and its attachment holds a display
-    // descriptor bound to this boot. Dropping it here means the next attach
-    // rebinds instead of reusing a descriptor whose framebuffer is gone.
-    this.helper?.invalidateAttachment(udid);
-    const result = await this.simctl(["shutdown", udid]);
-    if (result.code !== 0 && !/current state: Shutdown/iu.test(result.stderr)) {
-      throw this.simctlError("shutdown", result);
-    }
+    this.keyboardLayouts.delete(udid);
+    const session = this.helperSession(udid);
+    // A cold compile is shared with other simulators and can outlive poweroff; invalidate this session so it cannot start its helper.
+    session.shutdown ??= Promise.resolve()
+      .then(async () => {
+        await Promise.all([this.closeHelper(session), this.stopRecordingForLifecycle(udid)]);
+        const result = await this.simctl(["shutdown", udid]);
+        if (result.code !== 0 && !/current state: Shutdown/iu.test(result.stderr)) {
+          throw this.simctlError("shutdown", result);
+        }
+      })
+      .finally(() => this.helperSessions.delete(udid.toLowerCase()));
+    await session.shutdown;
   }
 
   async install(udid: string, appPath: string): Promise<DeviceInstallAppResult> {
@@ -516,10 +469,26 @@ export class IosSimulatorBackend implements DeviceBackend {
     udid: string,
     bundleId: string,
     launchArguments: readonly string[] = [],
+    options: DeviceLaunchOptions = {},
   ): Promise<DeviceLaunchAppResult> {
-    const result = await this.simctl(["launch", udid, bundleId, ...launchArguments]);
+    // Do not redirect stdout/stderr into unbounded files or pipes whose reader teardown could signal a still-running user app.
+    const environment = Object.fromEntries(
+      Object.entries(options.environment ?? {}).map(([key, value]) => [
+        `SIMCTL_CHILD_${key}`,
+        value,
+      ]),
+    );
+    const result = await this.simctl(
+      [
+        "launch",
+        ...(options.terminateExisting === true ? ["--terminate-running-process"] : []),
+        udid,
+        bundleId,
+        ...launchArguments,
+      ],
+      { env: environment },
+    );
     if (result.code !== 0) throw this.simctlError("launch", result);
-    // `simctl launch` prints `<bundleId>: <pid>`.
     const match = /:\s*(\d+)\s*$/u.exec(result.stdout.trim());
     return { udid, bundleId, pid: match ? Number.parseInt(match[1]!, 10) : null };
   }
@@ -531,16 +500,17 @@ export class IosSimulatorBackend implements DeviceBackend {
 
   async screenshot(
     udid: string,
-    options: { readonly save?: boolean; readonly maxInlineBytes?: number } = {},
-  ): Promise<DeviceScreenshotResult> {
-    // Captured to a temp file either way, because `simctl io screenshot` only
-    // writes to a path. When the caller wants it kept, it is moved next to the
-    // recordings afterwards rather than captured somewhere different.
+    options: {
+      readonly save?: boolean;
+      readonly maxInlineBytes?: number;
+      readonly resolution?: "pixels" | "points";
+      readonly proof?: boolean;
+    } = {},
+  ): Promise<DeviceScreenshotCapture> {
     const directory = await mkdtemp(path.join(tmpdir(), "synara-device-"));
     const file = path.join(directory, "screenshot.png");
     try {
-      const result = await this.simctl(["io", udid, "screenshot", file]);
-      if (result.code !== 0) throw this.simctlError("screenshot", result);
+      await this.captureScreenshot(udid, file);
       const info = await stat(file);
       if (info.size > MAX_SCREENSHOT_BYTES) {
         throw new DeviceBackendError("Screenshot exceeded the maximum supported size");
@@ -548,11 +518,26 @@ export class IosSimulatorBackend implements DeviceBackend {
       const fullBytes = await readFile(file);
       const savedPath =
         options.save === true ? await this.saveScreenshotFile(udid, fullBytes) : null;
-      // Inline consumers (agent tool results) ride JSON-RPC frames with byte
-      // caps, so oversized shots are resampled rather than rejected.
+      const points =
+        options.resolution === "points" ? await this.scaleToPoints(udid, file, directory) : null;
+      if (options.resolution === "points" && points === null) {
+        throw new DeviceBackendError(
+          "Could not produce a screenshot in device-point coordinates. Describe the UI for tap points instead.",
+        );
+      }
+      const sized = points ?? fullBytes;
+      if (
+        options.resolution === "points" &&
+        options.maxInlineBytes !== undefined &&
+        sized.byteLength > options.maxInlineBytes
+      ) {
+        throw new DeviceBackendError(
+          "Point-resolution screenshot exceeds the inline image limit; use device_describe_ui for coordinates.",
+        );
+      }
       const bytes =
-        options.maxInlineBytes === undefined || fullBytes.byteLength <= options.maxInlineBytes
-          ? fullBytes
+        options.maxInlineBytes === undefined || sized.byteLength <= options.maxInlineBytes
+          ? sized
           : await this.resampleScreenshotPng(file, directory, options.maxInlineBytes);
       const dimensions = readPngDimensions(bytes);
       return {
@@ -564,6 +549,7 @@ export class IosSimulatorBackend implements DeviceBackend {
         height: dimensions?.height ?? 1,
         sizeBytes: bytes.byteLength,
         bytesBase64: bytes.toString("base64"),
+        ...(options.proof ? { proofBytesBase64: fullBytes.toString("base64") } : {}),
         capturedAt: new Date().toISOString(),
       };
     } finally {
@@ -571,12 +557,54 @@ export class IosSimulatorBackend implements DeviceBackend {
     }
   }
 
-  /**
-   * Downscale a captured PNG with `sips` until it fits `maxBytes`. Stepping the
-   * longest edge down keeps screenshots legible for models while staying well
-   * under inline transport caps; a still-oversized result fails loudly instead
-   * of silently breaking the agent's session transport.
-   */
+  /** The helper reads the framebuffer in-process (~40 ms); simctl io is ~430 ms but public API that survives a broken framebuffer path. */
+  private async captureScreenshot(udid: string, file: string): Promise<void> {
+    const session = this.helperSessions.get(udid.toLowerCase());
+    if (session?.shutdown) await session.shutdown.catch(() => undefined);
+    if (session?.client?.running && session.client.attachedDevice !== null) {
+      const viaHelper = await this.runWithHelperSession(session, async () => {
+        const helper = session.client;
+        if (!helper?.running || helper.attachedDevice === null) return false;
+        await this.helperRequest(helper, HELPER_METHODS.screenshot, { path: file });
+        return true;
+      }).catch(() => false);
+      if (viaHelper) return;
+    }
+    if (this.disposed) throw new DeviceBackendError("The iOS simulator backend is disposed");
+    const result = await this.simctl(["io", udid, "screenshot", file]);
+    if (result.code !== 0) throw this.simctlError("screenshot", result);
+  }
+
+  private async scaleToPoints(
+    udid: string,
+    sourceFile: string,
+    directory: string,
+  ): Promise<Buffer | null> {
+    const geometry =
+      this.deviceGeometry.get(udid.toLowerCase()) ?? (await this.catalogueGeometry(udid));
+    if (!geometry) return null;
+    const target = path.join(directory, "screenshot-points.png");
+    const result = await this.run(
+      "/usr/bin/sips",
+      [
+        "-z",
+        String(Math.round(geometry.pointHeight)),
+        String(Math.round(geometry.pointWidth)),
+        sourceFile,
+        "--out",
+        target,
+      ],
+      { timeoutMs: 10_000, allowNonZeroExit: true },
+    ).catch(() => null);
+    if (result === null || result.code !== 0) return null;
+    return await readFile(target).catch(() => null);
+  }
+
+  private async catalogueGeometry(udid: string): Promise<DeviceGeometry | null> {
+    const devices = await this.listDevicesUnchecked().catch(() => []);
+    return devices.find((device) => device.udid === udid)?.geometry ?? null;
+  }
+
   private async resampleScreenshotPng(
     sourceFile: string,
     directory: string,
@@ -603,11 +631,6 @@ export class IosSimulatorBackend implements DeviceBackend {
     return smallest;
   }
 
-  /**
-   * Keep a screenshot where the user will find it: the same Desktop/Downloads
-   * directory recordings go to, named the same way, so one button's output does
-   * not land somewhere different from the other's.
-   */
   private async saveScreenshotFile(udid: string, bytes: Buffer): Promise<string> {
     const devices = await this.listDevicesUnchecked();
     const deviceName = devices.find((device) => device.udid === udid)?.name ?? udid;
@@ -620,8 +643,6 @@ export class IosSimulatorBackend implements DeviceBackend {
       await writeFile(target, bytes);
       return target;
     } finally {
-      // The reservation only guards against two captures in the same
-      // millisecond choosing one name; the file on disk owns it from here.
       this.reservedRecordingPaths.delete(target);
     }
   }
@@ -661,100 +682,337 @@ export class IosSimulatorBackend implements DeviceBackend {
     }
   }
 
-  // ── Helper-backed capabilities ─────────────────────────────────────
-  //
-  // Each operation asserts only the capability it actually needs, so a symbol
-  // Apple moved in one area cannot disable the others. Screenshots and screen
-  // recordings are absent from this list on purpose: both run on public
-  // `simctl io`, so they survive even a completely broken framebuffer path.
-
-  /**
-   * Send one HID injection, rebinding the helper's input client if the first
-   * attempt was accepted but never reached the guest.
-   *
-   * The helper's HID client is bound to one boot of one simulator. When it goes
-   * stale (the app under test relaunched, the device was rebooted outside
-   * Synara, SimulatorKit dropped the connection) the injection silently
-   * vanishes. The helper now reports that instead of acking it, and a forced
-   * re-attach rebuilds the client, so the retry lands on a live one.
-   */
   private async injectInput(
     udid: string,
     method: string,
     buildParams: (helper: HelperClient) => Record<string, unknown>,
-  ): Promise<void> {
+    signal?: AbortSignal,
+    inputLaneSession?: SimulatorHelperSession,
+  ): Promise<unknown> {
+    signal?.throwIfAborted();
     await this.assertCapability("hid");
-    const helper = await this.attachedHelper(udid);
-    try {
-      await this.helperRequest(method, buildParams(helper));
-      return;
-    } catch (error) {
-      if (!isInputNotDeliveredError(error)) throw error;
-    }
-    const rebound = await this.attachedHelper(udid, { force: true });
-    await this.helperRequest(method, buildParams(rebound));
-  }
-
-  async tap(udid: string, x: number, y: number): Promise<void> {
-    await this.injectInput(udid, HELPER_METHODS.tap, (helper) => helper.normalize(x, y));
-  }
-
-  async swipe(udid: string, gesture: DeviceSwipeGesture): Promise<void> {
-    await this.injectInput(udid, HELPER_METHODS.swipe, (helper) => {
-      const start = helper.normalize(gesture.fromX, gesture.fromY);
-      const end = helper.normalize(gesture.toX, gesture.toY);
-      return {
-        startX: start.x,
-        startY: start.y,
-        endX: end.x,
-        endY: end.y,
-        durationMs: gesture.durationMs,
+    if (inputLaneSession) this.assertActiveHelperSession(inputLaneSession);
+    return await this.withAttachedHelper(udid, async (helper, session) => {
+      const inject = () => {
+        signal?.throwIfAborted();
+        return this.helperRequest(helper, method, buildParams(helper));
       };
+      try {
+        return await inject();
+      } catch (error) {
+        if (!isInputNotDeliveredError(error)) throw error;
+        // A budget refusal does not mean the now-ready transport is stale; leave it connected and let the caller retry the gesture.
+        if (/input deadline/iu.test(errorText(error))) throw error;
+        // Replaying keystrokes after a partial delivery types them twice; only a refusal that sent nothing is safe to repeat.
+        if (!/(?:^|: )nothing was sent:/iu.test(errorText(error))) {
+          throw error;
+        }
+        // dtuhidd is still coming up after a boot: the attachment is fine and keeps warming, while a re-attach would restart the wait.
+        if (/still starting/iu.test(errorText(error))) {
+          return await inject();
+        }
+      }
+      signal?.throwIfAborted();
+      await this.attachHelper(helper, session.udid, { force: true });
+      return await inject();
     });
   }
 
-  async typeText(udid: string, text: string): Promise<void> {
-    await this.injectInput(udid, HELPER_METHODS.text, () => ({ text }));
+  private async injectPaneTouch(
+    udid: string,
+    buildParams: (helper: HelperClient) => Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const session = this.helperSession(udid);
+    signal?.throwIfAborted();
+    return await this.runOnInputLane(session, async () => {
+      signal?.throwIfAborted();
+      await this.assertCapability("hid");
+      this.assertActiveHelperSession(session);
+      signal?.throwIfAborted();
+      const helper = session.client;
+      // A stream recovery can clear the attachment while this touch waits behind an earlier one; read geometry at dispatch time.
+      if (!helper?.running || helper.attachedDevice?.udid !== session.udid) {
+        return await this.injectInput(udid, HELPER_METHODS.touch, buildParams, signal, session);
+      }
+      try {
+        return await this.helperRequest(helper, HELPER_METHODS.touch, buildParams(helper));
+      } catch (error) {
+        if (
+          !isInputNotDeliveredError(error) ||
+          /input deadline/iu.test(errorText(error)) ||
+          !/(?:^|: )nothing was sent:/iu.test(errorText(error))
+        ) {
+          throw error;
+        }
+        return await this.injectInput(udid, HELPER_METHODS.touch, buildParams, signal, session);
+      }
+    });
   }
 
-  async keyEvent(udid: string, event: DeviceKeyEvent): Promise<void> {
-    // The helper takes one USB HID usage per call and tracks held modifiers
-    // itself, so a chord is sent as its modifier keys around the main key.
+  async tap(udid: string, x: number, y: number, options: DeviceTapOptions = {}): Promise<void> {
+    await this.injectInput(
+      udid,
+      HELPER_METHODS.tap,
+      (helper) => ({
+        ...helper.normalize(x, y),
+        ...(options.holdMs === undefined ? {} : { holdMs: Math.round(options.holdMs) }),
+      }),
+      options.signal,
+    );
+  }
+
+  async touch(
+    udid: string,
+    phase: DeviceTouchPhase,
+    x: number,
+    y: number,
+    options?: DeviceInputOptions,
+  ): Promise<void> {
+    const session = this.helperSession(udid);
+    if (phase !== "move") {
+      // Clear any coalesced move before down/up so a release is never followed by a stale intermediate position.
+      session.pendingTouchMove = null;
+      await this.injectPaneTouch(
+        udid,
+        (helper) => ({ phase, ...helper.normalize(x, y) }),
+        options?.signal,
+      );
+      return;
+    }
+
+    if (session.touchMoveInFlight) {
+      session.pendingTouchMove = { x, y };
+      return;
+    }
+
+    session.touchMoveInFlight = true;
+    try {
+      let next: { readonly x: number; readonly y: number } | null = { x, y };
+      while (next !== null) {
+        const current = next;
+        session.pendingTouchMove = null;
+        await this.injectPaneTouch(
+          udid,
+          (helper) => ({ phase: "move", ...helper.normalize(current.x, current.y) }),
+          options?.signal,
+        );
+        next = session.pendingTouchMove;
+      }
+    } finally {
+      session.touchMoveInFlight = false;
+    }
+  }
+
+  async swipe(
+    udid: string,
+    gesture: DeviceSwipeGesture,
+    options?: DeviceInputOptions,
+  ): Promise<void> {
+    await this.injectInput(
+      udid,
+      HELPER_METHODS.swipe,
+      (helper) => {
+        const start = helper.normalize(gesture.fromX, gesture.fromY);
+        const end = helper.normalize(gesture.toX, gesture.toY);
+        return {
+          startX: start.x,
+          startY: start.y,
+          endX: end.x,
+          endY: end.y,
+          durationMs: gesture.durationMs,
+          ...(gesture.edge === undefined ? {} : { edge: gesture.edge }),
+        };
+      },
+      options?.signal,
+    );
+  }
+
+  async typeText(
+    udid: string,
+    text: string,
+    options?: DeviceInputOptions,
+  ): Promise<DeviceTypeTextOutcome> {
+    let skipped = 0;
+    for (let start = 0; start < text.length; start += TEXT_CHUNK_LENGTH) {
+      const chunk = text.slice(start, start + TEXT_CHUNK_LENGTH);
+      const result = await this.injectInput(
+        udid,
+        HELPER_METHODS.text,
+        () => ({ text: chunk }),
+        options?.signal,
+      );
+      const chunkSkipped = (result as { skipped?: unknown } | null)?.skipped;
+      if (typeof chunkSkipped === "number") skipped += chunkSkipped;
+    }
+    return { skipped };
+  }
+
+  async setFocusedValue(udid: string, value: string, options?: DeviceInputOptions): Promise<void> {
+    options?.signal?.throwIfAborted();
+    await this.assertCapability("accessibility");
+    await this.withAttachedHelper(udid, (helper) => {
+      options?.signal?.throwIfAborted();
+      return this.helperRequest(helper, HELPER_METHODS.setFocusedValue, { value });
+    });
+  }
+
+  /** HID keystrokes go through the guest's hardware layout, so only devices whose keyboard is US English get keystrokes. */
+  async usesUsKeyboardLayout(udid: string): Promise<boolean> {
+    let cached = this.keyboardLayouts.get(udid);
+    if (!cached) {
+      cached = (async () => {
+        const keyboards = await this.simctl([
+          "spawn",
+          udid,
+          "defaults",
+          "read",
+          "-g",
+          "AppleKeyboards",
+        ]);
+        const firstKeyboard = /"?([A-Za-z]{2}[_-][A-Za-z]{2}[^",\s)]*)/u.exec(
+          keyboards.code === 0 ? keyboards.stdout : "",
+        )?.[1];
+        if (firstKeyboard !== undefined) return /^en[_-]US\b/iu.test(firstKeyboard);
+        const locale = await this.simctl(["spawn", udid, "defaults", "read", "-g", "AppleLocale"]);
+        return locale.code === 0 && /^en[_-]US\b/iu.test(locale.stdout.trim());
+      })().catch(() => false);
+      this.keyboardLayouts.set(udid, cached);
+    }
+    return await cached;
+  }
+
+  async configure(udid: string, configuration: DeviceConfiguration): Promise<void> {
+    const args = ((): readonly string[] => {
+      switch (configuration.kind) {
+        case "appearance":
+          return ["ui", udid, "appearance", configuration.appearance];
+        case "content-size":
+          return ["ui", udid, "content_size", configuration.category];
+        case "location":
+          return ["location", udid, "set", `${configuration.latitude},${configuration.longitude}`];
+        case "location-clear":
+          return ["location", udid, "clear"];
+        case "privacy":
+          return [
+            "privacy",
+            udid,
+            configuration.action,
+            configuration.service,
+            ...(configuration.bundleId === undefined ? [] : [configuration.bundleId]),
+          ];
+      }
+    })();
+    const result = await this.simctl(args);
+    if (result.code !== 0) throw this.simctlError(args[0] ?? "configure", result);
+  }
+
+  async readLogs(udid: string, query: DeviceLogQuery): Promise<DeviceLogResult> {
+    const executable = await this.executableFor(udid, query.bundleId);
+    const sinceMs = this.now() - query.sinceSeconds * 1000;
+    const [unified, consoleLines, crashes] = await Promise.all([
+      executable === null
+        ? Promise.resolve<readonly string[]>([])
+        : this.simctl(["spawn", udid, "log", ...unifiedLogArguments(executable, query)], {
+            timeoutMs: 60_000,
+          }).then((result) => {
+            if (result.code !== 0) throw this.simctlError("log show", result);
+            // `log show` prints a column header before the first entry.
+            return result.stdout.split("\n").filter((line) => /^\d{4}-\d{2}-\d{2} /u.test(line));
+          }),
+      Promise.resolve<readonly string[]>([]),
+      executable === null
+        ? Promise.resolve([])
+        : readCrashReports({
+            directory: path.join(homedir(), "Library", "Logs", "DiagnosticReports"),
+            executable,
+            udid,
+            sinceMs,
+          }),
+    ]);
+    const contains = query.contains?.toLowerCase();
+    const filter = (lines: readonly string[]) =>
+      contains === undefined
+        ? lines
+        : lines.filter((line) => line.toLowerCase().includes(contains));
+    const log = tailLines(filter(unified), query.limit);
+    const console = tailLines(filter(consoleLines), query.limit);
+    return {
+      bundleId: query.bundleId,
+      process: executable,
+      log: log.lines,
+      console: console.lines,
+      consoleUnavailableReason:
+        "Direct stdout/stderr capture is unavailable; use Logger, NSLog or os_log for simulator output.",
+      crashes,
+      omitted: log.omitted + console.omitted,
+    };
+  }
+
+  private executableFor(udid: string, bundleId: string): Promise<string | null> {
+    const key = `${udid}:${bundleId}`;
+    let cached = this.executables.get(key);
+    if (!cached) {
+      cached = this.simctl(["appinfo", udid, bundleId]).then((result) => {
+        const match = /CFBundleExecutable\s*=\s*"?([^";\n]+)"?;/u.exec(result.stdout);
+        if (result.code !== 0 && isDeviceNotBootedDetail(result.stderr)) {
+          throw this.simctlError("appinfo", result);
+        }
+        if (result.code !== 0 || !match) {
+          throw new DeviceBackendError(
+            `App ${bundleId} is not installed on this simulator, so it has no logs to read.`,
+          );
+        }
+        return match[1]!.trim();
+      });
+      cached.catch(() => this.executables.delete(key));
+      this.executables.set(key, cached);
+    }
+    return cached;
+  }
+
+  async keyEvent(udid: string, event: DeviceKeyEvent, options?: DeviceInputOptions): Promise<void> {
+    // The helper takes one USB HID usage per call and tracks held modifiers itself, so a chord is modifier keys around the main key.
+    let admissionSignal = options?.signal;
     for (const modifier of event.modifiers) {
       const usage = HID_MODIFIER_USAGES[modifier];
       if (usage === undefined) continue;
-      await this.injectInput(udid, HELPER_METHODS.key, () => ({
-        usage,
-        phase: event.direction,
-      }));
+      await this.injectInput(
+        udid,
+        HELPER_METHODS.key,
+        () => ({ usage, phase: event.direction }),
+        admissionSignal,
+      );
+      admissionSignal = undefined;
     }
-    await this.injectInput(udid, HELPER_METHODS.key, () => ({
-      usage: event.keyCode,
-      phase: event.direction,
-    }));
+    await this.injectInput(
+      udid,
+      HELPER_METHODS.key,
+      () => ({ usage: event.keyCode, phase: event.direction }),
+      admissionSignal,
+    );
   }
 
-  async pressButton(udid: string, button: DeviceHardwareButton): Promise<void> {
+  async pressButton(
+    udid: string,
+    button: DeviceHardwareButton,
+    options?: DeviceInputOptions,
+  ): Promise<void> {
     if (button === "rotate") {
-      // Rotation is a Simulator.app window command, not a HID button: there is
-      // no HID usage for it and no simctl equivalent. Simulator.app posts a
-      // Purple event through a category it compiles into its own executable,
-      // and that port is not wired on a headless boot — calling it there is a
-      // silent no-op (docs/archive/device-pane-spec.md has the full probe). Refused
-      // explicitly rather than pretending to work; the pane ships no rotate
-      // control for the same reason, and this keeps the agent tool honest.
+      // Rotation is a Simulator.app window command with no HID or simctl equivalent and silently no-ops on a headless boot.
+      // Refused explicitly (docs/archive/device-pane-spec.md).
       throw new DeviceBackendError(
         "Rotating a headless simulator is not supported; rotate the device from inside the app or use Simulator.app.",
       );
     }
-    await this.assertCapability("hid");
-    await this.injectInput(udid, HELPER_METHODS.button, () => ({ name: button }));
+    await this.injectInput(udid, HELPER_METHODS.button, () => ({ name: button }), options?.signal);
   }
 
   async describeUi(udid: string): Promise<DeviceDescribeUiResult> {
     await this.assertCapability("accessibility");
-    await this.attachedHelper(udid);
-    const result = await this.helperRequest(HELPER_METHODS.describeUi, {});
+    const result = await this.withAttachedHelper(udid, (helper) =>
+      this.helperRequest(helper, HELPER_METHODS.describeUi, {}),
+    );
     const tree = (result as { tree?: unknown } | null)?.tree;
     if (typeof tree !== "object" || tree === null) {
       throw new DeviceBackendError("Device helper returned no accessibility tree");
@@ -767,22 +1025,67 @@ export class IosSimulatorBackend implements DeviceBackend {
   }
 
   geometry(udid: string): DeviceGeometry | null {
-    return this.deviceGeometry.get(udid) ?? null;
+    return this.deviceGeometry.get(udid.toLowerCase()) ?? null;
   }
 
   async attachStream(udid: string, onFrame: DeviceFrameListener): Promise<void> {
-    // Streaming needs both halves of the pipeline: the framebuffer to read and
-    // the encoder to compress it.
     await this.assertCapability("framebuffer");
     await this.assertCapability("encoder");
-    const helper = await this.attachedHelper(udid);
-    await helper.startStream(udid, onFrame);
+    await this.withAttachedHelper(udid, async (helper, session) => {
+      session.streamingUdid = null;
+      try {
+        await helper.startStream(session.udid, onFrame);
+      } catch (error) {
+        // After an outside reboot the cached attachment is stale and stream start fails; a fresh attach fixes it.
+        if (!isStaleDescriptorError(error)) throw error;
+        await this.attachHelper(helper, session.udid, { force: true });
+        await helper.startStream(session.udid, onFrame);
+      }
+      if (!helper.running) {
+        throw new DeviceBackendError("Device helper exited while starting the stream");
+      }
+      session.streamingUdid = udid;
+    });
   }
 
   async detachStream(udid: string): Promise<void> {
-    // The helper holds one attachment, so its stream is this device's stream.
-    if (!this.helper || this.helper.attachedDevice?.udid !== udid) return;
-    await this.helper.stopStream().catch(() => undefined);
+    const session = this.helperSessions.get(udid.toLowerCase());
+    if (!session || session.shutdown !== null) return;
+    await this.runWithHelperSession(session, async () => {
+      session.streamingUdid = null;
+      await session.client?.stopStream().catch(() => undefined);
+    });
+  }
+
+  async requestKeyframe(udid: string): Promise<void> {
+    const session = this.helperSessions.get(udid.toLowerCase());
+    if (!session?.client?.running || session.streamingUdid !== udid) {
+      throw new DeviceBackendError(`No active simulator stream for ${udid}`);
+    }
+    await this.helperRequest(session.client, HELPER_METHODS.streamKeyframe, {});
+  }
+
+  onStreamInterrupted(listener: (udid: string, reason: string) => void): () => void {
+    this.streamInterruptedListeners.add(listener);
+    return () => {
+      this.streamInterruptedListeners.delete(listener);
+    };
+  }
+
+  private helperExited(
+    session: SimulatorHelperSession,
+    helper: HelperClient,
+    reason: string,
+  ): void {
+    if (this.disposed || session.client !== helper || session.streamingUdid === null) return;
+    const udid = session.streamingUdid;
+    session.streamingUdid = null;
+    this.scheduleHelperRetirement(session);
+    for (const listener of this.streamInterruptedListeners) {
+      try {
+        listener(udid, reason);
+      } catch {}
+    }
   }
 
   async dispose(): Promise<void> {
@@ -793,9 +1096,9 @@ export class IosSimulatorBackend implements DeviceBackend {
     await Promise.allSettled(this.recordingStarts.values());
     this.recordings.clear();
     this.reservedRecordingPaths.clear();
-    const helper = this.helper;
-    this.helper = null;
-    await helper?.dispose();
+    const sessions = [...this.helperSessions.values()];
+    this.helperSessions.clear();
+    await Promise.all(sessions.map((session) => this.closeHelper(session)));
   }
 
   private async startRecordingProcess(udid: string): Promise<DeviceStartRecordingResult> {
@@ -955,7 +1258,6 @@ export class IosSimulatorBackend implements DeviceBackend {
     await this.stopRecording(udid).catch(() => undefined);
   }
 
-  /** Unique path for a capture, shared by recordings (mp4) and screenshots (png). */
   private async nextCapturePath(
     deviceName: string,
     startedAt: string,
@@ -993,43 +1295,40 @@ export class IosSimulatorBackend implements DeviceBackend {
     );
   }
 
-  // ── simctl plumbing ────────────────────────────────────────────────
-
   private async simctl(
     args: readonly string[],
-    options: { readonly timeoutMs?: number } = {},
+    options: { readonly timeoutMs?: number; readonly env?: NodeJS.ProcessEnv } = {},
   ): Promise<ProcessRunResult> {
     if (this.osPlatform !== "darwin") {
       throw new DeviceBackendError("iOS simulators are only available on macOS");
     }
-    // Anything but a read can change what `list devices` reports; drop the
-    // short-lived listing cache before the command runs so the next listing
-    // sees the mutation (boot, shutdown, create, erase, ...).
-    if (args[0] !== "list") this.deviceListCache = null;
+    // Anything but a read can change what `list devices` reports, so drop the listing cache before the command runs.
+    if (!READ_ONLY_SIMCTL_COMMANDS.has(args[0] ?? "")) this.deviceListCache = null;
+    const toolchain = await this.toolchainEnv();
     return await this.run("xcrun", ["simctl", ...args], {
       timeoutMs: options.timeoutMs ?? SIMCTL_TIMEOUT_MS,
       allowNonZeroExit: true,
       outputMode: "truncate",
-      env: await this.toolchainEnv(),
+      env:
+        options.env === undefined
+          ? toolchain
+          : { ...(toolchain ?? this.processEnv), ...options.env },
     });
   }
 
   private simctlError(action: string, result: ProcessRunResult): DeviceBackendError {
     const detail = result.stderr.trim() || result.stdout.trim();
-    return new DeviceBackendError(
-      `simctl ${action} failed${detail ? `: ${detail}` : ""}`,
-      // A timeout may still be progressing on the device; a refusal will not.
-      { retryable: result.timedOut },
-    );
+    // CoreSimulator answers a shut-down device with SimError 405, which an agent reads as a broken app or missing install.
+    if (isDeviceNotBootedDetail(detail)) {
+      return new DeviceBackendError(
+        `simctl ${action} failed because the simulator is not booted. Boot it with device_boot, then retry.`,
+      );
+    }
+    return new DeviceBackendError(`simctl ${action} failed${detail ? `: ${detail}` : ""}`, {
+      retryable: result.timedOut,
+    });
   }
 
-  /**
-   * One `simctl list` serves every caller within a short window: a single
-   * manager snapshot lists twice (availability, then discovery) and agent tool
-   * calls arrive seconds apart. The window is short enough that a device the
-   * user boots from Simulator.app still shows up promptly, and any simctl
-   * mutation issued through this backend drops the cache immediately.
-   */
   private async listDevicesUnchecked(): Promise<readonly DeviceDescriptor[]> {
     if (this.osPlatform !== "darwin") return [];
     const cached = this.deviceListCache;
@@ -1066,32 +1365,17 @@ export class IosSimulatorBackend implements DeviceBackend {
     this.deviceTypes ??= readDeviceTypeCatalogue({
       run: this.run,
       env: await this.toolchainEnv(),
-      // A failed read means no pre-boot geometry, not a broken pane, so it is
-      // not remembered as a failure the way a helper build is.
     }).catch(() => new Map<string, never>());
     return await this.deviceTypes;
   }
 
-  /**
-   * The developer directory every simulator command runs against.
-   *
-   * `DEVELOPER_DIR` wins over the machine-wide selection, because that is how a
-   * beta Xcode gets targeted: pointing one process at `Xcode-beta.app` is the
-   * whole point, and `sudo xcode-select -s` would move every other build on the
-   * machine onto the beta as well. Reading only `xcode-select -p` meant a user
-   * who set the variable silently got the stable toolchain instead.
-   */
+  /** DEVELOPER_DIR wins over the machine-wide selection: that is how a beta Xcode is targeted without `xcode-select -s` moving every build. */
   private developerDirOverride(): string | null {
     const override = this.processEnv.DEVELOPER_DIR?.trim();
     return override !== undefined && override.length > 0 ? override : null;
   }
 
-  /**
-   * Environment for `simctl`, `xcodebuild` and the helper build, pinning them
-   * all to one toolchain. Without it a child process resolving `xcode-select -p`
-   * for itself could pick a different Xcode than the one availability just
-   * reported, which is how a beta run ends up half on each.
-   */
+  /** Pins simctl, xcodebuild and the helper build to one toolchain; a child resolving xcode-select itself could pick a different Xcode. */
   private async toolchainEnv(): Promise<NodeJS.ProcessEnv | undefined> {
     const developerDir = await this.xcodeSelectPath();
     return developerDir === null ? undefined : { ...this.processEnv, DEVELOPER_DIR: developerDir };
@@ -1109,12 +1393,7 @@ export class IosSimulatorBackend implements DeviceBackend {
     return await entry.developerDir;
   }
 
-  /**
-   * The machine-wide selection, re-read on a short interval rather than once
-   * per process: `sudo xcode-select -s` from the setup checklist must take
-   * effect without a restart, but `toolchainEnv()` consults this for every
-   * simctl and xcodebuild spawn, which made it the most-run subprocess.
-   */
+  /** Re-read on a short interval so `sudo xcode-select -s` takes effect without a restart; toolchainEnv() consults it on every spawn. */
   private async resolveXcodeSelectPath(): Promise<string | null> {
     const result = await this.run("xcode-select", ["-p"], {
       timeoutMs: 10_000,
@@ -1125,20 +1404,11 @@ export class IosSimulatorBackend implements DeviceBackend {
         ? result.stdout.trim()
         : null;
     if (selected !== null && !selected.includes("CommandLineTools")) return selected;
-    // The machine-wide selection is CommandLineTools (the macOS default after
-    // installing git) or absent, but a full Xcode may still be installed —
-    // beta-only machines commonly have `Xcode-beta.app` and never ran
-    // `xcode-select -s`. Discovering it here turns "run sudo xcode-select"
-    // from a setup blocker into a fallback instruction.
+    // CommandLineTools as the selection can hide a full Xcode (e.g. Xcode-beta.app), so discover it as a fallback.
     return (await this.discoverXcodeDeveloperDir()) ?? selected;
   }
 
-  /**
-   * Find a full Xcode under `/Applications` without `xcode-select`.
-   *
-   * Cached for the process lifetime: installs are rare, and this backs
-   * `toolchainEnv()`, which runs for every simctl call.
-   */
+  /** Cached for the process lifetime: installs are rare and toolchainEnv() runs for every simctl call. */
   private discoverXcodeDeveloperDir(): Promise<string | null> {
     this.xcodeDiscovery ??= (async () => {
       const entries = await this.listApplications().catch(() => [] as string[]);
@@ -1174,10 +1444,11 @@ export class IosSimulatorBackend implements DeviceBackend {
     return bundleId;
   }
 
-  // ── Helper lifecycle ───────────────────────────────────────────────
-
-  private async helperRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
-    const helper = await this.requireHelper();
+  private async helperRequest(
+    helper: HelperClient,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
     try {
       return await helper.request(method, params);
     } catch (error) {
@@ -1187,72 +1458,200 @@ export class IosSimulatorBackend implements DeviceBackend {
 
   private helperError(error: unknown): DeviceBackendError {
     const helperError = error as DeviceHelperError;
-    return new DeviceBackendError(
-      helperError?.message ?? "Device helper failed",
-      // A timeout may still be progressing on the device; a refusal will not.
-      { retryable: helperError?.code === "helper_timeout", cause: error },
-    );
+    return new DeviceBackendError(helperError?.message ?? "Device helper failed", {
+      retryable: helperError?.code === "helper_timeout",
+      cause: error,
+    });
   }
 
-  /**
-   * The helper is bound to one simulator at a time and every input and read
-   * method acts on that binding, so each call re-asserts it. `attach` is a
-   * no-op when the device is already the attached one.
-   */
-  private async attachedHelper(
+  private withAttachedHelper<A>(
+    udid: string,
+    action: (helper: HelperClient, session: SimulatorHelperSession) => Promise<A>,
+  ): Promise<A> {
+    const session = this.helperSession(udid);
+    if (session.shutdown !== null) {
+      const resume = () => this.withAttachedHelper(udid, action);
+      return session.shutdown.then(resume, resume);
+    }
+    return this.runWithHelperSession(session, async () => {
+      const helper = await this.requireHelper(session);
+      await this.attachHelper(helper, session.udid);
+      this.assertActiveHelperSession(session);
+      return await action(helper, session);
+    });
+  }
+
+  private helperSession(udid: string): SimulatorHelperSession {
+    if (this.disposed) throw new DeviceBackendError("The iOS simulator backend is disposed");
+    const key = udid.toLowerCase();
+    let session = this.helperSessions.get(key);
+    if (!session) {
+      session = {
+        udid,
+        client: null,
+        interruptCompile: null,
+        pending: null,
+        inputPending: null,
+        shutdown: null,
+        streamingUdid: null,
+        idleTimer: null,
+        pendingTouchMove: null,
+        touchMoveInFlight: false,
+      };
+      this.helperSessions.set(key, session);
+    }
+    return session;
+  }
+
+  private assertActiveHelperSession(session: SimulatorHelperSession): void {
+    if (this.disposed) throw new DeviceBackendError("The iOS simulator backend is disposed");
+    if (session.shutdown !== null)
+      throw new DeviceBackendError("The simulator helper session ended during shutdown");
+  }
+
+  /** One process per device prevents cross-device retargeting; serialize work so a rebind cannot interrupt another request's attachment. */
+  private runWithHelperSession<A>(
+    session: SimulatorHelperSession,
+    action: () => Promise<A>,
+  ): Promise<A> {
+    if (session.idleTimer !== null) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = null;
+    }
+    const result = (session.pending ?? Promise.resolve()).then(() => {
+      this.assertActiveHelperSession(session);
+      return action();
+    });
+    const settled = () => {
+      if (session.pending !== tail) return;
+      session.pending = null;
+      this.scheduleHelperRetirement(session);
+    };
+    const tail = result.then(settled, settled);
+    session.pending = tail;
+    return result;
+  }
+
+  private runOnInputLane<A>(session: SimulatorHelperSession, action: () => Promise<A>): Promise<A> {
+    if (session.idleTimer !== null) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = null;
+    }
+    const result = (session.inputPending ?? Promise.resolve()).then(() => {
+      this.assertActiveHelperSession(session);
+      return action();
+    });
+    const settled = () => {
+      if (session.inputPending !== tail) return;
+      session.inputPending = null;
+      this.scheduleHelperRetirement(session);
+    };
+    const tail = result.then(settled, settled);
+    session.inputPending = tail;
+    return result;
+  }
+
+  private scheduleHelperRetirement(session: SimulatorHelperSession): void {
+    if (
+      this.disposed ||
+      session.shutdown !== null ||
+      session.pending !== null ||
+      session.inputPending !== null ||
+      session.streamingUdid !== null ||
+      session.idleTimer !== null
+    ) {
+      return;
+    }
+    if (session.client === null) {
+      this.helperSessions.delete(session.udid.toLowerCase());
+      return;
+    }
+    const idleMs =
+      session.client.attachedDevice === null ? HELPER_UNATTACHED_IDLE_MS : HELPER_IDLE_MS;
+    session.idleTimer = setTimeout(
+      () => {
+        session.idleTimer = null;
+        void this.runWithHelperSession(session, () => this.closeHelper(session)).catch(
+          () => undefined,
+        );
+      },
+      session.client.running ? idleMs : 0,
+    );
+    session.idleTimer.unref();
+  }
+
+  private async closeHelper(session: SimulatorHelperSession): Promise<void> {
+    if (session.idleTimer !== null) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = null;
+    }
+    session.streamingUdid = null;
+    session.pendingTouchMove = null;
+    session.interruptCompile?.(
+      new DeviceBackendError(
+        this.disposed
+          ? "The iOS simulator backend is disposed"
+          : "The simulator helper session ended during shutdown",
+      ),
+    );
+    const helper = session.client;
+    try {
+      await helper?.dispose();
+    } finally {
+      if (session.client === helper) session.client = null;
+    }
+  }
+
+  private async attachHelper(
+    helper: HelperClient,
     udid: string,
     options: { readonly force?: boolean } = {},
-  ): Promise<HelperClient> {
-    const helper = await this.requireHelper();
-    const remember = () => {
-      const attachment = helper.attachedDevice;
-      if (attachment?.udid === udid) {
-        this.deviceGeometry.set(udid, {
-          pointWidth: attachment.pointWidth,
-          pointHeight: attachment.pointHeight,
-          scale: attachment.scale,
-        });
-      }
-    };
-    try {
-      await helper.attach(udid, options);
-      remember();
-    } catch (error) {
-      // A device can also be rebooted outside Synara (Simulator.app, or simctl
-      // in the agent's own shell), which no invalidation hook here can observe.
-      // A dead-descriptor failure is therefore retried once with a forced
-      // re-attach, which rebinds against the current boot.
+  ): Promise<void> {
+    const attachment = await helper.attach(udid, options).catch(async (error) => {
+      // A device can be rebooted outside Synara, which no hook observes, so a dead-descriptor failure is retried once with a forced re-attach.
       if (!isStaleDescriptorError(error)) throw this.helperError(error);
       try {
-        await helper.attach(udid, { force: true });
-        remember();
+        return await helper.attach(udid, { force: true });
       } catch (retryError) {
         throw this.helperError(retryError);
       }
-    }
-    return helper;
+    });
+    this.deviceGeometry.set(udid.toLowerCase(), {
+      pointWidth: attachment.pointWidth,
+      pointHeight: attachment.pointHeight,
+      scale: attachment.scale,
+    });
   }
 
-  private async requireHelper(): Promise<HelperClient> {
-    if (this.helper?.running) return this.helper;
-    const binaryPath = await this.compileHelperIfNeeded();
+  private async requireHelper(session: SimulatorHelperSession): Promise<HelperClient> {
+    if (session.client?.running) return session.client;
+    await this.closeHelper(session);
+    this.assertActiveHelperSession(session);
+    // The compiler is shared by all devices. Closing this session releases
+    // its queue without interrupting a build another device may still need.
+    const interrupted = Promise.withResolvers<never>();
+    session.interruptCompile = interrupted.reject;
+    let binaryPath: string;
+    try {
+      binaryPath = await Promise.race([this.compileHelperIfNeeded(), interrupted.promise]);
+    } finally {
+      session.interruptCompile = null;
+    }
+    this.assertActiveHelperSession(session);
     // The helper resolves CoreSimulator out of DEVELOPER_DIR at runtime, so it
     // has to inherit the same toolchain the binary was built against.
     const env = await this.toolchainEnv();
-    const helper = this.makeHelperClient(binaryPath, env, await this.sandboxFor([binaryPath], env));
+    const sandbox = await this.sandboxFor([binaryPath], env);
+    this.assertActiveHelperSession(session);
+    const helper: HelperClient = this.makeHelperClient(binaryPath, env, sandbox, (reason) =>
+      this.helperExited(session, helper, reason),
+    );
     helper.start();
-    this.helper = helper;
+    session.client = helper;
     return helper;
   }
 
-  /**
-   * Build the helper against the current Xcode, or reuse the cached binary.
-   *
-   * Keyed by the Xcode build number because the helper links private
-   * frameworks whose symbols move between releases: a cache hit from a previous
-   * Xcode would crash at runtime rather than fail to compile. Concurrent
-   * callers share one compilation.
-   */
+  /** Keyed by Xcode build number: the helper links private frameworks whose symbols move, so a stale cache hit would crash at runtime. */
   async compileHelperIfNeeded(): Promise<string> {
     const cached = await this.cachedHelperPath();
     if (cached) return cached;
@@ -1264,13 +1663,14 @@ export class IosSimulatorBackend implements DeviceBackend {
 
   private async compileHelper(): Promise<string> {
     const buildScript = path.join(this.helperSourceDir, "build.sh");
-    const outputDirectory = path.join(this.helperCacheRoot, await this.xcodeBuildKey());
+    const key = await this.xcodeBuildKey().catch((error: unknown) => {
+      throw this.recordHelperFailure(error instanceof Error ? error.message : String(error));
+    });
+    const outputDirectory = path.join(this.helperCacheRoot, key);
     const result = await this.run("/bin/sh", [buildScript, outputDirectory], {
       timeoutMs: 300_000,
       allowNonZeroExit: true,
       outputMode: "truncate",
-      // The helper links this toolchain's private frameworks, so it must build
-      // against the same Xcode the rest of the session talks to.
       env: await this.toolchainEnv(),
     }).catch((error: unknown) => {
       throw this.recordHelperFailure(
@@ -1292,13 +1692,12 @@ export class IosSimulatorBackend implements DeviceBackend {
       throw this.recordHelperFailure("Device helper build produced no binary");
     }
     this.helperBuildFailure = null;
+    this.helperProbe = null;
     return binaryPath;
   }
 
   private recordHelperFailure(message: string): DeviceBackendError {
-    // Remembered so `availability()` reports `helper-unavailable` instead of
-    // the pane retrying a build that will keep failing the same way.
-    this.helperBuildFailure = message;
+    this.helperBuildFailure = fitDeviceMessage(message);
     return new DeviceBackendError(message);
   }
 
@@ -1313,14 +1712,7 @@ export class IosSimulatorBackend implements DeviceBackend {
     );
   }
 
-  /**
-   * The Seatbelt-wrapped command for a helper run, or the plain one.
-   *
-   * Shared by the long-lived RPC helper and the one-shot `--probe`: preflighting
-   * unconfined while the real run is confined would let a broken profile pass
-   * the setup checklist and then hang on attach. Logs once when confinement is
-   * skipped, since a silently unconfined helper is the thing worth noticing.
-   */
+  /** Shared with `--probe`: preflighting unconfined while the real run is confined could pass setup and then hang on attach. */
   private async sandboxFor(
     argv: readonly string[],
     env: NodeJS.ProcessEnv | undefined,
@@ -1343,21 +1735,7 @@ export class IosSimulatorBackend implements DeviceBackend {
     return launch;
   }
 
-  /**
-   * Digest of the helper's sources, so a helper fix invalidates the cache.
-   *
-   * Read fresh rather than memoised: it runs once per attach, and a stale
-   * digest would reintroduce exactly the bug it exists to prevent. If the
-   * sources cannot be read the digest is omitted, which falls back to keying on
-   * the toolchain alone rather than failing the attach outright.
-   */
-  /**
-   * Digest of the helper's sources, so a helper fix invalidates the cache.
-   *
-   * Derived through the shared reader that `scripts/device-helper-smoke.ts`
-   * also uses: a second derivation here is what made the smoke run build into a
-   * directory this backend never read.
-   */
+  /** Use the shared source-revision reader that device-helper-smoke.ts uses, or the smoke run builds into a directory this backend never reads. */
   private async helperSourceRevision(): Promise<string | undefined> {
     return await readDeviceHelperSourceRevision(this.helperSourceDir, {
       listSources: readdir,
@@ -1367,25 +1745,60 @@ export class IosSimulatorBackend implements DeviceBackend {
   }
 
   private async xcodeBuildKey(): Promise<string> {
+    const env = await this.toolchainEnv();
+    const developerDir = env?.DEVELOPER_DIR;
+    const cached = this.xcodeBuildKeyCache;
+    const resolvedAtMs = Date.now();
+    if (
+      cached !== null &&
+      cached.developerDir === developerDir &&
+      resolvedAtMs - cached.resolvedAtMs < XCODE_SELECT_CACHE_MS
+    ) {
+      return await cached.key;
+    }
+    const entry = { developerDir, resolvedAtMs, key: this.resolveXcodeBuildKey(env) };
+    this.xcodeBuildKeyCache = entry;
+    try {
+      return await entry.key;
+    } catch (error) {
+      if (this.xcodeBuildKeyCache === entry) this.xcodeBuildKeyCache = null;
+      throw error;
+    }
+  }
+
+  private async resolveXcodeBuildKey(env: NodeJS.ProcessEnv | undefined): Promise<string> {
     const result = await this.run("xcodebuild", ["-version"], {
       timeoutMs: 20_000,
       allowNonZeroExit: true,
-      env: await this.toolchainEnv(),
+      env,
     }).catch(() => null);
-    // Derived by the shared helper so the smoke CLI writes the directory the
-    // server reads; deriving it here independently is what let them diverge.
+    // Derived by the shared helper so the smoke CLI writes the directory the server reads.
     const key =
       result?.code === 0
         ? deviceHelperCacheKey(result.stdout, await this.helperSourceRevision())
         : null;
+    // Not recorded as a helper failure: one slow call (Xcode updating, license prompt) would otherwise stick until restart.
     if (key === null) {
-      throw this.recordHelperFailure(
+      throw new DeviceBackendError(
         "Could not determine the Xcode version. Install Xcode and run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer",
       );
     }
     return key;
   }
 }
+
+function isDeviceNotBootedDetail(detail: string): boolean {
+  return /current state: (?:Shutdown|Shutting Down)|code=405/iu.test(detail);
+}
+
+const READ_ONLY_SIMCTL_COMMANDS = new Set([
+  "list",
+  "appinfo",
+  "spawn",
+  "location",
+  "ui",
+  "privacy",
+]);
 
 function slugDeviceName(name: string): string {
   return (
@@ -1429,16 +1842,6 @@ function waitForProcessExit(
   });
 }
 
-/**
- * Does this failure mean the helper is holding a display descriptor from a
- * previous boot? The helper reports it as a missing framebuffer surface, since
- * from its side the descriptor is valid but has nothing behind it.
- */
-/**
- * Did the helper accept an injection it could not deliver? Distinct from a
- * stale descriptor: the attachment is live enough to answer, but its HID client
- * is bound to a boot that is gone, so the fix is to rebind and retry once.
- */
 function isInputNotDeliveredError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /not delivered to the simulator/iu.test(message);
@@ -1449,7 +1852,6 @@ export function isStaleDescriptorError(error: unknown): boolean {
   return /framebuffer surface|display has no|not attached/iu.test(message);
 }
 
-/** USB HID keyboard usage codes for the modifiers the contract exposes. */
 const HID_MODIFIER_USAGES: Partial<Record<DeviceKeyModifier, number>> = {
   control: 0xe0,
   shift: 0xe1,
@@ -1457,11 +1859,6 @@ const HID_MODIFIER_USAGES: Partial<Record<DeviceKeyModifier, number>> = {
   command: 0xe3,
 };
 
-/**
- * The helper omits absent accessibility attributes rather than sending nulls,
- * and its frames are in display coordinates. Fill in the contract's shape so
- * the pane and the agent see one predictable node type.
- */
 export function normalizeUiNode(raw: unknown): DeviceUiNode {
   const node = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
   const frame =
@@ -1476,8 +1873,6 @@ export function normalizeUiNode(raw: unknown): DeviceUiNode {
     const value = node[key];
     return typeof value === "string" && value.length > 0 ? value : null;
   };
-  // Only a complete pair of finite coordinates is worth surfacing: half a point
-  // would aim taps at (0, y) instead of the control.
   const readActivationPoint = (): DeviceUiPoint | null => {
     const raw = node.activationPoint;
     if (typeof raw !== "object" || raw === null) return null;
@@ -1486,11 +1881,13 @@ export function normalizeUiNode(raw: unknown): DeviceUiNode {
     if (typeof y !== "number" || !Number.isFinite(y)) return null;
     return { x, y };
   };
+  const identifier = readText("identifier");
+  const placeholder = readText("placeholder");
   return {
-    role: typeof node.role === "string" ? node.role : "Unknown",
-    subrole: readText("subrole"),
-    label: readText("label"),
-    value: readText("value"),
+    role: typeof node.role === "string" ? node.role.slice(0, 128) : "Unknown",
+    subrole: clampText(readText("subrole"), 128),
+    label: clampText(readText("label"), UI_TEXT_MAX_LENGTH),
+    value: clampText(readText("value"), UI_TEXT_MAX_LENGTH),
     frame: {
       x: readFrameValue("x"),
       y: readFrameValue("y"),
@@ -1498,13 +1895,25 @@ export function normalizeUiNode(raw: unknown): DeviceUiNode {
       height: Math.max(0, readFrameValue("height")),
     },
     activationPoint: readActivationPoint(),
+    ...(identifier === null ? {} : { identifier: clampText(identifier, 512) }),
+    enabled: node.enabled !== false,
+    ...(node.focused === true ? { focused: true } : {}),
+    ...(node.selected === true ? { selected: true } : {}),
+    ...(placeholder === null ? {} : { placeholder: clampText(placeholder, UI_TEXT_MAX_LENGTH) }),
+    ...(node.unframed === true || typeof node.frame !== "object" ? { unframed: true } : {}),
     children: Array.isArray(node.children) ? node.children.map(normalizeUiNode) : [],
   };
 }
 
+const UI_TEXT_MAX_LENGTH = 1_024;
+
+function clampText(value: string | null, maxLength: number): string | null {
+  if (value === null || value.length <= maxLength) return value;
+  return `${value.slice(0, maxLength - 1)}…`;
+}
+
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-/** Width/height live in the IHDR chunk at a fixed offset; no decoder needed. */
 export function readPngDimensions(
   bytes: Buffer,
 ): { readonly width: number; readonly height: number } | null {

@@ -149,9 +149,7 @@ function PerformanceHarness() {
     });
     try {
       observer.observe({ type: "longtask", buffered: true });
-    } catch {
-      return;
-    }
+    } catch {}
     return () => observer.disconnect();
   }, []);
 

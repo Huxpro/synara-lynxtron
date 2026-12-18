@@ -1,9 +1,9 @@
 {
   "upstreamRef": "upstream/main",
-  "upstreamRevision": "70e93512907f943d1ce2dc31ae14bfb3abdd745b",
+  "upstreamRevision": "1a3c6de30afef5b0bf2d3b0b7ef94c051f3186e2",
   "counts": {
-    "modifiedUpstreamFiles": 98,
-    "changedLinesInUpstreamFiles": 3303,
+    "modifiedUpstreamFiles": 97,
+    "changedLinesInUpstreamFiles": 3168,
     "forkFilesInUpstreamPaths": 324
   }
 }

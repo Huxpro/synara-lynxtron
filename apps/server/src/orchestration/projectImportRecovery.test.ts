@@ -97,7 +97,6 @@ it.each(["pending", "completed"] as const)(
       const project = (await preview()).projects[0]!;
       const input = { projectKey: project.key, threadKey: project.threads[0]!.key };
       if (status === "pending") {
-        // Fail after durable message and archive commands have already been accepted.
         const complete = repository.complete;
         repository.complete = vi
           .fn(complete)
@@ -117,7 +116,6 @@ it.each(["pending", "completed"] as const)(
           threadId: original.threadId,
         }),
       );
-      // Reload the command model from SQLite, as happens when the server restarts.
       await runtime.runPromise(engine.refreshCommandReadModel());
       expect((await preview()).projects[0]!.threads[0]!.alreadyImported).toBe(false);
 
@@ -146,6 +144,80 @@ it.each(["pending", "completed"] as const)(
     }
   },
 );
+
+it("hides the native copy an import created once its history is durable", async () => {
+  const runtime = makeRuntime();
+  try {
+    const engine = await runtime.runPromise(Effect.service(OrchestrationEngineService));
+    const repository = await runtime.runPromise(makeProjectImportRepository);
+    const createdAt = "2026-09-16T00:00:00.000Z";
+    const session = {
+      id: "source-thread",
+      projectId: "source-project",
+      title: "Source conversation",
+      cwd: process.cwd(),
+      createdAt,
+      updatedAt: createdAt,
+      archived: false,
+    };
+    const sessions = [session];
+    const options = {
+      repository,
+      orchestrationEngine: engine,
+      providerService: {
+        importExternalThread: ({ threadId }: { threadId: string }) =>
+          Effect.succeed({ threadId, resumeCursor: { threadId: "source-thread-copy" } }),
+        stopRuntimeSession: () => Effect.void,
+      } as unknown as ProviderServiceShape,
+      providerAdapterRegistry: {} as ProviderAdapterRegistryShape,
+      serverSettings: {
+        getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+      } as unknown as ServerSettingsShape,
+      discover: async () => ({
+        sourceHome: "/codex",
+        projects: [{ id: "source-project", title: "Source project", roots: [process.cwd()] }],
+        sessions: [...sessions],
+      }),
+      readHistory: () =>
+        Effect.succeed({
+          nextCursor: null,
+          messages: [
+            {
+              messageId: MessageId.makeUnsafe("import:copy-ledger:message"),
+              role: "user" as const,
+              text: "Original conversation",
+              createdAt,
+              updatedAt: createdAt,
+            },
+          ],
+        }),
+    };
+    const handlers = makeProjectImportHandlers(options);
+    const project = (
+      await runtime.runPromise(handlers.listProjectImports({ providers: ["codex"] }))
+    ).projects[0]!;
+    await runtime.runPromise(
+      handlers.importProject({ projectKey: project.key, threadKey: project.threads[0]!.key }),
+    );
+    sessions.push({ ...session, id: "source-thread-copy", title: "Source conversation (fork)" });
+
+    const restarted = makeProjectImportHandlers(options);
+    const preview = await runtime.runPromise(
+      restarted.listProjectImports({ providers: ["codex"] }),
+    );
+
+    expect(
+      preview.projects.flatMap((entry) =>
+        entry.threads.map((thread) => [thread.externalId, thread.alreadyImported]),
+      ),
+    ).toEqual([["source-thread", true]]);
+    expect(await runtime.runPromise(repository.listCopies())).toEqual([
+      { provider: "codex", nativeId: "source-thread-copy" },
+    ]);
+  } finally {
+    await runtime.dispose();
+  }
+});
 
 it.each(["codex", "claudeAgent"] as const)(
   "keeps %s older pages durable and read-only across retries and restarts",
@@ -225,7 +297,6 @@ it.each(["codex", "claudeAgent"] as const)(
         runtime.runPromise(handlers.loadProjectImportHistory({ threadId, cursor: "1" })),
       ).rejects.toThrow("interrupted page boundary");
       repository.saveHistory = save;
-      // Recreate handlers and rehydrate the model, preserving only durable state.
       await runtime.runPromise(engine.refreshCommandReadModel());
       const restarted = makeProjectImportHandlers(options);
       const older = await runtime.runPromise(
@@ -237,7 +308,6 @@ it.each(["codex", "claudeAgent"] as const)(
         restarted.loadProjectImportHistory({ threadId, cursor: "2" }),
       );
       expect(oldest).toMatchObject({ nextCursor: null, messages: [{ text: "oldest" }] });
-      // Reloading an earlier cached page cannot erase a later cached page.
       expect(
         await runtime.runPromise(restarted.loadProjectImportHistory({ threadId, cursor: "1" })),
       ).toEqual(older);
@@ -276,7 +346,6 @@ it.each([
           messageId: MessageId.makeUnsafe(`import:${threadId}:${provider}:${start + index}`),
           role: "assistant" as const,
           text: `Original message ${start + index}`,
-          // Undated native records get page-local fallback dates.
           createdAt: new Date(Date.parse(createdAt) + index).toISOString(),
           updatedAt: new Date(Date.parse(createdAt) + index).toISOString(),
         }));
@@ -330,8 +399,6 @@ it.each([
         "old server interrupted",
       );
       const origin = (await runtime.runPromise(repository.find(input.threadKey)))!;
-      // The old importer committed its first 100 messages before interruption.
-      // Use the real engine so SQLite owns the receipt and projected message rows.
       for (let offset = 0; offset < persisted; offset += 100) {
         await runtime.runPromise(
           engine.dispatch({

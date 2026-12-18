@@ -19,6 +19,7 @@ import {
   providerStartOptionsFromInstance,
   resolveProviderInstance,
 } from "@synara/shared/providerInstances";
+import { expandHomePath } from "@synara/shared/synaraHome";
 import { Effect, Exit, Layer, Option, Queue, Schema, SchemaIssue } from "effect";
 
 import { ServerConfig } from "../../config.ts";
@@ -41,6 +42,9 @@ import {
   resolveProviderModelCatalogCachePath,
   writeProviderModelCatalogCache,
 } from "../providerModelCatalogCache.ts";
+import { openCodeCompatibleConfigFingerprint } from "../openCodeConfigPaths.ts";
+import { buildProviderProcessEnv } from "../providerProcessEnv.ts";
+import { OPENCODE_CLI_SPEC } from "../opencodeRuntime.ts";
 import {
   discoverSkillsCatalog,
   filterDisabledSkills,
@@ -103,6 +107,13 @@ function isolateMalformedModelDescriptors(input: {
   );
 }
 
+function withoutDiscoveryCwd<T extends { readonly cwd?: string | undefined }>(
+  input: T,
+): Omit<T, "cwd"> & { readonly cwd?: undefined } {
+  const { cwd: _cwd, ...accountScoped } = input;
+  return accountScoped;
+}
+
 const PROVIDER_DISCOVERY_OPTION_KEYS = {
   codex: ["binaryPath", "homePath", "shadowHomePath", "accountId", "environment"],
   claudeAgent: ["binaryPath", "homePath", "environment"],
@@ -121,17 +132,10 @@ const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig;
   const serverSettings = yield* ServerSettingsService;
   const providerHealth = yield* ProviderHealth;
-  // One catalog cache for every provider: adapters that spawn a CLI/ACP process
-  // per listModels call share stale-while-revalidate, single-flight, and
-  // failure-replay behaviour with adapters that reuse a running process.
-  // Snapshots persist to stateDir so a restart reopens the picker with
-  // last-known models instead of a fresh discovery wait.
   const catalogCachePath = resolveProviderModelCatalogCachePath({
     stateDir: serverConfig.stateDir,
   });
   const persistedCatalogs = yield* readProviderModelCatalogCache(catalogCachePath);
-  // Writes serialize through a queue so concurrent cache mutations can't race
-  // the atomic file write.
   const catalogWriteQueue =
     yield* Queue.unbounded<ReadonlyArray<PersistedModelCatalogEntryInput>>();
   const writeCatalogSnapshot = (entries: ReadonlyArray<PersistedModelCatalogEntryInput>) =>
@@ -143,9 +147,7 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
-  // Registered before the writer fiber: finalizers run LIFO, so at scope close
-  // the writer is interrupted first and this then drains anything still queued.
-  // The newest snapshot always reaches disk even on shutdown.
+  // Finalizers run LIFO, so the writer is interrupted first and this then drains what is still queued.
   yield* Effect.addFinalizer(() =>
     Effect.suspend(() => {
       // Queue.takeAll would block on an empty queue; takeUnsafe drains
@@ -164,8 +166,6 @@ const make = Effect.gen(function* () {
   yield* Effect.forkScoped(
     Effect.forever(
       Effect.flatMap(Queue.take(catalogWriteQueue), (first) => {
-        // Coalesce bursts: each queued item is a full snapshot, so drain to the
-        // newest before writing (e.g. several providers discovered at boot).
         let latest = first;
         for (
           let taken = Queue.takeUnsafe(catalogWriteQueue);
@@ -179,6 +179,7 @@ const make = Effect.gen(function* () {
     ),
   );
   const modelDiscoveryCache = makeProviderModelDiscoveryCache<ProviderDiscoveryError>({
+    scope: yield* Effect.scope,
     persistedCatalogs,
     onCatalogsChanged: (entries) => {
       Queue.offerUnsafe(catalogWriteQueue, entries);
@@ -248,7 +249,7 @@ const make = Effect.gen(function* () {
         ? applyProviderStartOptions(
             resolved,
             providerStartOptionsFromInstance(instance),
-            parsed.instanceId !== undefined,
+            parsed.instanceId !== undefined || instance.driver === "pi",
           )
         : resolved;
     });
@@ -270,8 +271,6 @@ const make = Effect.gen(function* () {
       const capabilities = adapter.getComposerCapabilities
         ? yield* adapter.getComposerCapabilities()
         : disabledCapabilitiesForProvider(resolved.provider);
-      // The unified Synara skills catalog backs skill discovery for every
-      // provider, including ones without native skill support.
       return {
         ...capabilities,
         supportsSkillMentions: true,
@@ -364,8 +363,6 @@ const make = Effect.gen(function* () {
       if (resolved.provider !== "claudeAgent") {
         return yield* adapter.listCommands(resolved);
       }
-      // Server-owned like the session start options, so discovery lists the
-      // same commands a new Claude session will actually have.
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.orElseSucceed(() => gateBetaOnlyProviders(DEFAULT_SERVER_SETTINGS)),
       );
@@ -455,19 +452,22 @@ const make = Effect.gen(function* () {
         };
       }
       const listModelsFromAdapter = adapter.listModels;
-      const discover = Effect.suspend(() => listModelsFromAdapter(resolved)).pipe(
-        Effect.flatMap((result) =>
-          isolateMalformedModelDescriptors({ provider: resolved.provider, result }),
-        ),
-      );
-      // OMP re-resolves file-backed modelRoles per request, so a shared fresh
-      // window would freeze role/config edits for up to 30 minutes and persist
-      // them across restarts. `omp models` is a cheap subprocess — bypass the
-      // shared cache so every picker read reflects the live catalog.
+      const discover = (input: Parameters<typeof listModelsFromAdapter>[0]) =>
+        Effect.suspend(() => listModelsFromAdapter(input)).pipe(
+          Effect.flatMap((result) =>
+            isolateMalformedModelDescriptors({ provider: resolved.provider, result }),
+          ),
+        );
       if (resolved.provider === "omp") {
-        return yield* discover;
+        return yield* discover(resolved);
       }
-      const cacheKey = providerModelDiscoveryCacheKey(resolved);
+      const discoveryInput =
+        resolved.provider === "opencode"
+          ? { ...resolved, cwd: expandHomePath(resolved.cwd ?? serverConfig.cwd) }
+          : resolved.provider === "antigravity"
+            ? withoutDiscoveryCwd(resolved)
+            : resolved;
+      const cacheKey = providerModelDiscoveryCacheKey(discoveryInput);
       const runtimeVersion =
         resolved.provider === "claudeAgent"
           ? ((yield* providerHealth.getStatuses).find(
@@ -475,9 +475,38 @@ const make = Effect.gen(function* () {
                 status.provider === "claudeAgent" && status.instanceId === resolved.instanceId,
             )?.version ?? null)
           : undefined;
+      // The CLI reads its own config file; fingerprint it so edits (e.g. renaming a model) invalidate cached catalogs across restarts.
+      const configFingerprint =
+        resolved.provider === "opencode"
+          ? yield* Effect.tryPromise(() =>
+              openCodeCompatibleConfigFingerprint({
+                homeDir: serverConfig.homeDir,
+                cwd: discoveryInput.cwd,
+                dataDirectoryName: OPENCODE_CLI_SPEC.dataDirectoryName,
+                env: buildProviderProcessEnv({
+                  driver: "opencode",
+                  instanceId: resolved.instanceId,
+                  homeDir: serverConfig.homeDir,
+                  isolationRootDir: serverConfig.stateDir,
+                  skipHomePreparation: true,
+                  ...(resolved.environment !== undefined
+                    ? { environment: resolved.environment }
+                    : {}),
+                }),
+              }),
+            ).pipe(Effect.orElseSucceed(() => null))
+          : undefined;
       return yield* modelDiscoveryCache.lookup(
-        { ...cacheKey, ...(runtimeVersion !== undefined ? { runtimeVersion } : {}) },
-        discover,
+        {
+          ...cacheKey,
+          ...(runtimeVersion !== undefined ? { runtimeVersion } : {}),
+          ...(configFingerprint !== undefined ? { configFingerprint } : {}),
+        },
+        discover(
+          discoveryInput.provider === "opencode" && !discoveryInput.serverUrl
+            ? { ...discoveryInput, localConfigRevision: configFingerprint ?? "no-local-config" }
+            : discoveryInput,
+        ),
         parsed.refresh,
       );
     });

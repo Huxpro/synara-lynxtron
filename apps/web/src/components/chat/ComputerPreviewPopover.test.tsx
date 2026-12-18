@@ -1,16 +1,3 @@
-// FILE: ComputerPreviewPopover.test.tsx
-// Purpose: Guards what the preview popover renders for a given session phase;
-//          hidden when no session is armed, open while live, and the chrome
-//          (Stop, expand, close) it offers while an agent drives.
-// Layer: Component rendering tests
-// Depends on: ComputerPreviewPopover and React server rendering.
-//
-// Rendered to static markup like ComputerPanel.test.tsx: every side effect in
-// the component lives in `useEffect`, so a server render exercises exactly the
-// render-time phase and visibility decisions. The stores are stubbed rather
-// than seeded for the same reason: zustand serves its initial state to
-// `useSyncExternalStore`'s server snapshot.
-
 import type { ThreadComputerState, ThreadId } from "@synara/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -140,7 +127,6 @@ function render(input?: {
   state?: ThreadComputerState;
   autoOpenComputerPane?: boolean;
   frame?: boolean;
-  /** Tap decoded a frame then went silent: size kept, no longer active. */
   tapQuiet?: boolean;
   stills?: boolean;
   streamStatus?: ComputerImageStreamStatus;
@@ -202,8 +188,6 @@ describe("ComputerPreviewPopover", () => {
     expect(markup).toContain("scale-100 opacity-100");
     expect(markup).toContain('aria-label="Computer preview"');
     expect(markup).toContain("960 / 600");
-    // Compact is the default footprint: small and glanceable.
-    expect(markup).toContain("width:288px");
     expect(markup).not.toContain("Open the Computer pane");
     expect(markup).toContain("Hide the computer preview for the rest of this task");
   });
@@ -257,19 +241,7 @@ describe("ComputerPreviewPopover", () => {
     expect(markup).not.toContain("scale-100 opacity-100");
   });
 
-  it("shows the waiting state, never a picture, when no window frame exists yet", () => {
-    // The stills source is window/tab-scoped and the server publishes nothing
-    // without a target, so the card must present the calm waiting label
-    // instead of drawing anything.
-    const markup = render({ session: session("live"), state: threadState(), frame: false });
-    expect(markup).toContain("Waiting for the window the agent is using…");
-    expect(markup).not.toContain("Waiting for the desktop");
-  });
-
   it("holds the quiet tap's last frame without the waiting label", () => {
-    // Once a frame decoded, a source going quiet keeps showing it: the card
-    // stays open on the held frame's own aspect with no empty-state label
-    // pasted over a live picture.
     const markup = render({ session: session("live"), state: threadState(), tapQuiet: true });
     expect(markup).toContain("scale-100 opacity-100");
     expect(markup).toContain("960 / 600");

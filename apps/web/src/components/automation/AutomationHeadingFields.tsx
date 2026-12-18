@@ -1,24 +1,16 @@
-// FILE: AutomationHeadingFields.tsx
-// Purpose: Inline-editable name/prompt heading for the automation detail page.
-// Layer: Web components (automation)
-// Exports: AutomationNameField, AutomationPromptField, AutomationSaveStatus.
-// The fields derive from the saved definition and commit on blur; a failed save rolls
-// back through the mutation's cache rollback, snapping the field to the server value.
-
 import { useEffect, useRef, useState } from "react";
 
 import { automationNameError, automationPromptError } from "~/lib/automationForm";
 import { useCommitDraft, useCommitDraftBlurHandlers } from "~/lib/automationInlineDraft";
 import { cn } from "~/lib/utils";
+import { useTranslation } from "~/i18n";
 
 const HEADING_FIELD_CLASS =
   "-mx-2 w-full rounded-md bg-transparent px-2 outline-none transition-colors hover:bg-foreground/[0.03] focus-visible:bg-foreground/[0.04] disabled:hover:bg-transparent";
 
-// Commits are trimmed before comparing to the saved value, so a whitespace-only edit
-// reverts instead of round-tripping a no-op update through the server.
+// Commits are trimmed before comparing so a whitespace-only edit reverts instead of round-tripping a no-op update.
 const trimDraft = (value: string) => value.trim();
 
-/** The detail page's heading: an input styled as the page title. Enter commits, Escape reverts. */
 export function AutomationNameField({
   value,
   onCommit,
@@ -30,6 +22,8 @@ export function AutomationNameField({
   readonly disabled?: boolean | undefined;
   readonly title?: string | undefined;
 }) {
+  const { t } = useTranslation();
+
   const draft = useCommitDraft({
     value,
     onCommit,
@@ -42,9 +36,9 @@ export function AutomationNameField({
       value={draft.draft}
       disabled={disabled}
       title={title}
-      aria-label="Automation name"
+      aria-label={t("automation:automationName")}
       aria-invalid={draft.error !== null || undefined}
-      placeholder="Automation name"
+      placeholder={t("automation:automationName")}
       onChange={(event) => draft.setDraft(event.target.value)}
       onBlur={onBlur}
       onKeyDown={(event) => {
@@ -57,13 +51,12 @@ export function AutomationNameField({
       }}
       className={cn(
         HEADING_FIELD_CLASS,
-        "py-1 font-heading text-2xl font-normal text-foreground placeholder:text-muted-foreground/50",
+        "py-1 font-heading text-2xl font-normal text-foreground placeholder:text-[var(--color-text-foreground-tertiary)]",
       )}
     />
   );
 }
 
-/** The automation prompt as an auto-growing textarea. Cmd/Ctrl+Enter commits, Escape reverts. */
 export function AutomationPromptField({
   value,
   onCommit,
@@ -75,6 +68,8 @@ export function AutomationPromptField({
   readonly disabled?: boolean | undefined;
   readonly title?: string | undefined;
 }) {
+  const { t } = useTranslation();
+
   const draft = useCommitDraft({
     value,
     onCommit,
@@ -87,9 +82,9 @@ export function AutomationPromptField({
       value={draft.draft}
       disabled={disabled}
       title={title}
-      aria-label="Automation prompt"
+      aria-label={t("automation:form_promptAriaLabel")}
       aria-invalid={draft.error !== null || undefined}
-      placeholder="What should this automation do on each run?"
+      placeholder={t("automation:whatShouldThisAutomationDoOnEachRun")}
       rows={1}
       onChange={(event) => draft.setDraft(event.target.value)}
       onBlur={onBlur}
@@ -103,17 +98,13 @@ export function AutomationPromptField({
       }}
       className={cn(
         HEADING_FIELD_CLASS,
-        "field-sizing-content resize-none whitespace-pre-wrap py-1.5 text-[0.9375rem] leading-relaxed text-muted-foreground placeholder:text-muted-foreground/50 focus-visible:text-foreground",
+        "field-sizing-content resize-none whitespace-pre-wrap py-1.5 text-[0.9375rem] leading-relaxed text-muted-foreground placeholder:text-[var(--color-text-foreground-tertiary)] focus-visible:text-foreground",
       )}
     />
   );
 }
 
-/**
- * Shared save feedback for the heading fields: "Saving…" while an update is in flight and a
- * short-lived "Saved" only on a success transition — a failed save rolls the fields back and
- * toasts instead, so it must not flash "Saved".
- */
+/** A failed save rolls the fields back and toasts, so Saved shows only on a success transition. */
 export function AutomationSaveStatus({
   saving,
   failed,
@@ -121,6 +112,8 @@ export function AutomationSaveStatus({
   readonly saving: boolean;
   readonly failed: boolean;
 }) {
+  const { t } = useTranslation();
+
   const [showSaved, setShowSaved] = useState(false);
   const wasSaving = useRef(saving);
   useEffect(() => {
@@ -132,8 +125,11 @@ export function AutomationSaveStatus({
     return () => clearTimeout(timer);
   }, [saving, failed]);
   return (
-    <p aria-live="polite" className="h-4 text-ui leading-snug text-muted-foreground/70">
-      {saving ? "Saving…" : showSaved ? "Saved" : ""}
+    <p
+      aria-live="polite"
+      className="h-4 text-ui leading-snug text-[var(--color-text-foreground-tertiary)]"
+    >
+      {saving ? t("common:saving") : showSaved ? t("workspace:saved") : ""}
     </p>
   );
 }

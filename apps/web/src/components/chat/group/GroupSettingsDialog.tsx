@@ -1,9 +1,3 @@
-// FILE: GroupSettingsDialog.tsx
-// Purpose: Two-pane group settings dialog (General / Memory / Environment / Plugins)
-//          used both for group onboarding and for editing a configured group.
-// Layer: Group settings dialog
-// Exports: GroupSettingsDialog
-
 import type { ModelSelection, ProjectAgentOverview, ProjectId } from "@synara/contracts";
 import { useEffect, useRef, useState, type ComponentType } from "react";
 
@@ -33,7 +27,7 @@ import { useProjectInstructionsAutosave } from "~/components/chat/environment/En
 import { useProjectInstructionsSource } from "~/components/chat/project/useProjectInstructionsSource";
 import { useProjectAgent } from "~/components/chat/project/useProjectAgent";
 import { useProjectAgentSummariesStore } from "~/components/chat/project/useProjectAgentSummaries";
-import { toDisplayName } from "~/components/profile/profileFormatting";
+import { toDisplayName } from "@synara/profile-ui/formatting";
 import { useProfileName } from "~/components/profile/useProfileName";
 import { isDefaultGroupCoordinatorName } from "~/lib/groupCoordinatorName";
 import { cn, newCommandId } from "~/lib/utils";
@@ -60,6 +54,7 @@ import {
   buildGroupSettingsBaseline,
   isGroupOnboardingDiscardable,
   groupSettingsDirtySections,
+  rebaseGroupSettingsBaseline,
   resolveSaveAttemptRequestId,
   saveAttemptFingerprint,
   saveGroupSettings,
@@ -67,6 +62,7 @@ import {
   type GroupSettingsDraft,
   type GroupSettingsSection,
 } from "./groupSettingsDialog.logic";
+import { useTranslation } from "~/i18n";
 
 const GROUP_SETTINGS_SECTION_ICONS: Record<
   GroupSettingsSection,
@@ -87,12 +83,12 @@ export function GroupSettingsDialog(props: {
   readonly defaultModelSelection: ModelSelection | null;
   readonly initialSection?: GroupSettingsSection | undefined;
   readonly importedInstructions?: string | undefined;
-  // Only set when this dialog opening also created the group — discard is
-  // "undo create", never an offer for a group that already existed.
   readonly allowDiscard?: boolean | undefined;
   readonly onOpenChange: (open: boolean) => void;
   readonly onSaved?: ((overview: ProjectAgentOverview) => void) | undefined;
 }) {
+  const { t } = useTranslation();
+
   const agent = useProjectAgent({ projectId: props.projectId, enabled: props.open });
   const homeDir = useWorkspacePathsStore((store) => store.homeDir);
   const renameProjectLocally = useStore((store) => store.renameProjectLocally);
@@ -119,8 +115,6 @@ export function GroupSettingsDialog(props: {
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const [discardError, setDiscardError] = useState<string | null>(null);
   const [discarding, setDiscarding] = useState(false);
-  // The most recent failed save attempt; a retry reuses its requestId only while
-  // the payload fingerprint matches so server receipts dedupe the replay.
   const failedAttemptRef = useRef<{ requestId: string; fingerprint: string } | null>(null);
   const openRef = useRef(false);
   const seededNameRef = useRef(props.projectName);
@@ -155,8 +149,10 @@ export function GroupSettingsDialog(props: {
     setDraft(base.draft);
   }, [agent.overview, config, draft, props.defaultModelSelection, props.open, props.projectName]);
 
-  // The project can be renamed while the dialog is open; re-seed the name into
-  // baseline, and into the draft too when the user has not edited it.
+  useEffect(() => {
+    setBaseline((current) => (current ? rebaseGroupSettingsBaseline(current, config) : current));
+  }, [config]);
+
   useEffect(() => {
     if (!props.open || seededNameRef.current === props.projectName) return;
     const previousName = seededNameRef.current;
@@ -171,9 +167,6 @@ export function GroupSettingsDialog(props: {
     );
   }, [props.open, props.projectName]);
 
-  // A failed save's error describes the payload that produced it; once the
-  // draft changes the footer error is stale — clear it instead of leaving a
-  // failure pinned under the corrected field while Save re-enables.
   useEffect(() => {
     setSaveError(null);
   }, [draft]);
@@ -186,7 +179,7 @@ export function GroupSettingsDialog(props: {
     if (!draft || !baseline || saving) return;
     const api = readNativeApi();
     if (!api?.projectAgent) {
-      setSaveError("Project coordinator is unavailable.");
+      setSaveError(t("workspace:projectCoordinatorIsUnavailable"));
       return;
     }
     setSaving(true);
@@ -214,9 +207,6 @@ export function GroupSettingsDialog(props: {
       mode: props.mode,
       draft,
       baseline,
-      // Edit mode always carries the optimistic-lock token: the baseline config
-      // revision when the dialog loaded it, else the summaries store's latest —
-      // the dialog can open before the panel (and its overview) ever mounted.
       expectedRevision:
         props.mode === "edit"
           ? (baseline.config?.revision ??
@@ -237,8 +227,6 @@ export function GroupSettingsDialog(props: {
           title,
         });
         renameProjectLocally(props.projectId, title);
-        // A coordinator thread still titled with the previous default name
-        // follows the rename; a thread the user renamed keeps its own title.
         const coordinatorThreadId = useProjectAgentSummariesStore
           .getState()
           .summariesByProjectId.get(props.projectId)?.coordinatorThreadId;
@@ -263,8 +251,7 @@ export function GroupSettingsDialog(props: {
         }
       },
       configure: (payload) => api.projectAgent.configure(payload),
-    });
-    setSaving(false);
+    }).finally(() => setSaving(false));
     if (!result.ok) {
       failedAttemptRef.current = { requestId, fingerprint };
       setSaveError(result.error);
@@ -277,9 +264,6 @@ export function GroupSettingsDialog(props: {
     props.onOpenChange(false);
   };
 
-  // Cancelled onboarding otherwise leaves a half-created group in the sidebar
-  // as "Set up coordinator". When nothing was ever added to it (no threads,
-  // no user files, no linked repos), offer to discard the group outright.
   const requestClose = () => {
     if (props.mode !== "onboarding" || props.allowDiscard !== true) {
       props.onOpenChange(false);
@@ -306,7 +290,6 @@ export function GroupSettingsDialog(props: {
           });
         }
       } catch {
-        // A failed probe keeps the group — discarding must never be guessed.
         empty = false;
       }
       if (empty) {
@@ -327,22 +310,21 @@ export function GroupSettingsDialog(props: {
     });
     setDiscarding(false);
     if (result === null) {
-      setDiscardError("Could not delete this hub. Try again from the hub's settings.");
+      setDiscardError(t("settings:couldNotDeleteThisHubTryAgainFromThe"));
       return;
     }
     setDiscardConfirmOpen(false);
     props.onOpenChange(false);
   };
 
-  const title = props.mode === "onboarding" ? "Set up your hub" : props.projectName;
+  const title = props.mode === "onboarding" ? t("settings:setUpYourHub") : props.projectName;
 
   return (
     <>
       <Dialog
         open={props.open}
         onOpenChange={(open) => {
-          // A close mid-save would drop the in-flight optimistic-lock write and
-          // leave the draft unrecoverable; only Escape/backdrop while idle counts.
+          // Ignore close while saving: it would drop the in-flight optimistic-lock write and leave the draft unrecoverable.
           if (!open && saving) return;
           if (!open) {
             requestClose();
@@ -356,13 +338,13 @@ export function GroupSettingsDialog(props: {
             <DialogTitle>{title}</DialogTitle>
             <DialogDescription>
               {props.mode === "onboarding"
-                ? "Choose how the coordinator works with this hub."
-                : "Coordinator settings for this hub."}
+                ? t("settings:chooseHowTheCoordinatorWorksWithThisHub")
+                : t("settings:coordinatorSettingsForThisHub")}
             </DialogDescription>
           </DialogHeader>
           <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
             <nav
-              aria-label="Hub settings sections"
+              aria-label={t("settings:hubSettingsSections")}
               className="shrink-0 overflow-x-auto border-b border-[color:var(--color-border-light)] px-1.5 py-2 sm:w-[220px] sm:overflow-x-visible sm:overflow-y-auto sm:border-b-0 sm:border-r"
             >
               <ul className={cn("flex flex-row sm:flex-col", SETTINGS_SIDEBAR_LIST_GAP_CLASS_NAME)}>
@@ -391,7 +373,7 @@ export function GroupSettingsDialog(props: {
                         </span>
                         {dirtySections.has(id) ? (
                           <span
-                            aria-label="Unsaved changes"
+                            aria-label={t("workspace:unsavedChanges")}
                             className="ms-auto size-1.5 rounded-full bg-muted-foreground/60"
                           />
                         ) : null}
@@ -409,7 +391,7 @@ export function GroupSettingsDialog(props: {
                       {agent.error}
                     </p>
                   ) : (
-                    <Spinner aria-label="Loading hub settings" className="size-4" />
+                    <Spinner aria-label={t("settings:loadingHubSettings")} className="size-4" />
                   )}
                 </div>
               ) : section === "general" ? (
@@ -462,14 +444,14 @@ export function GroupSettingsDialog(props: {
               </p>
             ) : null}
             <Button type="button" variant="ghost" disabled={saving} onClick={() => requestClose()}>
-              Cancel
+              {t("common:form_cancel")}
             </Button>
             <Button
               type="button"
               disabled={saving || draft === null || (props.mode === "edit" && !dirty)}
               onClick={() => void handleSave()}
             >
-              {props.mode === "onboarding" ? "Create hub" : "Save"}
+              {props.mode === "onboarding" ? t("workspace:createHub") : t("computer:form_save")}
             </Button>
           </DialogFooter>
         </DialogPopup>
@@ -482,10 +464,10 @@ export function GroupSettingsDialog(props: {
       >
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>Discard this hub?</AlertDialogTitle>
+            <AlertDialogTitle>{t("settings:discardThisHub")}</AlertDialogTitle>
             <AlertDialogDescription>
-              "{props.projectName}" has no threads, files, or linked repositories yet. Deleting it
-              removes the hub entirely — or keep it and finish setup later.
+              "{props.projectName}
+              {t("settings:hasNoThreadsFilesOrLinkedRepositoriesYetDeleting")}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {discardError ? (
@@ -500,14 +482,12 @@ export function GroupSettingsDialog(props: {
                   variant="outline"
                   size="sm"
                   onClick={() => {
-                    // Keeping the group also ends onboarding — closing only
-                    // this confirm leaves the setup dialog open to re-prompt.
                     props.onOpenChange(false);
                   }}
                 />
               }
             >
-              Keep hub
+              {t("settings:keepHub")}
             </AlertDialogClose>
             <Button
               size="sm"
@@ -515,7 +495,7 @@ export function GroupSettingsDialog(props: {
               disabled={discarding}
               onClick={() => void confirmDiscard()}
             >
-              Discard hub
+              {t("settings:discardHub")}
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>

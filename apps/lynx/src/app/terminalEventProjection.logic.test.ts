@@ -158,7 +158,7 @@ describe("Native terminal event projection", () => {
   it("keeps DECSTBM scrolling inside alternate-screen margins", () => {
     const projector = createTerminalTextProjector({ columns: 40, rows: 5 });
     projector.write(
-      "primary\u001b[?1049hheader\r\none\r\ntwo\r\nthree\r\nfooter" + "\u001b[2;4r\u001b[4;1H\nnew",
+      "primary\u001b[?1049hheader\r\none\r\ntwo\r\nthree\r\nfooter\u001b[2;4r\u001b[4;1H\nnew",
     );
     expect(projector.toString()).toBe("header\ntwo\nthree\nnew\nfooter");
 

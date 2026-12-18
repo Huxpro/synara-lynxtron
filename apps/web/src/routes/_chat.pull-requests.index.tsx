@@ -1,9 +1,3 @@
-// FILE: _chat.pull-requests.index.tsx
-// Purpose: The Inbox route (`/pull-requests`, kept so links and persisted nav state survive):
-//          validates the URL, owns the route shell and header, and hands the page body to
-//          GitHubInbox. The shell is a flex row: the Ask side chat docks beside the inset.
-// Layer: Route
-
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 
 import {
@@ -22,6 +16,7 @@ import {
 } from "~/components/githubInbox/githubInbox.logic";
 import { RouteInsetSurface } from "~/components/RouteInsetSurface";
 import { RouteSurfaceHeader } from "~/components/RouteSurface";
+import { WorkspaceSurfaceComputerPicker } from "~/components/hosts/ComputerPicker";
 import { useGitHubInboxSidechat } from "~/components/githubInbox/useGitHubInboxSidechat";
 import { cn } from "~/lib/utils";
 
@@ -50,15 +45,13 @@ function GitHubInboxRouteView() {
             CHAT_BACKGROUND_CLASS_NAME,
           )}
         >
-          {/* Like Settings: the title lives at the top of the list column, so this strip only
-              holds the sidebar toggle (shown while the sidebar is collapsed) and stays a drag
-              region. */}
           <RouteSurfaceHeader
             divider={false}
             className="app-top-bar shrink-0"
-            // Keeps the shell band's height even though the strip holds only the toggle.
             rowClassName="h-[var(--app-top-strip-height)]"
-          />
+          >
+            <WorkspaceSurfaceComputerPicker path="/pull-requests" />
+          </RouteSurfaceHeader>
           <GitHubInbox
             search={search}
             onSearchChange={updateSearch}

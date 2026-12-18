@@ -1,6 +1,6 @@
 import type { ReactNode } from "@lynx-js/react";
 
-import { SynaraLogo } from "~/components/SynaraLogo";
+import { SynaraLogo } from "@synara/profile-ui/logo";
 import "./chat-empty-state-hero-elements.css";
 
 interface ChildrenProps {

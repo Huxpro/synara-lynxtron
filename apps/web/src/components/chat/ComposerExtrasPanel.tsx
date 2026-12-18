@@ -1,11 +1,3 @@
-// FILE: ComposerExtrasPanel.tsx
-// Purpose: Composer `+` panel — one flat "Add" list (files, frontmost app window, goal, and the
-//   plan / debug / fast toggles) rendered with the shared command-menu panel chrome above the
-//   composer. The window row captures the frontmost app directly; its trailing arrow (or
-//   ArrowRight) opens the full window list as a second view.
-// Layer: Chat composer presentation
-// Depends on: ComposerMenuPanel chrome, the AppSnap window picker hook, caller-owned composer state.
-
 import type {
   DesktopAppSnapWindowEntry,
   ProviderInteractionMode,
@@ -32,6 +24,7 @@ import {
   type ComposerMenuPanelRow,
 } from "./ComposerMenuPanel";
 import { useAppSnapWindows } from "./useAppSnapWindows";
+import { t, useTranslation } from "~/i18n";
 
 /** Marks the `+` trigger so the panel's outside-press close does not fight the trigger's toggle. */
 export const COMPOSER_EXTRAS_TRIGGER_ATTRIBUTE = "data-composer-extras-trigger";
@@ -47,7 +40,7 @@ const ROW_FAST = "extras:fast";
 const ROW_BACK = "extras:back";
 const WINDOW_ROW_PREFIX = "extras:window:";
 
-const CHECK = <CheckIcon className="size-3.5 text-foreground/70" />;
+const CHECK = <CheckIcon className="size-3.5 text-muted-foreground" />;
 
 function toggleSecondary(label: string, enabled: boolean): string {
   return `Turn ${label} ${enabled ? "off" : "on"}`;
@@ -69,26 +62,24 @@ export function ComposerExtrasPanel(props: {
   onAddAttachments: (files: File[]) => void;
   onToggleFastMode: () => void;
   onInteractionModeChange: (mode: ProviderInteractionMode) => void;
-  /** Turns the draft into a `/goal` command so the goal chip flow is the same as typing it. */
   onInsertGoal: () => void;
   onClose: () => void;
   panelId: string;
 }) {
+  const { t } = useTranslation();
+
   const inputId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [view, setView] = useState<"root" | "windows">("root");
   const [activeRowId, setActiveRowId] = useState<string | null>(ROW_FILES);
 
-  // Listed while the panel is open (not only in the window view) so the root row can
-  // name the frontmost app and capture it in one click.
   const appSnap = useAppSnapWindows({
     open: true,
     ...(props.threadId === undefined ? {} : { threadId: props.threadId }),
   });
   const firstWindow = appSnap.windows?.[0] ?? null;
-  // An app can place untitled auxiliary windows above its document. Stay within
-  // the first app's public identity; without it, do not guess from the app name.
+  // An app can put untitled auxiliary windows above its document; match by the first app's bundle id, never by app name.
   const frontmostWindow =
     (firstWindow?.bundleIdentifier
       ? appSnap.windows?.find(
@@ -110,9 +101,13 @@ export function ComposerExtrasPanel(props: {
       ? [
           {
             id: "windows",
-            label: "Attach window",
+            label: t("chat:attachWindow"),
             rows: [
-              { id: ROW_BACK, icon: <ArrowLeftIcon className={GLYPH} />, title: "Back" },
+              {
+                id: ROW_BACK,
+                icon: <ArrowLeftIcon className={GLYPH} />,
+                title: t("common:app_back"),
+              },
               ...appSnapWindowRows(appSnap),
             ],
           },
@@ -120,12 +115,12 @@ export function ComposerExtrasPanel(props: {
       : [
           {
             id: "add",
-            label: "Add",
+            label: t("workspace:models_add"),
             rows: [
               {
                 id: ROW_FILES,
                 icon: <PaperclipIcon className={GLYPH} />,
-                title: "Files and folders",
+                title: t("chat:filesAndFolders"),
               },
               ...(appSnap.available
                 ? [
@@ -133,15 +128,17 @@ export function ComposerExtrasPanel(props: {
                       ? {
                           id: ROW_WINDOW,
                           icon: windowGlyph(frontmostWindow),
-                          title: `Attach ${frontmostWindow.appName?.trim() || "window"}`,
+                          title: t("chat:attach", {
+                            value0: frontmostWindow.appName?.trim() || t("chat:window"),
+                          }),
                           disabled: appSnap.busy,
                           trailing: (
                             <button
                               type="button"
-                              aria-label="Choose another window"
+                              aria-label={t("chat:chooseAnotherWindow")}
                               className={cn(
-                                "-mr-1 flex size-5 items-center justify-center rounded-md text-muted-foreground/60 transition-colors",
-                                "hover:bg-[var(--color-background-button-secondary)] hover:text-foreground/80",
+                                "-mr-1 flex size-5 items-center justify-center rounded-md text-[var(--color-text-foreground-tertiary)] transition-colors",
+                                "hover:bg-[var(--color-background-button-secondary)] hover:text-muted-foreground",
                               )}
                               onClick={(event) => {
                                 event.stopPropagation();
@@ -155,7 +152,7 @@ export function ComposerExtrasPanel(props: {
                       : {
                           id: ROW_WINDOW,
                           icon: <WindowIcon className={GLYPH} />,
-                          title: "Attach window",
+                          title: t("chat:attachWindow"),
                           secondary: "Capture an open app window",
                           trailing: <ChevronRightIcon className="size-3.5" />,
                         },
@@ -164,20 +161,20 @@ export function ComposerExtrasPanel(props: {
               {
                 id: ROW_GOAL,
                 icon: <GoalIcon className={GLYPH} />,
-                title: "Goal",
+                title: t("chat:goal"),
                 secondary: "Set a goal to keep pursuing",
               },
               {
                 id: ROW_PLAN,
                 icon: <ListTodoIcon className={GLYPH} />,
-                title: "Plan mode",
+                title: t("chat:composerExtras_planMode"),
                 secondary: toggleSecondary("plan mode", props.interactionMode === "plan"),
                 trailing: props.interactionMode === "plan" ? CHECK : null,
               },
               {
                 id: ROW_DEBUG,
                 icon: <BugIcon className={GLYPH} />,
-                title: "Debug mode",
+                title: t("chat:debugMode2"),
                 secondary: toggleSecondary("debug mode", props.interactionMode === "debug"),
                 trailing: props.interactionMode === "debug" ? CHECK : null,
               },
@@ -186,7 +183,7 @@ export function ComposerExtrasPanel(props: {
                     {
                       id: ROW_FAST,
                       icon: <FastModeIcon className={GLYPH} />,
-                      title: "Fast mode",
+                      title: t("chat:sessionStatus_fastMode"),
                       secondary: toggleSecondary("fast mode", props.fastModeEnabled),
                       trailing: props.fastModeEnabled ? CHECK : null,
                     },
@@ -199,7 +196,6 @@ export function ComposerExtrasPanel(props: {
   const selectableRowIds = groups.flatMap((group) =>
     group.rows.filter((row) => !row.disabled).map((row) => row.id),
   );
-  // Keep the highlight on a row that still exists after navigating between views.
   const highlightedRowId =
     activeRowId && selectableRowIds.includes(activeRowId)
       ? activeRowId
@@ -248,9 +244,7 @@ export function ComposerExtrasPanel(props: {
     }
   };
 
-  // The composer editor keeps focus while the panel is open so the user can keep typing;
-  // the panel therefore claims only its own navigation keys, in capture phase, so Enter
-  // cannot reach the composer form and send the draft.
+  // The composer keeps focus so typing continues; the panel claims only its navigation keys in capture phase so Enter cannot send the draft.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -340,6 +334,7 @@ export function ComposerExtrasPanel(props: {
       <input
         id={inputId}
         ref={fileInputRef}
+        aria-label={t("chat:filesAndFolders")}
         data-testid="composer-file-input"
         type="file"
         multiple
@@ -361,13 +356,13 @@ function appSnapWindowRows(appSnap: ReturnType<typeof useAppSnapWindows>): Compo
     return [{ id: "extras:window-status", title: appSnap.unavailableMessage, disabled: true }];
   }
   if (appSnap.windows === null) {
-    return [{ id: "extras:window-status", title: "Loading windows…", disabled: true }];
+    return [{ id: "extras:window-status", title: t("chat:loadingWindows"), disabled: true }];
   }
   if (appSnap.windows.length === 0) {
     return [
       {
         id: "extras:window-status",
-        title: "No other app windows are visible.",
+        title: t("chat:noOtherAppWindowsAreVisible"),
         disabled: true,
       },
     ];
@@ -376,7 +371,7 @@ function appSnapWindowRows(appSnap: ReturnType<typeof useAppSnapWindows>): Compo
   return appSnap.windows.map((entry) => ({
     id: `${WINDOW_ROW_PREFIX}${entry.windowId}`,
     icon: windowGlyph(entry),
-    title: entry.appName?.trim() || "Captured app",
+    title: entry.appName?.trim() || t("chat:capturedApp"),
     secondary: entry.windowTitle?.trim() || null,
     disabled: appSnap.busy,
   }));

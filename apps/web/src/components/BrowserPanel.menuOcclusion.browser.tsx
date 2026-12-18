@@ -23,6 +23,7 @@ import {
   MenuSubTrigger,
   MenuTrigger,
 } from "./ui/menu";
+import { SidebarProvider } from "./ui/sidebar";
 
 const api = vi.hoisted(() => ({
   browser: {
@@ -42,8 +43,6 @@ vi.mock("../nativeApi", () => ({ readNativeApi: () => api, ensureNativeApi: () =
 
 const SYNTHETIC_WEBVIEW_TAG = "synthetic-browser-webview";
 
-// A positive webContents id gives the attach path a real lease to hold, so the
-// no-detach assertions below can actually catch a stale Electron lease.
 class SyntheticBrowserWebview extends HTMLElement {
   getWebContentsId(): number {
     return 4242;
@@ -88,7 +87,7 @@ function lastBounds() {
 
 function DockFixture({ onAdd }: { onAdd: (kind: string) => void }) {
   return (
-    <div className="flex h-screen w-screen">
+    <SidebarProvider className="h-screen w-screen">
       <button className="flex-1" type="button">
         Outside menu
       </button>
@@ -123,7 +122,7 @@ function DockFixture({ onAdd }: { onAdd: (kind: string) => void }) {
           <BrowserPanel mode="sidebar" threadId={threadId} onClosePanel={() => {}} />
         )}
       />
-    </div>
+    </SidebarProvider>
   );
 }
 

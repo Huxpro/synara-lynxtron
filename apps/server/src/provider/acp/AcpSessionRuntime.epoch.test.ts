@@ -1,22 +1,14 @@
-// FILE: AcpSessionRuntime.epoch.test.ts
-// Purpose: Regression test for atomic session/update capture during the setSessionEpoch transition window.
-// Layer: Provider ACP runtime tests
-
 import * as OfficialAcp from "@agentclientprotocol/sdk";
 import { Deferred, Effect, Fiber, Layer, Option, Queue, Sink, Stream } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
 import { describe, expect, it } from "vitest";
 
+import type { AcpParsedSessionEvent } from "./AcpRuntimeModel.ts";
 import { AcpSessionRuntime } from "./AcpSessionRuntime.ts";
 
 const FINAL_SESSION_ID = "session-epoch-final";
 const PENDING_EVENT_CAPACITY = 2_048;
 
-/**
- * Bridges an in-memory OfficialAcp.agent() to the runtime through a fake
- * ChildProcessSpawner: the "child" stdin/stdout are Queue-bridged to the
- * agent's ReadableStream/WritableStream transport.
- */
 function makeInMemoryAgentSpawner() {
   const clientToAgent = Effect.runSync(Queue.unbounded<Uint8Array>());
   const agentToClient = Effect.runSync(Queue.unbounded<Uint8Array>());
@@ -82,7 +74,6 @@ function makeInMemoryAgentSpawner() {
   };
 }
 
-/** Settles the in-memory transport and the client's session/update dispatch chain. */
 async function flushTransport(rounds = 20): Promise<void> {
   for (let i = 0; i < rounds; i++) {
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -109,15 +100,10 @@ describe("AcpSessionRuntime session epoch transition", () => {
     const program = Effect.gen(function* () {
       const runtime = yield* AcpSessionRuntime;
 
-      // Start the runtime in a fiber; it will block inside the transition window.
       const startFiber = yield* runtime.start().pipe(Effect.forkChild);
 
-      // Wait until setSessionEpoch has captured the pending buffer but has
-      // not yet installed the final epoch.
       yield* Deferred.await(transitionReached);
 
-      // Deliver a session/update for the final session id inside the window
-      // and let it settle into the pending buffer.
       yield* Effect.promise(() =>
         getAgentConnection().client.notify(OfficialAcp.methods.client.session.update, {
           sessionId: FINAL_SESSION_ID,
@@ -131,12 +117,10 @@ describe("AcpSessionRuntime session epoch transition", () => {
       );
       yield* Effect.promise(() => flushTransport());
 
-      // Resume the transition and join the start fiber.
       yield* Deferred.succeed(transitionPause, undefined);
       const started = yield* Fiber.join(startFiber);
       expect(started.sessionId).toBe(FINAL_SESSION_ID);
 
-      // Let any in-flight handler dispatch settle before asserting.
       yield* Effect.promise(() => flushTransport());
 
       const commands = yield* runtime.getAvailableCommands;
@@ -148,7 +132,6 @@ describe("AcpSessionRuntime session epoch transition", () => {
       expect(Option.isSome(epoch.activeSessionId)).toBe(true);
       expect(Option.getOrThrow(epoch.activeSessionId)).toBe(FINAL_SESSION_ID);
 
-      // No pending state may remain after the transition.
       const pending = yield* runtime.getPendingSessionNotificationCount();
       expect(pending).toBe(0);
     }).pipe(Effect.provide(runtimeLayer), Effect.scoped);
@@ -215,3 +198,67 @@ describe("AcpSessionRuntime session epoch transition", () => {
     await Effect.runPromise(program);
   }, 30_000);
 });
+
+it("separates concurrent owner streams without message IDs and completes each segment", async () => {
+  const { spawnerLayer, getAgentConnection } = makeInMemoryAgentSpawner();
+  const layer = AcpSessionRuntime.layer({
+    spawn: { command: "in-memory-acp-agent", args: [] },
+    cwd: process.cwd(),
+    clientInfo: { name: "owner-test", version: "0.0.0" },
+    authPolicy: "on-demand",
+    assistantItemScope: (meta) => (typeof meta?.owner === "string" ? meta.owner : undefined),
+    teardownProcessTree: async () => ({ escalated: false, signalErrors: [] }),
+  }).pipe(Layer.provide(spawnerLayer));
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const runtime = yield* AcpSessionRuntime;
+      yield* runtime.start();
+      const events: AcpParsedSessionEvent[] = [];
+      yield* runtime.getEvents().pipe(
+        Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+        Effect.forkChild,
+      );
+      for (const [owner, text] of [
+        ["first", "One"],
+        ["second", "Two"],
+        ["first", "Three"],
+      ]) {
+        yield* Effect.promise(() =>
+          getAgentConnection().client.notify(OfficialAcp.methods.client.session.update, {
+            sessionId: FINAL_SESSION_ID,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text },
+              _meta: { owner },
+            },
+          }),
+        );
+        yield* Effect.promise(() => flushTransport());
+      }
+      yield* Effect.promise(() =>
+        getAgentConnection().client.notify(OfficialAcp.methods.client.session.update, {
+          sessionId: FINAL_SESSION_ID,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "boundary",
+            status: "completed",
+            title: "Boundary",
+            kind: "other",
+            content: [],
+          },
+        }),
+      );
+      yield* Effect.promise(() => flushTransport());
+      const deltas = events.filter((event) => event._tag === "ContentDelta");
+      const ids = deltas.map((event) => event.itemId);
+      expect(ids).toHaveLength(3);
+      expect(ids.every((id) => typeof id === "string")).toBe(true);
+      expect(new Set(ids).size).toBe(3);
+      expect(
+        events
+          .filter((event) => event._tag === "AssistantItemCompleted")
+          .map((event) => event.itemId),
+      ).toEqual(ids);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+}, 15_000);

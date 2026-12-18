@@ -3,11 +3,11 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveCodexGeneratedImagesRoot } from "../codexGeneratedImages.ts";
 
-/** Browser proof uses the existing durable image store and chat image allowlist. */
 export async function saveBrowserProof(
   threadId: string,
   data: string,
   root = resolveCodexGeneratedImagesRoot(),
+  category: "browser-proof" | "device-proof" = "browser-proof",
 ): Promise<string> {
   const png = Buffer.from(data, "base64");
   if (
@@ -18,7 +18,7 @@ export async function saveBrowserProof(
     throw new Error("Invalid proof image");
   }
   const owner = createHash("sha256").update(threadId).digest("hex").slice(0, 24);
-  const directory = path.join(root, "browser-proof", owner);
+  const directory = path.join(root, category, owner);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, `${randomUUID()}.png`);
   await writeFile(file, png, { flag: "wx", mode: 0o600 });

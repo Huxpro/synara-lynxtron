@@ -1,8 +1,7 @@
+import { t } from "~/i18n";
 import type { ProjectFileEncoding, ProjectFileLineEnding } from "@synara/contracts";
 
-/** On-disk format of a loaded buffer; every save re-encodes with it. */
 export interface WorkspaceFileEditorFormat {
-  /** Server-side version of the loaded bytes (`sha256:<hex>` of the raw file). */
   expectedVersion: string;
   encoding: ProjectFileEncoding;
   lineEnding: Exclude<ProjectFileLineEnding, "mixed">;
@@ -13,7 +12,6 @@ export interface WorkspaceFileEditorSource {
   version: string | null;
   encoding: ProjectFileEncoding | null;
   lineEnding: ProjectFileLineEnding | null;
-  /** The path is a symbolic link; a write would replace its target, not the link. */
   symlink?: boolean | undefined;
 }
 
@@ -48,25 +46,21 @@ export const INITIAL_WORKSPACE_FILE_EDITOR_STATE: WorkspaceFileEditorState = {
   saveError: null,
 };
 
-/**
- * Why a read cannot be edited in place, or null when it can. Mixed line
- * endings cannot round-trip through a re-encoding save, so they stay
- * read-only rather than being silently normalized.
- */
 export function resolveWorkspaceFileEditorReadOnlyReason(
   source: WorkspaceFileEditorSource,
+  translate: typeof t = t,
 ): string | null {
   if (source.truncated) {
-    return "Large files are read-only.";
+    return translate("workspace:fileReadOnlyLarge");
   }
   if (source.symlink) {
-    return "Symbolic links are read-only; edit the file they point to instead.";
+    return translate("workspace:fileReadOnlySymlink");
   }
   if (source.lineEnding === "mixed") {
-    return "Files with mixed line endings are read-only to preserve their exact format.";
+    return translate("workspace:fileReadOnlyMixedEndings");
   }
   if (source.version === null || source.encoding === null || source.lineEnding === null) {
-    return "This file format is read-only.";
+    return translate("workspace:fileReadOnlyFormat");
   }
   return null;
 }

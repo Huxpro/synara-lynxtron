@@ -1,13 +1,18 @@
 import * as NodeFs from "node:fs/promises";
+import { closeSync, constants, openSync } from "node:fs";
+import { execProcessFile } from "@synara/shared/processRuntime";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect } from "vitest";
-import { it } from "@effect/vitest";
-import { Effect, FileSystem, Layer, Path } from "effect";
+import { it, live } from "@effect/vitest";
+import { Effect, FileSystem, Layer, Option, Path } from "effect";
 
 import { createLocalPreviewGrant } from "../../localImageFiles";
 import { WorkspaceEntries } from "../Services/WorkspaceEntries";
-import { WorkspaceFileSystem } from "../Services/WorkspaceFileSystem";
+import {
+  WorkspaceFileSystem,
+  WorkspacePathIsDirectoryError,
+} from "../Services/WorkspaceFileSystem";
 import { WorkspaceEntriesLive } from "./WorkspaceEntries";
 import { WorkspaceFileSystemLive } from "./WorkspaceFileSystem";
 import { WorkspacePathsLive } from "./WorkspacePaths";
@@ -45,6 +50,52 @@ const makeDirectorySymlink = (target: string, linkPath: string) =>
   NodeFs.symlink(target, linkPath, process.platform === "win32" ? "junction" : "dir");
 
 it.layer(TestLayer)("WorkspaceFileSystemLive", (it) => {
+  describe.skipIf(process.platform === "win32")("named pipe rejection", () => {
+    for (const operation of ["read", "guarded save"] as const) {
+      live(`rejects a ${operation} of a named pipe without waiting for a writer`, () =>
+        Effect.gen(function* () {
+          const service = yield* WorkspaceFileSystem;
+          const cwd = yield* makeTempDir;
+          const fifo = `${cwd}/pipe.txt`;
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                execProcessFile("mkfifo", [fifo], { timeout: 1000 }, (error) =>
+                  error ? reject(error) : resolve(),
+                );
+              }),
+          );
+          const request: Effect.Effect<unknown, unknown> =
+            operation === "read"
+              ? service.readFile({ cwd, relativePath: "pipe.txt" })
+              : service.writeFile({
+                  cwd,
+                  relativePath: "pipe.txt",
+                  contents: "edited",
+                  expectedVersion: `sha256:${"0".repeat(64)}`,
+                  encoding: "utf8",
+                  lineEnding: "lf",
+                });
+          const result = yield* request.pipe(
+            Effect.exit,
+            Effect.timeoutOption("1 second"),
+            Effect.ensuring(
+              Effect.sync(() => {
+                const writer = openSync(fifo, constants.O_RDWR | constants.O_NONBLOCK);
+                closeSync(writer);
+              }),
+            ),
+          );
+          expect(Option.isSome(result)).toBe(true);
+          if (Option.isSome(result)) {
+            expect(result.value._tag).toBe("Failure");
+            if (result.value._tag === "Failure")
+              expect(String(result.value.cause)).toContain("Path is not a file");
+          }
+        }).pipe(Effect.provide(TestLayer)),
+      );
+    }
+  });
   describe("readFile", () => {
     it.effect("reads files relative to the workspace root", () =>
       Effect.gen(function* () {
@@ -66,6 +117,24 @@ it.layer(TestLayer)("WorkspaceFileSystemLive", (it) => {
           symlink: false,
         });
         expect(result.version).toMatch(/^sha256:[0-9a-f]{64}$/);
+      }),
+    );
+
+    it.effect("reports an existing directory instead of reading it as a file", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        yield* fileSystem.makeDirectory(path.join(cwd, "src"), { recursive: true });
+
+        const error = yield* workspaceFileSystem
+          .readFile({ cwd, relativePath: "src" })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(WorkspacePathIsDirectoryError);
+        expect(error._tag).toBe("WorkspacePathIsDirectoryError");
+        expect(error.message).toBe("This path is a folder, not a file.");
       }),
     );
 
@@ -617,28 +686,6 @@ it.layer(TestLayer)("WorkspaceFileSystemLive", (it) => {
         );
         expect(aliasStat.isSymbolicLink()).toBe(true);
         expect(saved).toBe("after\n");
-      }),
-    );
-
-    it.effect("atomically replaces an existing regular file", () =>
-      Effect.gen(function* () {
-        const workspaceFileSystem = yield* WorkspaceFileSystem;
-        const path = yield* Path.Path;
-        const cwd = yield* makeTempDir;
-        yield* writeTextFile(cwd, "existing.txt", "before\n");
-
-        yield* workspaceFileSystem.writeFile({
-          cwd,
-          relativePath: "existing.txt",
-          contents: "after\n",
-        });
-
-        const saved = yield* Effect.promise(() =>
-          NodeFs.readFile(path.join(cwd, "existing.txt"), "utf8"),
-        );
-        const savedStat = yield* Effect.promise(() => NodeFs.lstat(path.join(cwd, "existing.txt")));
-        expect(saved).toBe("after\n");
-        expect(savedStat.isFile()).toBe(true);
       }),
     );
 

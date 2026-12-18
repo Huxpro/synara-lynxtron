@@ -1,10 +1,3 @@
-// FILE: DockExplorerPane.tsx
-// Purpose: Right-dock pane that embeds the unified workspace explorer (a fixed
-//          search box over the file tree, switching to file-name results as the
-//          user types) alongside the shared file viewer.
-// Layer: Chat right-dock UI
-// Exports: DockExplorerPane
-
 import { useEffect, useRef } from "react";
 
 import type { ThreadId } from "@synara/contracts";
@@ -23,13 +16,10 @@ import { flushWorkspaceEditors } from "~/lib/workspaceEditorSession";
 import { WorkspaceFilePreview } from "../WorkspaceFilePreview";
 import { PanelStateMessage } from "./PanelStateMessage";
 import { WorkspaceExplorerSidebar } from "./workspaceExplorer";
+import { useTranslation } from "~/i18n";
 
-// The dock lays out as a fixed horizontal row, so the shared sidebar takes a
-// full-height fixed-width column (the editor's responsive default would collapse
-// to a stacked block here). With the activity rail gone, the search box sits at
-// the top of this column and the freed width goes to the file viewer.
 const DOCK_EXPLORER_SIDEBAR_CLASS =
-  "flex h-full min-h-0 w-60 shrink-0 flex-col border-r border-border/65 app-content-surface";
+  "flex h-full min-h-0 w-60 shrink-0 flex-col border-r border-border app-content-surface";
 
 export const DockExplorerPane = function DockExplorerPane(props: {
   threadId: ThreadId;
@@ -39,16 +29,13 @@ export const DockExplorerPane = function DockExplorerPane(props: {
   onAskWhyInChat?: ((reference: ChatFileReference) => void) | undefined;
   onCommentInChat?: ((comment: FileCommentSelection) => void) | undefined;
 }) {
+  const { t } = useTranslation();
+
   const queryClient = useQueryClient();
-  // Browse state lives in the per-thread store, not component state: the pane
-  // unmounts on a thread switch and remounts on return, so useState here would
-  // reset the selected file, expanded directories, and search query every time.
   const { selectedFilePath, expandedDirectories, searchQuery } = useDockExplorerBrowseStore(
     selectDockExplorerBrowseState(props.threadId),
   );
 
-  // Reveal requests (e.g. picking a folder in the Cmd+P palette) expand the
-  // full ancestor chain and clear any name filter so the tree is what shows.
   const revealRequest = useExplorerRevealRequestStore(
     (state) => state.requestsByThreadId[props.threadId],
   );
@@ -66,9 +53,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
       return;
     }
 
-    // Windows links may use different casing from the actual entries. Resolve
-    // only the requested ancestor chain through the tree's shared query cache
-    // so expansion and manual toggles use the same canonical entry.path keys.
+    // Windows links may differ in casing from real entries; resolve the ancestor chain through the tree's query cache so path keys match.
     const reveal = async () => {
       let parentPath = "";
       const paths: string[] = [];
@@ -88,8 +73,6 @@ export const DockExplorerPane = function DockExplorerPane(props: {
       }
       expand(paths);
     };
-    // A failed listing must not mark a guessed path expanded or disturb the
-    // current tree state.
     void reveal().catch(() => undefined);
     return () => {
       cancelled = true;
@@ -135,7 +118,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
           editable
           emptyState={
             <PanelStateMessage density="compact" fill="flex">
-              <p>Select a file from the tree to view it.</p>
+              <p>{t("chat:selectAFileFromTheTreeToViewIt")}</p>
             </PanelStateMessage>
           }
           onReferenceInChat={props.onReferenceInChat}

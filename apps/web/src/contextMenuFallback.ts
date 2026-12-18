@@ -1,5 +1,7 @@
 import { FLOATING_OVERLAY_SURFACE_CLASS_NAME } from "~/surfaceStyles";
 import type { ContextMenuItem } from "@synara/contracts";
+import { createShortcutKbdElement } from "./components/ui/kbd";
+import { formatShortcutLabel } from "./keybindings";
 import { createCentralIconElement } from "./lib/central-icons";
 import { isInlineSvgMenuIcon } from "./lib/nativeMenuIcons";
 
@@ -14,12 +16,8 @@ function createMenuIconElement(icon: string): HTMLElement | null {
 const HIGHLIGHT_CLASS = "bg-[var(--sidebar-accent)]";
 const MENU_CLASS_NAME = `${FLOATING_OVERLAY_SURFACE_CLASS_NAME} fixed z-[10000] min-w-[180px] rounded-xl border border-white/[0.08] shadow-xl animate-in fade-in zoom-in-95`;
 const VIEWPORT_MARGIN = 4;
-/** Small overlap so the pointer never crosses a gap between a row and its submenu. */
 const SUBMENU_OVERLAP = 4;
-/**
- * Grace period before hovering a sibling row replaces an open submenu, so a diagonal
- * move from the parent row into its submenu can cross other rows without closing it.
- */
+/** Grace period so a diagonal move from the parent row into its submenu can cross other rows without closing it. */
 const SUBMENU_SWITCH_DELAY_MS = 150;
 
 interface MenuLevel<T extends string> {
@@ -27,16 +25,9 @@ interface MenuLevel<T extends string> {
   readonly items: readonly ContextMenuItem<T>[];
   readonly buttons: HTMLButtonElement[];
   focusedIndex: number;
-  /** Index of the row whose submenu is the next level in the stack, or -1. */
   openChildIndex: number;
 }
 
-/**
- * Imperative DOM-based context menu that matches the app's Base UI menu styling.
- * Shows a positioned dropdown and returns a promise that resolves
- * with the clicked item id, or null if dismissed. Rows with `children` open a
- * flyout submenu on hover or ArrowRight, mirroring the native desktop menu.
- */
 export function showContextMenuFallback<T extends string>(
   items: readonly ContextMenuItem<T>[],
   position?: { x: number; y: number },
@@ -45,7 +36,6 @@ export function showContextMenuFallback<T extends string>(
     const overlay = document.createElement("div");
     overlay.style.cssText = "position:fixed;inset:0;z-index:9999";
 
-    // Stack of open menus: the root first, then each open submenu.
     const levels: MenuLevel<T>[] = [];
 
     let pendingSwitch: number | undefined;
@@ -113,8 +103,7 @@ export function showContextMenuFallback<T extends string>(
 
     function onKeyDown(e: KeyboardEvent) {
       cancelPendingSwitch();
-      // A hovered flyout can be visible while keyboard focus is still on its
-      // parent or a sibling. Route keys to that focused menu, not the flyout.
+      // A hovered flyout can be visible while keyboard focus is on its parent or a sibling; route keys to the focused menu.
       const focusedDepth = levels.findIndex((level) =>
         level.buttons.some((button) => button === document.activeElement),
       );
@@ -149,7 +138,6 @@ export function showContextMenuFallback<T extends string>(
       }
     }
 
-    /** Appends one menu to the stack. `anchorRect` is the parent row for a submenu. */
     function openLevel(
       levelItems: readonly ContextMenuItem<T>[],
       origin: { x: number; y: number },
@@ -165,7 +153,6 @@ export function showContextMenuFallback<T extends string>(
       (menu.style as any).webkitBackdropFilter = "blur(24px)";
 
       const inner = document.createElement("div");
-      // A submenu taller than the window (many providers or hubs) scrolls in place.
       inner.className = "max-h-[calc(100vh-8px)] overflow-y-auto p-1";
       menu.appendChild(inner);
 
@@ -177,14 +164,12 @@ export function showContextMenuFallback<T extends string>(
         openChildIndex: -1,
       };
       levels.push(level);
-      // Reaching a submenu confirms the diagonal move toward it.
       menu.addEventListener("mouseenter", cancelPendingSwitch);
 
       for (let i = 0; i < levelItems.length; i++) {
         const item = levelItems[i]!;
         const isDestructive = item.destructive === true || item.id === "delete";
 
-        // Keep explicit groups visible in the browser fallback; destructive items remain isolated by default.
         if ((item.separatorBefore === true || isDestructive) && i > 0) {
           const sep = document.createElement("div");
           sep.className = "mx-2.5 my-1 h-px bg-border";
@@ -194,8 +179,8 @@ export function showContextMenuFallback<T extends string>(
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = isDestructive
-          ? "flex w-full min-h-7 cursor-default select-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ui text-foreground/86 transition-colors"
-          : "flex w-full min-h-7 cursor-default select-none items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-ui text-foreground/86 transition-colors";
+          ? "flex w-full min-h-7 cursor-default select-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ui text-foreground transition-colors"
+          : "flex w-full min-h-7 cursor-default select-none items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-ui text-foreground transition-colors";
 
         const icon = item.icon ? createMenuIconElement(item.icon) : null;
         if (icon) {
@@ -210,6 +195,10 @@ export function showContextMenuFallback<T extends string>(
           btn.setAttribute("aria-haspopup", "menu");
           const chevron = createCentralIconElement("chevron-right", "ms-auto opacity-60");
           if (chevron) btn.appendChild(chevron);
+        } else if (item.shortcut) {
+          btn.appendChild(
+            createShortcutKbdElement(formatShortcutLabel(item.shortcut), "ms-auto shrink-0"),
+          );
         }
 
         btn.addEventListener("click", () => activate(depth, i));
@@ -231,7 +220,6 @@ export function showContextMenuFallback<T extends string>(
           }
         });
         btn.addEventListener("mouseleave", () => {
-          // The row that owns the open submenu stays lit while the pointer is inside it.
           if (level.openChildIndex !== i) btn.classList.remove(HIGHLIGHT_CLASS);
           if (level.focusedIndex === i) level.focusedIndex = -1;
         });
@@ -241,11 +229,9 @@ export function showContextMenuFallback<T extends string>(
 
       document.body.appendChild(menu);
 
-      // Adjust if menu overflows viewport
       requestAnimationFrame(() => {
         const rect = menu.getBoundingClientRect();
         if (rect.right > window.innerWidth) {
-          // A submenu flips to the other side of its parent row instead of covering it.
           const flippedLeft = anchorRect
             ? anchorRect.left - rect.width + SUBMENU_OVERLAP
             : window.innerWidth - rect.width - VIEWPORT_MARGIN;

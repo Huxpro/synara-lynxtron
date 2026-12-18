@@ -1,7 +1,5 @@
-// FILE: ProjectPicker.tsx
-// Purpose: Folder selector beneath the new-chat composer for registered projects, home folders,
-//          and the current draft's selected workspace. Other tasks' worktrees stay with those tasks.
-// Layer: Chat / empty-state entrypoint
+import { requestCreateProjectDialog } from "../../lib/hosts/workspaceFrame";
+import { readExecutionContext } from "../../lib/hosts/executionContext";
 
 import {
   Fragment,
@@ -51,6 +49,7 @@ import {
 import { useWorkspacePathsStore } from "../../workspacePathsStore";
 import { useSpacesUiStore } from "../../spacesUiStore";
 import { useCreateProjectDialogStore } from "../../createProjectDialogStore";
+import { useTranslation } from "~/i18n";
 
 interface ProjectPickerProps {
   align?: "start" | "center" | "end";
@@ -63,16 +62,9 @@ interface ProjectPickerProps {
   onSelectWorkspaceRoot?: ((workspaceRoot: string) => void) | undefined;
   onCreateProjectFromPath?: ((workspaceRoot: string) => void | Promise<void>) | undefined;
   onResetToHome?: (() => void | Promise<void>) | undefined;
-  /** Class override for the trigger button (e.g. tighter height in the composer tray). */
   triggerClassName?: string;
-  /** Visual variant override for the trigger button. */
   triggerVariant?: ComponentProps<typeof PickerTriggerButton>["variant"];
-  /**
-   * Replaces the default PickerTriggerButton with a custom trigger element (e.g. the inline
-   * project name in the new-chat heading). The element receives the combobox trigger props.
-   */
   renderTrigger?: ReactElement<Record<string, unknown>>;
-  /** Copy overrides for folder-tagging contexts (e.g. Groups) where picking never creates a project. */
   emptyTriggerLabel?: string;
   addActionLabel?: string;
   resetActionLabel?: string;
@@ -81,7 +73,6 @@ interface ProjectPickerProps {
 
 interface ActiveFolderOption {
   projectId: ProjectId | null;
-  /** The project's look; null for worktree and raw-path rows, which keep the plain folder. */
   appearance: ProjectAppearance | null;
   spaceId: SpaceId | null;
   spaceName: string;
@@ -90,12 +81,7 @@ interface ActiveFolderOption {
   secondaryLabel: string | null;
 }
 
-/**
- * Existing projects switch the draft into that project; raw paths stay workspace roots.
- *
- * Module scope on purpose: the caller runs this inside a `try`, and React Compiler cannot lower a
- * conditional expression there — inlining it makes the whole picker skip compilation.
- */
+/** Module scope: the caller runs this inside a `try`, and React Compiler cannot lower a conditional expression there. */
 function startActiveFolderSelection(
   folder: ActiveFolderOption,
   handlers: {
@@ -165,15 +151,17 @@ export const ProjectPicker = memo(function ProjectPicker({
   resetActionLabel: resetActionLabelProp,
   searchPlaceholder: searchPlaceholderProp,
 }: ProjectPickerProps) {
+  const { t } = useTranslation();
+
   const align = alignProp ?? "start";
   const side = sideProp ?? "bottom";
   const selectionMode = selectionModeProp ?? "workspace-root";
   const showResetToHome = showResetToHomeProp ?? false;
   const selectedProjectId = selectedProjectIdProp ?? null;
   const selectedWorkspaceRoot = selectedWorkspaceRootProp ?? null;
-  const emptyTriggerLabel = emptyTriggerLabelProp ?? "Work in a project";
-  const resetActionLabel = resetActionLabelProp ?? "Don't work in a project";
-  const searchPlaceholder = searchPlaceholderProp ?? "Search projects";
+  const emptyTriggerLabel = emptyTriggerLabelProp ?? t("workspace:projectPicker_workInProject");
+  const resetActionLabel = resetActionLabelProp ?? t("workspace:projectPicker_dontWorkInProject");
+  const searchPlaceholder = searchPlaceholderProp ?? t("workspace:projectPicker_searchProjects");
   const projects = useStore((state) => state.projects);
   const spaces = useStore((state) => state.spaces);
   const activeSpaceId = useSpacesUiStore((state) => state.activeSpaceId);
@@ -194,7 +182,8 @@ export const ProjectPicker = memo(function ProjectPicker({
   const activeFolderOptions = useMemo(() => {
     const seen = new Set<string>();
     const nextOptions: ActiveFolderOption[] = [];
-    const getSpaceName = (spaceId: SpaceId | null) => spaceDisplayName(spaceId, spaces, voidSpace);
+    const getSpaceName = (spaceId: SpaceId | null) =>
+      spaceDisplayName(spaceId, spaces, voidSpace, t);
 
     for (const project of projects.filter((project) => project.kind === "project")) {
       const folderName = basenameOfPath(project.cwd) ?? project.folderName ?? project.name;
@@ -236,7 +225,15 @@ export const ProjectPicker = memo(function ProjectPicker({
     }
 
     return nextOptions;
-  }, [activeSpaceId, isProjectSelectionMode, projects, selectedWorkspaceRoot, spaces, voidSpace]);
+  }, [
+    activeSpaceId,
+    isProjectSelectionMode,
+    projects,
+    selectedWorkspaceRoot,
+    spaces,
+    voidSpace,
+    t,
+  ]);
   const activeFolderPathSet = useMemo(
     () => new Set(activeFolderOptions.map((entry) => entry.cwd)),
     [activeFolderOptions],
@@ -252,8 +249,8 @@ export const ProjectPicker = memo(function ProjectPicker({
       .filter((entry) => !activeFolderPathSet.has(entry.absolutePath));
   }, [activeFolderPathSet, directoryEntries, homeDir, isProjectSelectionMode]);
   const localFoldersGroupLabel = useMemo(
-    () => getLocalFoldersGroupLabel(homeDir, getNavigatorPlatform()),
-    [homeDir],
+    () => getLocalFoldersGroupLabel(homeDir, getNavigatorPlatform(), t),
+    [homeDir, t],
   );
 
   const normalizedQuery = deferredQuery.trim().toLowerCase();
@@ -269,14 +266,17 @@ export const ProjectPicker = memo(function ProjectPicker({
   }, [activeFolderOptions, normalizedQuery]);
   const filteredActiveFolderGroups = useMemo(
     () =>
-      groupItemsBySpace({
-        items: matchingActiveFolderOptions,
-        spaces,
-        activeSpaceId,
-        spaceIdOf: (option) => option.spaceId,
-        voidSpace,
-      }),
-    [activeSpaceId, matchingActiveFolderOptions, spaces, voidSpace],
+      groupItemsBySpace(
+        {
+          items: matchingActiveFolderOptions,
+          spaces,
+          activeSpaceId,
+          spaceIdOf: (option) => option.spaceId,
+          voidSpace,
+        },
+        t,
+      ),
+    [activeSpaceId, matchingActiveFolderOptions, spaces, voidSpace, t],
   );
   const filteredActiveFolderOptions = useMemo(
     () => filteredActiveFolderGroups.flatMap((group) => group.items),
@@ -333,7 +333,7 @@ export const ProjectPicker = memo(function ProjectPicker({
         {selectedFolderOption.primaryLabel}
       </span>
       {selectedFolderOption.secondaryLabel ? (
-        <span className="min-w-0 truncate text-muted-foreground/60 text-ui leading-snug">
+        <span className="min-w-0 truncate text-[var(--color-text-foreground-tertiary)] text-ui leading-snug">
           {selectedFolderOption.secondaryLabel}
         </span>
       ) : null}
@@ -360,14 +360,13 @@ export const ProjectPicker = memo(function ProjectPicker({
     ) {
       return;
     }
-    // Timeout-0 keeps every state write asynchronous (no wasted pre-paint
-    // render), which also keeps this component eligible for React Compiler.
+    // Timeout-0 keeps every state write asynchronous, which also keeps this component eligible for React Compiler.
     let cancelled = false;
     const timeoutId = window.setTimeout(() => {
       if (cancelled) return;
       const api = readNativeApi();
       if (!api) {
-        setErrorMessage("App is still connecting. Try again in a moment.");
+        setErrorMessage(t("chat:projectPicker_connecting"));
         return;
       }
 
@@ -392,7 +391,9 @@ export const ProjectPicker = memo(function ProjectPicker({
           );
         })
         .catch((error) => {
-          setErrorMessage(error instanceof Error ? error.message : "Unable to load folders.");
+          setErrorMessage(
+            error instanceof Error ? error.message : t("chat:projectPicker_unableToLoadFolders"),
+          );
         })
         .finally(() => {
           setIsLoadingDirectories(false);
@@ -402,7 +403,7 @@ export const ProjectPicker = memo(function ProjectPicker({
       cancelled = true;
       window.clearTimeout(timeoutId);
     };
-  }, [directoryEntries.length, homeDir, isLoadingDirectories, isProjectSelectionMode, open]);
+  }, [directoryEntries.length, homeDir, isLoadingDirectories, isProjectSelectionMode, open, t]);
 
   const handleSelectActiveFolder = useCallback(
     (folder: ActiveFolderOption) => {
@@ -417,30 +418,44 @@ export const ProjectPicker = memo(function ProjectPicker({
             setOpen(false);
           })
           .catch((error) => {
-            setErrorMessage(error instanceof Error ? error.message : "Unable to select project.");
+            setErrorMessage(
+              error instanceof Error
+                ? error.message
+                : t("workspace:projectPicker_unableToSelectProject"),
+            );
           });
       } catch (error) {
-        setErrorMessage(error instanceof Error ? error.message : "Unable to select project.");
+        setErrorMessage(
+          error instanceof Error
+            ? error.message
+            : t("workspace:projectPicker_unableToSelectProject"),
+        );
       }
     },
-    [isProjectSelectionMode, onSelectProject, onSelectWorkspaceRoot],
+    [isProjectSelectionMode, onSelectProject, onSelectWorkspaceRoot, t],
   );
 
   const handleAddNewProject = useCallback(async () => {
     if (isPicking) return;
-    // Without the desktop folder dialog the pick resolves to nothing. Hand off to the
-    // sidebar's Create project dialog (typed path, or clone) instead of doing nothing.
     const handOffWithoutFolderDialog = () => {
       if (onCreateProjectFromPath) {
         setOpen(false);
         openCreateProjectDialog(true);
         return;
       }
-      setErrorMessage("Choosing a folder needs the desktop app.");
+      setErrorMessage(t("workspace:choosingAFolderNeedsTheDesktopApp"));
     };
+    if (
+      onCreateProjectFromPath &&
+      readExecutionContext()?.controller.capabilities.remoteConnections === true
+    ) {
+      setOpen(false);
+      requestCreateProjectDialog();
+      return;
+    }
     const api = readNativeApi();
     if (!api) {
-      setErrorMessage("App is still connecting. Try again in a moment.");
+      setErrorMessage(t("chat:projectPicker_connecting"));
       return;
     }
 
@@ -458,17 +473,20 @@ export const ProjectPicker = memo(function ProjectPicker({
       if (onCreateProjectFromPath) {
         await onCreateProjectFromPath(pickedPath);
       } else if (onSelectWorkspaceRoot) {
-        // Spelled out instead of `onSelectWorkspaceRoot?.(…)`: an optional call is a value block,
-        // which React Compiler cannot lower inside a `try`.
+        // Spelled out instead of `?.()`: an optional call is a value block, which React Compiler cannot lower inside a `try`.
         onSelectWorkspaceRoot(pickedPath);
       }
       setIsPicking(false);
       setOpen(false);
     } catch (error) {
       setIsPicking(false);
-      setErrorMessage(error instanceof Error ? error.message : "Unable to open the folder picker.");
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : t("workspace:projectPicker_unableToOpenFolderPicker"),
+      );
     }
-  }, [isPicking, onCreateProjectFromPath, onSelectWorkspaceRoot, openCreateProjectDialog]);
+  }, [isPicking, onCreateProjectFromPath, onSelectWorkspaceRoot, openCreateProjectDialog, t]);
 
   const handleResetToHome = useCallback(() => {
     if (resetInFlightRef.current) {
@@ -477,8 +495,7 @@ export const ProjectPicker = memo(function ProjectPicker({
     resetInFlightRef.current = true;
     setErrorMessage(null);
     try {
-      // Statement form, not `onResetToHome?.()` or a ternary, for the same reason as
-      // `handleAddNewProject`: any value block inside a `try` is one the compiler rejects.
+      // Statement form, not `?.()` or a ternary: any value block inside a `try` is rejected by React Compiler.
       let reset: void | Promise<void> | undefined;
       if (onResetToHome) {
         reset = onResetToHome();
@@ -490,24 +507,33 @@ export const ProjectPicker = memo(function ProjectPicker({
         })
         .catch((error) => {
           resetInFlightRef.current = false;
-          setErrorMessage(error instanceof Error ? error.message : "Unable to update project.");
+          setErrorMessage(
+            error instanceof Error
+              ? error.message
+              : t("workspace:projectPicker_unableToUpdateProject"),
+          );
           setOpen(true);
         });
     } catch (error) {
       resetInFlightRef.current = false;
-      setErrorMessage(error instanceof Error ? error.message : "Unable to update project.");
+      setErrorMessage(
+        error instanceof Error ? error.message : t("workspace:projectPicker_unableToUpdateProject"),
+      );
       setOpen(true);
     }
-  }, [onResetToHome]);
+  }, [onResetToHome, t]);
 
   const shouldShowResetToHome = showResetToHome || isProjectSelectionMode;
   const canResetFromTrigger =
     renderTrigger === undefined && selectedFolderOption !== null && onResetToHome !== undefined;
   const addProjectLabel =
-    addActionLabel ?? (isProjectSelectionMode ? "New project" : "Add new project");
+    addActionLabel ??
+    (isProjectSelectionMode
+      ? t("workspace:projectPicker_newProject")
+      : t("workspace:projectPicker_addNewProject"));
   const loadingAddProjectLabel = isProjectSelectionMode
-    ? "Adding project..."
-    : "Opening folder picker...";
+    ? t("workspace:projectPicker_addingProject")
+    : t("workspace:projectPicker_openingFolderPicker");
 
   const renderActiveFolderOption = (folder: ActiveFolderOption, index: number) => {
     const selected = isProjectSelectionMode
@@ -525,8 +551,8 @@ export const ProjectPicker = memo(function ProjectPicker({
         )}
       >
         <div className="flex min-w-0 items-center gap-2">
-          {folder.appearance ? (
-            <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center text-muted-foreground/70">
+          {folder.projectId ? (
+            <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center text-[var(--color-text-foreground-tertiary)]">
               <ProjectSidebarIcon
                 cwd={folder.cwd}
                 expanded={false}
@@ -539,7 +565,7 @@ export const ProjectPicker = memo(function ProjectPicker({
           )}
           <span className="min-w-0 truncate">{folder.primaryLabel}</span>
           {folder.secondaryLabel ? (
-            <span className="min-w-0 truncate text-muted-foreground/60 text-ui leading-snug">
+            <span className="min-w-0 truncate text-[var(--color-text-foreground-tertiary)] text-ui leading-snug">
               {folder.secondaryLabel}
             </span>
           ) : null}
@@ -634,8 +660,6 @@ export const ProjectPicker = memo(function ProjectPicker({
           ) : null}
         </div>
       )}
-      {/* Width lives on the popup so the shell always fills it: the surface grows to a wide
-          trigger (`--anchor-width`) and never leaves an empty strip beside the rows. */}
       <ComboboxPopup align={align} side={side} className="min-w-60 p-0">
         <PickerPanelShell
           variant="plain"
@@ -687,10 +711,10 @@ export const ProjectPicker = memo(function ProjectPicker({
         >
           <ComboboxEmpty>
             {isLoadingDirectories
-              ? "Loading folders…"
+              ? t("workspace:projectPicker_loadingFolders")
               : activeFolderOptions.length === 0 && localFolderOptions.length === 0
-                ? "No folders found"
-                : "No matches"}
+                ? t("workspace:projectPicker_noFolders")
+                : t("workspace:providerModelPicker_noMatches")}
           </ComboboxEmpty>
           <ComboboxList className="max-h-64">
             {filteredActiveFolderGroups.map((group, groupIndex) => {

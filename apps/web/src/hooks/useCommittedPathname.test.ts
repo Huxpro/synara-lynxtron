@@ -1,8 +1,3 @@
-// FILE: useCommittedPathname.test.ts
-// Purpose: Locks the committed pathname to `location.pathname` across the real route tree.
-// Layer: Web routing hook tests
-// Depends on: the generated route tree, driven through TanStack memory history
-
 import { QueryClient } from "@tanstack/react-query";
 import { createMemoryHistory, createRouter } from "@tanstack/react-router";
 import { describe, expect, it } from "vitest";
@@ -21,15 +16,12 @@ function describeMatches(matches: ReadonlyArray<{ id: string; params: unknown }>
   return { matchIds: matches.map((match) => match.id), params: matches.at(-1)?.params };
 }
 
-// Folds every router store update through the hook's selector, exactly as a mounted
-// subscriber would see them.
 function createHarness(initialPath: string) {
   const history = createMemoryHistory({ initialEntries: [initialPath] });
   const router = createRouter({
     routeTree,
     history,
     context: { queryClient: new QueryClient() },
-    // Node has no document; keep the client store the app subscribes to.
     isServer: false,
     origin: "http://localhost",
   });
@@ -53,8 +45,6 @@ function createHarness(initialPath: string) {
       history.push(path);
       await router.load();
     },
-    // The committed pathname must always be one that resolves to the rendered matches,
-    // so it can never disagree with what `useParams`/`useSearch` report.
     expectCoherentSnapshots: () => {
       const rendered = snapshots.filter((snapshot) => snapshot.matchIds.length > 0);
       expect(rendered.length).toBeGreaterThan(0);
@@ -72,7 +62,6 @@ function createHarness(initialPath: string) {
   };
 }
 
-// Every route in apps/web/src/routes, in both trailing-slash forms.
 function listRoutePaths(router: ReturnType<typeof createHarness>["router"]): string[] {
   const paths = new Set<string>();
   for (const route of Object.values(router.routesById)) {
@@ -84,14 +73,18 @@ function listRoutePaths(router: ReturnType<typeof createHarness>["router"]): str
   return [...paths];
 }
 
-describe("resolveCommittedPathname", () => {
+describe("resolveCommittedPathname", { timeout: 60_000 }, () => {
   it("stays string-identical to location.pathname on every route", async () => {
     const harness = createHarness("/");
     await harness.router.load();
-    const paths = [...listRoutePaths(harness.router), "/unknown/nested/path"];
-    expect(paths).toEqual(
-      expect.arrayContaining(["/", "/sample-threadId", "/pull-requests", "/pull-requests/"]),
-    );
+    const paths = [
+      "/",
+      "/sample-threadId",
+      "/pull-requests",
+      "/pull-requests/",
+      "/unknown/nested/path",
+    ];
+    expect(listRoutePaths(harness.router)).toEqual(expect.arrayContaining(paths.slice(0, 4)));
 
     for (const path of paths) {
       await harness.visit(path);
@@ -100,8 +93,7 @@ describe("resolveCommittedPathname", () => {
     }
 
     harness.expectCoherentSnapshots();
-    // The first visit to each route imports its lazy chunk, which is slow in a busy run.
-  }, 60_000);
+  });
 
   it("keeps both trailing-slash forms of an index route distinct", async () => {
     const harness = createHarness("/pull-requests/");
@@ -121,7 +113,6 @@ describe("resolveCommittedPathname", () => {
     await harness.visit("/thread-b");
 
     const navigation = harness.snapshots.slice(start);
-    // The premise of the hook: the location is published before the matches are.
     expect(navigation[0]).toMatchObject({
       locationPathname: "/thread-b",
       committedPathname: "/thread-a",

@@ -1,4 +1,5 @@
 import { useRef } from "@lynx-js/react";
+import { t } from "~/i18n";
 import { pendingRequestInstanceKey } from "@synara/shared/threadSummary";
 import {
   APPROVAL_ACTIONS,
@@ -72,7 +73,7 @@ export function PendingApprovalPanel(props: {
       <view className="PendingApprovalHeaderLynx">
         <text className="PendingApprovalHeadingLynx">
           <text className="PendingApprovalTitleLynx">
-            {computerScope?.prompt ?? APPROVAL_KIND_PROMPT[props.approval.requestKind]}
+            {t(computerScope?.promptKey ?? APPROVAL_KIND_PROMPT[props.approval.requestKind])}
           </text>
           {!computerScope && (props.approval.toolName ?? parsed.tool) ? (
             <text className="PendingApprovalToolLynx">
@@ -137,8 +138,8 @@ export function PendingApprovalPanel(props: {
           <ComposerChoiceRow
             key={action.decision}
             shortcut={index + 1}
-            label={action.label}
-            description={action.description}
+            label={t(action.labelKey)}
+            description={t(action.descriptionKey)}
             tone={action.tone}
             disabled={props.responding}
             onSelect={() => respondOnce(action.decision)}

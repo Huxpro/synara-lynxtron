@@ -8,7 +8,6 @@ import {
 } from "@synara/contracts";
 import { Schema } from "effect";
 
-// Classify known fields without exposing parser issues, code or credential values.
 export const browserInputErrorCode = (argumentsValue: unknown) => {
   if (
     argumentsValue !== null &&
@@ -48,6 +47,9 @@ export const makeBrowserAutomationError = (
     ...invariant,
     ...(input.operationId === undefined ? {} : { operationId: input.operationId }),
     ...(input.tabId === undefined ? {} : { tabId: input.tabId }),
+    ...(fixedInvariant || contextualInput.cause === undefined
+      ? {}
+      : { cause: contextualInput.cause }),
   });
 };
 

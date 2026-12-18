@@ -1,8 +1,3 @@
-// FILE: update-installer-downloads.mjs
-// Purpose: Refreshes stored installer counts and latest direct download links.
-// Layer: Maintenance script for the Codex daily automation
-// Depends on: GitHub Releases API, src/data installer JSON snapshots
-
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,7 +23,6 @@ function createGitHubHeaders() {
   return headers;
 }
 
-// Fetches every releases page so the stored figure remains a true all-time total.
 async function fetchAllReleases() {
   const releases = [];
 
@@ -55,8 +49,6 @@ async function fetchAllReleases() {
   return releases;
 }
 
-// Mirrors the website resolver's `/releases/latest` source, with the releases
-// list as a rate-limit fallback so the maintenance job can still refresh.
 async function fetchLatestRelease(releases) {
   const response = await fetch(latestReleaseApiUrl, {
     headers: createGitHubHeaders(),
@@ -109,17 +101,21 @@ function getReleaseDownloads(release, source) {
       x64: urlFor(/x64\.dmg$/i),
     },
     windows: urlFor(/\.exe$/i),
-    linux: urlFor(/\.AppImage$/i),
+    linux: {
+      x64: urlFor(/x86_64\.AppImage$/i),
+      arm64: urlFor(/arm64\.AppImage$/i),
+    },
     updatedAt: new Date().toISOString(),
     source,
   };
 
+  // Releases that predate arm64 Linux fall back to the release page for arm64, so only the Intel asset is required.
   if (
     !downloads.version ||
     downloads.mac.arm64 === releasesUrl ||
     downloads.mac.x64 === releasesUrl ||
     downloads.windows === releasesUrl ||
-    downloads.linux === releasesUrl
+    downloads.linux.x64 === releasesUrl
   ) {
     throw new Error(
       `Latest release ${release.tag_name ?? "unknown"} is missing an installer asset.`,

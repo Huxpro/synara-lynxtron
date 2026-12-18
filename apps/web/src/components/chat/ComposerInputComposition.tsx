@@ -14,26 +14,38 @@ import {
   ComposerPrimaryActionElement,
 } from "~/components/chat/ComposerInputCompositionElements";
 
+export type ComposerInputLayout = "block" | "row";
+
 export function ComposerInputSurfaceComposition(props: {
   readonly children?: ReactNode | undefined;
   readonly focused?: boolean | undefined;
+  readonly layout?: ComposerInputLayout | undefined;
   readonly overflowVisible?: boolean | undefined;
   readonly providerFrameClassName?: string | undefined;
   readonly providerSurfaceClassName?: string | undefined;
+  /** Inside the tray above the surface: the empty landing's project and environment controls. */
+  readonly shellStart?: ReactNode | undefined;
+  /** Inside the tray below the surface: a thread's access, model and context row. */
+  readonly shellEnd?: ReactNode | undefined;
 }) {
+  const layout = props.layout ?? "block";
   return (
     <ComposerInputShellElement
       focused={props.focused ?? false}
+      layout={layout}
       overflowVisible={props.overflowVisible ?? false}
       providerClassName={props.providerFrameClassName}
     >
+      {props.shellStart}
       <ComposerInputSurfaceElement
         focused={props.focused ?? false}
+        layout={layout}
         overflowVisible={props.overflowVisible ?? false}
         providerClassName={props.providerSurfaceClassName}
       >
         {props.children}
       </ComposerInputSurfaceElement>
+      {props.shellEnd}
     </ComposerInputShellElement>
   );
 }

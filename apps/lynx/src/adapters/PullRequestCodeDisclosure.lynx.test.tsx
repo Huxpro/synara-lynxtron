@@ -3,6 +3,7 @@ import { render } from "@lynx-js/react/testing-library";
 import { readFileSync } from "node:fs";
 
 import { PullRequestCodeFileHeaderElement } from "./PullRequestCodeCompositionElements.lynx";
+import { DEFAULT_LIGHT_ICON_SECONDARY } from "./defaultThemePaint.testUtils";
 
 describe("Pull Request Code disclosure fidelity", () => {
   it("embeds the semantic secondary paint in the generated file chevron", () => {
@@ -20,7 +21,7 @@ describe("Pull Request Code disclosure fidelity", () => {
 
     expect(
       elementTree.root?.querySelector(".SharedPrCodeFileChevron")?.getAttribute("content"),
-    ).toContain("rgba(13, 13, 13, 0.598)");
+    ).toContain(DEFAULT_LIGHT_ICON_SECONDARY);
   });
 
   it("uses the shared SVG and 220ms disclosure contract", () => {

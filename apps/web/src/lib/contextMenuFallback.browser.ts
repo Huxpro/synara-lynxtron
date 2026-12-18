@@ -4,6 +4,8 @@ import { page, userEvent } from "vitest/browser";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { showContextMenuFallback } from "../contextMenuFallback";
+import { formatShortcutLabel } from "../keybindings";
+import { isMacPlatform } from "./utils";
 
 const ITEMS = [
   { id: "rename", label: "Rename thread" },
@@ -19,8 +21,6 @@ const ITEMS = [
 ] as const;
 
 describe("showContextMenuFallback submenus", () => {
-  // Park the pointer away from where the menu opens so a leftover hover from the
-  // previous test cannot move the keyboard highlight.
   beforeEach(async () => {
     document.body.style.minHeight = "100vh";
     await userEvent.hover(document.body, { position: { x: 600, y: 500 } });
@@ -62,7 +62,6 @@ describe("showContextMenuFallback submenus", () => {
     await page.getByText("Copy", { exact: true }).hover();
     await page.getByText("Archive", { exact: true }).hover();
     await page.getByText("Thread ID", { exact: true }).hover();
-    // Longer than the switch delay: the brush over "Archive" must not close it late.
     await new Promise((resolve) => window.setTimeout(resolve, 250));
     await page.getByText("Thread ID", { exact: true }).click();
 
@@ -72,7 +71,6 @@ describe("showContextMenuFallback submenus", () => {
   it("drives a submenu from the keyboard", async () => {
     const result = showContextMenuFallback(ITEMS, { x: 24, y: 24 });
 
-    // Down to "Copy", into its submenu, down to "Thread ID", select.
     await userEvent.keyboard("{ArrowDown}{ArrowDown}{ArrowRight}{ArrowDown}{Enter}");
 
     await expect(result).resolves.toBe("copy-thread-id");
@@ -95,8 +93,6 @@ describe("showContextMenuFallback submenus", () => {
         .addEventListener(
           "mouseenter",
           () => {
-            // Press in the hover event's turn, before the diagonal-hover grace period
-            // can expire. The flyout is visible but the root row owns keyboard focus.
             hadOpenSubmenu = page.getByText("Path", { exact: true }).query() !== null;
             for (const key of keys) document.dispatchEvent(new KeyboardEvent("keydown", { key }));
           },
@@ -118,5 +114,44 @@ describe("showContextMenuFallback submenus", () => {
     await userEvent.keyboard("{ArrowDown}{Enter}");
 
     await expect(result).resolves.toBe("archive");
+  });
+
+  it("shows a row's shortcut at its end in the app's key cap, display only", async () => {
+    const shortcut = { key: "d", metaKey: false, ctrlKey: false, altKey: false };
+    const result = showContextMenuFallback(
+      [
+        {
+          id: "duplicate",
+          label: "Duplicate",
+          shortcut: { ...shortcut, shiftKey: false, modKey: true },
+        },
+        {
+          id: "paste",
+          label: "Paste",
+          shortcut: { ...shortcut, key: "v", shiftKey: false, modKey: true },
+          children: [{ id: "paste-on-top", label: "Paste on top" }],
+        },
+        { id: "archive", label: "Archive" },
+      ],
+      { x: 24, y: 24 },
+    );
+
+    const label = formatShortcutLabel({ ...shortcut, shiftKey: false, modKey: true });
+    expect(label).toBe(isMacPlatform(navigator.platform) ? "⌘D" : "Ctrl+D");
+    const row = page.getByRole("button", { name: "Duplicate" }).element();
+    const kbd = row.querySelector<HTMLElement>('[data-slot="kbd"]')!;
+    expect(kbd.getAttribute("aria-label")).toBe(label);
+    expect(kbd.getBoundingClientRect().right).toBeGreaterThan(
+      row.querySelector("span")!.getBoundingClientRect().right + 8,
+    );
+    expect(page.getByRole("button", { name: "Paste" }).element().querySelector("kbd")).toBeNull();
+    expect(page.getByRole("button", { name: "Archive" }).element().querySelector("kbd")).toBeNull();
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "d", metaKey: true, ctrlKey: true }),
+    );
+    expect(document.querySelector('[data-slot^="context-menu"]')).not.toBeNull();
+    await page.getByRole("button", { name: "Duplicate" }).click();
+    await expect(result).resolves.toBe("duplicate");
   });
 });

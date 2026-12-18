@@ -31,7 +31,7 @@ interface IntegrationRow {
   readonly pairedAt: string | null;
   readonly revokedAt: string | null;
   readonly rateLimitPerMinute: number;
-  readonly concurrencyLimit: number | null;
+  readonly concurrencyLimit: number;
 }
 
 interface OperationRow extends ExternalMcpOperationRecord {}
@@ -149,18 +149,6 @@ export const makeExternalMcpRepository = Effect.gen(function* () {
       )
       .pipe(Effect.mapError(repositoryError("createIntegration")));
 
-  const updateConcurrencyLimit: ExternalMcpRepositoryShape["updateConcurrencyLimit"] = (input) =>
-    sql<{ readonly integrationId: string }>`
-      UPDATE external_mcp_integrations
-      SET concurrency_limit = ${input.concurrencyLimit}
-      WHERE integration_id = ${input.integrationId}
-        AND revoked_at IS NULL AND expires_at > ${input.now}
-      RETURNING integration_id AS "integrationId"
-    `.pipe(
-      Effect.map((rows) => rows.length > 0),
-      Effect.mapError(repositoryError("updateConcurrencyLimit")),
-    );
-
   const listIntegrations: ExternalMcpRepositoryShape["listIntegrations"] = () =>
     sql<IntegrationRow>`
       SELECT
@@ -174,8 +162,6 @@ export const makeExternalMcpRepository = Effect.gen(function* () {
       FROM external_mcp_integrations
       ORDER BY created_at DESC, integration_id DESC
     `.pipe(
-      // One grouped read of the project scope table instead of a query per
-      // integration; the per-row `hydrateIntegration` path stays for point reads.
       Effect.flatMap((rows) =>
         rows.length === 0
           ? Effect.succeed([] as ExternalMcpIntegrationRecord[])
@@ -437,19 +423,16 @@ export const makeExternalMcpRepository = Effect.gen(function* () {
               AND integrations.revoked_at IS NULL
               AND integrations.expires_at > ${input.now}
               AND (
-                integrations.concurrency_limit IS NULL
-                OR (
-                  SELECT COUNT(*)
-                  FROM external_mcp_active_capacity_claims AS claims
-                  WHERE claims.integration_id = integrations.integration_id
-                ) < integrations.concurrency_limit
-              )
+                SELECT COUNT(*)
+                FROM external_mcp_active_capacity_claims AS claims
+                WHERE claims.integration_id = integrations.integration_id
+              ) < integrations.concurrency_limit
             ON CONFLICT (integration_id, request_id) DO NOTHING
             RETURNING operation_id AS "operationId"
           `;
           const capacity = yield* sql<{
             readonly activeCount: number;
-            readonly concurrencyLimit: number | null;
+            readonly concurrencyLimit: number;
           }>`
             SELECT
               integrations.concurrency_limit AS "concurrencyLimit",
@@ -479,11 +462,6 @@ export const makeExternalMcpRepository = Effect.gen(function* () {
             return operation.fingerprint === input.fingerprint
               ? ({ kind: "replay", operation } as const)
               : ({ kind: "idempotency_conflict", operation } as const);
-          }
-          if (state.concurrencyLimit === null) {
-            return yield* Effect.fail(
-              new Error("Uncapped external MCP operation was not reserved."),
-            );
           }
           return {
             kind: "concurrency_limited",
@@ -588,11 +566,6 @@ export const makeExternalMcpRepository = Effect.gen(function* () {
           `;
           if (completed.length > 0) return "completed" as const;
 
-          // Revocation or expiry must still reject the final commit. Keep the
-          // task non-terminal until the coordinator has attempted cleanup; the
-          // capacity view conservatively owns its slot throughout compensation.
-          // Returning the failure after the transaction commits lets the
-          // coordinator compensate already-created resources.
           const compensating = yield* sql<{ readonly operationId: string }>`
             UPDATE external_mcp_operations
             SET status = 'compensating', result_json = NULL,
@@ -706,7 +679,6 @@ export const makeExternalMcpRepository = Effect.gen(function* () {
   return {
     listActiveProjects,
     createIntegration,
-    updateConcurrencyLimit,
     listIntegrations,
     getIntegrationById,
     getActiveIntegrationByCredentialHash,

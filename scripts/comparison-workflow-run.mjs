@@ -12,7 +12,7 @@ import {
   readCertifiedRun,
 } from "./comparison-workflow.mjs";
 import { showAppSidebar } from "./comparison-navigation.mjs";
-import { WORKFLOWS } from "./comparison-workflows.mjs";
+import { WORKFLOWS, describeScreen } from "./comparison-workflows.mjs";
 
 const argv = process.argv.slice(2);
 const option = (name, fallback) => {
@@ -49,13 +49,17 @@ for (const renderer of renderers) {
       console.log(`[${workflowName}:${renderer}] ✓ ${name} (${Date.now() - startedAt}ms)`);
       return detail;
     } catch (error) {
+      // Where the app was when the step gave up; never let the probe hide the failure.
+      const screen = await describeScreen(driver).catch(() => null);
       steps.push({
         name,
         ok: false,
         ms: Date.now() - startedAt,
         error: String(error?.message ?? error),
+        ...(screen ? { screen } : {}),
       });
       console.log(`[${workflowName}:${renderer}] ✗ ${name}: ${error?.message ?? error}`);
+      if (screen) console.log(`[${workflowName}:${renderer}]   screen: ${JSON.stringify(screen)}`);
       throw error;
     }
   };

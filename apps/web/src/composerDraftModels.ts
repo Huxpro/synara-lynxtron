@@ -1,7 +1,3 @@
-// FILE: composerDraftModels.ts
-// Purpose: Normalizes provider-scoped model selections and resolves effective composer models.
-// Exports: Model state helpers used by persistence, actions, and the public facade.
-
 import {
   GROK_REASONING_EFFORT_OPTIONS,
   ProviderInstanceId,
@@ -24,11 +20,16 @@ import {
   getDefaultModel,
   normalizeGrokModelOptions,
   normalizeModelSlug,
+  normalizeStoredModelSlug,
   normalizeOmpModelOptions,
   resolveModelSlugForProvider,
   resolveSelectableModel,
 } from "@synara/shared/model";
-import { resolveAppModelSelection } from "./appSettings";
+import {
+  newChatDefaultInstanceIdFor,
+  resolveAppModelSelection,
+  type NewChatDefault,
+} from "./appSettings";
 import type {
   ComposerThreadDraftState,
   ModelSelectionByProviderInstance,
@@ -308,6 +309,7 @@ export function makeModelSelection(
       return {
         provider,
         model,
+        ...(instance ? { instanceId: instance } : {}),
         ...(options
           ? { options: options as Extract<ModelSelection, { provider: "omp" }>["options"] }
           : {}),
@@ -374,11 +376,16 @@ export function normalizeProviderModelOptions(
             (typeof legacy?.serviceTier === "string" && legacy.serviceTier === "fast")
           ? true
           : undefined;
+  const codexServiceTier =
+    codexCandidate?.serviceTier === "ultrafast" ? ("ultrafast" as const) : undefined;
   const codex =
-    codexReasoningEffort !== undefined || codexFastMode !== undefined
+    codexReasoningEffort !== undefined ||
+    codexFastMode !== undefined ||
+    codexServiceTier !== undefined
       ? {
           ...(codexReasoningEffort !== undefined ? { reasoningEffort: codexReasoningEffort } : {}),
           ...(codexFastMode !== undefined ? { fastMode: codexFastMode } : {}),
+          ...(codexServiceTier !== undefined ? { serviceTier: codexServiceTier } : {}),
         }
       : undefined;
 
@@ -549,7 +556,7 @@ export function normalizeModelSelection(
     : hasLegacyAntigravityEffort
       ? antigravityLegacyMatch[1]!.trim()
       : rawModel;
-  const model = normalizeModelSlug(normalizedRawModel, provider);
+  const model = normalizeStoredModelSlug(normalizedRawModel, provider);
   if (!model) {
     return null;
   }
@@ -755,7 +762,6 @@ export function legacyToModelSelectionByProvider(
   modelOptions: ProviderModelOptions | null | undefined,
 ): ModelSelectionByProviderInstance {
   const result: ModelSelectionByProviderInstance = {};
-  // Add entries from the options bag (for non-active providers)
   if (modelOptions) {
     for (const provider of COMPOSER_PROVIDER_KINDS) {
       const options = modelOptions[provider];
@@ -772,7 +778,6 @@ export function legacyToModelSelectionByProvider(
       }
     }
   }
-  // Add/overwrite the active selection (it's authoritative for its provider)
   if (modelSelection) {
     result[modelSelectionStorageKey(modelSelection)] = modelSelection;
   }
@@ -831,6 +836,23 @@ export function deriveEffectiveComposerModelState(input: {
     input.selectedProvider,
     input.selectedProviderInstanceId,
   );
+  if (input.selectedProvider === "omp") {
+    const requestedSelection =
+      (selectionMatchesSelectedInstance(activeSelection) ? activeSelection : null) ??
+      (selectionMatchesSelectedInstance(input.threadModelSelection)
+        ? input.threadModelSelection
+        : null) ??
+      (selectionMatchesSelectedInstance(input.projectModelSelection)
+        ? input.projectModelSelection
+        : null);
+    if (requestedSelection) {
+      return {
+        selectedModel:
+          normalizeModelSlug(requestedSelection.model, "omp") ?? requestedSelection.model,
+        modelOptions: deriveEffectiveComposerModelOptions(input),
+      };
+    }
+  }
   const selectedDraftModel = activeSelection?.model
     ? resolveAppModelSelection(
         input.selectedProvider,
@@ -838,8 +860,6 @@ export function deriveEffectiveComposerModelState(input: {
         activeSelection.model,
       )
     : null;
-  // pi and omp serve fully dynamic catalogs, so a draft model can be absent
-  // from the option list; keep it ahead of the first-catalog-entry fallback.
   const unlistedDraftModel =
     input.selectedProvider === "pi" || input.selectedProvider === "omp" ? selectedDraftModel : null;
   const selectedModel =
@@ -877,15 +897,11 @@ export function resolvePreferredComposerModelSelection(input: {
     | undefined;
   threadModelSelection: ModelSelection | null | undefined;
   projectModelSelection: ModelSelection | null | undefined;
-  defaultProvider?: ProviderKind | null | undefined;
+  newChatDefault?: NewChatDefault | null | undefined;
   resolveProviderForInstanceId?: (
     instanceId: ProviderInstanceId,
   ) => ProviderKind | null | undefined;
 }): ModelSelection {
-  // The draft's selection is the user's most recently used target: a fresh draft
-  // is seeded from the sticky (last-used) state, so this precedence is what
-  // makes a new chat reopen with the model and options used last time. Project
-  // and global defaults only apply when nothing has been used yet.
   const activeInstanceId = input.draft?.activeProvider ?? null;
   const activeDraftSelection = activeInstanceId
     ? input.draft?.modelSelectionByProvider[activeInstanceId]
@@ -896,13 +912,30 @@ export function resolvePreferredComposerModelSelection(input: {
       input.resolveProviderForInstanceId?.(activeInstanceId) ??
       normalizeProviderKind(activeInstanceId))
     : null;
-  const preferredProvider =
+  const selectedProvider =
     activeInstanceProvider ??
     draftProviderWithSelection ??
     input.threadModelSelection?.provider ??
     input.projectModelSelection?.provider ??
-    input.defaultProvider ??
-    "codex";
+    null;
+  const preferredProvider = selectedProvider ?? input.newChatDefault?.defaultProvider ?? "codex";
+  const defaultInstanceId =
+    selectedProvider === null
+      ? normalizeProviderInstanceId(
+          newChatDefaultInstanceIdFor(
+            input.newChatDefault,
+            preferredProvider,
+            input.projectModelSelection?.provider,
+          ),
+        )
+      : undefined;
+  const defaultAccountInstanceId =
+    defaultInstanceId &&
+    (input.resolveProviderForInstanceId?.(defaultInstanceId) ??
+      normalizeProviderKind(defaultInstanceId) ??
+      preferredProvider) === preferredProvider
+      ? defaultInstanceId
+      : undefined;
 
   const preferredPersistedSelection =
     input.threadModelSelection?.provider === preferredProvider
@@ -914,7 +947,7 @@ export function resolvePreferredComposerModelSelection(input: {
     preferredProvider,
     activeInstanceProvider === preferredProvider
       ? activeInstanceId
-      : preferredPersistedSelection?.instanceId,
+      : (preferredPersistedSelection?.instanceId ?? defaultAccountInstanceId),
   );
   const persistedSelection =
     (modelSelectionMatchesProviderInstance(
@@ -937,7 +970,6 @@ export function resolvePreferredComposerModelSelection(input: {
     preferredInstanceId,
   );
 
-  // Pi and OMP have no static default model, so an empty draft falls back to Codex.
   const fallbackProvider =
     preferredProvider === "pi" || preferredProvider === "omp" ? "codex" : preferredProvider;
   const fallbackInstanceId =

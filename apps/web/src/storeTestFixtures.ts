@@ -1,8 +1,5 @@
-// FILE: storeTestFixtures.ts
-// Purpose: Shared builders for store facade, projection, and event reducer tests.
-// Exports: Minimal normalized-state and orchestration payload fixtures.
-
 import {
+  ProviderInstanceId,
   EventId,
   ProjectId,
   ThreadId,
@@ -93,6 +90,7 @@ export function makeActivity(overrides: {
   payload?: OrchestrationThreadActivity["payload"];
   turnId?: string;
   sequence?: number;
+  sequenceSource?: OrchestrationThreadActivity["sequenceSource"];
 }): OrchestrationThreadActivity {
   return {
     id: EventId.makeUnsafe(overrides.id ?? crypto.randomUUID()),
@@ -103,6 +101,7 @@ export function makeActivity(overrides: {
     payload: overrides.payload ?? {},
     turnId: overrides.turnId ? TurnId.makeUnsafe(overrides.turnId) : null,
     ...(overrides.sequence !== undefined ? { sequence: overrides.sequence } : {}),
+    ...(overrides.sequenceSource !== undefined ? { sequenceSource: overrides.sequenceSource } : {}),
   };
 }
 
@@ -290,5 +289,22 @@ export function makeFakeWindow(storage: Map<string, string>): {
       setItem,
     },
     addEventListener: vi.fn(),
+  };
+}
+
+export function makeUsageLimitRecovery(
+  overrides: Partial<NonNullable<Thread["usageLimitRecovery"]>> = {},
+): NonNullable<Thread["usageLimitRecovery"]> {
+  return {
+    id: "usage-limit-episode-1",
+    turnId: TurnId.makeUnsafe("limited-turn"),
+    resetAt: "2026-11-01T12:00:00.000Z",
+    autoResume: true,
+    provider: "codex",
+    providerInstanceId: ProviderInstanceId.makeUnsafe("codex"),
+    model: "gpt-5.3-codex",
+    bindingKey: "test-binding",
+    policyEpoch: 1,
+    ...overrides,
   };
 }

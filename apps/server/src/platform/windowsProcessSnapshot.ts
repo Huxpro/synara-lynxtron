@@ -1,7 +1,3 @@
-// FILE: windowsProcessSnapshot.ts
-// Purpose: Maintains one bounded Windows process-table observer shared by runtime owners.
-// Layer: Server Windows platform runtime
-
 import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 
@@ -21,11 +17,12 @@ const SNAPSHOT_START_MARKER = "@snapshot";
 const SNAPSHOT_END_MARKER = "@end";
 const SNAPSHOT_ERROR_MARKER = "@error";
 
-// EncodedCommand leaves stdin available for the request loop. CreationDate is
-// included so delayed teardown never mistakes a reused Windows PID for the
-// provider child that was originally captured.
+// Import the CIM manifest directly and reset PSModulePath so a cold worker skips module-discovery stalls.
+// CreationDate keeps a reused Windows PID from being mistaken for the captured child.
 const WINDOWS_PROCESS_SNAPSHOT_SCRIPT = `
 $ErrorActionPreference = 'Stop'
+$env:PSModulePath = [System.IO.Path]::Combine($PSHOME, 'Modules')
+Import-Module -Name ([System.IO.Path]::Combine($PSHOME, 'Modules', 'CimCmdlets', 'CimCmdlets.psd1')) -ErrorAction Stop
 while (($request = [Console]::In.ReadLine()) -ne $null) {
   try {
     [Console]::Out.WriteLine('${SNAPSHOT_START_MARKER}')
@@ -56,6 +53,11 @@ export interface ProcessChildrenSnapshotObserver {
 
 export interface TeardownProcessChildrenSnapshotObserver extends ProcessChildrenSnapshotObserver {
   captureWithin(timeoutMs: number): Promise<ProcessChildrenMap | null>;
+  waitUntilReady?(): Promise<boolean>;
+}
+
+export interface PreparedTeardownProcessChildrenSnapshotObserver extends TeardownProcessChildrenSnapshotObserver {
+  waitUntilReady(): Promise<boolean>;
 }
 
 interface PendingSnapshot {
@@ -126,7 +128,6 @@ function decodeSnapshotCommand(encodedCommand: string): string | null {
   }
 }
 
-/** Parses one base64-delimited worker row without trusting command-line contents as separators. */
 export function parseWindowsProcessSnapshotLine(
   line: string,
 ): { pid: number; ppid: number; command: string; startedAt?: string } | null {
@@ -138,8 +139,7 @@ export function parseWindowsProcessSnapshotLine(
   if (!encodedCommand) return null;
   const pid = Number(pidRaw);
   const ppid = Number(ppidRaw);
-  // Win32_Process includes the System Idle Process as PID 0. Root process-tree
-  // APIs still require a positive PID, but rejecting this row invalidates every snapshot.
+  // Win32_Process includes the System Idle Process as PID 0; rejecting that row would invalidate every snapshot.
   if (!Number.isInteger(pid) || pid < 0 || !Number.isInteger(ppid) || ppid < 0) return null;
   const command = decodeSnapshotCommand(encodedCommand);
   if (command === null) return null;
@@ -284,8 +284,36 @@ function retryBackoffMs(failureCount: number, baseMs: number, maxMs: number): nu
   return Math.min(maxMs, baseMs * 2 ** Math.max(0, failureCount - 1));
 }
 
+const captureWithTimeout = (
+  activeWorker: ProcessChildrenSnapshotWorker,
+  timeoutMs: number,
+): Promise<ProcessChildrenMap> =>
+  new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      reject(new Error(`Windows process snapshot timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+    timeout.unref?.();
+    activeWorker.capture().then(
+      (snapshot) => {
+        clearTimeout(timeout);
+        resolve(snapshot);
+      },
+      (error: unknown) => {
+        clearTimeout(timeout);
+        reject(error);
+      },
+    );
+  });
+
 export function createWindowsProcessSnapshotObserver(
   options: WindowsProcessSnapshotObserverOptions = {},
+): ProcessChildrenSnapshotObserver {
+  return createWindowsProcessSnapshotObserverWithInitialTimeout(options);
+}
+
+function createWindowsProcessSnapshotObserverWithInitialTimeout(
+  options: WindowsProcessSnapshotObserverOptions,
+  initialProbeTimeoutMs?: number,
 ): ProcessChildrenSnapshotObserver {
   const createWorker = options.createWorker ?? createPowerShellProcessSnapshotWorker;
   const now = options.now ?? Date.now;
@@ -298,26 +326,7 @@ export function createWindowsProcessSnapshotObserver(
   let consecutiveFailures = 0;
   let nextAttemptAt = 0;
   let disposed = false;
-
-  const captureWithTimeout = (
-    activeWorker: ProcessChildrenSnapshotWorker,
-  ): Promise<ProcessChildrenMap> =>
-    new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error(`Windows process snapshot timed out after ${probeTimeoutMs}ms.`));
-      }, probeTimeoutMs);
-      timeout.unref?.();
-      activeWorker.capture().then(
-        (snapshot) => {
-          clearTimeout(timeout);
-          resolve(snapshot);
-        },
-        (error: unknown) => {
-          clearTimeout(timeout);
-          reject(error);
-        },
-      );
-    });
+  let nextProbeTimeoutMs = initialProbeTimeoutMs ?? probeTimeoutMs;
 
   return {
     capture: () => {
@@ -326,8 +335,12 @@ export function createWindowsProcessSnapshotObserver(
 
       const attempt = Promise.resolve()
         .then(() => {
+          if (disposed) return null;
           worker ??= createWorker();
-          return captureWithTimeout(worker);
+          const timeoutMs = nextProbeTimeoutMs;
+          // Only the discarded initialization query may use the startup budget; later queries keep the three-second policy.
+          nextProbeTimeoutMs = probeTimeoutMs;
+          return captureWithTimeout(worker, timeoutMs);
         })
         .then(
           (snapshot) => {
@@ -360,16 +373,25 @@ export function createWindowsProcessSnapshotObserver(
   };
 }
 
-/** Keeps teardown recovery inside its short proof windows without spawning fallback probes. */
 export function createWindowsTeardownProcessSnapshotObserver(
   options: WindowsTeardownProcessSnapshotObserverOptions = {},
 ): TeardownProcessChildrenSnapshotObserver {
+  return createWindowsTeardownProcessSnapshotObserverWithInitialTimeout(options);
+}
+
+function createWindowsTeardownProcessSnapshotObserverWithInitialTimeout(
+  options: WindowsTeardownProcessSnapshotObserverOptions,
+  initialProbeTimeoutMs?: number,
+): TeardownProcessChildrenSnapshotObserver {
   const now = options.now ?? Date.now;
-  const observer = createWindowsProcessSnapshotObserver({
-    ...options,
-    retryBackoffBaseMs: TEARDOWN_RETRY_BACKOFF_BASE_MS,
-    retryBackoffMaxMs: TEARDOWN_RETRY_BACKOFF_MAX_MS,
-  });
+  const observer = createWindowsProcessSnapshotObserverWithInitialTimeout(
+    {
+      ...options,
+      retryBackoffBaseMs: TEARDOWN_RETRY_BACKOFF_BASE_MS,
+      retryBackoffMaxMs: TEARDOWN_RETRY_BACKOFF_MAX_MS,
+    },
+    initialProbeTimeoutMs,
+  );
 
   const captureUntil = (deadline: number): Promise<ProcessChildrenMap | null> => {
     const remainingMs = deadline - now();
@@ -414,7 +436,65 @@ export function createWindowsTeardownProcessSnapshotObserver(
   };
 }
 
-/** One-shot fallback for callers that do not own a shared observer. */
+export function createPreparedWindowsTeardownProcessSnapshotObserver(
+  options: WindowsTeardownProcessSnapshotObserverOptions & {
+    readonly preparationTimeoutMs?: number;
+  } = {},
+): PreparedTeardownProcessChildrenSnapshotObserver {
+  const now = options.now ?? Date.now;
+  const observer = createWindowsTeardownProcessSnapshotObserverWithInitialTimeout(
+    options,
+    options.preparationTimeoutMs,
+  );
+  let disposed = false;
+  let preparationSettled = false;
+  const preparationWaiters = new Set<(prepared: boolean) => void>();
+  let resolveReadiness!: (ready: boolean) => void;
+  const readiness = new Promise<boolean>((resolve) => {
+    resolveReadiness = resolve;
+  });
+  // Descendants may start after preparation begins, so teardown must wait for it to drain before requesting a fresh snapshot.
+  const finishPreparation = (snapshot: ProcessChildrenMap | null) => {
+    preparationSettled = true;
+    resolveReadiness(!disposed && snapshot !== null);
+    for (const finish of preparationWaiters) finish(!disposed);
+  };
+  void observer.capture().then(finishPreparation, () => finishPreparation(null));
+
+  const captureWithin = async (timeoutMs: number): Promise<ProcessChildrenMap | null> => {
+    if (disposed || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return null;
+    const deadline = now() + timeoutMs;
+    const prepared =
+      preparationSettled ||
+      (await new Promise<boolean>((resolve) => {
+        const finish = (ready: boolean) => {
+          clearTimeout(timeout);
+          preparationWaiters.delete(finish);
+          resolve(ready);
+        };
+        const timeout = setTimeout(() => finish(false), timeoutMs);
+        preparationWaiters.add(finish);
+      }));
+    // Waiting for preparation consumes the original proof budget; never add a second window or coalesce with the older map.
+    if (!prepared || disposed) return null;
+    return observer.captureWithin(deadline - now());
+  };
+
+  return {
+    waitUntilReady: () => readiness.then((ready) => ready && !disposed),
+    capture: () => captureWithin(options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS),
+    captureWithin,
+    retryDelayMs: () => observer.retryDelayMs(),
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      resolveReadiness(false);
+      for (const finish of preparationWaiters) finish(false);
+      observer.dispose();
+    },
+  };
+}
+
 export async function captureWindowsProcessChildrenMap(): Promise<ProcessChildrenMap | null> {
   const observer = createWindowsProcessSnapshotObserver();
   try {

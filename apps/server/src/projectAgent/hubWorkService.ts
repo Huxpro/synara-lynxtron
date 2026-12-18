@@ -3,6 +3,7 @@ import {
   DEFAULT_PROJECT_AGENT_LIMITS,
   HubWorkProgress,
   HubWorkRecord,
+  MessageId,
   hubWorkItem,
   type HubWorkItem,
   type HubWorkProgressStep,
@@ -15,6 +16,14 @@ import {
 import { Effect, Option, Schema } from "effect";
 
 import { stableGatewayDigest } from "../agentGateway/creationUtils";
+import {
+  hubWorkLogicalTaskKey,
+  hubWorkPositionalTaskKey,
+  hubWorkRequestFingerprint,
+  hubWorkTaskFingerprint,
+  hubWorkWorkItemId,
+  normalizeHubTaskKey,
+} from "../agentGateway/hubWorkRouting";
 import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery";
 import type { OrchestrationCommandReceiptRepositoryShape } from "../persistence/Services/OrchestrationCommandReceipts";
 import type { ProjectionThreadMessageRepositoryShape } from "../persistence/Services/ProjectionThreadMessages";
@@ -26,7 +35,7 @@ import {
 import type { ProjectAgentRepositoryShape } from "../persistence/Services/ProjectAgentRepository";
 import { ProjectAgentServiceError } from "./Errors";
 import { resolveHubWorkLifecycle } from "./hubWorkLifecycle";
-import { isServerGroupsEnabled } from "./groupsBetaGate";
+import { GROUPS_BETA_ONLY_MESSAGE, isServerGroupsEnabled } from "./groupsBetaGate";
 import type { ProjectAgentPrincipal } from "./principal";
 import type { ProjectAgentServiceShape } from "./Services/ProjectAgentService";
 
@@ -37,6 +46,9 @@ type HubWorkDependencies = {
     "resolvePrincipalForThread" | "assertCallerMayCreateThreadInProject" | "notifyWorkItemChanged"
   >;
   readonly projectAgentRepository: ProjectAgentRepositoryShape;
+  readonly assertMayAdmitFollowup?: (
+    projectId: ProjectId,
+  ) => Effect.Effect<void, ProjectAgentServiceError>;
   readonly messages?: Pick<ProjectionThreadMessageRepositoryShape, "getByThreadAndMessageId">;
   readonly commandReceipts?: Pick<OrchestrationCommandReceiptRepositoryShape, "getByCommandId">;
   readonly snapshotQuery?: Pick<ProjectionSnapshotQueryShape, "getThreadShellsByIds">;
@@ -48,6 +60,7 @@ export interface HubWorkSubmitInput {
   readonly callerTurnId?: TurnId;
   readonly requestId: string;
   readonly sourceMessages: readonly HubWorkSourceMessage[];
+  readonly delegatedSourceMessageIds?: ReadonlySet<string>;
   readonly tasks: readonly {
     readonly spec: HubWorkRecord["creationSpec"];
     readonly title?: string;
@@ -96,7 +109,7 @@ export interface HubWorkService {
     readonly summary?: string;
   }) => Effect.Effect<HubWorkRecord, ProjectAgentServiceError>;
   readonly cancel: (
-    input: { readonly workItemId: string },
+    input: { readonly workItemId: string; readonly queuedOnly?: boolean },
     principal: ProjectAgentPrincipal,
   ) => Effect.Effect<HubWorkRecord, ProjectAgentServiceError>;
   readonly list: (
@@ -118,6 +131,12 @@ const serviceError = (cause: unknown) =>
             : undefined,
         cause,
       });
+const retryAdmissionWrite = {
+  times: 3,
+  while: (error: ProjectAgentServiceError) =>
+    error.cause instanceof HubWorkRepositoryError && error.cause.code === "conflict",
+};
+
 const inactiveStates = new Set<HubWorkState>([
   "queued",
   "idle",
@@ -131,8 +150,7 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
 
   const requireConfig = (projectId: ProjectId) =>
     Effect.gen(function* () {
-      if (!isServerGroupsEnabled())
-        return yield* Effect.fail(fail("Hubs are available in Synara Beta."));
+      if (!isServerGroupsEnabled()) return yield* Effect.fail(fail(GROUPS_BETA_ONLY_MESSAGE));
       const config = yield* projectAgentRepository
         .getConfig(projectId)
         .pipe(Effect.mapError(serviceError));
@@ -176,7 +194,10 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
       })
       .pipe(Effect.mapError(serviceError), Effect.tap(notify));
 
-  const restoreFollowupAdmission = (record: HubWorkRecord) =>
+  const restoreFollowupAdmission = (
+    record: HubWorkRecord,
+    overlappingFollowups = record.overlappingFollowups,
+  ) =>
     save(record, {
       state: record.admissionPreviousState ?? "idle",
       slotHeld: record.admissionPreviousSlotHeld,
@@ -185,6 +206,7 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
       admissionMessageId: null,
       admissionPreviousState: null,
       admissionPreviousSlotHeld: false,
+      ...(overlappingFollowups ? { overlappingFollowups } : {}),
     });
 
   const assertProject = (projectId: ProjectId, principal: ProjectAgentPrincipal) => {
@@ -204,21 +226,15 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
         const config = yield* requireConfig(principal.projectId);
         if (!config.enabled || config.pausedAt !== null || config.archivedAt !== null)
           return yield* Effect.fail(fail("Resume this hub before starting work.", "conflict"));
-        if (
-          input.tasks.length === 0 ||
-          input.tasks.length >
-            Math.min(
-              config.limits.maxNewWorkersPerTurn,
-              DEFAULT_PROJECT_AGENT_LIMITS.maxNewWorkersPerTurn,
-            )
-        ) {
-          return yield* Effect.fail(
-            fail("The hub work plan exceeds the per-turn task limit.", "limit"),
-          );
-        }
+        if (input.tasks.length === 0)
+          return yield* Effect.fail(fail("The hub work plan has no tasks.", "invalid"));
         if (
           input.sourceMessages.length === 0 ||
-          input.sourceMessages.some((message) => message.threadId !== config.coordinatorThreadId)
+          input.sourceMessages.some(
+            (message) =>
+              message.threadId !== config.coordinatorThreadId &&
+              !input.delegatedSourceMessageIds?.has(message.messageId),
+          )
         ) {
           return yield* Effect.fail(
             fail("Hub work requires original messages from this coordinator conversation."),
@@ -227,18 +243,30 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
         const orderedSources = input.sourceMessages.toSorted((left, right) =>
           left.messageId < right.messageId ? -1 : left.messageId > right.messageId ? 1 : 0,
         );
-        const sourceDigest = stableGatewayDigest(orderedSources, 64);
-        const scopeKey = `source:${sourceDigest}`;
-        const fingerprint = stableGatewayDigest(
-          { sourceMessages: input.sourceMessages, tasks: input.tasks },
-          64,
-        );
-        const now = new Date().toISOString();
-        const records: HubWorkRecord[] = [];
+        const scopeKey = `source:${stableGatewayDigest(orderedSources, 64)}`;
         const sourceById = new Map<string, HubWorkSourceMessage>(
           input.sourceMessages.map((source) => [source.messageId, source]),
         );
-        for (const [taskIndex, task] of input.tasks.entries()) {
+        const frozen = yield* repository
+          .listByScope(principal.projectId, scopeKey)
+          .pipe(Effect.mapError(serviceError));
+        const frozenByKey = new Map(
+          frozen.map((record) => [hubWorkLogicalTaskKey(record), record]),
+        );
+        const legacyPlanFingerprint = frozen.some((record) => record.taskFingerprint === undefined)
+          ? stableGatewayDigest({ sourceMessages: input.sourceMessages, tasks: input.tasks }, 64)
+          : null;
+        const decisions: Array<{
+          readonly taskKey: string;
+          readonly fingerprint: string;
+          readonly spec: HubWorkRecord["creationSpec"];
+          readonly task: (typeof input.tasks)[number];
+          readonly taskSources: readonly HubWorkSourceMessage[];
+          readonly targetProjectId: ProjectId;
+          readonly routingReason: string | undefined;
+        }> = [];
+        const claimedKeys = new Set<string>();
+        for (const [position, task] of input.tasks.entries()) {
           const sourceIds = task.spec.contextMessageIds;
           const taskSources = sourceIds
             ? sourceIds.flatMap((id) => {
@@ -260,21 +288,105 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
             callerThreadId: input.callerThreadId,
             targetProjectId,
           });
+          const taskKey =
+            task.spec.taskKey === undefined
+              ? hubWorkPositionalTaskKey(position)
+              : normalizeHubTaskKey(task.spec.taskKey);
+          if (taskKey === null)
+            return yield* Effect.fail(
+              fail(
+                'taskKey must be 1-128 characters of lowercase letters, digits, ".", "_", ":" or "-".',
+                "invalid",
+              ),
+            );
+          if (claimedKeys.has(taskKey))
+            return yield* Effect.fail(
+              fail(`Task key '${taskKey}' appears twice in one hub work plan.`, "invalid"),
+            );
+          claimedKeys.add(taskKey);
+          // The frozen key belongs to the plan; the routing reason only annotates the decision and is not part of its identity.
+          const frozenSpec = { ...task.spec, taskKey };
+          const { routingReason, ...decisionSpec } = frozenSpec;
+          const fingerprint = hubWorkTaskFingerprint({
+            sourceMessages: taskSources,
+            spec: decisionSpec,
+            title: task.title,
+          });
+          const existing = frozenByKey.get(taskKey);
+          if (
+            existing &&
+            (existing.taskFingerprint === undefined
+              ? existing.fingerprint !== legacyPlanFingerprint
+              : existing.taskFingerprint !== fingerprint)
+          ) {
+            return yield* Effect.fail(
+              fail(
+                `Task key '${taskKey}' already names a different task in this hub request. Keep the frozen plan, or use a new taskKey for new work.`,
+                "conflict",
+              ),
+            );
+          }
+          decisions.push({
+            taskKey,
+            fingerprint,
+            spec: frozenSpec,
+            task,
+            taskSources,
+            targetProjectId,
+            routingReason: routingReason?.trim().slice(0, 500) || undefined,
+          });
+        }
+        const fresh = decisions.filter((decision) => !frozenByKey.has(decision.taskKey));
+        if (
+          fresh.length >
+          Math.min(
+            config.limits.maxNewWorkersPerTurn,
+            DEFAULT_PROJECT_AGENT_LIMITS.maxNewWorkersPerTurn,
+          )
+        ) {
+          return yield* Effect.fail(
+            fail("The hub work plan exceeds the per-turn task limit.", "limit"),
+          );
+        }
+        const fingerprint = hubWorkRequestFingerprint({
+          sourceMessages: orderedSources,
+          taskKeys: decisions.map((decision) => decision.taskKey),
+        });
+        const now = new Date().toISOString();
+        let taskIndex = frozen.reduce((highest, record) => Math.max(highest, record.taskIndex), -1);
+        const records: HubWorkRecord[] = [];
+        for (const decision of fresh) {
+          taskIndex += 1;
+          const spec = decision.spec;
           const record = yield* Schema.decodeUnknownEffect(HubWorkRecord)({
-            id: `hub-work:${stableGatewayDigest({ projectId: principal.projectId, scopeKey, taskIndex }, 40)}`,
+            id: hubWorkWorkItemId({
+              projectId: principal.projectId,
+              scopeKey,
+              taskKey: decision.taskKey,
+            }),
             projectId: principal.projectId,
             ...(input.callerTurnId ? { delegationTurnId: input.callerTurnId } : {}),
-            targetProjectId,
+            targetProjectId: decision.targetProjectId,
             requestId: input.requestId,
             scopeKey,
             fingerprint,
             taskIndex,
+            taskKey: decision.taskKey,
+            taskFingerprint: decision.fingerprint,
+            ...(decision.routingReason === undefined
+              ? {}
+              : { routingReason: decision.routingReason }),
             sourceThreadId: config.coordinatorThreadId,
-            sourceMessageId: taskSources[0]!.messageId,
-            sourceMessages: taskSources,
-            creationSpec: task.spec,
+            sourceMessageId: decision.taskSources[0]!.messageId,
+            sourceMessages: decision.taskSources,
+            creationSpec: spec,
             title:
-              (task.title ?? task.spec.title ?? task.spec.prompt.split("\n")[0] ?? "Task")
+              (
+                decision.task.title ??
+                decision.task.spec.title ??
+                decision.task.spec.prompt.split("\n")[0] ??
+                "Task"
+              )
                 .trim()
                 .slice(0, 240) || "Task",
             workerThreadId: null,
@@ -294,9 +406,21 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
           }).pipe(Effect.mapError(serviceError));
           records.push(record);
         }
-        const result = yield* repository.submit(records).pipe(Effect.mapError(serviceError));
-        yield* Effect.forEach(result.items, notify, { discard: true });
-        return result;
+        const result = yield* repository
+          .submit({
+            projectId: principal.projectId,
+            requestId: input.requestId,
+            scopeKey,
+            fingerprint,
+            ...(legacyPlanFingerprint === null ? {} : { legacyFingerprint: legacyPlanFingerprint }),
+            records,
+          })
+          .pipe(Effect.mapError(serviceError));
+        const items = result.items.filter((record) =>
+          claimedKeys.has(hubWorkLogicalTaskKey(record)),
+        );
+        yield* Effect.forEach(items, notify, { discard: true });
+        return { ...result, items };
       }),
 
     claimNext: (projectId) =>
@@ -324,25 +448,65 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
           targetProjectId: record.targetProjectId,
         });
         if (record.admissionCommandId === input.commandId) return record;
+        const replay = record.overlappingFollowups?.find(
+          (item) => item.commandId === input.commandId,
+        );
+        if (replay)
+          return { ...record, admissionCommandId: replay.commandId, admittedAt: replay.admittedAt };
+        if (dependencies.assertMayAdmitFollowup) {
+          yield* dependencies.assertMayAdmitFollowup(record.projectId);
+        }
         const admitted = yield* repository.reserveWorker(input).pipe(Effect.mapError(serviceError));
         if (!admitted) {
           const current = yield* repository.get(record.id).pipe(Effect.mapError(serviceError));
           if (current?.admissionCommandId === input.commandId) return current;
+          const overlaps = current?.overlappingFollowups ?? [];
+          const replay = overlaps.find((item) => item.commandId === input.commandId);
+          if (current && replay)
+            return {
+              ...current,
+              admissionCommandId: replay.commandId,
+              admittedAt: replay.admittedAt,
+            };
+          if (
+            dependencies.commandReceipts &&
+            dependencies.messages &&
+            current?.state === "starting" &&
+            current.slotHeld &&
+            current.admissionPreviousSlotHeld &&
+            current.admissionCommandId !== null &&
+            current.workerThreadId === input.threadId
+          ) {
+            const commandId = CommandId.makeUnsafe(input.commandId);
+            const admittedAt = new Date().toISOString();
+            const saved = yield* save(current, {
+              overlappingFollowups: [
+                ...overlaps,
+                { commandId, admittedAt, messageId: MessageId.makeUnsafe(input.messageId) },
+              ],
+            });
+            return { ...saved, admissionCommandId: commandId, admittedAt };
+          }
           return yield* Effect.fail(
             fail("All hub worker slots are busy. Try again when a worker finishes.", "limit"),
           );
         }
         yield* notify(admitted);
         return admitted;
-      }),
+      }).pipe(Effect.retry(retryAdmissionWrite)),
 
     releaseFailedFollowup: (input) =>
       Effect.gen(function* () {
         const record = yield* requireRecord(input.workItemId);
+        const overlaps = record.overlappingFollowups ?? [];
+        const extra = overlaps.find(
+          (item) => item.commandId === input.commandId && item.admittedAt === input.admittedAt,
+        );
         if (
-          record.state !== "starting" ||
-          record.admissionCommandId !== input.commandId ||
-          record.admittedAt !== input.admittedAt
+          !extra &&
+          (record.state !== "starting" ||
+            record.admissionCommandId !== input.commandId ||
+            record.admittedAt !== input.admittedAt)
         )
           return;
         if (dependencies.commandReceipts) {
@@ -351,23 +515,40 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
             .pipe(Effect.mapError(serviceError));
           if (Option.isSome(receipt) && receipt.value.status === "accepted") return;
         }
-        yield* restoreFollowupAdmission(record);
-      }),
+        if (extra) {
+          yield* save(record, { overlappingFollowups: overlaps.filter((item) => item !== extra) });
+        } else {
+          yield* restoreFollowupAdmission(record);
+        }
+      }).pipe(Effect.retry(retryAdmissionWrite)),
 
     recoverFollowupAdmissions: (projectId) =>
       Effect.gen(function* () {
-        if (!isServerGroupsEnabled() || !dependencies.commandReceipts) return;
+        const receipts = dependencies.commandReceipts;
+        if (!isServerGroupsEnabled() || !receipts) return;
         yield* requireConfig(projectId);
         const records = yield* repository.list(projectId).pipe(Effect.mapError(serviceError));
         for (const record of records) {
-          if (record.state !== "starting" || !record.workerThreadId || !record.admissionCommandId)
-            continue;
-          const receipt = yield* dependencies.commandReceipts
-            .getByCommandId({ commandId: CommandId.makeUnsafe(record.admissionCommandId) })
-            .pipe(Effect.mapError(serviceError));
-          if (Option.isNone(receipt) || receipt.value.status === "rejected") {
-            yield* restoreFollowupAdmission(record);
+          if (!record.workerThreadId) continue;
+          const overlaps = record.overlappingFollowups ?? [];
+          const keep = yield* Effect.filter(overlaps, ({ commandId }) =>
+            receipts.getByCommandId({ commandId }).pipe(
+              Effect.mapError(serviceError),
+              Effect.map(
+                (receipt) => Option.isSome(receipt) && receipt.value.status === "accepted",
+              ),
+            ),
+          );
+          if (record.state === "starting" && record.admissionCommandId) {
+            const receipt = yield* receipts
+              .getByCommandId({ commandId: CommandId.makeUnsafe(record.admissionCommandId) })
+              .pipe(Effect.mapError(serviceError));
+            if (Option.isNone(receipt) || receipt.value.status === "rejected") {
+              yield* restoreFollowupAdmission(record, keep);
+              continue;
+            }
           }
+          if (keep.length !== overlaps.length) yield* save(record, { overlappingFollowups: keep });
         }
       }),
 
@@ -399,16 +580,15 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
               );
           }
         }
-        if (!dependencies.snapshotQuery || !dependencies.queuedTurnPromotions) return;
+        const { snapshotQuery, queuedTurnPromotions: turnPromotions } = dependencies;
+        if (!snapshotQuery || !turnPromotions) return;
         const mapped = records.filter((record) => record.workerThreadId !== null);
         if (mapped.length === 0) return;
-        const shells = yield* dependencies.snapshotQuery
+        const shells = yield* snapshotQuery
           .getThreadShellsByIds(mapped.map((record) => record.workerThreadId!))
           .pipe(Effect.mapError(serviceError));
         const pending = new Set(
-          yield* dependencies.queuedTurnPromotions.listPendingThreadIds.pipe(
-            Effect.mapError(serviceError),
-          ),
+          yield* turnPromotions.listPendingThreadIds.pipe(Effect.mapError(serviceError)),
         );
         const workers = yield* projectAgentRepository
           .listManagedWorkers(projectId)
@@ -439,13 +619,63 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
                   })
                   .pipe(Effect.mapError(serviceError), Effect.map(Option.getOrNull))
               : null;
-          const update = resolveHubWorkLifecycle({
+          const lifecycle = {
             record,
             shell: shellById.get(record.workerThreadId!) ?? null,
             worker: workerById.get(record.workerThreadId!) ?? null,
             hasPendingTurn: pending.has(record.workerThreadId!),
             admissionMessage,
-          });
+          };
+          let update = resolveHubWorkLifecycle(lifecycle);
+          const overlaps = record.overlappingFollowups ?? [];
+          const receipts = dependencies.commandReceipts;
+          if (update?.slotHeld === false && overlaps.length && receipts) {
+            if (record.state !== "cancelled" && lifecycle.shell?.archivedAt === null) {
+              const settled = yield* Effect.gen(function* () {
+                const accepted: (typeof overlaps)[number][] = [];
+                for (const admission of overlaps) {
+                  const receipt = yield* receipts
+                    .getByCommandId({ commandId: admission.commandId })
+                    .pipe(Effect.mapError(serviceError));
+                  if (Option.isNone(receipt)) return false;
+                  if (receipt.value.status === "accepted") accepted.push(admission);
+                }
+                if (accepted.length) {
+                  // Observe the thread after the receipt reads. A send may commit after the scan's snapshot.
+                  const pendingThreads = yield* turnPromotions.listPendingThreadIds.pipe(
+                    Effect.mapError(serviceError),
+                  );
+                  const [shell] = yield* snapshotQuery
+                    .getThreadShellsByIds([record.workerThreadId!])
+                    .pipe(Effect.mapError(serviceError));
+                  for (const admission of accepted) {
+                    const message = dependencies.messages
+                      ? yield* dependencies.messages
+                          .getByThreadAndMessageId({
+                            threadId: record.workerThreadId!,
+                            messageId: admission.messageId,
+                          })
+                          .pipe(Effect.mapError(serviceError), Effect.map(Option.getOrNull))
+                      : null;
+                    if (!message) return false;
+                    if (
+                      resolveHubWorkLifecycle({
+                        ...lifecycle,
+                        shell: shell ?? null,
+                        hasPendingTurn: pendingThreads.includes(record.workerThreadId!),
+                        record: { ...record, admittedAt: admission.admittedAt },
+                        admissionMessage: message,
+                      })?.slotHeld !== false
+                    )
+                      return false;
+                  }
+                }
+                return true;
+              });
+              if (!settled) continue;
+            }
+            update = { ...update, overlappingFollowups: [] };
+          }
           if (
             update &&
             Object.entries(update).some(
@@ -523,6 +753,8 @@ export function makeHubWorkService(dependencies: HubWorkDependencies): HubWorkSe
         if (principal.kind !== "user" && principal.kind !== "coordinator")
           return yield* Effect.fail(fail("Only the user or coordinator can cancel queued work."));
         if (record.state === "cancelled") return record;
+        if (input.queuedOnly && record.state !== "queued")
+          return yield* Effect.fail(fail("This task is no longer queued.", "conflict"));
         if (record.state !== "queued" && record.state !== "idle")
           return yield* Effect.fail(
             fail("Stop the active worker before cancelling this task.", "conflict"),

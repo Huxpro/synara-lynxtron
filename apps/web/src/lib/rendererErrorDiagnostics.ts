@@ -1,6 +1,4 @@
 import {
-  DESKTOP_RENDERER_ERROR_MESSAGE_MAX_LENGTH,
-  DESKTOP_RENDERER_ERROR_STACK_MAX_LENGTH,
   type DesktopRendererError,
   type DesktopDiagnosticActivity,
   type DesktopDiagnosticBreadcrumb,
@@ -8,20 +6,21 @@ import {
   ORCHESTRATION_WS_METHODS,
   WS_METHODS,
 } from "@synara/contracts";
-import { redactDiagnosticText } from "@synara/shared/diagnosticsRedaction";
+import { sanitizeDiagnosticError } from "@synara/shared/diagnosticsRedaction";
 
+import { recordFeedbackError } from "./feedbackLog";
 export { diagnosticIssueReason } from "@synara/shared/diagnosticIssue";
 
 export async function reportHandledIssue(issue: DesktopDiagnosticIssue): Promise<string | null> {
   try {
     if (typeof window === "undefined") return null;
+    recordFeedbackError(issue.code, issue.reason);
     return (await window.desktopBridge?.betaDiagnostics?.reportIssue?.(issue)) ?? null;
   } catch {
     return null;
   }
 }
 
-/** Only fixed categories cross IPC; RPC payloads and identifiers are never serialized. */
 export function rendererRpcActivity(
   method: string,
   params: unknown,
@@ -36,6 +35,8 @@ export function rendererRpcActivity(
       case ORCHESTRATION_WS_METHODS.importProject:
         return "project.import";
       case ORCHESTRATION_WS_METHODS.listProjectImports:
+      case ORCHESTRATION_WS_METHODS.listProjectImportThreads:
+      case ORCHESTRATION_WS_METHODS.findProjectImportSessions:
         return "project.import.catalog";
       case ORCHESTRATION_WS_METHODS.loadProjectImportHistory:
         return "project.import.preview";
@@ -61,9 +62,7 @@ export function rendererRpcActivity(
         }
       }
     }
-  } catch {
-    // Malformed input and unavailable bridges must not affect RPC behavior.
-  }
+  } catch {}
 }
 
 export function recordRendererActivity(
@@ -73,12 +72,9 @@ export function recordRendererActivity(
   try {
     if (typeof window !== "undefined")
       window.desktopBridge?.betaDiagnostics?.recordActivity?.({ activity, phase });
-  } catch {
-    // Diagnostics must never affect the action being observed.
-  }
+  } catch {}
 }
 
-/** Stable and browser clients have no diagnostics bridge and attach no listeners. */
 export function installRendererErrorDiagnostics(): (() => void) | undefined {
   const diagnostics = window.desktopBridge?.betaDiagnostics;
   if (!diagnostics) return undefined;
@@ -90,21 +86,10 @@ export function installRendererErrorDiagnostics(): (() => void) | undefined {
     }
     if (!message) return;
     try {
-      diagnostics.reportError({
-        message: redactDiagnosticText(message, {
-          maxLength: DESKTOP_RENDERER_ERROR_MESSAGE_MAX_LENGTH,
-        }),
-        ...(stack
-          ? {
-              stack: redactDiagnosticText(stack, {
-                maxLength: DESKTOP_RENDERER_ERROR_STACK_MAX_LENGTH,
-              }),
-            }
-          : {}),
-      });
-    } catch {
-      // Diagnostics must never change exception handling or app behavior.
-    }
+      diagnostics.reportError(
+        sanitizeDiagnosticError({ source: "renderer", message, ...(stack ? { stack } : {}) }),
+      );
+    } catch {}
   };
   const onError = (event: ErrorEvent): void => {
     try {

@@ -1,3 +1,4 @@
+import { executionStorage } from "./hosts/executionStorage";
 import type { ProjectReadFileResult } from "@synara/contracts";
 import { isWorkspaceFileWriteConflictError } from "@synara/shared/workspaceFileWrite";
 import type { QueryClient } from "@tanstack/react-query";
@@ -18,8 +19,6 @@ export const WORKSPACE_EDITOR_AUTOSAVE_MS = 400;
 
 const sessions = new WeakMap<QueryClient, Map<string, WorkspaceEditorSession>>();
 
-/** One buffer and one writer per file, shared by all editor surfaces. Failed
- * drafts survive panel unmounts; clean, unused sessions are released. */
 export class WorkspaceEditorSession {
   private state = INITIAL_WORKSPACE_FILE_EDITOR_STATE;
   private listeners = new Set<() => void>();
@@ -78,6 +77,7 @@ export class WorkspaceEditorSession {
   }
 
   change = (value: string) => {
+    if (value === this.state.value) return;
     this.editGeneration += 1;
     this.dispatch({ type: "changed", value });
     this.schedule();
@@ -96,8 +96,13 @@ export class WorkspaceEditorSession {
   }
 
   pause = () => {
+    const previouslyPaused = this.paused;
     this.paused = true;
     this.clearTimer();
+    return () => {
+      this.paused = previouslyPaused;
+      this.schedule();
+    };
   };
 
   resume = () => {
@@ -105,8 +110,6 @@ export class WorkspaceEditorSession {
     this.schedule();
   };
 
-  /** Drains edits typed during a write too. Failure retains the draft and stops
-   * automatic retries; only an explicit Save/Overwrite retries it. */
   flush = (overwrite = false): Promise<boolean> => {
     this.clearTimer();
     if (this.writing) return this.writing;
@@ -128,8 +131,6 @@ export class WorkspaceEditorSession {
               lineEnding: format.lineEnding,
               ...(guarded ? { expectedVersion: format.expectedVersion } : {}),
             });
-            // Cancel reads that predate the write, including aliases resolved to
-            // this file, before publishing the new disk version to all surfaces.
             const queries = this.client.getQueryCache().findAll({
               queryKey: ["projects", "read-file", this.cwd],
               predicate: (query) =>
@@ -152,8 +153,6 @@ export class WorkspaceEditorSession {
               contents: value,
               expectedVersion: result.version,
             });
-            // Git latency or refresh failure must never change a successful save
-            // into a failed write. Existing refresh queues serialize detail reads.
             void refreshGitAfterFileWrite(this.client, this.cwd).catch(() => undefined);
             guarded = true;
           } catch (error) {
@@ -234,6 +233,16 @@ export function getWorkspaceEditorSession(client: QueryClient, cwd: string, rela
   return session;
 }
 
+export function getUnsavedWorkspaceEditorDocuments(client: QueryClient, cwd: string) {
+  return [...(sessions.get(client)?.values() ?? [])]
+    .filter((session) => session.cwd === cwd && (session.dirty || session.saving))
+    .map((session) => ({
+      relativePath: session.relativePath,
+      contents: session.getSnapshot().value,
+      version: session.getSnapshot().version,
+    }));
+}
+
 export function hasUnsavedWorkspaceEditors(client: QueryClient, cwd?: string | null) {
   return [...(sessions.get(client)?.values() ?? [])].some(
     (session) => (cwd == null || session.cwd === cwd) && (session.dirty || session.saving),
@@ -253,4 +262,29 @@ export async function flushWorkspaceEditors(
     ),
   );
   return results.every(Boolean);
+}
+
+export function readWorkspaceEditorDrafts(client: QueryClient) {
+  return [...(sessions.get(client)?.values() ?? [])]
+    .filter((session) => session.dirty || session.saving)
+    .map((session) => ({
+      cwd: session.cwd,
+      relativePath: session.relativePath,
+      snapshot: session.getSnapshot(),
+      savedAt: new Date().toISOString(),
+    }));
+}
+
+export function recoverWorkspaceEditors(client: QueryClient): (() => void) | undefined {
+  const entries = [...(sessions.get(client)?.values() ?? [])].filter(
+    (session) => session.dirty || session.saving,
+  );
+  if (entries.length === 0) return;
+  const drafts = readWorkspaceEditorDrafts(client);
+  const key = `editor-recovery:${crypto.randomUUID()}`;
+  executionStorage.setItem(key, JSON.stringify(drafts));
+  const restore = entries.map((session) => session.pause());
+  return () => {
+    for (const resume of restore) resume();
+  };
 }

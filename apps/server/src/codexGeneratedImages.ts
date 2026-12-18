@@ -1,9 +1,3 @@
-// FILE: codexGeneratedImages.ts
-// Purpose: Normalizes Codex generated-image events into durable local-file references.
-// Layer: Server provider utilities
-// Exports: Codex image path, payload sanitization, and markdown helpers
-// Depends on: node path/os, image MIME allowlist, provider runtime artifact contract
-
 import path from "node:path";
 
 import {
@@ -24,6 +18,7 @@ import {
   type CodexHomePathsInput,
   resolveActiveCodexHomeWritePath,
   resolveCodexHomeAllowlistCandidates,
+  withoutInheritedCodexImportHome,
 } from "./codexHomePaths.ts";
 
 export { CODEX_GENERATED_IMAGE_ARTIFACT_KIND };
@@ -73,19 +68,11 @@ export function isCodexGeneratedImageItemType(raw: unknown): boolean {
 
 export const isSupportedLocalImagePath = isSupportedLocalImagePathShared;
 
-/**
- * Instance launch context that decides which Codex home a session writes
- * under: account-scoped and shadow-home instances write beneath their own
- * account overlay, not the default one.
- */
 export interface CodexGeneratedImageHomeContext {
   readonly homePath?: string | undefined;
   readonly shadowHomePath?: string | undefined;
   readonly accountId?: string | undefined;
-  /**
-   * Per-instance launch environment. Its `SYNARA_HOME` selects the managed
-   * overlay for that child independently of the server process environment.
-   */
+  readonly codexImportHome?: string | undefined;
   readonly environment?: Readonly<Record<string, string>> | undefined;
 }
 
@@ -102,9 +89,8 @@ function codexHomePathsInputFromContext(
     ...(context.homePath?.trim() ? { homePath: context.homePath } : {}),
     ...(context.shadowHomePath?.trim() ? { shadowHomePath: context.shadowHomePath } : {}),
     ...(context.accountId?.trim() ? { accountId: context.accountId } : {}),
-    // The child runs with the instance environment layered over the server's,
-    // so the write-home decision must see the same merged view.
-    ...(context.environment ? { env: { ...process.env, ...context.environment } } : {}),
+    ...(context.codexImportHome ? { codexImportHome: context.codexImportHome } : {}),
+    env: { ...withoutInheritedCodexImportHome(process.env), ...context.environment },
   };
 }
 
@@ -119,33 +105,24 @@ function codexHomeCandidateKey(candidate: CodexGeneratedImageHomeCandidate): str
     candidate.homePath?.trim() ?? "",
     candidate.shadowHomePath?.trim() ?? "",
     candidate.accountId?.trim() ?? "",
+    candidate.codexImportHome ?? "",
     envKey,
   ]);
 }
 
-/**
- * Resolves the home directory the codex app-server child process actually
- * writes images under for the current process env. Synara uses its isolated
- * Codex overlay, not the user's source `~/.codex` directory.
- */
 export function resolveCodexHomePath(codexHome?: string | CodexGeneratedImageHomeContext): string {
   return resolveActiveCodexHomeWritePath(codexHomePathsInputFromContext(codexHome));
 }
 
-/** The single generated-images directory we predict against (overlay-aware). */
 export function resolveCodexGeneratedImagesRoot(
   codexHome?: string | CodexGeneratedImageHomeContext,
 ): string {
   return path.join(resolveCodexHomePath(codexHome), "generated_images");
 }
 
-/**
- * Every Codex home configured in settings (default override plus per-instance
- * dedicated homes). Dedicated homes anchor their own overlay roots, so the
- * local-image route must enumerate them to allowlist those accounts' images.
- */
 export function codexConfiguredHomePathsFromSettings(
   settings: ServerSettings,
+  codexImportHome?: string,
 ): readonly CodexGeneratedImageHomeCandidate[] {
   const candidates = new Map<string, CodexGeneratedImageHomeCandidate>();
   const addCandidate = (candidate: CodexGeneratedImageHomeCandidate | undefined) => {
@@ -162,13 +139,9 @@ export function codexConfiguredHomePathsFromSettings(
     if (instance.driver !== "codex" || !instance.enabled) {
       continue;
     }
-    // Keep the full account/shadow/environment context. Collapsing this to a
-    // plain home path loses the instance-specific overlay root.
     const codexOptions = providerStartOptionsFromInstance(instance)?.codex;
-    // An enabled default instance with no overrides still needs an explicit
-    // empty context. Once the HTTP route receives a configured allowlist it no
-    // longer falls back to ambient CODEX_HOME on its own.
-    addCandidate(codexOptions ?? {});
+    // An enabled default instance with no overrides still needs an explicit empty context; the route no longer falls back to CODEX_HOME.
+    addCandidate({ ...codexOptions, ...(codexImportHome ? { codexImportHome } : {}) });
   }
   return [...candidates.values()];
 }
@@ -183,10 +156,6 @@ export function enabledCodexProviderInstanceIdsFromSettings(
   );
 }
 
-/**
- * All generated-images directories the local-image route should treat as
- * legitimate for one configured home or account context.
- */
 export function resolveCodexGeneratedImagesRoots(
   homePath?: CodexGeneratedImageHomeCandidate,
 ): readonly string[] {
@@ -238,7 +207,6 @@ export function predictedCodexGeneratedImagePath(input: {
   return path.join(resolveCodexGeneratedImagesRoot(input.codexHome), threadId, `${callId}.png`);
 }
 
-// Mirrors Remodex relay behavior: keep metadata, drop bulky inline image data.
 export function annotateCodexGeneratedImagePayload(input: {
   readonly value: unknown;
   readonly threadId: ThreadId | string | undefined;
@@ -285,8 +253,6 @@ export function sanitizeNestedCodexGeneratedImagePayloads(input: {
     return annotated;
   }
 
-  // Collect any nested replacements first, then build the result with a single
-  // Object.assign to avoid the O(n^2) spread-in-loop pattern oxlint flags.
   const overrides: Record<string, unknown> = {};
   let hasOverrides = false;
   for (const key of NESTED_PAYLOAD_KEYS) {
@@ -373,10 +339,6 @@ export function generatedImageMarkdown(filePath: string): string {
   return `![Generated image](${markdownImagePath(filePath)})`;
 }
 
-/**
- * Returns the local file path of a Codex-generated image carried by an
- * `item.completed` runtime event, or `undefined` for any other event shape.
- */
 export function generatedImagePathFromRuntimeEvent(
   event: ProviderRuntimeEvent,
 ): string | undefined {

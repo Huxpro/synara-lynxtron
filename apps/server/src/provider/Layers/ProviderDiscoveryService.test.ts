@@ -1,9 +1,3 @@
-// FILE: ProviderDiscoveryService.test.ts
-// Purpose: Verifies the discovery service merges provider-native skills with the
-//          unified Synara catalog, filters user-disabled skills, and reports
-//          skill discovery as supported for every provider.
-// Layer: Server provider tests
-
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import * as os from "node:os";
@@ -284,6 +278,36 @@ describe("ProviderDiscoveryService provider instances", () => {
     expect(captured).not.toHaveProperty("accountId");
   });
 
+  it("uses host Pi configuration for a legacy discovery request without an instance id", async () => {
+    const observed = vi.fn();
+    await runDiscovery({
+      adapter: {
+        listModels: (input) =>
+          Effect.sync(() => {
+            observed(input);
+            return { models: [] };
+          }),
+      },
+      settings: { providerInstances: { pi: { driver: "pi", enabled: true } } },
+      effect: Effect.gen(function* () {
+        const discovery = yield* ProviderDiscoveryService;
+        yield* discovery.listModels({
+          provider: "pi",
+          binaryPath: "/client/bin/pi",
+          agentDir: "/client/pi-profile",
+          environment: { PATH: "/client/bin" },
+        });
+      }),
+    });
+
+    expect(observed).toHaveBeenCalledOnce();
+    const input = observed.mock.calls[0]?.[0];
+    expect(input).toMatchObject({ provider: "pi", instanceId: "pi" });
+    expect(input).not.toHaveProperty("binaryPath");
+    expect(input).not.toHaveProperty("agentDir");
+    expect(input).not.toHaveProperty("environment");
+  });
+
   it("passes resolved Codex instance options into plugin discovery", async () => {
     let captured: Record<string, unknown> | undefined;
 
@@ -415,6 +439,60 @@ describe("ProviderDiscoveryService.getComposerCapabilities", () => {
 });
 
 describe("ProviderDiscoveryService.listModels", () => {
+  it("keeps OMP discovery on the adapter-owned cache cadence", async () => {
+    let calls = 0;
+    const results = await runDiscovery({
+      adapter: {
+        listModels: () =>
+          Effect.sync(() => ({
+            models: [{ slug: `upstream/model-${++calls}`, name: "Model" }],
+            source: "omp-cli",
+            cached: false,
+          })),
+      },
+      effect: Effect.gen(function* () {
+        const discovery = yield* ProviderDiscoveryService;
+        const first = yield* discovery.listModels({ provider: "omp", cwd });
+        const second = yield* discovery.listModels({ provider: "omp", cwd: homeDir });
+        return { first, second };
+      }),
+    });
+
+    expect(results.first.models[0]?.slug).toBe("upstream/model-1");
+    expect(results.second.models[0]?.slug).toBe("upstream/model-2");
+    expect(calls).toBe(2);
+    expect(existsSync(path.join(baseDir, "userdata", "provider-models", "catalogs.json"))).toBe(
+      false,
+    );
+  });
+
+  it("shares one Antigravity catalog across projects", async () => {
+    const discoveryCwds: Array<string | undefined> = [];
+    const results = await runDiscovery({
+      adapter: {
+        listModels: (input) =>
+          Effect.sync(() => {
+            discoveryCwds.push(input.cwd);
+            return {
+              models: [{ slug: "gemini-3-pro", name: "Gemini 3 Pro" }],
+              source: "antigravity.acp",
+              cached: false,
+            };
+          }),
+      },
+      effect: Effect.gen(function* () {
+        const discovery = yield* ProviderDiscoveryService;
+        const first = yield* discovery.listModels({ provider: "antigravity", cwd });
+        const otherProject = yield* discovery.listModels({ provider: "antigravity", cwd: homeDir });
+        return { first, otherProject };
+      }),
+    });
+
+    expect(results.first.cached).toBe(false);
+    expect(results.otherProject).toEqual({ ...results.first, cached: true });
+    expect(discoveryCwds).toEqual([undefined]);
+  });
+
   it("honors an explicit refresh through the decoded discovery request", async () => {
     let now = Date.now();
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -645,6 +723,48 @@ describe("ProviderDiscoveryService.listModels", () => {
     expect(adapterCalls).toBe(2);
   });
 
+  it("rediscovers only the OpenCode account whose explicit config file changed", async () => {
+    const workConfig = path.join(root, "work.jsonc");
+    const personalConfig = path.join(root, "personal.jsonc");
+    await writeFile(workConfig, "{}");
+    await writeFile(personalConfig, "{}");
+    const listModels = vi.fn(() =>
+      Effect.succeed({
+        models: [{ slug: "model", name: "Model" }],
+        source: "opencode",
+        cached: false,
+      }),
+    );
+
+    await runDiscovery({
+      adapter: { listModels },
+      settings: {
+        providerInstances: {
+          opencode_work: {
+            driver: "opencode",
+            environment: [{ name: "OPENCODE_CONFIG", value: workConfig, sensitive: false }],
+          },
+          opencode_personal: {
+            driver: "opencode",
+            environment: [{ name: "OPENCODE_CONFIG", value: personalConfig, sensitive: false }],
+          },
+        },
+      },
+      effect: Effect.gen(function* () {
+        const discovery = yield* ProviderDiscoveryService;
+        const work = { provider: "opencode", instanceId: "opencode_work", cwd } as const;
+        const personal = { ...work, instanceId: "opencode_personal" } as const;
+        yield* discovery.listModels(work);
+        yield* discovery.listModels(personal);
+        expect((yield* discovery.listModels(work)).cached).toBe(true);
+        yield* Effect.promise(() => writeFile(workConfig, '{"model":"fixture/new"}'));
+        expect((yield* discovery.listModels(work)).cached).toBe(false);
+        expect((yield* discovery.listModels(personal)).cached).toBe(true);
+      }),
+    });
+    expect(listModels).toHaveBeenCalledTimes(3);
+  });
+
   it("omits malformed model descriptors while preserving valid entries", async () => {
     const result = await runListModels({
       adapter: {
@@ -701,15 +821,12 @@ describe("ProviderDiscoveryService.listModels", () => {
     expect(first.cached).toBe(false);
     expect(adapterCalls).toBe(1);
 
-    // The write daemon flushes asynchronously; wait for the snapshot to land.
     const deadline = Date.now() + 5_000;
     while (!existsSync(catalogPath) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     expect(existsSync(catalogPath)).toBe(true);
 
-    // A second service over the same stateDir is a restart: it must answer from
-    // the persisted snapshot instead of paying discovery again.
     const second = await Effect.runPromise(
       Effect.gen(function* () {
         const discovery = yield* ProviderDiscoveryService;
@@ -723,7 +840,6 @@ describe("ProviderDiscoveryService.listModels", () => {
 
   it("ignores a malformed persisted catalog and re-discovers", async () => {
     const catalogPath = path.join(baseDir, "userdata", "provider-models", "catalogs.json");
-    // Private mode: atomicWrite refuses group/other-writable parents.
     await mkdir(path.dirname(catalogPath), { recursive: true, mode: 0o700 });
     await writeFile(catalogPath, "{not-json", "utf8");
 

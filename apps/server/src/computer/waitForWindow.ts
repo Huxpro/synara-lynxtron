@@ -8,7 +8,6 @@ const unavailable = (windowReason: NonNullable<ComputerLaunchAppResult["windowRe
   windowReason,
 });
 
-/** Match an app name/path conservatively; ambiguity never picks a window. */
 export async function waitForWindow(
   read: () => Promise<readonly ComputerWindow[]>,
   app: string,
@@ -19,16 +18,27 @@ export async function waitForWindow(
     readonly checkInputReady?: (windowId: string) => Promise<void>;
   },
 ): Promise<Pick<ComputerLaunchAppResult, "window" | "windowStatus" | "windowReason">> {
-  // A hung list/AX probe must not defeat the readiness polling budget. Abort
-  // only this read-only phase; the launch has already been sent and is never
-  // replayed or described as not dispatched.
+  return boundedLaunchRead(
+    (probeSignal) => probeWindow(read, app, timeoutMs, probeSignal, target),
+    timeoutMs,
+    signal,
+    unavailable("input_unavailable"),
+  );
+}
+
+export async function boundedLaunchRead<T>(
+  read: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  unavailable: T,
+): Promise<T> {
   const controller = new AbortController();
   const probeSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(
       () => {
-        controller.abort(new Error("Launch window readiness timed out."));
+        controller.abort(new Error("Launch window observation timed out."));
         reject(controller.signal.reason);
       },
       Math.min(2_000, Math.max(1, timeoutMs || 2_000)),
@@ -36,15 +46,16 @@ export async function waitForWindow(
     timer.unref?.();
   });
   try {
-    return await Promise.race([
-      withDesktopOperationSignal(probeSignal, () =>
-        probeWindow(read, app, timeoutMs, probeSignal, target),
-      ),
+    probeSignal.throwIfAborted();
+    const result = await Promise.race([
+      withDesktopOperationSignal(probeSignal, () => read(probeSignal)),
       timeout,
     ]);
+    probeSignal.throwIfAborted();
+    return result;
   } catch {
     signal?.throwIfAborted();
-    return unavailable("input_unavailable");
+    return unavailable;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     controller.abort();
@@ -74,8 +85,6 @@ async function probeWindow(
         : window.appName?.toLocaleLowerCase() === name,
     );
     signal?.throwIfAborted();
-    // Titles, visibility and size do not prove which same-app window is the
-    // requested document. Keep the choice explicit when siblings exist.
     if (matches.length > 1) return unavailable("ambiguous");
     const candidate = matches[0];
     const reason = !candidate

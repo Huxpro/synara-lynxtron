@@ -1,7 +1,5 @@
-// FILE: OpenInPicker.tsx
-// Purpose: Render the chat/file header "Open In" controls for the active editor target.
-// Layer: Chat header action
-// Depends on: shared editor metadata, native shell bridge, and preferred editor state.
+import { readExecutionContext } from "~/lib/hosts/executionContext";
+import { REMOTE_NATIVE_UNAVAILABLE } from "@synara/shared/remoteCapabilities";
 
 import { type EditorId, type ResolvedKeybindingsConfig } from "@synara/contracts";
 import { useQuery } from "@tanstack/react-query";
@@ -28,6 +26,7 @@ import {
   CHAT_HEADER_SPLIT_LEADING_CLASS_NAME,
   CHAT_HEADER_SPLIT_TRAILING_CLASS_NAME,
 } from "./chatHeaderControls";
+import { useTranslation } from "~/i18n";
 
 const EMPTY_KEYBINDINGS: ResolvedKeybindingsConfig = [];
 const EMPTY_AVAILABLE_EDITORS: ReadonlyArray<EditorId> = [];
@@ -39,32 +38,14 @@ interface OpenInPickerPrimaryAction {
 }
 
 interface OpenInPickerProps {
-  // Editor config is optional: callers that already hold it (e.g. the chat
-  // header) pass it through, while standalone surfaces (file-preview headers)
-  // omit it and let the picker self-fetch.
   keybindings?: ResolvedKeybindingsConfig;
   availableEditors?: ReadonlyArray<EditorId>;
   openInTarget: string | null;
-  // "responsive" (default) hides the "Open" label until the `header-actions`
-  // inline-size container (declared on an ancestor — the chat header and the
-  // file-preview header both do) is wide enough; "always" keeps it visible
-  // regardless, for surfaces that don't establish that container.
   labelMode?: "responsive" | "always";
-  // "split" (default) renders the bordered chat-header split button; "compact"
-  // renders quiet icon-only ghost buttons for dense per-row surfaces (e.g. the
-  // changed-file rows), where labelMode is ignored and the label stays sr-only.
   variant?: "split" | "compact";
-  // Pins the primary "Open" action to a specific editor for this surface without
-  // mutating the shared preferred-editor setting. The PDF viewer uses this to default
-  // to the OS viewer (e.g. Preview) while still listing installed editors.
   defaultEditor?: EditorId;
-  // Lets a file surface reuse the installed-editor menu while its main action
-  // stays in-app. Omitting this preserves the normal preferred-editor action.
   primaryAction?: OpenInPickerPrimaryAction;
-  // Surface-specific actions appended after the shared installed-editor list.
-  // OpenInPicker owns the separator so callers cannot create malformed menus.
   additionalMenuItems?: ReactNode;
-  /** Optional surface-specific display priority; unlisted installed editors follow in catalog order. */
   menuEditorOrder?: ReadonlyArray<EditorId>;
   groupLabel?: string;
   menuLabel?: string;
@@ -76,6 +57,16 @@ type OpenInPickerContentProps = OpenInPickerProps & {
 };
 
 export function OpenInPicker(props: OpenInPickerProps) {
+  if (readExecutionContext()?.remote && !props.primaryAction)
+    return (
+      <span className="text-ui-xs text-muted-foreground" title={REMOTE_NATIVE_UNAVAILABLE}>
+        External editor unavailable remotely
+      </span>
+    );
+  return <LocalOpenInPicker {...props} />;
+}
+
+function LocalOpenInPicker(props: OpenInPickerProps) {
   if (props.keybindings !== undefined && props.availableEditors !== undefined) {
     return (
       <OpenInPickerContent
@@ -89,9 +80,6 @@ export function OpenInPicker(props: OpenInPickerProps) {
 }
 
 function OpenInPickerWithConfig(props: OpenInPickerProps) {
-  // The query-owning wrapper mounts only for standalone surfaces. Rows that
-  // receive config from ChatView avoid both the subscription and a QueryClient
-  // dependency in isolated rendering/tests.
   const serverConfigQuery = useQuery(serverConfigQueryOptions());
   return (
     <OpenInPickerContent
@@ -124,12 +112,12 @@ interface OpenInPickerFrameProps {
   menuContent: ReactNode;
 }
 
-// Quiet square ghost button shared by both compact controls so the pair reads as
-// one unit; `data-popup-open` keeps the menu trigger highlighted while its menu is up.
 const COMPACT_ACTION_BUTTON_CLASS_NAME =
   "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:pointer-events-none disabled:opacity-50 data-popup-open:bg-[var(--color-background-button-secondary-hover)] data-popup-open:text-foreground";
 
 function OpenInPickerFrame(props: OpenInPickerFrameProps) {
+  const { t } = useTranslation();
+
   if (props.variant === "compact") {
     return (
       <div
@@ -144,7 +132,7 @@ function OpenInPickerFrame(props: OpenInPickerFrameProps) {
           onClick={props.primaryAction.onClick}
         >
           {props.primaryAction.icon ?? null}
-          <span className="sr-only">Open</span>
+          <span className="sr-only">{t("onboarding:notification_open")}</span>
         </button>
         <Menu {...(props.onMenuOpenChange ? { onOpenChange: props.onMenuOpenChange } : {})}>
           <MenuTrigger
@@ -180,7 +168,7 @@ function OpenInPickerFrame(props: OpenInPickerFrameProps) {
               : "sr-only @sm/header-actions:not-sr-only @sm/header-actions:ml-0.5",
           )}
         >
-          Open
+          {t("onboarding:notification_open")}
         </span>
       </ChatHeaderButton>
       <ChatHeaderSplitDivider />
@@ -203,6 +191,7 @@ function OpenInPickerFrame(props: OpenInPickerFrameProps) {
 }
 
 function EditorActionOpenInPicker(props: OpenInPickerContentProps) {
+  const { t } = useTranslation();
   const launchers = useEditorLaunchers(props);
   const PrimaryIcon = launchers.primaryOption?.Icon;
 
@@ -210,8 +199,8 @@ function EditorActionOpenInPicker(props: OpenInPickerContentProps) {
     <OpenInPickerFrame
       labelMode={props.labelMode ?? "responsive"}
       variant={props.variant ?? "split"}
-      groupLabel={props.groupLabel ?? "Open in editor"}
-      menuLabel={props.menuLabel ?? "Editor options"}
+      groupLabel={props.groupLabel ?? t("chat:environment_openInEditorDefault")}
+      menuLabel={props.menuLabel ?? t("chat:editorOptions")}
       primaryAction={{
         disabled: !launchers.preferredEditor || !props.openInTarget,
         icon: PrimaryIcon ? <PrimaryIcon aria-hidden="true" className="size-3.5" /> : null,
@@ -234,14 +223,15 @@ type PrimaryActionOpenInPickerProps = OpenInPickerContentProps & {
 };
 
 function PrimaryActionOpenInPicker({ primaryAction, ...props }: PrimaryActionOpenInPickerProps) {
+  const { t } = useTranslation();
   const [launcherMenuMounted, setLauncherMenuMounted] = useState(false);
 
   return (
     <OpenInPickerFrame
       labelMode={props.labelMode ?? "responsive"}
       variant={props.variant ?? "split"}
-      groupLabel={props.groupLabel ?? "Open in editor"}
-      menuLabel={props.menuLabel ?? "Editor options"}
+      groupLabel={props.groupLabel ?? t("chat:environment_openInEditorDefault")}
+      menuLabel={props.menuLabel ?? t("chat:editorOptions")}
       primaryAction={primaryAction}
       onMenuOpenChange={(open) => {
         if (open) setLauncherMenuMounted(true);
@@ -274,22 +264,27 @@ function OpenInPickerMenuPopup({
   additionalMenuItems: ReactNode;
   menuEditorOrder: ReadonlyArray<EditorId> | undefined;
 }) {
-  const { options, preferredEditor, openFavoriteShortcutLabel, setDefaultEditor, openInEditor } =
-    launchers;
-  const displayedOptions = menuEditorOrder
-    ? [
-        ...menuEditorOrder.flatMap((editorId) => options.filter(({ value }) => value === editorId)),
-        ...options.filter(({ value }) => !menuEditorOrder.includes(value)),
-      ]
-    : options;
+  const { t } = useTranslation();
+
+  const { options, preferredEditor, openFavoriteShortcutLabel, openInEditor } = launchers;
+  const orderedEditorIds = menuEditorOrder ? new Set<EditorId>(menuEditorOrder) : null;
+  const displayedOptions = readExecutionContext()?.remote
+    ? []
+    : menuEditorOrder && orderedEditorIds
+      ? [
+          ...menuEditorOrder.flatMap((editorId) =>
+            options.filter(({ value }) => value === editorId),
+          ),
+          ...options.filter(({ value }) => !orderedEditorIds.has(value)),
+        ]
+      : options;
 
   return (
     <ComposerPickerMenuPopup align="end" side="bottom" className="w-44 min-w-44">
-      {displayedOptions.length === 0 && <MenuItem disabled>No installed editors found</MenuItem>}
-      <MenuRadioGroup
-        value={preferredEditor ?? ""}
-        onValueChange={(value) => setDefaultEditor(value as EditorId)}
-      >
+      {displayedOptions.length === 0 && (
+        <MenuItem disabled>{t("chat:openInPicker_noEditorsFound")}</MenuItem>
+      )}
+      <MenuRadioGroup value={preferredEditor ?? ""}>
         {displayedOptions.map(({ label, Icon, value }) => (
           <MenuRadioItem
             key={value}

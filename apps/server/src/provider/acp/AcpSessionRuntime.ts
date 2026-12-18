@@ -1,8 +1,3 @@
-// FILE: AcpSessionRuntime.ts
-// Purpose: Owns one authenticated ACP process, session setup, configuration, and event stream.
-// Layer: Provider ACP runtime
-// Exports: AcpSessionRuntime and its typed runtime factory contracts.
-
 import { randomUUID } from "node:crypto";
 import type * as Acp from "@agentclientprotocol/sdk";
 import { resolveExecutionWorkingDirectory } from "@synara/shared/wslBridge";
@@ -31,6 +26,7 @@ import { SetSessionConfigOptionResponse as SetSessionConfigOptionResponseCodec }
 import { buildProviderChildEnvironment } from "../../providerChildEnvironment.ts";
 import { buildProviderProcessEnv, type ProviderProcessEnvDriver } from "../providerProcessEnv.ts";
 import {
+  prepareProviderProcessTeardown,
   teardownEffectProcessTree,
   teardownProviderProcessTree,
   type SupervisedProcessTeardownResult,
@@ -51,10 +47,7 @@ const CONFIG_OPTION_UPDATE_TIMEOUT = "5 seconds";
 const ACP_INCOMING_CHUNK_QUEUE_CAPACITY = 64;
 const ACP_LOAD_REPLAY_QUIET_MS = 350;
 const ACP_LOAD_REPLAY_HARD_TIMEOUT_MS = 30_000;
-// Matches JSONRPC_STDIO_MAX_FRAME_BYTES (16 MB): agents echo inline tool
-// results (e.g. screenshots) back through session/update frames, and 8 MB
-// rejected legitimate captures while the shared stdio transport already
-// tolerates twice that.
+// Matches JSONRPC_STDIO_MAX_FRAME_BYTES (16 MB): agents echo inline tool results (screenshots) in session/update; 8 MB rejected real captures.
 export const ACP_MAX_INCOMING_FRAME_BYTES = 16 * 1024 * 1024;
 
 const ACP_MAX_PENDING_NOTIFICATIONS_TOTAL = 2_048;
@@ -73,15 +66,10 @@ export interface AcpSessionStartupTimeouts {
   readonly initializeMs: number;
   readonly authenticateMs: number;
   readonly sessionSetupMs: number;
-  /** Aggregate cap; deliberately lower than the sum of the per-step budgets. */
   readonly totalMs: number;
 }
 
-// Every startup step is bounded because an agent can block indefinitely without
-// ever failing: `cursor-agent` authenticates through the macOS Keychain, whose
-// `security` call legitimately takes >10s and hangs forever when a Keychain
-// prompt cannot be displayed. Budgets are generous so slow-but-healthy
-// handshakes still succeed; adapters override them via `startupTimeouts`.
+// Bound every startup step: an agent can block forever without failing (cursor-agent's macOS Keychain call hangs if no prompt can show).
 export const DEFAULT_ACP_SESSION_STARTUP_TIMEOUTS: AcpSessionStartupTimeouts = {
   initializeMs: 20_000,
   authenticateMs: 30_000,
@@ -91,6 +79,8 @@ export const DEFAULT_ACP_SESSION_STARTUP_TIMEOUTS: AcpSessionStartupTimeouts = {
 
 /** JSON-RPC implementation-defined server error; not produced by ACP agents. */
 export const ACP_STARTUP_TIMEOUT_ERROR_CODE = -32001;
+// Cold Windows PowerShell 5.1 start plus CIM query took 15.6s on a fresh runner, over 30s once in ~220 runs; capped by the 60s start deadline.
+const ACP_WINDOWS_OBSERVER_STARTUP_MS = 30_000;
 
 export interface AcpStartupTimeoutData {
   readonly reason: "acp-startup-timeout";
@@ -140,9 +130,7 @@ export function isAcpAuthRequiredError(error: AcpErrors.AcpError): boolean {
     return false;
   }
   const message = error.errorMessage ?? "";
-  // Protocol-level auth-required uses -32000 in ACP. Require a
-  // recognizable auth-failure phrase so a generic -32000 server error is not
-  // misclassified as an auth challenge.
+  // ACP auth-required is -32000; also require an auth-failure phrase so a generic -32000 error is not read as an auth challenge.
   return error.code === -32000 && messageLooksLikeAuthRequired(message);
 }
 
@@ -174,13 +162,7 @@ type AcpIncomingFrame =
   | { readonly _tag: "error"; readonly error: unknown }
   | { readonly _tag: "end" };
 
-/**
- * Drains the child agent's stderr for the lifetime of the session scope,
- * forwarding complete lines to the provider tap. The stream is consumed even
- * when no tap is installed: an unread stderr pipe eventually fills and blocks
- * the child's writes. A mid-life stream error or a throwing tap must not stop
- * the drain, so failures are logged and swallowed.
- */
+/** Always drain child stderr: an unread pipe fills and blocks the child's writes; log and swallow stream or tap errors. */
 export const runAcpChildStderrTap = <E>(
   stderr: Stream.Stream<Uint8Array, E>,
   onLine: ((line: string) => void) | undefined,
@@ -193,9 +175,7 @@ export const runAcpChildStderrTap = <E>(
         if (!onLine) return;
         try {
           onLine(line);
-        } catch {
-          // A broken tap must never kill the drain.
-        }
+        } catch {}
       }),
     ),
     Effect.catchCause((cause) =>
@@ -249,10 +229,6 @@ export type SessionEpoch = { generation: number; activeSessionId: Option.Option<
 const isActiveSessionId = (sessionId: string, epoch: SessionEpoch): boolean =>
   Option.isSome(epoch.activeSessionId) && epoch.activeSessionId.value === sessionId;
 
-// True when the session is still the active epoch's session. Every state
-// mutation path re-checks this before applying an update or offering an event,
-// so a stale in-flight handler can never mutate state or enqueue events after
-// the session has been replaced.
 const isCurrentSessionEpoch = (
   getSessionEpoch: () => Effect.Effect<SessionEpoch>,
   sessionId: string,
@@ -331,10 +307,7 @@ export function buildAcpSpawnProcessEnv(
   return buildProviderChildEnvironment({ provider: "acp", baseEnv: accountIsolatedEnv });
 }
 
-/**
- * ACP agents launched inside WSL must receive a Linux cwd in protocol payloads,
- * even though the Windows parent identifies the same workspace by its WSL UNC path.
- */
+/** ACP agents launched in WSL must get a Linux cwd in protocol payloads, though the Windows parent uses the WSL UNC path. */
 export function resolveAcpSessionCwd(
   cwd: string,
   platform: NodeJS.Platform = process.platform,
@@ -347,11 +320,6 @@ export interface AcpFreshSessionRetryPolicy {
   readonly delayMs?: number;
 }
 
-/**
- * Retries one fresh `session/new` request when the provider reports a failure
- * that is known to occur before a session exists. Resume/load requests must not
- * use this path because repeating them can make delivery ambiguous.
- */
 export function runAcpFreshSessionSetup<A>(
   setup: Effect.Effect<A, AcpErrors.AcpError>,
   retryPolicy: AcpFreshSessionRetryPolicy | undefined,
@@ -371,6 +339,9 @@ export function runAcpFreshSessionSetup<A>(
 }
 
 export interface AcpSessionRuntimeOptions {
+  readonly assistantItemScope?: (
+    metadata: Record<string, unknown> | undefined,
+  ) => string | undefined;
   readonly spawn: AcpSpawnInput;
   readonly cwd: string;
   readonly resumeSessionId?: string;
@@ -386,78 +357,31 @@ export interface AcpSessionRuntimeOptions {
   readonly validateInitializeResult?: (
     initializeResult: Acp.InitializeResponse,
   ) => Effect.Effect<void, AcpErrors.AcpError>;
-  /**
-   * Provider-specific metadata attached as `_meta` to session/new, session/load,
-   * and session/resume requests. Grok registers client hooks through it.
-   */
   readonly sessionMeta?: Record<string, unknown>;
-  /**
-   * Retries one fresh `session/new` when the failure matches the policy (e.g.
-   * Grok's eventually-consistent session storage). Never applied to
-   * resume/load, where repeating the request would make delivery ambiguous.
-   */
   readonly freshSessionRetry?: AcpFreshSessionRetryPolicy;
-  /**
-   * Per-step startup budgets. Adapters with slow-but-healthy handshakes
-   * (Keychain prompts, enterprise proxies) override individual entries; the
-   * rest fall back to DEFAULT_ACP_SESSION_STARTUP_TIMEOUTS.
-   */
   readonly startupTimeouts?: Partial<AcpSessionStartupTimeouts>;
-  /**
-   * When to send the ACP `authenticate` request during start.
-   * - "always" (default): authenticate right after initialize, before session setup.
-   * - "on-demand": attempt session setup without authenticate; if it fails with a
-   *   verified auth-required error, resolve the advertised auth method,
-   *   authenticate once, and retry the same setup operation once.
-   */
   readonly authPolicy?: "always" | "on-demand";
-  /**
-   * Provider-specific predicate consulted during on-demand auth. After session
-   * setup returns while still unauthenticated, if this returns true the session
-   * is treated as an auth-required failure, discarded, authenticated once, and
-   * retried. Generic ACP only retries on a verified auth-required transport or
-   * request failure.
-   */
   readonly authSetupHeuristic?: (
     initializeResult: Acp.InitializeResponse,
     setupResult: Acp.NewSessionResponse | Acp.LoadSessionResponse | Acp.ResumeSessionResponse,
   ) => boolean;
-  /**
-   * MCP servers to attach to the session. Invoked after `initialize` so the
-   * builder can pick a transport based on the agent's advertised
-   * `mcpCapabilities` (e.g. HTTP vs stdio for the Synara agent gateway).
-   */
   readonly buildMcpServers?: (initializeResult: Acp.InitializeResponse) => Array<Acp.McpServer>;
   readonly authenticateMeta?: Record<string, unknown>;
-  /** Test/provider policy overrides for session/load transcript replay suppression. */
   readonly loadReplayPolicy?: {
     readonly quietMs?: number;
     readonly hardTimeoutMs?: number;
+    readonly retainToolState?: boolean;
   };
   readonly requestLogger?: (event: AcpSessionRequestLogEvent) => Effect.Effect<void, never>;
   readonly normalizeIncomingMessage?: (message: unknown) => unknown;
-  /**
-   * Per-line tap on the child agent's stderr. The child mirrors its full log
-   * stream there (e.g. Devin's `affogato::stall_watch` warnings and exec
-   * `create_session` lifecycle lines), which is the only out-of-band liveness
-   * signal available when a child wedges while alive. The stderr stream is
-   * always drained so an unread pipe can never fill and block the child,
-   * whether or not a tap is installed.
-   */
   readonly onChildStderrLine?: (line: string) => void;
   readonly protocolLogging?: {
     readonly logIncoming?: boolean;
     readonly logOutgoing?: boolean;
     readonly logger?: (event: AcpProtocolLogEvent) => Effect.Effect<void, never>;
   };
-  /** Test seam for the single shared ACP subprocess teardown owner. */
   readonly teardownProcessTree?: typeof teardownProviderProcessTree;
-  /**
-   * Test seam signalled when setSessionEpoch has captured the pending buffer
-   * but has not yet installed the new epoch (the transition window).
-   */
   readonly __testTransitionReached?: Effect.Effect<void>;
-  /** Test seam awaited inside the transition window before the epoch installs. */
   readonly __testTransitionPause?: Effect.Effect<void>;
 }
 
@@ -524,17 +448,10 @@ export interface AcpSessionRuntimeShape {
     handler: AcpHandler<A, void>,
   ) => Effect.Effect<void>;
   readonly start: () => Effect.Effect<AcpSessionRuntimeStartResult, AcpErrors.AcpError>;
-  /** Completes when the owned ACP process exits, regardless of its exit status. */
   readonly awaitExit: Effect.Effect<void>;
   readonly getEvents: () => Stream.Stream<AcpParsedSessionEvent, never>;
-  // Count of processed, in-flight, or deliverable parsed session/update
-  // events. Adapters snapshot it and wait until their own processed count
-  // catches up, so turn attribution stays open until every deliverable event
-  // received during the turn has actually been handled — immune to stream
-  // chunk buffering and in-flight handlers.
   readonly sessionUpdatesEnqueuedCount: Effect.Effect<number>;
   readonly supportsSessionFork: Effect.Effect<boolean, AcpErrors.AcpError>;
-  /** Whether a persisted session id can be reopened through resume or load. */
   readonly supportsSessionRecovery: Effect.Effect<boolean, AcpErrors.AcpError>;
   readonly getModeState: Effect.Effect<AcpSessionModeState | undefined, AcpErrors.AcpError>;
   /** @internal Exposed for tests: the current session epoch. */
@@ -549,14 +466,15 @@ export interface AcpSessionRuntimeShape {
     ReadonlyArray<Acp.AvailableCommand>,
     AcpErrors.AcpError
   >;
-  /** Waits for session/load replay suppression to settle or reach its hard cap. */
   readonly awaitLoadReplayReady: Effect.Effect<void, AcpErrors.AcpError>;
   readonly prompt: (
     payload: Omit<Acp.PromptRequest, "sessionId">,
+    options?: { readonly continueActiveTurn?: boolean },
   ) => Effect.Effect<Acp.PromptResponse, AcpErrors.AcpError>;
   readonly cancel: Effect.Effect<void, AcpErrors.AcpError>;
   readonly setMode: (
     modeId: string,
+    options?: { readonly legacy?: boolean },
   ) => Effect.Effect<Acp.SetSessionModeResponse, AcpErrors.AcpError>;
   readonly setConfigOption: (
     configId: string,
@@ -586,6 +504,7 @@ type AcpStartState =
 interface AcpAssistantSegmentState {
   readonly nextSegmentIndex: number;
   readonly activeItemId?: string;
+  readonly activeItemScope?: string;
 }
 
 interface EnsureActiveAssistantSegmentResult {
@@ -605,11 +524,7 @@ interface AcpOwnedChildProcess {
 export const awaitAcpChildExit = (child: AcpOwnedChildProcess): Effect.Effect<void> =>
   child.exitCode.pipe(Effect.exit, Effect.asVoid);
 
-/**
- * Bridges Effect's child-process exit signal into Synara's process-tree proof. This is deliberately
- * a finalizer defect on failure: adapter scope cleanup may ignore typed failures, but it must never
- * publish a successful stop when the ACP process tree has not been proven gone.
- */
+/** Deliberately a finalizer defect on failure: never publish a successful stop when the ACP process tree is not proven gone. */
 export const teardownAcpChildProcess = (
   child: AcpOwnedChildProcess,
   teardownProcessTree: typeof teardownProviderProcessTree = teardownProviderProcessTree,
@@ -639,8 +554,6 @@ const makeOfficialSdkClient = Effect.fnUntraced(function* (
   runtimeScope: Scope.Scope,
   options: Pick<AcpSessionRuntimeOptions, "normalizeIncomingMessage" | "protocolLogging">,
 ) {
-  // The ACP SDK is only needed once a provider process is actually spawned, so
-  // it is imported here instead of at module scope (see AcpSdk.ts).
   const acpSdk = yield* Effect.promise(() => loadAcpSdk());
   type RequestPermissionHandler = Parameters<AcpSessionRuntimeShape["handleRequestPermission"]>[0];
   type ElicitationHandler = Parameters<AcpSessionRuntimeShape["handleElicitation"]>[0];
@@ -902,6 +815,8 @@ const makeOfficialSdkClient = Effect.fnUntraced(function* (
         request(acpSdk.methods.agent.session.close, payload).pipe(
           Effect.map((response) => response ?? {}),
         ),
+      setSessionMode: (payload: Acp.SetSessionModeRequest) =>
+        request(acpSdk.methods.agent.session.setMode, payload),
       setSessionConfigOption: (payload: Acp.SetSessionConfigOptionRequest) =>
         request(acpSdk.methods.agent.session.setConfigOption, payload),
       prompt: (payload: Acp.PromptRequest) =>
@@ -995,10 +910,6 @@ export function makeStartupInteractionRegistry<Req, Res>(
       readonly deferred: Deferred.Deferred<Res, AcpErrors.AcpError>;
       readonly generation: number;
     }
-    // Single atomic state machine (mirrors the pending-session state machine used
-    // by setSessionEpoch): every transition is one Ref.modify so a dispatch can
-    // never observe a partially applied begin/complete/register and end up
-    // stranded in the buffer or delivered twice.
     interface RegistryState {
       readonly generation: number;
       readonly started: boolean;
@@ -1019,8 +930,6 @@ export function makeStartupInteractionRegistry<Req, Res>(
         { discard: true },
       );
 
-    // Items from a stale generation are answered with the safe default instead of
-    // being replayed to the next session's handler.
     const deliverItems = (
       items: ReadonlyArray<PendingItem>,
       handler: Handler,
@@ -1115,7 +1024,6 @@ export function makeStartupInteractionRegistry<Req, Res>(
 
     const complete = Ref.modify(stateRef, (state): [CompleteDecision, RegistryState] => {
       if (Option.isNone(state.handler)) {
-        // No handler yet: keep buffering; register will flush once it arrives.
         return [{ _tag: "hold" }, { ...state, started: true }];
       }
       return [
@@ -1171,8 +1079,6 @@ const makeAcpSessionRuntime = (
     const availableCommandsRef = yield* Ref.make<ReadonlyArray<Acp.AvailableCommand>>([]);
     const toolCallsRef = yield* Ref.make(new Map<string, AcpToolCallState>());
     const assistantSegmentRef = yield* Ref.make<AcpAssistantSegmentState>({ nextSegmentIndex: 0 });
-    // Unique per runtime instance so assistant message ids never collide across
-    // server restarts or session resumes (segment index resets to 0 each time).
     const runtimeInstanceId = randomUUID().slice(0, 8);
     const configOptionsRef = yield* Ref.make(sessionConfigOptionsFromSetup(undefined));
     const configOptionUpdateWaitersRef = yield* Ref.make<ReadonlyArray<ConfigOptionUpdateWaiter>>(
@@ -1180,9 +1086,6 @@ const makeAcpSessionRuntime = (
     );
     const startStateRef = yield* Ref.make<AcpStartState>({ _tag: "NotStarted" });
 
-    // Single bounded pending-session state machine keyed by (provisional) session
-    // id. All session/update notifications that arrive before the final epoch is
-    // installed are held here, bounded by total count and per-session count.
     interface PendingSessionState {
       readonly notifications: ReadonlyArray<Acp.SessionNotification>;
     }
@@ -1191,10 +1094,6 @@ const makeAcpSessionRuntime = (
     const acceptingSessionUpdatesRef = yield* Ref.make(false);
     const consumerAttachedRef = yield* Ref.make(false);
 
-    // Provisional startup registry for approval/elicitation interactions. They are
-    // buffered until the runtime reports startup complete, then promoted to the
-    // registered handlers. On startup failure, session replacement, or stale generation
-    // they are cancelled with safe defaults.
     const requestPermissionStartup = yield* makeStartupInteractionRegistry<
       Acp.RequestPermissionRequest,
       Acp.RequestPermissionResponse
@@ -1229,9 +1128,6 @@ const makeAcpSessionRuntime = (
     const getAvailableCommands = awaitLoadReplayReady.pipe(
       Effect.andThen(Ref.get(availableCommandsRef)),
     );
-    // Counts processed, in-flight, or deliverable events after cleanup drops.
-    // Plain mutable adjustments are fenced while session event offers are in
-    // flight; see sessionUpdatesEnqueuedCount on the shape.
     let sessionUpdatesEnqueued = 0;
     let sessionEventOffersInFlight = 0;
 
@@ -1300,17 +1196,15 @@ const makeAcpSessionRuntime = (
         | Acp.LoadSessionResponse
         | Acp.NewSessionResponse
         | Acp.ResumeSessionResponse,
-      options: {
+      epochOptions: {
         readonly replay?: "all" | "bounded-only";
         readonly resetState?: boolean;
       } = {},
     ): Effect.Effect<void> =>
       Effect.gen(function* () {
-        const replay = options.replay ?? "all";
-        const resetState = options.resetState ?? false;
+        const replay = epochOptions.replay ?? "all";
+        const resetState = epochOptions.resetState ?? false;
 
-        // Atomically capture and clear pending state for the new session. Notifications
-        // belonging to other (e.g. discarded probe) sessions are discarded.
         const pending = yield* Ref.getAndSet(pendingSessionStateRef, new Map());
         const sessionPending = pending.get(sessionId) ?? { notifications: [] };
 
@@ -1321,8 +1215,7 @@ const makeAcpSessionRuntime = (
           yield* testTransitionPause;
         }
 
-        // Install the setup baseline first so early mode/config updates are replayed
-        // on top of the authoritative response, not overwritten by it.
+        // Install the setup baseline first so early mode/config updates replay on top of it instead of being overwritten.
         yield* Ref.set(modeStateRef, parseSessionModeState(sessionSetupResult));
         const currentConfigOptions = yield* Ref.get(configOptionsRef);
         yield* Ref.set(
@@ -1356,6 +1249,8 @@ const makeAcpSessionRuntime = (
             toolCallsRef,
             assistantSegmentRef,
             runtimeInstanceId,
+            assistantItemScope: options.assistantItemScope,
+            retainReplayToolState: options.loadReplayPolicy?.retainToolState === true,
             resolveConfigOptionUpdateWaiters,
             skipTranscriptEvents: replay === "bounded-only",
             params: notification,
@@ -1364,10 +1259,6 @@ const makeAcpSessionRuntime = (
           yield* apply(notification);
         }
 
-        // Notifications can race into the pending buffer between the capture
-        // above and the epoch install. Drain the buffer until it is empty so
-        // every update that arrived during the transition window is applied
-        // exactly once and no pending state is left behind.
         while (true) {
           const raced = yield* Ref.getAndSet(pendingSessionStateRef, new Map());
           const racedPending = raced.get(sessionId);
@@ -1414,11 +1305,7 @@ const makeAcpSessionRuntime = (
           ),
         );
 
-    // Closes the buffering-path TOCTOU: a session/update handler may read a
-    // pre-transition epoch and buffer its notification after setSessionEpoch
-    // has already drained the pending buffer. Rechecking here guarantees the
-    // notification is applied exactly once by whichever side wins the
-    // atomic getAndSet, leaving no pending state behind.
+    // A session/update handler may buffer after setSessionEpoch drained; recheck so each notification is applied exactly once.
     const drainPendingForActiveSession = (): Effect.Effect<void> =>
       Effect.gen(function* () {
         while (true) {
@@ -1442,6 +1329,8 @@ const makeAcpSessionRuntime = (
               toolCallsRef,
               assistantSegmentRef,
               runtimeInstanceId,
+              assistantItemScope: options.assistantItemScope,
+              retainReplayToolState: options.loadReplayPolicy?.retainToolState === true,
               resolveConfigOptionUpdateWaiters,
               skipTranscriptEvents: false,
               params: notification,
@@ -1481,17 +1370,37 @@ const makeAcpSessionRuntime = (
         ),
       );
 
-    // A supplied environment is an exact capability set prepared by the
-    // provider boundary. Merging process.env here would silently restore
-    // stripped control-plane credentials and launcher capabilities.
+    // A supplied environment is an exact capability set; merging process.env would restore stripped credentials and launcher capabilities.
     const env = yield* Effect.try({
       try: () => buildAcpSpawnProcessEnv(options.spawn),
       catch: (cause) => new AcpErrors.AcpSpawnError({ command: options.spawn.command, cause }),
     });
-    const child = yield* spawnProviderProcess(spawner, options.spawn.command, options.spawn.args, {
-      ...(options.spawn.cwd ? { cwd: options.spawn.cwd } : {}),
-      env,
-    }).pipe(
+    const preparedTeardown = yield* Effect.acquireRelease(
+      Effect.sync(() => prepareProviderProcessTeardown(options, ACP_WINDOWS_OBSERVER_STARTUP_MS)),
+      (prepared) => Effect.sync(() => prepared.dispose()),
+    );
+    if (preparedTeardown.waitUntilReady) {
+      const ready = yield* Effect.promise(preparedTeardown.waitUntilReady);
+      if (!ready) {
+        return yield* new AcpErrors.AcpTransportError({
+          detail:
+            "Windows could not verify process tracking for this ACP session. Try starting the session again.",
+          cause: new Error("The Windows process snapshot observer did not become ready."),
+        });
+      }
+    }
+
+    const child = yield* spawnProviderProcess(
+      {
+        spawn: (command) =>
+          Effect.acquireRelease(spawner.spawn(command), (child) =>
+            teardownAcpChildProcess(child, preparedTeardown.teardownProcessTree),
+          ),
+      },
+      options.spawn.command,
+      options.spawn.args,
+      { ...(options.spawn.cwd ? { cwd: options.spawn.cwd } : {}), env },
+    ).pipe(
       Effect.provideService(Scope.Scope, runtimeScope),
       Effect.mapError(
         (cause) =>
@@ -1502,13 +1411,9 @@ const makeAcpSessionRuntime = (
       ),
     );
 
-    yield* Effect.addFinalizer(() => teardownAcpChildProcess(child, options.teardownProcessTree));
-    // Registered after child teardown so LIFO scope closure releases any first
-    // prompt/fork waiter before waiting for the child process to exit.
+    // Registered after child teardown so LIFO closure releases the first prompt/fork waiter before waiting for the child to exit.
     yield* Effect.addFinalizer(() => loadReplayGate?.release ?? Effect.void);
 
-    // Always drain the child's stderr (an unread pipe eventually fills and
-    // blocks the child's writes) and forward lines to the provider tap.
     yield* runAcpChildStderrTap(child.stderr, options.onChildStderrLine).pipe(
       Effect.forkIn(runtimeScope),
     );
@@ -1543,9 +1448,6 @@ const makeAcpSessionRuntime = (
         const epoch = yield* getSessionEpoch();
         const sessionId = notification.sessionId;
 
-        // No authoritative session id yet: buffer everything in one bounded state
-        // machine keyed by the provisional session id. setSessionEpoch will
-        // atomically install the setup baseline and replay only the matching session.
         if (Option.isNone(epoch.activeSessionId)) {
           yield* Ref.update(pendingSessionStateRef, (map) =>
             appendPendingNotification(map, sessionId, notification),
@@ -1559,11 +1461,10 @@ const makeAcpSessionRuntime = (
 
         const accepting = yield* Ref.get(acceptingSessionUpdatesRef);
         if (!accepting) {
-          // The gate is closed; hold the update until the consumer attaches.
           yield* Ref.update(pendingSessionStateRef, (map) =>
             appendPendingNotification(map, sessionId, notification),
           );
-          return;
+          return yield* drainPendingForActiveSession();
         }
 
         if (!(yield* isCurrentSessionEpoch(getSessionEpoch, sessionId, epoch))) return;
@@ -1581,6 +1482,8 @@ const makeAcpSessionRuntime = (
             toolCallsRef,
             assistantSegmentRef,
             runtimeInstanceId,
+            assistantItemScope: options.assistantItemScope,
+            retainReplayToolState: options.loadReplayPolicy?.retainToolState === true,
             resolveConfigOptionUpdateWaiters,
             skipTranscriptEvents: suppress,
             params: notification,
@@ -1591,8 +1494,6 @@ const makeAcpSessionRuntime = (
       }),
     );
 
-    // Register the startup dispatchers before any start() so ACP requests that
-    // arrive during session setup are held in the provisional registry.
     yield* acp.handleRequestPermission(requestPermissionStartup.dispatch);
     yield* acp.handleElicitation(elicitationStartup.dispatch);
 
@@ -1687,9 +1588,6 @@ const makeAcpSessionRuntime = (
         const waiter: ConfigOptionUpdateWaiter = { configId, value, deferred };
         yield* Ref.update(configOptionUpdateWaitersRef, (waiters) => [...waiters, waiter]);
 
-        // The notification may have arrived before the empty response was
-        // observed and this waiter was registered. Recheck the retained state
-        // after registration so both event orderings are race-safe.
         const current = yield* Ref.get(configOptionsRef);
         const currentOption = findSessionConfigOption(current, configId);
         if (currentOption && configOptionCurrentValueMatches(currentOption, value)) {
@@ -1814,8 +1712,6 @@ const makeAcpSessionRuntime = (
           yield* options.validateInitializeResult(initializeResult);
         }
 
-        // Tracks whether authenticate has already been run so the on-demand
-        // path only retries session setup once.
         const authenticatedRef = yield* Ref.make(false);
 
         const mcpServers = options.buildMcpServers?.(initializeResult) ?? [];
@@ -1855,13 +1751,9 @@ const makeAcpSessionRuntime = (
 
         const cleanupDiscardedAcpSession = (discardedSessionId: string) =>
           Effect.gen(function* () {
-            // Stop accepting new transcript updates and bump the session generation so
-            // any in-flight handlers that were admitted under the discarded epoch are
-            // rejected before they can mutate state or enqueue events.
             yield* Ref.set(acceptingSessionUpdatesRef, false);
             const pending = yield* clearSessionEpoch();
 
-            // Drain any events that were already enqueued for the discarded session.
             let queued = 0;
             while (true) {
               const event = yield* Queue.poll(eventQueue);
@@ -1874,15 +1766,12 @@ const makeAcpSessionRuntime = (
             }
             sessionUpdatesEnqueued -= pending + queued;
 
-            // Reset bounded state derived from the discarded session so it cannot leak
-            // into the final authenticated session.
             yield* Ref.set(availableCommandsRef, []);
             yield* Ref.set(configOptionsRef, sessionConfigOptionsFromSetup(undefined));
             yield* Ref.set(modeStateRef, undefined);
             yield* Ref.set(toolCallsRef, new Map());
             yield* Ref.set(assistantSegmentRef, { nextSegmentIndex: 0 });
 
-            // Best-effort close so the agent does not keep the probe session alive.
             const supportsClose =
               initializeResult.agentCapabilities?.sessionCapabilities?.close != null;
             if (supportsClose) {
@@ -1943,17 +1832,12 @@ const makeAcpSessionRuntime = (
                     ),
                   );
                 })();
-            // Resume/load failure is terminal. Retrying as session/new would create a second
-            // conversation and make delivery outcome ambiguous.
             sessionId = options.resumeSessionId;
             sessionSetupResult = resumed;
             resumedExistingSession = true;
             sessionSetupMethod = supportsResume ? "resume" : "load";
           } else {
-            // Fresh session: do not accept notifications until session/new has
-            // returned a concrete session id. This prevents notifications from a
-            // discarded probe session (e.g. on-demand auth) from being mistaken
-            // for the final authenticated session while the request is pending.
+            // Do not accept updates until session/new returns an id, so a discarded probe session's notifications are not taken for the final one.
             yield* Ref.set(acceptingSessionUpdatesRef, false);
             const createPayload = {
               cwd: sessionCwd,
@@ -1977,10 +1861,6 @@ const makeAcpSessionRuntime = (
             sessionSetupMethod = "new";
           }
 
-          // On-demand authentication: consult the provider-specific heuristic to
-          // decide whether an unauthenticated setup result is an auth-required
-          // signal. The generic ACP path only retries on a verified auth-required
-          // transport/request failure.
           if (options.authPolicy === "on-demand" && !(yield* Ref.get(authenticatedRef))) {
             const authRequired =
               options.authSetupHeuristic?.(initializeResult, sessionSetupResult) ?? false;
@@ -1995,9 +1875,6 @@ const makeAcpSessionRuntime = (
             }
           }
 
-          // session/load may replay a large transcript before the consumer attaches;
-          // gate prompt/fork/config access and per-update suppression until the
-          // replay settles or reaches its hard cap.
           if (sessionSetupMethod === "load") {
             const quietMs = options.loadReplayPolicy?.quietMs ?? ACP_LOAD_REPLAY_QUIET_MS;
             const hardTimeoutMs =
@@ -2016,10 +1893,7 @@ const makeAcpSessionRuntime = (
             });
           }
 
-          // Install the final session id, baseline, and replay policy. Fresh sessions
-          // replay all buffered updates; resumed sessions only apply bounded-state
-          // updates (commands/config/mode) because transcript replay before attachment
-          // is treated as historical context, not live output.
+          // Resumed sessions apply only bounded-state updates; transcript replay before attachment is historical context, not live output.
           yield* setSessionEpoch(sessionId, sessionSetupResult, {
             replay: resumedExistingSession ? "bounded-only" : "all",
             resetState: resumedExistingSession,
@@ -2049,9 +1923,6 @@ const makeAcpSessionRuntime = (
 
         const { sessionId, sessionSetupResult, sessionSetupMethod } = yield* setup;
 
-        // setSessionEpoch already installed the setup baseline and replayed pending
-        // updates through the same reducer, so no separate post-setup mutation is
-        // needed here.
         const nextState = {
           sessionId,
           initializeResult,
@@ -2078,8 +1949,6 @@ const makeAcpSessionRuntime = (
       return startupResult;
     });
 
-    // Backstop for a step that stays under its own budget while the handshake as
-    // a whole never settles (e.g. an agent that keeps answering slowly).
     const boundedStartOnce = withStartupTimeout("startup", startupTimeouts.totalMs, startOnce);
 
     const start = Effect.gen(function* () {
@@ -2130,9 +1999,6 @@ const makeAcpSessionRuntime = (
       getEvents: () =>
         Stream.unwrap(
           Effect.gen(function* () {
-            // Attaching a consumer opens the gate and drains any events that were
-            // buffered while no consumer was attached. The stream begins with the
-            // drained events and then pulls from the live queue.
             const gate = loadReplayGate;
             if (gate !== undefined) {
               yield* gate.attachConsumer;
@@ -2162,7 +2028,7 @@ const makeAcpSessionRuntime = (
       getConfigOptions,
       getAvailableCommands,
       awaitLoadReplayReady,
-      prompt: (payload) =>
+      prompt: (payload, promptOptions) =>
         getStartedState.pipe(
           Effect.flatMap((started) =>
             awaitLoadReplayReady.pipe(
@@ -2173,13 +2039,16 @@ const makeAcpSessionRuntime = (
                   sessionId: started.sessionId,
                   ...payload,
                 } satisfies Acp.PromptRequest;
-                return closeActiveAssistantSegment({
+                const closeSegment = closeActiveAssistantSegment({
                   getSessionEpoch,
                   offer,
                   sessionId: started.sessionId,
                   epoch,
                   assistantSegmentRef,
-                }).pipe(
+                });
+                return (
+                  promptOptions?.continueActiveTurn === true ? Effect.void : closeSegment
+                ).pipe(
                   Effect.andThen(
                     runLoggedRequest(
                       "session/prompt",
@@ -2187,15 +2056,7 @@ const makeAcpSessionRuntime = (
                       acp.agent.prompt(requestPayload),
                     ),
                   ),
-                  Effect.tap(() =>
-                    closeActiveAssistantSegment({
-                      getSessionEpoch,
-                      offer,
-                      sessionId: started.sessionId,
-                      epoch,
-                      assistantSegmentRef,
-                    }),
-                  ),
+                  Effect.tap(() => closeSegment),
                 );
               }),
             ),
@@ -2204,11 +2065,26 @@ const makeAcpSessionRuntime = (
       cancel: getStartedState.pipe(
         Effect.flatMap((started) => acp.agent.cancel({ sessionId: started.sessionId })),
       ),
-      setMode: (modeId) =>
+      setMode: (modeId, setModeOptions) =>
         getModeState.pipe(
           Effect.flatMap((modeState) => {
             if (modeState?.currentModeId === modeId) {
               return Effect.succeed({} satisfies Acp.SetSessionModeResponse);
+            }
+            // Some restored sessions advertise only the original ACP modes API.
+            if (setModeOptions?.legacy === true) {
+              return getStartedState.pipe(
+                Effect.flatMap(({ sessionId }) => {
+                  const payload = { sessionId, modeId };
+                  return runLoggedRequest(
+                    "session/set_mode",
+                    payload,
+                    acp.agent.setSessionMode(payload),
+                  );
+                }),
+                Effect.tap(() => updateCurrentModeId(modeId)),
+                Effect.as({} satisfies Acp.SetSessionModeResponse),
+              );
             }
             return getConfigOptions.pipe(
               Effect.map((options) =>
@@ -2323,7 +2199,6 @@ function mergeSessionConfigOptions(
   return result;
 }
 
-// Flattens grouped ACP select options so semantic configuration lookup stays provider-agnostic.
 export function flattenSessionConfigSelectOptions(
   options:
     | ReadonlyArray<Acp.SessionConfigSelectOption>
@@ -2387,6 +2262,8 @@ const processSessionUpdate = ({
   assistantSegmentRef,
   runtimeInstanceId,
   skipTranscriptEvents,
+  retainReplayToolState,
+  assistantItemScope,
   resolveConfigOptionUpdateWaiters,
   params,
 }: {
@@ -2401,6 +2278,8 @@ const processSessionUpdate = ({
   readonly assistantSegmentRef: Ref.Ref<AcpAssistantSegmentState>;
   readonly runtimeInstanceId: string;
   readonly skipTranscriptEvents: boolean;
+  readonly retainReplayToolState: boolean;
+  readonly assistantItemScope?: AcpSessionRuntimeOptions["assistantItemScope"];
   readonly resolveConfigOptionUpdateWaiters: (
     configOptions: ReadonlyArray<Acp.SessionConfigOption>,
   ) => Effect.Effect<void>;
@@ -2409,7 +2288,6 @@ const processSessionUpdate = ({
   Effect.gen(function* () {
     const update = params.update;
 
-    // Bounded state is always applied because it is not part of the transcript.
     if (update.sessionUpdate === "available_commands_update") {
       if (!(yield* isCurrentSessionEpoch(getSessionEpoch, sessionId, epoch))) return;
       yield* Ref.set(availableCommandsRef, update.availableCommands);
@@ -2435,6 +2313,11 @@ const processSessionUpdate = ({
     }
 
     if (skipTranscriptEvents) {
+      if (retainReplayToolState) {
+        for (const event of parsed.events) {
+          if (event._tag === "ToolCallUpdated") yield* offer({ ...event, replayed: true });
+        }
+      }
       return;
     }
 
@@ -2490,6 +2373,7 @@ const processSessionUpdate = ({
           epoch,
           runtimeInstanceId,
           requestedItemId: event.itemId,
+          requestedItemScope: assistantItemScope?.(event.metadata),
         });
         yield* offer({
           ...event,
@@ -2544,6 +2428,7 @@ const ensureActiveAssistantSegment = ({
   epoch,
   runtimeInstanceId,
   requestedItemId,
+  requestedItemScope,
 }: {
   readonly getSessionEpoch: () => Effect.Effect<SessionEpoch>;
   readonly offer: (event: AcpParsedSessionEvent) => Effect.Effect<void>;
@@ -2552,6 +2437,7 @@ const ensureActiveAssistantSegment = ({
   readonly epoch: SessionEpoch;
   readonly runtimeInstanceId: string;
   readonly requestedItemId?: string | undefined;
+  readonly requestedItemScope?: string | undefined;
 }) =>
   Effect.gen(function* () {
     if (!(yield* isCurrentSessionEpoch(getSessionEpoch, sessionId, epoch))) {
@@ -2560,10 +2446,18 @@ const ensureActiveAssistantSegment = ({
     return yield* Ref.modify<AcpAssistantSegmentState, EnsureActiveAssistantSegmentResult>(
       assistantSegmentRef,
       (current) => {
-        if (current.activeItemId && current.activeItemId === requestedItemId) {
+        if (
+          current.activeItemId &&
+          current.activeItemId === requestedItemId &&
+          current.activeItemScope === requestedItemScope
+        ) {
           return [{ itemId: current.activeItemId }, current] as const;
         }
-        if (current.activeItemId && requestedItemId === undefined) {
+        if (
+          current.activeItemId &&
+          requestedItemId === undefined &&
+          current.activeItemScope === requestedItemScope
+        ) {
           return [{ itemId: current.activeItemId }, current] as const;
         }
         // Cursor can provide stable message ids for chunks that resume after tool calls.
@@ -2592,6 +2486,7 @@ const ensureActiveAssistantSegment = ({
                 ? current.nextSegmentIndex + 1
                 : current.nextSegmentIndex,
             activeItemId: itemId,
+            ...(requestedItemScope !== undefined ? { activeItemScope: requestedItemScope } : {}),
           } satisfies AcpAssistantSegmentState,
         ] as const;
       },

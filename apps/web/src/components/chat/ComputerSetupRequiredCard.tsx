@@ -1,7 +1,3 @@
-// FILE: ComputerSetupRequiredCard.tsx
-// Purpose: Shows the current desktop permission state and an explicit setup action.
-// Layer: Chat transcript UI
-
 import { useQuery } from "@tanstack/react-query";
 import { useProvisionComputer } from "~/hooks/useProvisionComputer";
 import { useRefreshOnWindowReturn } from "~/hooks/useRefreshOnWindowReturn";
@@ -18,6 +14,7 @@ import type {
 import { computerStaleGrantAdvice, listComputerPermissions } from "@synara/shared/computerGrants";
 
 import { ComputerActionCard } from "./ComputerActionCard";
+import { useTranslation } from "~/i18n";
 
 export function ComputerSetupRequiredCard({
   missing,
@@ -32,32 +29,9 @@ export function ComputerSetupRequiredCard({
   onSetUp,
   onRecheck,
 }: {
-  /**
-   * The grants the OS is withholding. Naming them is most of this card's value:
-   * "a permission Synara needs" sends the user hunting through Privacy &
-   * Security, while "Accessibility" tells them exactly which switch to find.
-   * Empty when the backend refused without naming one.
-   */
   readonly missing?: readonly ComputerPermission[];
-  /**
-   * How this Synara is signed. On a locally built copy the missing grant may be
-   * one macOS still lists as given — pinned to a binary a rebuild replaced —
-   * which is the difference between "grant it" and "the switch lies to you".
-   */
   readonly buildSignature?: ComputerBuildSignature;
-  /**
-   * The app macOS files this Synara's grants against, as the server reported it.
-   * The stale-grant advice names it in a `tccutil reset`, and there is no safe
-   * default: the `.dev` and `.canary` flavors are separate bundle identifiers,
-   * so guessing the released one hands the user a command that revokes a
-   * different Synara's working permissions. Absent means the advice omits the
-   * command entirely.
-   */
   readonly bundleId?: string;
-  // Live setup state, derived from the desktop's current availability rather
-  // than remembered from a button press: once the grants land — including when
-  // the user simply allows the dialog macOS already showed — the card flips to a
-  // confirmation instead of offering a button that would do nothing.
   readonly computerControlReady?: boolean;
   readonly status?: ComputerStatusResult;
   readonly statusError?: string;
@@ -67,6 +41,8 @@ export function ComputerSetupRequiredCard({
   readonly onSetUp?: () => void;
   readonly onRecheck?: () => void;
 }) {
+  const { t } = useTranslation();
+
   const ready =
     !statusError &&
     (status
@@ -88,28 +64,25 @@ export function ComputerSetupRequiredCard({
     ? resolveComputerAvailabilityView(status.availability, status.health)
     : undefined;
   const title = statusError
-    ? "Computer status is unavailable"
+    ? t("computer:computerStatusIsUnavailable")
     : ready
-      ? "Computer control is ready"
+      ? t("computer:computerControlIsReady")
       : missingLabels
-        ? `Computer control needs ${missingLabels}`
-        : (availabilityView?.title ?? "Computer control needs setup");
+        ? t("computer:computerControlNeeds", { value0: missingLabels })
+        : (availabilityView?.title ?? t("computer:computerControlNeedsSetup"));
   const description = statusError
     ? statusError
     : ready
-      ? "Send a message and the agent will pick up where it left off."
+      ? t("computer:sendAMessageAndTheAgentWillPickUp")
       : missingLabels
-        ? "Choose Set up to request missing permissions or open System Settings. Allow access for this Synara app, then return here to recheck."
+        ? t("computer:chooseSetUpToRequestMissingPermissionsOrOpen")
         : (availabilityView?.description ??
-          "Choose Set up to check permissions and prepare computer control.");
+          t("computer:chooseSetUpToCheckPermissionsAndPrepareComputer"));
   const canSetUp =
     !ready &&
     !statusError &&
     availability?.kind !== "unsupported-platform" &&
     status?.provisionable !== false;
-  // Only ever non-null on a locally built copy with a grant outstanding: on a
-  // signed build the switch in System Settings means what it says, and the
-  // extra paragraph would be a red herring.
   const staleGrantAdvice =
     !ready && currentSignature
       ? computerStaleGrantAdvice(currentMissing, currentSignature, currentBundleId)
@@ -122,9 +95,13 @@ export function ComputerSetupRequiredCard({
       metaFontSizePx={metaFontSizePx}
       action={
         onSetUp && canSetUp
-          ? { label: isPending ? "Setting up…" : "Set up", disabled: isPending, onClick: onSetUp }
+          ? {
+              label: isPending ? t("computer:settingUp") : t("computer:setUp"),
+              disabled: isPending,
+              onClick: onSetUp,
+            }
           : statusError && onRecheck
-            ? { label: "Recheck", onClick: onRecheck }
+            ? { label: t("computer:recheck"), onClick: onRecheck }
             : undefined
       }
     >
@@ -134,7 +111,6 @@ export function ComputerSetupRequiredCard({
   );
 }
 
-/** The desktop is shared, so setup status is independent of the selected chat. */
 export function ConnectedComputerSetupRequiredCard(
   props: Parameters<typeof ComputerSetupRequiredCard>[0],
 ) {

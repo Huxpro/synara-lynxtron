@@ -1,15 +1,12 @@
-// FILE: useProviderStatusRefresh.ts
-// Purpose: Shared provider-status refresh hooks — focus/periodic version checks plus an
-//          imperative refresh callback for UI affordances (voice auth retry, banners).
-// Layer: Web hooks
-// Exports: useProviderStatusRefresh, useRefreshProviderStatusesNow
-
 import { useEffect } from "react";
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import type { ServerProviderStatus } from "@synara/contracts";
 import { toastManager } from "../components/ui/toast";
 import { readNativeApi } from "../nativeApi";
 import { reconcileServerProviderStatuses } from "../lib/serverReactQuery";
+import { useTranslation } from "~/i18n";
+
+const DESKTOP_FOCUS_SETTLE_MS = 500;
 
 export type RefreshProviderStatusesOptions = {
   readonly silent?: boolean;
@@ -26,11 +23,9 @@ function writeProviderStatusesToConfigCache(
   return reconcileServerProviderStatuses(queryClient, providers);
 }
 
-/**
- * Imperative one-shot provider-status refresh: re-checks providers on the server
- * and folds the result into the cached server config. Surfaces failures as a toast.
- */
 export function useRefreshProviderStatusesNow(): RefreshProviderStatusesNow {
+  const { t } = useTranslation();
+
   const queryClient = useQueryClient();
   return async (options?: RefreshProviderStatusesOptions) => {
     const api = readNativeApi();
@@ -43,9 +38,11 @@ export function useRefreshProviderStatusesNow(): RefreshProviderStatusesNow {
       if (!options?.silent) {
         toastManager.add({
           type: "error",
-          title: "Unable to refresh provider status",
+          title: t("common:unableToRefreshProviderStatus"),
           description:
-            error instanceof Error ? error.message : "Unknown error refreshing provider status.",
+            error instanceof Error
+              ? error.message
+              : t("common:unknownErrorRefreshingProviderStatus"),
         });
       }
       return null;
@@ -147,11 +144,26 @@ export function useProviderStatusRefresh(options: ProviderStatusRefreshOptions):
       typeof intervalMs === "number" && intervalMs > 0
         ? window.setInterval(() => void refreshProviderStatuses(), intervalMs)
         : null;
-    const refreshOnVisible = () =>
-      void refreshProviderStatuses({ ignoreMinInterval: startupRefreshPending });
+    // On desktop, restoring the window emits both visibility and focus; let it settle before CLI probes that would outlive a quick hide.
+    let focusTimer: number | undefined;
+    const cancelFocusRefresh = () => {
+      window.clearTimeout(focusTimer);
+      focusTimer = undefined;
+    };
+    const refreshOnVisible = () => {
+      cancelFocusRefresh();
+      if (document.visibilityState !== "visible") return;
+      const run = () => void refreshProviderStatuses({ ignoreMinInterval: startupRefreshPending });
+      if (window.desktopBridge) {
+        focusTimer = window.setTimeout(run, DESKTOP_FOCUS_SETTLE_MS);
+      } else {
+        run();
+      }
+    };
 
     if (refreshOnFocus) {
       window.addEventListener("focus", refreshOnVisible);
+      window.addEventListener("blur", cancelFocusRefresh);
       document.addEventListener("visibilitychange", refreshOnVisible);
     }
 
@@ -164,7 +176,9 @@ export function useProviderStatusRefresh(options: ProviderStatusRefreshOptions):
         window.clearInterval(refreshIntervalId);
       }
       if (refreshOnFocus) {
+        cancelFocusRefresh();
         window.removeEventListener("focus", refreshOnVisible);
+        window.removeEventListener("blur", cancelFocusRefresh);
         document.removeEventListener("visibilitychange", refreshOnVisible);
       }
     };

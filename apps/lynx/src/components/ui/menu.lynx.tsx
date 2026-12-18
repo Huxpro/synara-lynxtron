@@ -2,7 +2,6 @@ import {
   useCallback,
   createContext,
   createPortal,
-  Fragment,
   useContext,
   useEffect,
   useRef,
@@ -89,10 +88,10 @@ export function MenuOverlayProvider(props: { children?: ReactNode }) {
   }, []);
   return (
     <MenuOverlayHostContext.Provider value={ready ? hostRef : null}>
-      <Fragment>
+      <>
         {props.children}
         <view ref={hostRef} className="LxMenuOverlayHost" event-through={true} />
-      </Fragment>
+      </>
     </MenuOverlayHostContext.Provider>
   );
 }
@@ -101,7 +100,7 @@ export function MenuOverlayProvider(props: { children?: ReactNode }) {
 // React-typed JSX does not accept as a component result. The value is a
 // regular renderable vnode, so re-type it once here.
 function renderMenuPortal(children: ReactNode, host: NodesRef): ReactNode {
-  return createPortal(<Fragment>{children}</Fragment>, host) as ReactNode;
+  return createPortal(<>{children}</>, host) as ReactNode;
 }
 
 export function MenuOverlayPortal(props: { children?: ReactNode }) {
@@ -588,7 +587,7 @@ export function MenuPortal(props: { children?: ReactNode }) {
   return hostRef?.current ? (
     renderMenuPortal(props.children, hostRef.current)
   ) : (
-    <Fragment>{props.children}</Fragment>
+    <>{props.children}</>
   );
 }
 

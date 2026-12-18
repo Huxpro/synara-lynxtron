@@ -1,8 +1,4 @@
-// FILE: providerReactQuery.ts
-// Purpose: Builds React Query options for provider-backed orchestration RPC calls.
-// Layer: Web data fetching helpers
-// Depends on: native API bridge, orchestration contracts, and React Query.
-
+import { t } from "~/i18n";
 import {
   OrchestrationGetFullThreadDiffInput,
   OrchestrationGetTurnDiffInput,
@@ -24,6 +20,7 @@ interface CheckpointDiffQueryInput {
   toTurnCount: number | null;
   ignoreWhitespace: boolean;
   cacheScope?: string | null;
+  liveSnapshot?: boolean;
   enabled?: boolean;
 }
 
@@ -41,7 +38,6 @@ export const providerQueryKeys = {
     ] as const,
 };
 
-/** Keep polling while placeholder checkpoints are still being written. */
 export const CHECKPOINT_DIFF_PENDING_REFETCH_INTERVAL_MS = 2_000;
 export const CHECKPOINT_DIFF_PENDING_REFETCH_MAX_ATTEMPTS = 12;
 
@@ -83,12 +79,12 @@ function asCheckpointErrorMessage(error: unknown): string {
 function normalizeCheckpointErrorMessage(error: unknown): string {
   const message = asCheckpointErrorMessage(error).trim();
   if (message.length === 0) {
-    return "Failed to load checkpoint diff.";
+    return t("git:checkpointDiffLoadFailed");
   }
 
   const lower = message.toLowerCase();
   if (lower.includes("not a git repository")) {
-    return "Turn diffs are unavailable because this project is not a git repository.";
+    return t("common:turnDiffsAreUnavailableBecauseThisProjectIsNot");
   }
 
   if (
@@ -111,7 +107,6 @@ function isCheckpointTemporarilyUnavailable(error: unknown): boolean {
   const message = asCheckpointErrorMessage(error).toLowerCase();
   return (
     message.includes("exceeds current turn count") ||
-    // Placeholder checkpoint rows can arrive before the checkpoint writer finishes.
     message.includes("checkpoint diff is not available yet")
   );
 }
@@ -133,8 +128,8 @@ export function resolveCheckpointDiffQueryDisplayState(input: {
         : normalizeCheckpointErrorMessage(input.error),
     refreshStatus: capacityDelayed
       ? input.isFetching
-        ? "Refreshing diff..."
-        : "Diff refresh delayed."
+        ? t("git:diffRefreshing")
+        : t("git:diffRefreshDelayed")
       : null,
   };
 }
@@ -147,7 +142,7 @@ export function checkpointDiffQueryOptions(input: CheckpointDiffQueryInput) {
     queryFn: async () => {
       const api = ensureNativeApi();
       if (!input.threadId || decodedRequest._tag === "None") {
-        throw new Error("Checkpoint diff is unavailable.");
+        throw new Error(t("git:checkpointDiffUnavailable"));
       }
       try {
         if (decodedRequest.value.kind === "fullThreadDiff") {
@@ -155,13 +150,13 @@ export function checkpointDiffQueryOptions(input: CheckpointDiffQueryInput) {
         }
         return await api.orchestration.getTurnDiff(decodedRequest.value.input);
       } catch (error) {
-        // Keep the transport's typed backpressure contract for retry and display policies.
         if (isRpcCapacityExceededError(error)) throw error;
         throw new Error(normalizeCheckpointErrorMessage(error), { cause: error });
       }
     },
     enabled: (input.enabled ?? true) && !!input.threadId && decodedRequest._tag === "Some",
     staleTime: Infinity,
+    ...(input.liveSnapshot ? { gcTime: 0 } : {}),
     retry: (failureCount, error) => {
       if (isRpcCapacityExceededError(error)) {
         return shouldRetryExpensiveRead(failureCount, error);
@@ -192,5 +187,28 @@ export function checkpointDiffQueryOptions(input: CheckpointDiffQueryInput) {
         ? CHECKPOINT_DIFF_PENDING_REFETCH_INTERVAL_MS
         : false;
     },
+  });
+}
+
+/** Visual ids are content-addressed per turn, so a fetched document never changes; a missing one is reported once, not retried. */
+export function inlineVisualQueryOptions(input: { threadId: ThreadId; visualId: string }) {
+  return queryOptions({
+    queryKey: ["inlineVisual", input.threadId, input.visualId] as const,
+    queryFn: async () => {
+      const api = ensureNativeApi();
+      const result = await api.orchestration.getInlineVisual(input);
+      return result.html;
+    },
+    staleTime: Infinity,
+    gcTime: 10 * 60_000,
+    retry: (failureCount, error) => {
+      if (isRpcCapacityExceededError(error)) return shouldRetryExpensiveRead(failureCount, error);
+      const retryable = (error as { retryable?: unknown } | null)?.retryable;
+      return retryable !== false && failureCount < 2;
+    },
+    retryDelay: (attempt, error) =>
+      isRpcCapacityExceededError(error)
+        ? expensiveReadRetryDelay(attempt, error)
+        : Math.min(1_000, 200 * 2 ** (attempt - 1)),
   });
 }

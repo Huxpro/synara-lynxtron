@@ -1,28 +1,22 @@
-// FILE: TaskGlyphs.tsx
-// Purpose: Linear-style glyphs for the Tasks view — the status circle whose shape and
-//          color say what a delegated agent is doing, and the priority bars.
-// Layer: Tasks UI component
-// Exports: TaskStatusGlyph, TaskStatusChip, TaskPriorityGlyph
-
 import type { TodoPriority } from "@synara/contracts";
 
 import { STATUS_GLYPH_CUTOUT_STROKE, StatusChip } from "~/components/ui/status-chip";
 import { cn } from "~/lib/utils";
 import type { TaskStatusKind } from "./tasks.logic";
 
-// One row per status: the glyph's ink, and the pill classes for statuses that name an
-// agent's activity (nothing for plain or done to-dos, which have no chip).
 const STATUS_TONE: Record<TaskStatusKind, { glyph: string; chip?: string }> = {
-  todo: { glyph: "text-muted-foreground/55" },
-  starting: { glyph: "text-muted-foreground/70", chip: "bg-muted text-muted-foreground" },
+  todo: { glyph: "text-[var(--color-text-foreground-tertiary)]" },
+  starting: {
+    glyph: "text-[var(--color-text-foreground-tertiary)]",
+    chip: "bg-muted text-muted-foreground",
+  },
   running: { glyph: "text-info", chip: "bg-info/12 text-info" },
   needs: { glyph: "text-warning", chip: "bg-warning/14 text-warning" },
   review: { glyph: "text-status-merged", chip: "bg-status-merged/14 text-status-merged" },
   stopped: { glyph: "text-status-failure", chip: "bg-status-failure/12 text-status-failure" },
-  done: { glyph: "text-muted-foreground/60" },
+  done: { glyph: "text-[var(--color-text-foreground-tertiary)]" },
 };
 
-/** The pill naming what a delegated agent is doing; nothing for plain or done to-dos. */
 export function TaskStatusChip({ kind, label }: { kind: TaskStatusKind; label: string }) {
   const chipClass = STATUS_TONE[kind].chip;
   if (!chipClass) return null;
@@ -33,7 +27,6 @@ export function TaskStatusChip({ kind, label }: { kind: TaskStatusKind; label: s
   );
 }
 
-// Statuses drawn as a solid disc with a mark cut out of it.
 const DISC_MARKS = {
   done: { d: "M5 8.2l2 2 4-4.2", strokeWidth: 1.6 },
   needs: { d: "M8 4.6v4M8 11.2v.2", strokeWidth: 1.7 },
@@ -47,7 +40,6 @@ export function TaskStatusGlyph({
 }: {
   kind: TaskStatusKind;
   className?: string | undefined;
-  /** False keeps the running spinner still, e.g. on a section header. */
   animated?: boolean;
 }) {
   const classes = cn("size-4 shrink-0", STATUS_TONE[kind].glyph, className);
@@ -146,7 +138,7 @@ export function TaskPriorityGlyph({
     return (
       <svg
         viewBox="0 0 16 16"
-        className={cn("size-3.5 shrink-0 text-muted-foreground/45", className)}
+        className={cn("size-3.5 shrink-0 text-[var(--color-text-foreground-tertiary)]", className)}
         aria-hidden
       >
         <path

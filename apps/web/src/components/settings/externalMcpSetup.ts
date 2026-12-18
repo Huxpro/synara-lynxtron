@@ -5,10 +5,9 @@ import type {
   ExternalMcpStdioConfiguration,
 } from "@synara/contracts";
 
-// `synara` is reserved by the Codex provider for Synara's managed, in-process
-// HTTP gateway. External clients run a separate stdio server, so they must use
-// a different entry name or Codex merges the two transports when it layers the
-// user's config over Synara's provider overlay.
+import { t } from "~/i18n";
+
+// `synara` is reserved by Codex for its managed gateway; a different name stops Codex merging the two transports.
 export const EXTERNAL_MCP_SERVER_NAME = "synara-external" as const;
 
 export interface ExternalMcpClientConfiguration {
@@ -143,10 +142,6 @@ export function buildExternalMcpExamplePrompt(projectTitle: string | null): stri
   ].join(" ");
 }
 
-// The one block a user pastes into any coding agent (Codex, Claude Code, or
-// another MCP-capable app). The agent pairs the machine, registers Synara in
-// its own MCP configuration, and verifies the connection — no per-client
-// artifacts to juggle. `setupCommand` is null once pairing already happened.
 export function buildExternalMcpSetupPrompt(input: {
   readonly setupCommand: string | null;
   readonly stdio: ExternalMcpStdioConfiguration;
@@ -183,30 +178,37 @@ export function buildExternalMcpSetupPrompt(input: {
   return sections.join("\n\n");
 }
 
-export function describeExternalMcpProjects(input: {
-  readonly projectScope?: ExternalMcpProjectScope | undefined;
-  readonly allowedProjects: ReadonlyArray<{ readonly title: string }>;
-}): string {
-  if (input.projectScope === "all") return "All projects, including future ones";
+export function describeExternalMcpProjects(
+  input: {
+    readonly projectScope?: ExternalMcpProjectScope | undefined;
+    readonly allowedProjects: ReadonlyArray<{ readonly title: string }>;
+  },
+  translate: typeof t = t,
+): string {
+  if (input.projectScope === "all") return translate("settings:externalAllProjects");
   const titles = input.allowedProjects.map((project) => project.title);
-  return titles.length > 0 ? titles.join(", ") : "No projects";
+  return titles.length > 0 ? titles.join(", ") : translate("settings:externalNoProjects");
 }
 
 export function describeExternalMcpPermissions(
   capabilities: ReadonlyArray<ExternalMcpCapability>,
+  translate: typeof t = t,
 ): string {
-  const descriptions = ["Create and follow its own tasks"];
+  const descriptions = [translate("settings:externalPermission_ownTasks")];
   if (capabilities.includes("tasks:read-project")) {
-    descriptions.push("Read other tasks in selected projects");
+    descriptions.push(translate("settings:externalPermission_readProject"));
+  }
+  if (capabilities.includes("tasks:message")) {
+    descriptions.push(translate("settings:externalPermission_sendMessages"));
   }
   if (capabilities.includes("runtime:local")) {
-    descriptions.push("Use the shared local checkout");
+    descriptions.push(translate("settings:externalPermission_local"));
   }
   if (capabilities.includes("runtime:full-access")) {
-    descriptions.push("Run without approval prompts");
+    descriptions.push(translate("settings:externalPermission_fullAccess"));
   }
   if (capabilities.includes("computer:control")) {
-    descriptions.push("Control this Mac (per-action approval still applies)");
+    descriptions.push(translate("settings:externalPermission_computer"));
   }
   return descriptions.join(" · ");
 }

@@ -1,19 +1,15 @@
-// FILE: ComposerVoiceRecorderBar.tsx
-// Purpose: Renders the expanded WhatsApp-style voice recorder UI inside the chat composer.
-// Layer: Chat composer presentation
-// Depends on: live waveform samples and caller-owned record/cancel/send actions.
-
 import { useEffect, useRef, useState } from "react";
 
 import { Loader2Icon, XIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
+import { MAX_WAVEFORM_SAMPLES } from "~/lib/voiceRecorder";
 import { Button } from "../ui/button";
+import { useTranslation } from "~/i18n";
 
 interface ComposerVoiceRecorderBarProps {
   disabled?: boolean;
   durationLabel: string;
   isRecording: boolean;
-  // Recording has started but the device has not delivered real audio yet.
   isWaitingForAudio?: boolean;
   isTranscribing: boolean;
   waveformLevels: readonly number[];
@@ -27,28 +23,38 @@ const BAR_MIN_HEIGHT_PX = 3;
 const BAR_MAX_HEIGHT_PX = 22;
 
 export function ComposerVoiceRecorderBar(props: ComposerVoiceRecorderBarProps) {
+  const { t } = useTranslation();
+
   const trackRef = useRef<HTMLDivElement | null>(null);
-  const [visibleBarCount, setVisibleBarCount] = useState(96);
+  const [trackWidth, setTrackWidth] = useState(96 * (BAR_WIDTH_PX + BAR_GAP_PX));
 
   useEffect(() => {
     const node = trackRef.current;
     if (!node) {
       return;
     }
-    const computeVisibleBars = () => {
-      const width = node.clientWidth;
+    const measureTrack = (entries?: ResizeObserverEntry[]) => {
+      const width = entries?.[0]?.contentRect.width ?? node.clientWidth;
       if (width <= 0) {
         return;
       }
-      setVisibleBarCount(Math.max(8, Math.floor(width / (BAR_WIDTH_PX + BAR_GAP_PX))));
+      setTrackWidth(width);
     };
-    computeVisibleBars();
-    const observer = new ResizeObserver(computeVisibleBars);
+    measureTrack();
+    const observer = new ResizeObserver(measureTrack);
     observer.observe(node);
     return () => observer.disconnect();
   }, []);
 
+  const visibleBarCount = Math.min(
+    MAX_WAVEFORM_SAMPLES,
+    Math.max(8, Math.floor((trackWidth + BAR_GAP_PX) / (BAR_WIDTH_PX + BAR_GAP_PX))),
+  );
   const visibleLevels = props.waveformLevels.slice(-visibleBarCount);
+  const barGap = Math.max(
+    BAR_GAP_PX,
+    (trackWidth - MAX_WAVEFORM_SAMPLES * BAR_WIDTH_PX) / (MAX_WAVEFORM_SAMPLES - 1),
+  );
   const isWaitingForAudio = props.isWaitingForAudio === true && !props.isTranscribing;
 
   return (
@@ -56,12 +62,9 @@ export function ComposerVoiceRecorderBar(props: ComposerVoiceRecorderBarProps) {
       <div ref={trackRef} className="relative flex h-7 min-w-0 flex-1 items-center overflow-hidden">
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 border-t border-dashed border-zinc-300 dark:border-zinc-700"
+          className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 border-t border-dashed border-[color:var(--color-border)]"
         />
-        <div
-          className="relative ml-auto flex h-full items-center"
-          style={{ gap: `${BAR_GAP_PX}px` }}
-        >
+        <div className="relative ml-auto flex h-full items-center" style={{ gap: `${barGap}px` }}>
           {visibleLevels.map((level, index) => {
             const clamped = Math.max(0.04, Math.min(1, level));
             const height = Math.round(
@@ -73,7 +76,7 @@ export function ComposerVoiceRecorderBar(props: ComposerVoiceRecorderBarProps) {
                 key={positionFromRight}
                 aria-hidden="true"
                 className={cn(
-                  "shrink-0 rounded-[1px] bg-zinc-900 dark:bg-zinc-100",
+                  "shrink-0 rounded-[1px] bg-foreground",
                   props.isTranscribing && "opacity-55",
                 )}
                 style={{
@@ -89,21 +92,27 @@ export function ComposerVoiceRecorderBar(props: ComposerVoiceRecorderBarProps) {
       {isWaitingForAudio ? (
         <span
           role="status"
-          className="flex shrink-0 items-center gap-1.5 text-ui-sm leading-snug text-zinc-500 dark:text-zinc-400"
+          className="flex shrink-0 items-center gap-1.5 text-ui-sm leading-snug text-muted-foreground"
         >
           <Loader2Icon aria-hidden="true" className="size-3 animate-spin" />
-          Waiting for microphone…
+          {t("chat:waitingForMicrophone")}
         </span>
       ) : (
-        <span className="shrink-0 text-ui leading-snug font-medium tabular-nums tracking-[0.02em] text-zinc-500 dark:text-zinc-400">
+        <span className="shrink-0 text-ui leading-snug font-medium tabular-nums tracking-[0.02em] text-muted-foreground">
           {props.durationLabel}
         </span>
       )}
 
-      <button
+      <Button
         type="button"
-        className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-full bg-zinc-200/80 text-zinc-700 transition-colors hover:bg-zinc-200 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-white/10 dark:text-zinc-100 dark:hover:bg-white/15 sm:h-7 sm:w-7"
-        aria-label={props.isTranscribing ? "Transcribing voice note" : "Cancel voice recording"}
+        variant="circle"
+        size="icon-xs"
+        className="size-7 sm:size-7"
+        aria-label={
+          props.isTranscribing
+            ? t("chat:composer_transcribingVoice")
+            : t("chat:cancelVoiceRecording")
+        }
         disabled={props.disabled || props.isTranscribing}
         onClick={props.onDiscard}
       >
@@ -112,14 +121,16 @@ export function ComposerVoiceRecorderBar(props: ComposerVoiceRecorderBarProps) {
         ) : (
           <XIcon aria-hidden="true" className="size-3.5" />
         )}
-      </button>
+      </Button>
 
       <Button
         type="button"
         variant="prominent"
         size="icon-xs"
         className="size-7 rounded-full sm:size-7"
-        aria-label={props.isTranscribing ? "Transcribing voice note" : "Stop voice recording"}
+        aria-label={
+          props.isTranscribing ? t("chat:composer_transcribingVoice") : t("chat:stopVoiceRecording")
+        }
         disabled={props.disabled || props.isTranscribing}
         onClick={props.onStop}
       >
