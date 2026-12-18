@@ -15,7 +15,7 @@
         "inlineCodeFilePath"
       ],
       "copies": ["apps/web/src/lib/markdownFileReferences.ts"],
-      "sha256": "57ecdc3056a72a7e1cef840247e97e2f06d29c369f58e8724829b8aab8a68688"
+      "sha256": "d725e158b97c63612f965a39c070488f8248272976d9081a7a08b6a0ec3468b0"
     },
     {
       "upstream": "apps/web/src/components/ChatView.tsx",
@@ -51,7 +51,7 @@
       "upstream": "apps/web/src/components/RestoreOrCreateChatRoute.tsx",
       "symbols": ["RestoreRouteResolverInput", "RestoreRouteResolver"],
       "copies": ["apps/web/src/components/useRestoreOrCreateChatRoute.logic.ts"],
-      "sha256": "0435a0c63d7d9cc9aa215a06180e99a83b0ca23bf86a428dd5c100aac5db357c"
+      "sha256": "383e20d05ab6b1a7e2b29e6f14dc6e6c2c92bd74733f861825a46085fe76cfd4"
     },
     {
       "upstream": "apps/web/src/components/Sidebar.tsx",
@@ -117,7 +117,7 @@
         "<span className=\"shrink-0\"> {failed ? t(\"chat:handoffFailed\") : t(\"chat:contextHandoff\")} </span>"
       ],
       "copies": ["apps/lynx/src/app/ProviderHandoffDivider.lynx.tsx"],
-      "sha256": "eea5a3925aed2fa0b20e86248d39f3b1ebfd8587077effec0203d9f5c8a23a51"
+      "sha256": "4afcf0bae35b5431857776391c25da3a007b20ac35ac4753db4da5cabe7c6e50"
     },
     {
       "upstream": "apps/web/src/components/chat/TimelineWorkEntryRow.tsx",
@@ -237,7 +237,7 @@
         "CODE_REFERENCE_REGEX"
       ],
       "copies": ["apps/web/src/lib/codeFenceCore.ts"],
-      "sha256": "c4ab5c8b81ef94a6e9ac1ab227a5b951ff42cf2df627ad02e6071ffdd6600b2a"
+      "sha256": "ff0aaa00aff79ecaa423e06cd6e330b8e411dc06170b753e030abefca14bd919"
     },
     {
       "upstream": "apps/web/src/lib/pdf/pdfZoom.ts",
@@ -258,7 +258,7 @@
         "formatZoomPercent"
       ],
       "copies": ["packages/shared/src/pdfZoom.ts"],
-      "sha256": "8fc8861cd3acd2f60c1319b62f06aa28599737964f86b7fd98a9bd6cea0b6be9"
+      "sha256": "eba15c51470aaf94b0cce5200076fa7657742f2e59251ce3f232433097004832"
     },
     {
       "upstream": "apps/web/src/lib/pin.tsx",

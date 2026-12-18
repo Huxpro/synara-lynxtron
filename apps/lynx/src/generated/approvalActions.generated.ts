@@ -15,7 +15,6 @@ export type ApprovalAction = {
   tone: ComposerChoiceTone;
 };
 
-// Order is the card-local shortcut order (1-4): recommended action first, stop-everything last.
 const APPROVAL_ACTIONS: ReadonlyArray<ApprovalAction> = [
   {
     decision: "accept",
@@ -47,9 +46,6 @@ const WITHOUT_SESSION_APPROVAL = APPROVAL_ACTIONS.filter(
   (action) => action.decision !== "acceptForSession",
 );
 
-// Synara-owned Computer consent: never session-wide, and each scope names its
-// own decision. Visible use is separate from routine consent: allowing desktop
-// actions never covers taking the user's screen.
 const COMPUTER_SCOPES: Record<
   NonNullable<PendingApproval["approvalScope"]>,
   { readonly promptKey: string; readonly actions: ReadonlyArray<ApprovalAction> }

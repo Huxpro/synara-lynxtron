@@ -611,6 +611,7 @@ describe("Electron and Lynxtron comparison launcher", () => {
       "synara:terminal-state:v1": '{"state":{"terminal":true}}',
       "synara:right-dock-state:v1": '{"state":{"browser":true}}',
       "synara:product-analytics-announcement:v1": '{"acknowledged":true}',
+      "synara:notch-island-announcement:v1": '{"acknowledged":true}',
     });
     expect(reloadCount).toBe(1);
   });

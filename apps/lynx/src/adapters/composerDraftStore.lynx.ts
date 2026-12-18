@@ -189,6 +189,8 @@ interface LynxComposerDraftStoreState {
   readonly copyTransferableComposerState: (sourceThreadId: string, targetThreadId: string) => void;
   readonly setRuntimeMode: (threadId: string, runtimeMode: RuntimeMode) => void;
   readonly setInteractionMode: (threadId: string, interactionMode: "default" | "plan") => void;
+  /** Upstream `leavePlanInteractionMode` (v2.4.0): an approved plan returns the draft to default. */
+  readonly leavePlanInteractionMode: (threadId: string) => void;
   readonly setMentions: (
     threadId: string,
     mentions: ReadonlyArray<ProviderMentionReference>,
@@ -893,6 +895,11 @@ export const useComposerDraftStore = create<LynxComposerDraftStoreState>()((set,
         },
       };
     }),
+  leavePlanInteractionMode: (threadId) => {
+    if (get().draftsByThreadId[threadId]?.interactionMode === "plan") {
+      get().setInteractionMode(threadId, "default");
+    }
+  },
   setMentions: (threadId, mentions) =>
     set((state) => {
       const current = state.draftsByThreadId[threadId] ?? emptyDraft();

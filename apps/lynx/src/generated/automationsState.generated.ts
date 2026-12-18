@@ -220,13 +220,7 @@ export function applyAutomationEvent(
   }
 }
 
-/**
- * Roll back only the fields a failed update patched. Restoring the whole pre-mutation list
- * snapshot would also clobber everything that landed after it — a second inline edit's
- * optimistic merge, stream upserts — so the failed patch's keys are restored from the
- * pre-merge definition into the definition as it exists in the cache *now*. Input keys the
- * definition never had (legacy aliases) are removed rather than restored.
- */
+/** Restoring the whole pre-mutation snapshot would clobber later edits and stream upserts, so restore only the failed patch's keys. */
 export function rollbackAutomationDefinitionPatch(
   list: AutomationListResult,
   input: AutomationUpdateInput,
@@ -238,10 +232,7 @@ export function rollbackAutomationDefinitionPatch(
       const next: Record<string, unknown> = { ...definition };
       for (const key of Object.keys(input)) {
         if (key === "id") continue;
-        // A newer optimistic patch or authoritative stream event may already have
-        // replaced this field while the failed request was in flight. Only undo the
-        // value this mutation itself installed; otherwise an older failure can erase
-        // the newer edit.
+        // Only undo the value this mutation installed; a newer patch or stream event may already have replaced it.
         if (!Object.is(next[key], (input as unknown as Record<string, unknown>)[key])) {
           continue;
         }
@@ -276,8 +267,6 @@ export function useAutomations(onRunStarted?: (threadId: ThreadId) => void) {
     ...automationDefinitionUpdateMutationOptions((input) =>
       ensureNativeApi().automation.update(input),
     ),
-    // Optimistically merge the patch so inline edits on the detail page feel instant; the
-    // server's authoritative definition (with recomputed nextRunAt) arrives via the stream.
     onMutate: (input) => {
       const previous = queryClient.getQueryData<AutomationListResult>(automationQueryKey);
       const previousDefinition =
@@ -298,9 +287,6 @@ export function useAutomations(onRunStarted?: (threadId: ThreadId) => void) {
     },
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: automationQueryKey }),
     onError: (error, input, context) => {
-      // A failed update would otherwise leave its optimistic merge in the cache until the
-      // next stream tick. Roll back just this patch's fields — not the whole snapshot, which
-      // would also erase concurrent edits' merges (see rollbackAutomationDefinitionPatch).
       const previousDefinition = context?.previousDefinition;
       if (previousDefinition) {
         queryClient.setQueryData<AutomationListResult>(automationQueryKey, (prev) =>

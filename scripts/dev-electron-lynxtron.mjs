@@ -66,9 +66,11 @@ export const COMPARISON_RENDERER_STORAGE_KEYS = Object.freeze([
 // `{ acknowledged: boolean }`; the reset marks them seen so a cell compares the
 // app, not the sheet. Upstream v2.0.0 stopped interrupting first launch: the
 // Safari intro, the import, Remote Connections, iPhone and Beta sheets, the
-// AppSnap welcome and the automatic tour are gone, and this one is what is left.
+// AppSnap welcome and the automatic tour are gone; these are what is left.
 export const COMPARISON_ACKNOWLEDGED_ANNOUNCEMENT_KEYS = Object.freeze([
   "synara:product-analytics-announcement:v1",
+  // Upstream v2.4.0: the launch dialog that announces the notch island and mini chat.
+  "synara:notch-island-announcement:v1",
 ]);
 
 // A key no app version knows, seeded into app settings so a workflow can prove
