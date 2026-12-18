@@ -24,6 +24,20 @@ describe("empty Thread context tray", () => {
     expect(elementTree.root?.textContent).not.toContain("main");
   });
 
+  it("puts the computer control first, before the project", () => {
+    render(
+      <EmptyThreadContextTray
+        {...defaultProps}
+        computerControl={<text className="TestComputerControl">This computer</text>}
+      />,
+    );
+
+    const text = elementTree.root?.textContent ?? "";
+    expect(elementTree.root?.querySelectorAll(".TestComputerControl")).toHaveLength(1);
+    expect(text.indexOf("This computer")).toBeGreaterThanOrEqual(0);
+    expect(text.indexOf("This computer")).toBeLessThan(text.indexOf("Environment Current"));
+  });
+
   it("renders the exact branch supplied by the server snapshot", () => {
     render(<EmptyThreadContextTray {...defaultProps} branch="feature/fidelity" />);
 

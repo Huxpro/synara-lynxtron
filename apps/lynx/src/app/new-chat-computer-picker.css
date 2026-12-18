@@ -1,0 +1,71 @@
+/* `COMPOSER_TOOLBAR_CHIP_TRIGGER_CLASS_NAME`: a full pill. */
+.NewChatComputerTrigger {
+  flex-shrink: 0;
+  border-radius: 9999px;
+}
+
+/* ComposerPickerMenuPopup `w-72`. */
+.LxMenuPopup.NewChatComputerMenu {
+  width: 288px;
+}
+
+/* `px-2 py-1.5 text-ui-xs text-muted-foreground`. */
+.NewChatComputerCaption {
+  padding: 6px 8px;
+  color: var(--muted-foreground);
+  font-size: var(--app-font-size-ui-xs, 11px);
+  line-height: var(--app-line-height-ui-xs-16p5, 16.5px);
+}
+
+.NewChatComputerMenu .NewChatComputerItem {
+  min-height: 38px;
+  padding: 0 7px;
+}
+
+.NewChatComputerMenu .NewChatComputerConnect {
+  min-height: 26px;
+  padding: 0 7px;
+}
+
+.NewChatComputerRow {
+  min-width: 0;
+  display: flex;
+  flex: 1;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.NewChatComputerCopy {
+  min-width: 0;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.NewChatComputerLabel {
+  color: var(--color-text-foreground);
+  font-size: var(--app-font-size-ui, 13px);
+  line-height: var(--app-line-height-ui-19p5, 19.5px);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.NewChatComputerDetail {
+  color: var(--muted-foreground);
+  font-size: var(--app-font-size-ui-xs, 11px);
+  line-height: var(--app-line-height-ui-xs-16p5, 16.5px);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* `mx-2 my-1 h-px bg-border`. */
+.NewChatComputerMenu .NewChatComputerSeparator {
+  margin: 4px 8px;
+}
+
+/* Upstream's chip text is `text-ui-sm` (12px/18px). */
+.NewChatComputerTrigger .ComposerProjectPickerTriggerLabelLynx {
+  font-size: var(--app-font-size-ui-sm, 12px);
+  line-height: var(--app-line-height-ui-sm-18, 18px);
+}

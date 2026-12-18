@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-18T12:51:11.897Z",
+  "generatedAt": "2026-12-18T13:01:32.119Z",
   "config": "plan/reuse-audit.config.json",
   "metric": {
     "scope": "apps/web/src TS/TSX reachable from configured route/shell entries",
@@ -12,7 +12,7 @@
   "screenSet": ["threads", "thread", "settings", "projects", "kanban", "pull-requests"],
   "lynxGraph": {
     "entries": ["src/app/index.tsx"],
-    "modules": 1072,
+    "modules": 1073,
     "externalImports": [
       "@base-ui/react/autocomplete",
       "@base-ui/react/checkbox",
@@ -114,6 +114,7 @@
       "@synara-central-icons/keyboard.svg?raw",
       "@synara-central-icons/lock.svg?raw",
       "@synara-central-icons/macbook-air.svg?raw",
+      "@synara-central-icons/macbook.svg?raw",
       "@synara-central-icons/magnifying-glass.svg?raw",
       "@synara-central-icons/markdown.svg?raw",
       "@synara-central-icons/merge-conflict.svg?raw",
