@@ -1235,6 +1235,24 @@ export async function openTreeFile(driver, path) {
 }
 
 /**
+ * Opens a tree file and waits for its preview to show `needle`. A click that lands while
+ * the tree is still laying out rows can miss; a user clicks again, so this retries once.
+ * Returns how many clicks it took.
+ */
+export async function openTreeFilePreview(driver, path, needle) {
+  let attempts = 0;
+  for (;;) {
+    attempts += 1;
+    await openTreeFile(driver, path);
+    const shown = await waitFor(() => renderedTextIncludes(driver, needle, "explorer"), {
+      label: `the ${path} preview on ${driver.kind}`,
+      timeoutMs: attempts === 1 ? 5_000 : 15_000,
+    }).catch((error) => (attempts === 1 ? null : Promise.reject(error)));
+    if (shown) return attempts;
+  }
+}
+
+/**
  * J3 — Explorer: open from the dock → workspace listing → search → select and
  * preview a real file → Diff → close/reopen and reload persistence → a real
  * read failure recovered with Retry.
@@ -1313,18 +1331,7 @@ export async function workflowJ3(context) {
     await waitFor(async () => !(await renderedTextIncludes(driver, "clamp", "explorer")), {
       label: "math.ts to leave the preview",
     });
-    // A click that lands while the tree is still laying out rows can miss; a
-    // user clicks again, so retry once and record it.
-    let attempts = 0;
-    for (;;) {
-      attempts += 1;
-      await openTreeFile(driver, "src/math.ts");
-      const shown = await waitFor(() => renderedTextIncludes(driver, "clamp", "explorer"), {
-        label: "the math.ts preview",
-        timeoutMs: attempts === 1 ? 5_000 : 15_000,
-      }).catch((error) => (attempts === 1 ? null : Promise.reject(error)));
-      if (shown) break;
-    }
+    const attempts = await openTreeFilePreview(driver, "src/math.ts", "clamp");
     const onDisk = readFileSync(join(workspaceRoot, "src/math.ts"), "utf8");
     if (!onDisk.includes("clamp")) throw new Error("Fixture math.ts changed unexpectedly.");
     return { path: "src/math.ts", attempts };

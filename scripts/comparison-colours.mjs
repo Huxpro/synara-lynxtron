@@ -1016,11 +1016,7 @@ async function loadSurfaces() {
       open: async (driver) => {
         await base("thread")(driver);
         await workflows.openExplorerFromDock(driver);
-        await workflows.openTreeFile(driver, "src/math.ts");
-        await waitFor(() => workflows.renderedTextIncludes(driver, "clamp", "explorer"), {
-          label: `the math.ts preview on ${driver.kind}`,
-          timeoutMs: 20_000,
-        });
+        await workflows.openTreeFilePreview(driver, "src/math.ts", "clamp");
       },
       // Leaves the dock closed for the surfaces that follow.
       close: async (driver) => {
