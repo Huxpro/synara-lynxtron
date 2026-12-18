@@ -184,7 +184,10 @@ import {
   sidebarTrailingClusterStatus,
 } from "./sidebarStatusGlyph.logic";
 import { useThreadSettledOverrides } from "./useThreadSettledOverrides.lynx";
-import { hasUnreadActivity as hasUnreadActivityOutsideActiveThread } from "@synara-web/components/SidebarActivityView.logic";
+import {
+  hasActivityNeedingAttention,
+  resolveActivityPriorityTier,
+} from "@synara-web/components/SidebarActivityView.logic";
 import folderClosedSvg from "@synara-central-icons/folder-2.svg?raw";
 import folderOpenSvg from "@synara-central-icons/folder-open-front.svg?raw";
 import pinSvg from "@synara-central-icons/pin.svg?raw";
@@ -531,10 +534,18 @@ export function Sidebar({
     threads: activityThreads,
     snapshotSequence: shellSnapshotSequence,
   });
-  const hasUnreadActivity = useMemo(
-    () => hasUnreadActivityOutsideActiveThread(activityThreads, activeThreadId as ThreadId | null),
-    [activeThreadId, activityThreads],
-  );
+  // Upstream: the Activity bell's dot follows Priority's tiers (another chat waiting on an
+  // answer or with unseen work), read off each row's own status pill.
+  const hasUnreadActivity = useMemo(() => {
+    const statusByThreadId = new Map(
+      (data?.threads ?? []).map((thread) => [thread.id, thread.status ?? null] as const),
+    );
+    return hasActivityNeedingAttention(
+      activityThreads,
+      activeThreadId as ThreadId | null,
+      (thread) => resolveActivityPriorityTier(statusByThreadId.get(thread.id) ?? null),
+    );
+  }, [activeThreadId, activityThreads, data]);
   const spaceActivityById = useMemo(
     () =>
       deriveSpaceActivityById({

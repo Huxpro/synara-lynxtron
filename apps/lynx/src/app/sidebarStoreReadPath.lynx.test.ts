@@ -75,7 +75,7 @@ describe("sidebar read path (plan Step 3)", () => {
     expect(projection).not.toContain("synaraClient");
     expect(projection).not.toContain('@synara-web/store"');
     expect(projection).toContain("createSidebarDisplayThreadsSelector");
-    expect(projection).toContain("createSidebarTreeThreadsSelector");
+    expect(projection).toContain("createSidebarThreadSummariesSelector");
     expect(projection).toContain("createThreadShellsSelector");
     expect(projection).toContain("resolveThreadStatusPill");
   });

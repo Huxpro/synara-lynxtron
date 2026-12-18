@@ -971,7 +971,12 @@ export const ThreadNotes = Schema.String.check(Schema.isMaxLength(THREAD_NOTES_M
 export type ThreadNotes = typeof ThreadNotes.Type;
 export const ThreadGoal = Schema.String.check(Schema.isMaxLength(THREAD_GOAL_MAX_CHARS));
 export type ThreadGoal = typeof ThreadGoal.Type;
-export const ThreadGoalStartBehavior = Schema.Literals(["start-if-idle", "defer"]);
+// The visible start atomically records the goal message and its first turn intent.
+export const ThreadGoalStartBehavior = Schema.Literals([
+  "start-if-idle",
+  "start-with-message",
+  "defer",
+]);
 export type ThreadGoalStartBehavior = typeof ThreadGoalStartBehavior.Type;
 export const ThreadGoalContinuationTrigger = Schema.Literals([
   "goal-updated",
@@ -1609,6 +1614,9 @@ const ThreadMetaUpdateCommand = Schema.Struct({
   // Applies `modelSelection` as a same-thread provider handoff: the server starts
   // the target session now and records the handoff (or reverts) in the timeline.
   providerHandoff: Schema.optional(Schema.Boolean),
+  // With `providerHandoff`: the user agreed to stop the source runtime's
+  // background tasks. Without it, live background tasks refuse the handoff.
+  providerHandoffStopsBackgroundTasks: Schema.optional(Schema.Boolean),
 });
 
 const ThreadPinnedMessageAddCommand = Schema.Struct({
@@ -1798,6 +1806,7 @@ const ThreadDispatchQueuedTurnCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   messageId: MessageId,
+  initialGoalStartedAt: Schema.optional(IsoDateTime),
   modelSelection: Schema.optional(ModelSelection),
   providerOptions: Schema.optional(ProviderStartOptions),
   enableComputerControl: Schema.optional(Schema.Boolean),
@@ -2325,6 +2334,7 @@ export const ThreadUnarchivedPayload = Schema.Struct({
 
 export const ThreadProviderHandoff = Schema.Struct({
   sourceModelSelection: ModelSelection,
+  stopBackgroundTasks: Schema.optional(Schema.Boolean),
 });
 export type ThreadProviderHandoff = typeof ThreadProviderHandoff.Type;
 
@@ -2447,6 +2457,8 @@ export const ThreadClaudeCacheResponseRequestedPayload = Schema.Struct({
 export const ThreadTurnStartRequestedPayload = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,
+  // Server-owned pursuit identity for the visible first goal turn, retained by queue replay.
+  initialGoalStartedAt: Schema.optional(IsoDateTime),
   modelSelection: Schema.optional(ModelSelection),
   providerOptions: Schema.optional(ProviderStartOptions),
   enableComputerControl: Schema.optional(Schema.Boolean),

@@ -5,9 +5,7 @@ import type { ChatMessage, Thread } from "@synara-web/types";
 
 import {
   isProviderHandoffDisabled,
-  needsProviderHandoffForSend,
   resolveProviderHandoffSendRefusal,
-  resolveSendCreatedAtAfterProviderHandoff,
 } from "./providerHandoffSend.logic";
 import { projectThreadTranscriptRows } from "./threadPageProjection.logic";
 
@@ -59,18 +57,6 @@ function handoffActivity(
 }
 
 describe("in-thread provider handoff on send", () => {
-  it("needs a handoff only when a started thread sends with another provider", () => {
-    expect(needsProviderHandoffForSend(startedThread(), CLAUDE)).toBe(true);
-    // The thread's own provider, whatever the model: an ordinary send.
-    expect(
-      needsProviderHandoffForSend(startedThread(), { provider: "codex" } as ModelSelection),
-    ).toBe(false);
-    // A thread that has not run yet is not bound to a provider: the send just uses the pick.
-    expect(
-      needsProviderHandoffForSend(startedThread({ messages: [], latestTurn: null }), CLAUDE),
-    ).toBe(false);
-  });
-
   it("refuses the send up front, with upstream's toast copy, while the thread cannot hand off", () => {
     expect(
       resolveProviderHandoffSendRefusal({
@@ -117,44 +103,6 @@ describe("in-thread provider handoff on send", () => {
       ),
     ).toBe(true);
     expect(isProviderHandoffDisabled(startedThread({ handoff }))).toBe(false);
-  });
-
-  it("positions the send after the handoff row, also when the server clock is ahead", () => {
-    const nowMs = Date.parse("2026-10-10T00:00:10.000Z");
-    const messageCreatedAt = "2026-10-10T00:00:10.000Z";
-    // Server ahead of this clock: one millisecond past the handoff row.
-    expect(
-      resolveSendCreatedAtAfterProviderHandoff({
-        thread: startedThread({
-          activities: [
-            handoffActivity("provider.handoff", "2026-10-10T00:00:05.000Z"),
-            handoffActivity("provider.handoff", "2026-10-10T00:00:30.000Z"),
-          ],
-        }),
-        messageCreatedAt,
-        nowMs,
-      }),
-    ).toBe("2026-10-10T00:00:30.001Z");
-    // Server behind: now.
-    expect(
-      resolveSendCreatedAtAfterProviderHandoff({
-        thread: startedThread({
-          activities: [handoffActivity("provider.handoff", "2026-10-10T00:00:05.000Z")],
-        }),
-        messageCreatedAt,
-        nowMs,
-      }),
-    ).toBe("2026-10-10T00:00:10.000Z");
-    // No handoff row yet (or only a failed one): never earlier than the message itself.
-    expect(
-      resolveSendCreatedAtAfterProviderHandoff({
-        thread: startedThread({
-          activities: [handoffActivity("provider.handoff.failed", "2026-10-10T00:00:40.000Z")],
-        }),
-        messageCreatedAt,
-        nowMs,
-      }),
-    ).toBe("2026-10-10T00:00:10.001Z");
   });
 
   it("projects a handoff activity as its own transcript row carrying upstream's handoff info", () => {

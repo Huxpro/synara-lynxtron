@@ -10,15 +10,17 @@ import { nativeProviderHandoffAvailable } from "../../app/threadHandoff.lynx";
 // Layer: L3 orchestration (Lynx)
 
 import type { ModelSelection, ProviderKind, ThreadId } from "@synara/contracts";
+import {
+  createdAtAfterProviderHandoff,
+  turnNeedsProviderHandoff,
+} from "@synara-web/components/ChatView.logic";
 import { useStore } from "@synara-web/store";
 import { getThreadFromState } from "@synara-web/threadDerivation";
 import type { Thread } from "@synara-web/types";
 
 import {
   isProviderHandoffDisabled,
-  needsProviderHandoffForSend,
   resolveProviderHandoffSendRefusal,
-  resolveSendCreatedAtAfterProviderHandoff,
   type ProviderHandoffSendRefusal,
 } from "../../app/providerHandoffSend.logic";
 import { useThreadHandoff } from "../../generated/threadHandoff.generated";
@@ -52,7 +54,8 @@ export function useComposerProviderHandoff(input: {
       input.boundProvider !== null &&
       selectedProvider !== input.boundProvider;
     const needsProviderHandoff =
-      threadForSend !== undefined && needsProviderHandoffForSend(threadForSend, modelSelection);
+      threadForSend !== undefined &&
+      turnNeedsProviderHandoff({ thread: threadForSend, modelSelection });
     let handedOff = false;
     return {
       refusal: resolveProviderHandoffSendRefusal({
@@ -77,10 +80,9 @@ export function useComposerProviderHandoff(input: {
       resolveCreatedAt: () => {
         const messageCreatedAt = new Date().toISOString();
         return handedOff
-          ? resolveSendCreatedAtAfterProviderHandoff({
-              thread: readThread(),
-              messageCreatedAt,
-              nowMs: Date.now(),
+          ? createdAtAfterProviderHandoff({
+              activities: readThread()?.activities,
+              createdAt: messageCreatedAt,
             })
           : messageCreatedAt;
       },

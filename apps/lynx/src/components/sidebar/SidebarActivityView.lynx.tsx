@@ -17,16 +17,20 @@ import {
   resolveThreadStatusTrailingIndicator,
 } from "@synara-web/components/Sidebar.logic";
 import {
+  activityPriorityStatesEqual,
   buildActivityViewModel,
   collectActivityScopeOptions,
   collectUnreadActivityThreads,
   collectVisibleActivityThreadIds,
+  excludeActivityPriorityThreads,
   groupActivityThreadsByProject,
   isThreadSettledForActivity,
+  resolveActivityPriority,
+  resolveActivityPriorityTier,
   resolveActivityScope,
   splitActivityThreadsByDateBucket,
-  splitRecentActivityThreads,
   type ActivityGroupMode,
+  type ActivityPriorityState,
   type ActivityScopeOption,
   type ActivityScopeSelection,
 } from "@synara-web/components/SidebarActivityView.logic";
@@ -342,6 +346,8 @@ function ActivityFilterMenu(props: {
   readonly onChangeGroupMode: (mode: ActivityGroupMode) => void;
   readonly markAllReadDisabled: boolean;
   readonly onMarkAllRead: () => void;
+  readonly clearReadPriorityDisabled: boolean;
+  readonly onClearReadPriority: () => void;
 }) {
   const { semanticIconColor } = useTheme();
   return (
@@ -379,6 +385,13 @@ function ActivityFilterMenu(props: {
           onClick={props.onMarkAllRead}
         >
           Mark all as read
+        </MenuItem>
+        <MenuItem
+          className="AppSidebarActivityMenuItem"
+          disabled={props.clearReadPriorityDisabled}
+          onClick={props.onClearReadPriority}
+        >
+          Clear read from Priority
         </MenuItem>
       </MenuPopup>
     </Menu>
@@ -452,6 +465,13 @@ export function SidebarActivityView(props: {
 }) {
   const [scopeSelection, setScopeSelection] = useState<ActivityScopeSelection>(null);
   const [groupMode, setGroupMode] = useState<ActivityGroupMode>("time");
+  // Upstream: Priority's order lives as long as this view. "Clear read" bumps the
+  // generation for a fresh sort; so do scope and grouping changes, through the key.
+  const [priorityGeneration, setPriorityGeneration] = useState(0);
+  const [storedPriority, setStoredPriority] = useState<{
+    readonly key: string;
+    readonly state: ActivityPriorityState;
+  } | null>(null);
   const [pinnedOpen, setPinnedOpen] = useState(true);
   const [earlierOpen, setEarlierOpen] = useState(false);
   const [earlierExtraPages, setEarlierExtraPages] = useState(0);
@@ -500,14 +520,45 @@ export function SidebarActivityView(props: {
   );
   // Day-granular buckets only need a minute-granular clock.
   const nowMs = Math.floor(Date.now() / 60_000) * 60_000;
-  const { recent: recentThreads, rest: remainingActiveThreads } = useMemo(
-    () => splitRecentActivityThreads(model.active, { nowMs }),
-    [model.active, nowMs],
+  const { resolveThreadStatus, settledOverrideByThreadId, threadsHydrated } = props;
+  const priorityKey = `${groupMode}:${activeScope ?? "all"}:${priorityGeneration}`;
+  const previousPriority = storedPriority?.key === priorityKey ? storedPriority.state : null;
+  // Priority leads the time-grouped feed; the project grouping keeps its own blocks.
+  // (Draft threads, upstream's third candidate list, do not exist on Lynx.)
+  const priority =
+    groupMode === "time"
+      ? resolveActivityPriority({
+          candidates: [
+            ...model.pinned.filter(
+              (thread) => !isThreadSettledForActivity(thread, settledOverrideByThreadId),
+            ),
+            ...model.active,
+          ],
+          resolveTier: (thread) => resolveActivityPriorityTier(resolveThreadStatus(thread.id)),
+          previous: previousPriority,
+          nowMs: Date.now(),
+        })
+      : null;
+  const priorityState = priority?.state ?? null;
+  useEffect(() => {
+    // Before hydration every thread is missing; storing that would sort later rows as
+    // late arrivals instead of ranking them.
+    if (!threadsHydrated) return;
+    if (priorityState === null) {
+      // Project grouping ends the held order; returning to Time starts a fresh sort.
+      setStoredPriority(null);
+      return;
+    }
+    if (activityPriorityStatesEqual(previousPriority, priorityState)) return;
+    setStoredPriority({ key: priorityKey, state: priorityState });
+  }, [previousPriority, priorityKey, priorityState, threadsHydrated]);
+  const priorityThreads = priority?.threads ?? [];
+  const { pinned: scopedPinnedThreads, active: remainingActiveThreads } =
+    excludeActivityPriorityThreads(model, priorityThreads);
+  const clearReadPriorityDisabled = !priorityThreads.some(
+    (thread) => resolveActivityPriorityTier(resolveThreadStatus(thread.id)) === null,
   );
-  const dateBuckets = useMemo(
-    () => splitActivityThreadsByDateBucket(remainingActiveThreads, nowMs),
-    [nowMs, remainingActiveThreads],
-  );
+  const dateBuckets = splitActivityThreadsByDateBucket(remainingActiveThreads, nowMs);
   const projectGroups = useMemo(
     () =>
       groupMode === "project" ? groupActivityThreadsByProject(model.active, isRealProject) : [],
@@ -530,10 +581,10 @@ export function SidebarActivityView(props: {
   const visibleThreadIds = collectVisibleActivityThreadIds({
     groupMode,
     pinnedOpen,
-    pinned: model.pinned,
+    pinned: scopedPinnedThreads,
+    priority: priorityThreads,
     // Draft threads are a client-side concept Lynx does not have (no draft-thread store).
     drafts: [],
-    recent: recentThreads,
     today: dateBuckets.today,
     yesterday: dateBuckets.yesterday,
     earlierOpen,
@@ -598,13 +649,13 @@ export function SidebarActivityView(props: {
 
   return (
     <view className="AppSidebarActivity">
-      {model.pinned.length > 0 ? (
+      {scopedPinnedThreads.length > 0 ? (
         <ActivityCollapsibleSection
           label="Pinned"
           open={pinnedOpen}
           onToggle={() => setPinnedOpen((open) => !open)}
         >
-          {model.pinned.map(renderActiveRow)}
+          {scopedPinnedThreads.map(renderActiveRow)}
         </ActivityCollapsibleSection>
       ) : null}
 
@@ -630,6 +681,8 @@ export function SidebarActivityView(props: {
           onChangeGroupMode={setGroupMode}
           markAllReadDisabled={unreadThreads.length === 0}
           onMarkAllRead={markAllRead}
+          clearReadPriorityDisabled={clearReadPriorityDisabled}
+          onClearReadPriority={() => setPriorityGeneration((generation) => generation + 1)}
         />
       </view>
 
@@ -674,7 +727,7 @@ export function SidebarActivityView(props: {
         ))
       ) : (
         <>
-          {renderRows("Recent", recentThreads)}
+          {renderRows("Priority", priorityThreads)}
           {renderRows("Today", dateBuckets.today)}
           {renderRows("Yesterday", dateBuckets.yesterday)}
           {dateBuckets.earlier.length > 0 ? (

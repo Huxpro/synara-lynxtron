@@ -1,35 +1,20 @@
 // FILE: app/providerHandoffSend.logic.ts
 // Purpose: The decisions upstream makes inline when a message is sent with a
 //   provider other than the thread's own picked in the composer ("in-thread
-//   handoff on send"). Upstream keeps them in `ChatView.tsx` and
-//   `chat/useChatTurnExecution.ts`, inside the component and the send callback,
-//   so they are mirrored here statement by statement;
+//   handoff on send"). Upstream keeps these two in `ChatView.tsx`, inside the
+//   component, so they are mirrored here statement by statement;
 //   `plan/upstream-parallel-copies.json` lists each as a fragment and fails the
-//   build when upstream changes one. The handoff itself is upstream's
-//   `continueThreadHandoff` (`generated/threadHandoff.generated.ts`).
+//   build when upstream changes one. Whether a send needs a handoff and where
+//   its message lands afterwards are upstream's own exports
+//   (`turnNeedsProviderHandoff`, `createdAtAfterProviderHandoff`); the handoff
+//   itself is upstream's `continueThreadHandoff`
+//   (`generated/threadHandoff.generated.ts`).
 // Layer: L3 orchestration (Lynx), pure
 
-import { PROVIDER_DISPLAY_NAMES, type ModelSelection, type ProviderKind } from "@synara/contracts";
-import { threadHasProviderLockingActivity } from "@synara-web/components/ChatView.logic";
+import { PROVIDER_DISPLAY_NAMES, type ProviderKind } from "@synara/contracts";
 import { canCreateThreadHandoff } from "@synara-web/lib/threadHandoff";
 import { derivePendingApprovals, derivePendingUserInputs } from "@synara-web/session-logic";
 import type { Thread } from "@synara-web/types";
-
-/**
- * `needsProviderHandoff` of `useChatTurnExecution.ts`: the thread already ran
- * on a provider and the send names another one. (Every Lynx thread is a server
- * thread and Lynx has no queued turns, upstream's other two conditions.)
- */
-export function needsProviderHandoffForSend(
-  thread: Pick<Thread, "messages" | "sidechatSourceThreadId" | "latestTurn" | "session"> &
-    Pick<Thread, "modelSelection">,
-  modelSelection: Pick<ModelSelection, "provider">,
-): boolean {
-  return (
-    threadHasProviderLockingActivity(thread) &&
-    modelSelection.provider !== thread.modelSelection.provider
-  );
-}
 
 /**
  * `handoffDisabled` of `ChatView.tsx` for a store thread: upstream's
@@ -77,22 +62,4 @@ export function resolveProviderHandoffSendRefusal(input: {
     description:
       "Wait for the current turn to finish and answer any pending request, then send again.",
   };
-}
-
-/**
- * The send's `createdAt` after a completed handoff (`useChatTurnExecution.ts`):
- * the message is positioned after the handoff row, including when the server
- * clock is ahead of this one.
- */
-export function resolveSendCreatedAtAfterProviderHandoff(input: {
-  readonly thread: Pick<Thread, "activities"> | undefined;
-  readonly messageCreatedAt: string;
-  readonly nowMs: number;
-}): string {
-  const handoffCreatedAt = input.thread?.activities.findLast(
-    (activity) => activity.kind === "provider.handoff",
-  )?.createdAt;
-  return new Date(
-    Math.max(input.nowMs, Date.parse(handoffCreatedAt ?? input.messageCreatedAt) + 1),
-  ).toISOString();
 }

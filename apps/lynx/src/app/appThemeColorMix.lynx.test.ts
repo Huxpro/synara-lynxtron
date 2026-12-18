@@ -30,8 +30,7 @@ const token = (expression: string) => colorMixTokenName(expression);
 
 function upstreamVariables(state: ThemeState, variant: ThemeVariant) {
   return buildThemeCssVariables(resolveThemePack(state, variant), variant, {
-    electron: false,
-    isMac: true,
+    windowTranslucency: null,
     systemUiFont: state.systemUiFont,
   }).variables;
 }

@@ -8,6 +8,7 @@ export const DESKTOP_IPC_CHANNELS = {
   confirm: "desktop:confirm",
   setTheme: "desktop:set-theme",
   setWindowMaterial: "desktop:set-window-material",
+  windowTranslucency: "desktop:window-translucency",
   getAppIcon: "desktop:get-app-icon",
   setAppIcon: "desktop:set-app-icon",
   contextMenu: "desktop:context-menu",
@@ -58,6 +59,10 @@ export const DESKTOP_IPC_CHANNELS = {
   wsUrl: "desktop:get-ws-url",
   transcribeVoice: "desktop:server-transcribe-voice",
   computerPreviewFrame: "computerPreview.frame",
+  // Renderer preview demand for the native frame tap: the helper captures only
+  // while a main-window preview is subscribed.
+  computerPreviewSubscribe: "desktop:computer-preview-subscribe",
+  computerPreviewUnsubscribe: "desktop:computer-preview-unsubscribe",
   computerSetCursorStyle: "desktop:computer-set-cursor-style",
   audioLevel: {
     setSource: "desktop:audio-level-set-source",

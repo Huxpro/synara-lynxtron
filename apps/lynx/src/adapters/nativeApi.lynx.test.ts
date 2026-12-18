@@ -92,6 +92,7 @@ describe("Lynx NativeApi facade", () => {
         "contextMenu",
         "device",
         "dialogs",
+        "editor",
         "filesystem",
         "git",
         "githubInbox",

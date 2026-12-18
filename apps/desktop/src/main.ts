@@ -12,6 +12,7 @@ import { registerComputerDesktopLifecycle } from "./computerDesktopLifecycle";
 import { COMPUTER_PERMISSION_KINDS } from "@synara/shared/computerGrants";
 import { CUA_HOST_SOCKET_ENV } from "@synara/shared/cuaDriverProtocol";
 import { MODEL_SCREEN_IMAGE_MAX_DIMENSION } from "@synara/shared/modelImageBudget";
+import { spawnProcessSync } from "@synara/shared/processRuntime";
 // FILE: main.ts
 // Purpose: Starts the Electron shell, backend process, native menus, IPC bridges, and updater.
 // Layer: Desktop main process
@@ -188,10 +189,13 @@ import {
   shouldRefreshIconCache,
 } from "./macIconCacheRefresh";
 import { persistMacAppIcon } from "./macAppIcon";
+import { linuxDataHome, persistLinuxAppIcon, resolveLinuxDesktopIconName } from "./linuxAppIcon";
 import {
   MAC_WINDOW_VIBRANCY,
   createWindowMaterialApplier,
   parseDesktopWindowMaterial,
+  parseHyprlandBlurEnabled,
+  resolveDesktopWindowTranslucency,
   type WindowMaterialAddon,
 } from "./windowMaterial";
 import { collectMacUpdateDiagnostics } from "./macUpdateDiagnostics";
@@ -988,11 +992,13 @@ function initializePackagedLogging(): void {
       filePath: Path.join(LOG_DIR, DESKTOP_LOG_FILE_NAME),
       maxBytes: LOG_FILE_MAX_BYTES,
       maxFiles: LOG_FILE_MAX_FILES,
+      keepFileOpen: true,
     });
     backendLogSink = new RotatingFileSink({
       filePath: Path.join(LOG_DIR, BACKEND_LOG_FILE_NAME),
       maxBytes: LOG_FILE_MAX_BYTES,
       maxFiles: LOG_FILE_MAX_FILES,
+      keepFileOpen: true,
     });
     installStdIoCapture();
     writeDesktopLogHeader(`runtime log capture enabled logDir=${LOG_DIR}`);
@@ -2094,6 +2100,21 @@ function loadWindowMaterialAddon(): WindowMaterialAddon | null {
 
 const applyWindowMaterial = createWindowMaterialApplier(loadWindowMaterialAddon);
 
+// Fixed for the process: `transparent` cannot change after a BrowserWindow is created. On
+// Hyprland this asks the compositor once — before any window exists — whether it blurs, and
+// an unreadable answer keeps the window opaque (see windowMaterial.ts).
+const desktopWindowTranslucency = resolveDesktopWindowTranslucency({
+  platform: process.platform,
+  env: process.env,
+  readHyprlandBlurEnabled: () => {
+    const result = spawnProcessSync("hyprctl", ["-j", "getoption", "decoration:blur:enabled"], {
+      encoding: "utf8",
+      timeout: 500,
+    });
+    return result.status === 0 ? parseHyprlandBlurEnabled(result.stdout) : null;
+  },
+});
+
 function resolveAppSnapHelperPath(): string {
   if (app.isPackaged) {
     return Path.resolve(process.resourcesPath, "..", "Helpers", "synara-appsnap-helper");
@@ -2571,6 +2592,32 @@ function queueWindowsShellAppUserModelStamp(
   });
 }
 
+// Wayland gives a window no icon of its own: docks and launchers match the window's app_id to
+// the desktop entry and draw that entry's `Icon=` name from the XDG icon theme, so the chosen
+// artwork is installed under that name in the user's data home (see linuxAppIcon.ts). Only a
+// packaged run owns an installed entry; a source run must not repaint one.
+function syncLinuxIconThemeArtwork(image: Electron.NativeImage): void {
+  if (!app.isPackaged) return;
+  const homeDir = app.getPath("home");
+  const iconName = resolveLinuxDesktopIconName({
+    env: process.env,
+    homeDir,
+    flavor: desktopFlavor,
+  });
+  if (iconName === null) return;
+  try {
+    persistLinuxAppIcon({
+      dataHome: linuxDataHome(process.env, homeDir),
+      iconName,
+      renderPng: (size) => image.resize({ width: size, height: size, quality: "best" }).toPNG(),
+    });
+  } catch (error) {
+    console.warn(
+      `[desktop] Failed to update the Linux icon theme artwork: ${formatErrorMessage(error)}`,
+    );
+  }
+}
+
 async function applyDesktopAppIcon(
   icon: DesktopAppIcon,
   window: BrowserWindow | null = mainWindow,
@@ -2706,6 +2753,8 @@ async function applyDesktopAppIconUnlocked(
     return;
   }
   window?.setIcon(image);
+  // X11 keeps the window icon; the icon theme covers docks and launchers on every session.
+  syncLinuxIconThemeArtwork(image);
 }
 
 function applyInitialMacDockIcon(): void {
@@ -3913,6 +3962,14 @@ const audioLevelSubscribers = new Map<
   { readonly contents: Electron.WebContents; readonly release: () => void }
 >();
 let linuxEscapeKillSwitchMonitor: LinuxEscapeKillSwitchMonitor | undefined;
+let computerFrameTap: ComputerFrameTap | undefined;
+// Main-window renderers whose preview currently wants tap frames, keyed by
+// webContents id. The native capture helper runs only while this is non-empty.
+const computerPreviewSubscribers = new Map<number, () => void>();
+
+function syncComputerFrameTapDemand(): void {
+  computerFrameTap?.setSubscribed(computerPreviewSubscribers.size > 0);
+}
 
 function stopComputerInputFromEscape(): void {
   // Native interruption owns the drain. The backend notice only relays the
@@ -3961,6 +4018,17 @@ async function startCuaHost(): Promise<void> {
     );
     return;
   }
+  const frameTap = new ComputerFrameTap({
+    helperPath: resolveAppSnapHelperPath(),
+    send: (channel, frame) => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send(channel, frame);
+      }
+    },
+    onError: (error) => safeConsoleError("[desktop] computer frame tap failed", error),
+  });
+  computerFrameTap = frameTap;
+  syncComputerFrameTapDemand();
   const host = new CuaDriverHost({
     onInputMonitorArmedChange: (armed) => escapeKillSwitchMonitor?.setArmed(armed),
     inputMonitorState: () =>
@@ -4019,15 +4087,7 @@ async function startCuaHost(): Promise<void> {
       initializeDesktopAppSnap();
       await appSnapManager!.releaseHeldInput();
     },
-    frameTap: new ComputerFrameTap({
-      helperPath: resolveAppSnapHelperPath(),
-      send: (channel, frame) => {
-        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-          mainWindow.webContents.send(channel, frame);
-        }
-      },
-      onError: (error) => safeConsoleError("[desktop] computer frame tap failed", error),
-    }),
+    frameTap,
     // The masked-activation shield host: same AppSnap helper binary, its own
     // long-lived process, lazily spawned on the first engage. Always wired —
     // the server decides per call whether the armed flag + per-app opt-in
@@ -4695,6 +4755,9 @@ function startBackend(trigger: BackendStartTrigger = "lifecycle"): void {
     isCurrent: () => backendProcess === child,
     onReady: () => {
       backendSupervision.recordReadiness();
+      // Startup blocks are classified only before readiness; stop scanning
+      // every later output chunk for the rest of this backend's life.
+      startupBlockDetector.freeze();
       maybeTrackBetaInstalled();
     },
   });
@@ -4820,6 +4883,7 @@ async function disposeBrowserHostPipeServerForShutdown(reason: string): Promise<
   linuxEscapeKillSwitchMonitor = undefined;
   await cuaDriverHost?.dispose();
   cuaDriverHost = undefined;
+  computerFrameTap = undefined;
   cuaHostEndpoint = undefined;
   const pipeServer = browserHostPipeServer;
   browserHostPipeServer = null;
@@ -4881,6 +4945,10 @@ async function shutdownDesktopRuntime(reason: string): Promise<void> {
       }
       desktopShutdownComplete = true;
       writeDesktopLogHeader(`${reason} shutdown complete`);
+      // Release the persistent log descriptors. close() is idempotent and a
+      // late write (e.g. a quit-path log line) simply reopens the file.
+      backendLogSink?.close();
+      desktopLogSink?.close();
     },
     { runAfterShutdownFailure: true },
   );
@@ -5051,6 +5119,11 @@ function registerIpcHandlers(): void {
     event.returnValue = event.sender.getZoomFactor();
   });
 
+  ipcMain.removeAllListeners(IPC.windowTranslucency);
+  ipcMain.on(IPC.windowTranslucency, (event: IpcMainEvent) => {
+    event.returnValue = desktopWindowTranslucency;
+  });
+
   ipcMain.removeHandler(IPC.pickFolder);
   ipcMain.handle(IPC.pickFolder, async () => {
     const owner = BrowserWindow.getFocusedWindow() ?? mainWindow;
@@ -5199,6 +5272,7 @@ function registerIpcHandlers(): void {
     isTrustedRenderer: (id) => browserManager.isTrustedRenderer(id),
     openExternal: (url) => shell.openExternal(url),
     showItemInFolder: (path) => shell.showItemInFolder(path),
+    homeDir: OS.homedir(),
   });
 
   ipcMain.removeHandler(IPC.openExternal);
@@ -5324,6 +5398,37 @@ function registerIpcHandlers(): void {
         safeConsoleError("[desktop] live cursor style push failed", error);
       });
     }
+  });
+
+  ipcMain.removeAllListeners(IPC.computerPreviewSubscribe);
+  ipcMain.on(IPC.computerPreviewSubscribe, (event: IpcMainEvent) => {
+    const sender = event.sender;
+    // Frames are only ever sent to the main window; other renderers cannot
+    // consume them and must not keep the capture helper alive.
+    if (
+      computerPreviewSubscribers.has(sender.id) ||
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      mainWindow.webContents.id !== sender.id
+    ) {
+      return;
+    }
+    // A closed or reloaded window must not keep the capture helper alive.
+    const release = () => {
+      sender.off("destroyed", release);
+      sender.off("did-navigate", release);
+      if (computerPreviewSubscribers.get(sender.id) !== release) return;
+      computerPreviewSubscribers.delete(sender.id);
+      syncComputerFrameTapDemand();
+    };
+    sender.once("destroyed", release);
+    sender.once("did-navigate", release);
+    computerPreviewSubscribers.set(sender.id, release);
+    syncComputerFrameTapDemand();
+  });
+  ipcMain.removeAllListeners(IPC.computerPreviewUnsubscribe);
+  ipcMain.on(IPC.computerPreviewUnsubscribe, (event: IpcMainEvent) => {
+    computerPreviewSubscribers.get(event.sender.id)?.();
   });
 
   ipcMain.removeHandler(IPC.audioLevel.setSource);
@@ -5592,13 +5697,17 @@ function getIconOption(): { icon: string } | Record<string, never> {
 
 // macOS backs the shell with window vibrancy, so the window is created transparent
 // (`#00000000`) over the vibrancy material. The renderer's translucency settings then swap
-// vibrancy for an adjustable desktop blur (see windowMaterial.ts). Windows/Linux have no vibrancy:
-// a transparent window there leaves backdrop-filter surfaces bleeding through and, on
-// fractional DPI, rendering blurry. So off macOS we create an opaque window and skip the
-// macOS-only options. The background tracks the OS light/dark appearance purely to avoid
-// a bright flash before the renderer paints — the window is shown only after first paint
+// vibrancy for an adjustable desktop blur (see windowMaterial.ts). On Hyprland the window is
+// created transparent too and the compositor blurs what is behind it. Windows and other Linux
+// sessions have no blur behind the window: a transparent window there leaves backdrop-filter
+// surfaces bleeding through and, on fractional DPI, rendering blurry. So there we create an
+// opaque window. The background tracks the OS light/dark appearance purely to avoid a bright
+// flash before the renderer paints — the window is shown only after first paint
 // (`show: false`), so this color is not expected to match a custom in-app theme exactly.
 function getWindowMaterialOptions(): BrowserWindowConstructorOptions {
+  if (desktopWindowTranslucency === "compositor") {
+    return { transparent: true, backgroundColor: "#00000000" };
+  }
   if (process.platform !== "darwin") {
     return { backgroundColor: nativeTheme.shouldUseDarkColors ? "#181818" : "#ffffff" };
   }
@@ -5659,6 +5768,8 @@ function createWindow(): BrowserWindow {
         minimumHeight: 620,
       })
     : { width: 1100, height: 780 };
+  // One line per window so a support log shows whether glass was expected on this session.
+  writeDesktopLogHeader(`window translucency=${desktopWindowTranslucency ?? "opaque"}`);
   const window = new BrowserWindow({
     ...restoredBounds,
     minWidth: 840,

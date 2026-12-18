@@ -71,6 +71,7 @@ import {
 import { ProfileSettingsPanel } from "../components/settings/ProfileSettingsPanel";
 import { ProviderUsageSettingsPanel } from "../components/settings/ProviderUsageSettingsPanel";
 import { ExternalMcpSettingsPanel } from "../components/settings/ExternalMcpSettingsPanel";
+import { McpConnectorsSettingsPanel } from "../components/settings/McpConnectorsSettingsPanel";
 import {
   SettingResetButton,
   SettingsSegmentedControl,
@@ -493,6 +494,7 @@ function SettingsRouteView() {
     ...(settings.showAutomationRunThreads !== defaults.showAutomationRunThreads
       ? ["Automation runs"]
       : []),
+    ...(settings.showAsciiBackground !== defaults.showAsciiBackground ? ["ASCII background"] : []),
     ...(settings.uiDensity !== defaults.uiDensity ? ["UI density"] : []),
     ...(settings.chatWidth !== defaults.chatWidth ? ["Chat width"] : []),
     ...(settings.desktopAppIcon !== defaultDesktopAppIcon ? ["App icon"] : []),
@@ -966,6 +968,15 @@ function SettingsRouteView() {
             resetLabel: "editor section",
             ariaLabel: "Show the Editor section in the Environment panel",
           })}
+
+          {renderBooleanSettingRow({
+            settingKey: "showEnvironmentActions",
+            title: "Actions",
+            description:
+              "Show the Actions section in the chat Environment panel. The project's actions run from the top bar; this section is where they are added, edited, and deleted.",
+            resetLabel: "actions section",
+            ariaLabel: "Show the Actions section in the Environment panel",
+          })}
         </SettingsSection>
 
         <SettingsSection title="Context and notes">
@@ -1002,6 +1013,26 @@ function SettingsRouteView() {
           })}
         </SettingsSection>
       </div>
+
+      <SettingsSection title="Chat top bar">
+        {renderBooleanSettingRow({
+          settingKey: "showHeaderHandoff",
+          title: "Hand off",
+          description:
+            "Show the Hand off button in the chat top bar. Handing off stays available from a thread's sidebar menu and the composer's model picker.",
+          resetLabel: "top bar hand off",
+          ariaLabel: "Show the Hand off button in the chat top bar",
+        })}
+
+        {renderBooleanSettingRow({
+          settingKey: "showHeaderActions",
+          title: "Project actions",
+          description:
+            "Show the selected project's actions in the chat top bar. When off, actions still run from their keybindings and the Environment panel's Actions section.",
+          resetLabel: "top bar actions",
+          ariaLabel: "Show project actions in the chat top bar",
+        })}
+      </SettingsSection>
     </div>
   );
 
@@ -1110,6 +1141,17 @@ function SettingsRouteView() {
           ) : null}
         </SettingsSection>
       ) : null}
+
+      <SettingsSection title="Chat background">
+        {renderBooleanSettingRow({
+          settingKey: "showAsciiBackground",
+          title: "ASCII background",
+          description:
+            "Show the animated ASCII field on empty chats. Reduced motion keeps the field still.",
+          resetLabel: "ASCII background",
+          ariaLabel: "ASCII background",
+        })}
+      </SettingsSection>
 
       <SettingsSection title="Typography and spacing">
         <SettingsRow
@@ -1730,7 +1772,11 @@ function SettingsRouteView() {
             <div
               className={cn(
                 "mx-auto w-full px-6 py-8",
-                activeSection === "profile" ? "max-w-3xl" : "max-w-2xl",
+                activeSection === "connectors"
+                  ? "max-w-4xl"
+                  : activeSection === "profile"
+                    ? "max-w-3xl"
+                    : "max-w-2xl",
               )}
             >
               {activeSection !== "profile" ? (
@@ -1808,6 +1854,7 @@ function SettingsRouteView() {
                   updateSettingsAndWait={updateSettingsAndWait}
                   resetEpoch={resetEpoch}
                 />
+                <McpConnectorsSettingsPanel active={activeSection === "connectors"} />
                 <ExternalMcpSettingsPanel active={activeSection === "integrations"} />
                 <AdvancedSettingsPanel
                   active={activeSection === "advanced"}

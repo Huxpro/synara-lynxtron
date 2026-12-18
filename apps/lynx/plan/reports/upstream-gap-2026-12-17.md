@@ -72,6 +72,7 @@ Stage 1 runs one upstream release at a time, not as one merge. A dry run against
 | --------------- | ------: | --------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | v1.0.2          |     232 |         0 | EventRouter patch accepts the snapshot's third argument; subagent labels never show a provider id; transcript reads `turnHeader` and real turn timing; model picker drops OMP role rows | typecheck, tests; **does not start on a fork database** (below) |
 | v1.0.3 → v1.0.4 |      41 |         1 | Context-window meter is a ring again; the Hub rail item has one glyph; live header reads "Working 12s"; retired-migration repair                                                        | certified launch on the pre-merge fixture; results below        |
+| v1.0.4 → v1.0.9 |      91 |  3 + lock | Activity leads with upstream's Priority section and bell rule; send-time handoff uses upstream's exported helpers; route selector keeps subagent children; theme option renamed         | certified launch; results below                                 |
 
 Result at v1.0.4 (Native, dark, 1280×820; the other three configurations not run):
 
@@ -92,6 +93,16 @@ Result at v1.0.4 (Native, dark, 1280×820; the other three configurations not ru
 | `bun run migrations:check`                             | fails with 22 entries, all of the form "a later release shipped migration N, this tree has no entry" (136–157). The check reads every release tag in the clone, so it stays red until the ladder reaches v2.4.1; any other kind of entry is a real failure |
 | Not run                                                | J1, J2, J7; light theme and 1440×900; the browser pair; the full `apps/web` and `apps/server` suites; packaging                                                                                                                                            |
 
+### Gate between rungs
+
+Upstream redesigns a surface more than once between two releases (the composer and the chat top bar both change at v1.0.9 and again later). Porting each intermediate design to Lynx would be work thrown away, so a rung passes when **Lynx did not regress**, not when the two apps match:
+
+- typecheck, lint, Lynx tests, harness tests, the server tests of hand-resolved files;
+- a certified `compare:desktop` launch on the fixture from before the merge;
+- the Native side of the workflows, and an empty Native error console.
+
+Cell and increment differences, and Electron-side workflow failures, are recorded per rung and settled at the last one, against `upstream/main`. What a rung does port is what the compiler forces (a removed export, a changed signature) and only if it is still in `upstream/main`.
+
 Deltas the cells found:
 
 - **Settings: "Show open threads as tabs in the chat header".** Present in Electron at v1.0.2–v1.0.4, absent from `upstream/main`. Not ported; the cell passes again at the merge that removes it.
@@ -99,12 +110,36 @@ Deltas the cells found:
 - **Background-task groups.** Upstream folds three or more background tasks under one line; Lynx lists them.
 - **OMP model issue line** in the model picker: not ported.
 
+Result at v1.0.9 (Native, dark, 1280×820):
+
+| Check                                                                  | Result                                                                                                                                                                                          |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Workspace typecheck; lint                                              | 8/8 tasks; 0 errors                                                                                                                                                                             |
+| Lynx rstest; harness tests                                             | 0 failed files; pass                                                                                                                                                                            |
+| Server tests (persistence, startup reconciliation, wsRpc, PDF preview) | 77 files, 381 tests pass                                                                                                                                                                        |
+| `compare:desktop` launch                                               | certified                                                                                                                                                                                       |
+| Native error console                                                   | empty                                                                                                                                                                                           |
+| J3, J4, J5 on Native                                                   | pass                                                                                                                                                                                            |
+| J6 on Native                                                           | 6/6 with the tap repeat below (1 repeat logged)                                                                                                                                                 |
+| J3 on Electron                                                         | fails "recover from a real read failure with Retry" every run: the file text does not come back where the harness looks. Upstream added a native editor in this range; recheck at the last rung |
+| Cells                                                                  | kanban, pr, automations pass. landing 42/43, thread 34/45, settings 18/22 differ                                                                                                                |
+| Increments                                                             | 4/7; landing-diff-dock, model-menu, add-panel-menu differ                                                                                                                                       |
+
+Deltas at v1.0.9, all upstream redesigns to settle at the last rung:
+
+- **Composer** ("Single-row composer, floating capsules", #1934): the model picker is 30 px narrower, and on a thread it and the context meter sit one row lower with Send above them.
+- **Chat top bar** (#1950): "New thread in this workspace" joins the open-thread strip, moving Hand off 36 px.
+- **Sidebar**: subagent children are no longer listed (#1926). Lynx's route shell still resolves them.
+- **Activity**: Lynx has Priority and "Clear read from Priority"; not ported: the next-chat-needing-attention shortcut, worktree-preparing rows, a hidden child selecting its root row.
+- **Settings**: a Beta-only Connectors section exists upstream; Lynx lists it as not ported.
+
 Rules this produced:
 
 - **Port what survives.** v1.0.2 windowed thread history to 100 messages and v1.0.4 removed it again; the Lynx control written for it lived for one step. Before porting an upstream change, check that it is still in `upstream/main` (`git grep <symbol> upstream/main -- <file>`). Compile fixes follow each step; ports follow the final shape.
 - **The guards work.** `generate-event-router --check`, `upstream-parallel-copies --check` and the rstest suite named every break before anything ran. Each was a real upstream change, none a false alarm.
 - **Retired migration.** The fork's base (`70e935129`) is the upstream commit that added migration `[135, "ExternalMcpOptionalConcurrency"]`; upstream reverted it the same day and registers a different migration at 135 from v1.0.4. Every database written by a fork build records the reverted one. Upstream v1.0.2–v1.0.3 refuse it as too new; v1.0.4+ refuse it as a foreign lineage until a per-database consent token is supplied. `apps/server/src/persistence/forkRevertedMigrations.ts` declares the identity to upstream's alias planner (the tracker row is dropped, upstream's idempotent 135 runs) and gives pairings saved with no concurrency limit the widest one, since upstream reads that column as a required integer again. Never merge to v1.0.2 or v1.0.3 as a stopping point.
-- **J6 on Native is flaky, and was before the merge.** "open the task and return to the board" times out waiting for the board when J6 runs on both renderers in one session; Native alone passed 4 of 4. At the failure Lynx shows the landing page. Tapping Home then Tasks straight after opening a card leaves Lynx on the thread (6 of 8 with no delay, 8 of 8 with 120 ms); from a settled thread it works. The cause is not found. Until it is, a J6 Native failure at that step says nothing about a merge.
+- **Native drops rail taps sent right after a thread opens.** This was the J6 flake ("open the task and return to the board", 4 of 5 failing before any merge). Route logging showed the rail's handler never ran for the Home and Tasks taps that followed the task thread's push; a tap sent later lands. Cause in the app not found (the rail is not animated; no overlay is mounted). `openKanbanSurface` now repeats a Native Tasks tap the rail did not react to and logs each repeat, so the drop stays visible: 6 of 6 since, 1 repeat. Open question: whether a real pointer can lose a tap the same way.
+- **Failed steps say where the app was.** The runner attaches the open thread and the first texts on screen to a failed step (`screen:` in the log and the report).
 - **A failed J4 leaves "Stream assistant messages" off**, and every later J4 in that session fails on "Streaming should start enabled". Relaunch after a J4 failure.
 - **Fixture.** A worktree has no fixture; link `.synara-desktop-comparison/fixture` to the main checkout's. Each launch clones it, so the migrations of the merged server never touch the canonical copy.
 
