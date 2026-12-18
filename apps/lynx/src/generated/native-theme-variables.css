@@ -66,6 +66,7 @@
   --color-border-focus: #c74614;
   --color-border-heavy: rgba(13, 13, 13, 0.059);
   --color-border-light: rgba(13, 13, 13, 0.06);
+  --color-border-opaque: rgb(238, 238, 238);
   --color-decoration-added: #00a240;
   --color-decoration-deleted: #e02e2a;
   --color-editor-added: rgba(0, 162, 64, 0.15);
@@ -81,7 +82,8 @@
   --color-text-button-tertiary: rgba(13, 13, 13, 0.398);
   --color-text-foreground: #0d0d0d;
   --color-text-foreground-secondary: rgba(13, 13, 13, 0.598);
-  --color-text-foreground-tertiary: rgba(13, 13, 13, 0.398);
+  --color-text-foreground-tertiary: rgba(13, 13, 13, 0.495);
+  --color-text-secondary: rgba(13, 13, 13, 0.65);
   --color-text-status-error: #e02e2a;
   --color-text-status-neutral: #626262;
   --color-text-status-success: #038436;
@@ -99,7 +101,7 @@
   --color-token-checkbox-active-background: #faede8;
   --color-token-checkbox-active-foreground: #0d0d0d;
   --color-token-description-foreground: rgba(13, 13, 13, 0.598);
-  --color-token-disabled-foreground: rgba(13, 13, 13, 0.398);
+  --color-token-disabled-foreground: rgba(13, 13, 13, 0.495);
   --color-token-dropdown-background: rgb(255, 255, 255);
   --color-token-editor-background: rgb(255, 255, 255);
   --color-token-editor-foreground: #0d0d0d;
@@ -108,7 +110,7 @@
   --color-token-input-background: rgba(255, 255, 255, 0.96);
   --color-token-input-border: rgba(13, 13, 13, 0.069);
   --color-token-input-foreground: #0d0d0d;
-  --color-token-input-placeholder-foreground: rgba(13, 13, 13, 0.398);
+  --color-token-input-placeholder-foreground: rgba(13, 13, 13, 0.495);
   --color-token-link: #c74614;
   --color-token-list-active-selection-background: rgba(13, 13, 13, 0.03);
   --color-token-list-active-selection-foreground: #0d0d0d;
@@ -123,7 +125,7 @@
   --color-token-scrollbar-slider-background: rgba(13, 13, 13, 0.06);
   --color-token-scrollbar-slider-hover-background: rgba(13, 13, 13, 0.069);
   --color-token-side-bar-background: #ffffff;
-  --color-token-terminal-ansi-black: rgba(13, 13, 13, 0.398);
+  --color-token-terminal-ansi-black: rgba(13, 13, 13, 0.495);
   --color-token-terminal-ansi-blue: #c74614;
   --color-token-terminal-ansi-bright-black: rgba(13, 13, 13, 0.598);
   --color-token-terminal-ansi-bright-blue: #c74614;
@@ -147,7 +149,7 @@
   --color-token-text-link-foreground: #c74614;
   --color-token-text-primary: #0d0d0d;
   --color-token-text-secondary: rgba(13, 13, 13, 0.598);
-  --color-token-text-tertiary: rgba(13, 13, 13, 0.398);
+  --color-token-text-tertiary: rgba(13, 13, 13, 0.495);
   --color-token-toolbar-hover-background: rgba(13, 13, 13, 0.059);
   --composer-surface: color-mix(in oklab, var(--color-background-control) 90%, transparent);
   --destructive: #e02e2a;
@@ -162,7 +164,7 @@
   --input-invalid-border: rgba(224, 46, 42, 0.3);
   --input-invalid-focus-border: rgba(224, 46, 42, 0.5);
   --muted: rgba(13, 13, 13, 0.04);
-  --muted-foreground: rgba(13, 13, 13, 0.598);
+  --muted-foreground: rgba(13, 13, 13, 0.65);
   --outline-button-state-surface: #f5f5f5;
   --popover: rgb(255, 255, 255);
   --popover-foreground: #0d0d0d;
@@ -195,7 +197,7 @@
   --textarea-invalid-focus-border: rgba(224, 46, 42, 0.64);
   --theme-font-code-family: ;
   --theme-font-ui-family: ;
-  --vscode-terminal-ansiBlack: rgba(13, 13, 13, 0.398);
+  --vscode-terminal-ansiBlack: rgba(13, 13, 13, 0.495);
   --vscode-terminal-ansiBlue: #c74614;
   --vscode-terminal-ansiBrightBlack: rgba(13, 13, 13, 0.598);
   --vscode-terminal-ansiBrightBlue: #c74614;
@@ -279,6 +281,7 @@
   --color-border-focus: rgb(245, 128, 86);
   --color-border-heavy: rgba(252, 252, 252, 0.118);
   --color-border-light: rgba(252, 252, 252, 0.046);
+  --color-border-opaque: rgb(34, 34, 34);
   --color-decoration-added: #00a240;
   --color-decoration-deleted: #e02e2a;
   --color-editor-added: rgba(0, 162, 64, 0.23);
@@ -295,6 +298,7 @@
   --color-text-foreground: #fcfcfc;
   --color-text-foreground-secondary: rgba(252, 252, 252, 0.58);
   --color-text-foreground-tertiary: rgba(252, 252, 252, 0.329);
+  --color-text-secondary: rgba(252, 252, 252, 0.65);
   --color-text-status-error: #e3433f;
   --color-text-status-neutral: #aaaaaa;
   --color-text-status-success: #00a240;
@@ -375,7 +379,7 @@
   --input-invalid-border: rgba(224, 46, 42, 0.3);
   --input-invalid-focus-border: rgba(224, 46, 42, 0.5);
   --muted: rgba(252, 252, 252, 0.006);
-  --muted-foreground: rgba(252, 252, 252, 0.58);
+  --muted-foreground: rgba(252, 252, 252, 0.65);
   --outline-button-state-surface: #111111;
   --popover: rgb(23, 23, 23);
   --popover-foreground: #fcfcfc;

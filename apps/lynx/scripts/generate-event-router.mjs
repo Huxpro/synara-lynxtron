@@ -71,16 +71,47 @@ export const EVENT_ROUTER_BROWSER_GLOBALS = Object.freeze([
   "localStorage",
   "sessionStorage",
 ]);
+const WINDOW_TIMER_MEMBERS = Object.freeze([
+  "setTimeout",
+  "clearTimeout",
+  "setInterval",
+  "clearInterval",
+]);
+/** `window` as timers only, for the smaller extractions that need nothing else. */
+export const WINDOW_TIMERS_PORT = Object.freeze({
+  module: "../platform/windowTimers",
+  exportName: "lynxWindowTimers",
+  members: WINDOW_TIMER_MEMBERS,
+});
+const BROWSER_ENVIRONMENT_MODULE = "../platform/browserEnvironment.lynx";
 /**
  * Global → the Lynx module (relative to the generated file) whose `exportName`
  * is bound to the global's name, and the only members the extracted code may
- * use on it. Adding a member means adding it to that module too.
+ * use on it. Adding a member means adding it to that module too. `bare` also
+ * lets the name itself through (`navigator as …`), for code that reads a
+ * member the port leaves absent.
+ *
+ * The event router binds the same objects every upstream file gets from
+ * `scripts/browser-environment-loader.mjs`: a bound name makes upstream's
+ * `typeof document !== "undefined"` guards true, and the port answers as an
+ * always-visible page with no URL.
  */
 export const EVENT_ROUTER_GLOBAL_PORTS = Object.freeze({
   window: Object.freeze({
-    module: "../platform/windowTimers",
-    exportName: "lynxWindowTimers",
-    members: Object.freeze(["setTimeout", "clearTimeout", "setInterval", "clearInterval"]),
+    module: BROWSER_ENVIRONMENT_MODULE,
+    exportName: "window",
+    members: Object.freeze([...WINDOW_TIMER_MEMBERS, "location"]),
+  }),
+  document: Object.freeze({
+    module: BROWSER_ENVIRONMENT_MODULE,
+    exportName: "document",
+    members: Object.freeze(["visibilityState", "addEventListener", "removeEventListener"]),
+  }),
+  navigator: Object.freeze({
+    module: BROWSER_ENVIRONMENT_MODULE,
+    exportName: "navigator",
+    members: Object.freeze([]),
+    bare: true,
   }),
 });
 const WEB_SOURCE_ROOT = "apps/web/src";
@@ -231,7 +262,7 @@ export function extractEventRouter({
     const member =
       ts.isPropertyAccessExpression(parent) && parent.expression === node ? parent.name.text : null;
     const port = globalPorts[node.text];
-    if (port && member !== null && port.members.includes(member)) {
+    if (port && (member === null ? port.bare === true : port.members.includes(member))) {
       usedGlobalPorts.add(node.text);
       return;
     }

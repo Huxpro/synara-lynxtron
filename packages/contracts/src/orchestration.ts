@@ -1,11 +1,15 @@
 import { Effect, Option, Schema, SchemaIssue, SchemaTransformation, Struct } from "effect";
 import {
+  FindProjectImportSessionsInput,
+  FindProjectImportSessionsResult,
   LoadProjectImportHistoryInput,
   LoadProjectImportHistoryResult,
   ImportProjectInput,
   ImportProjectResult,
   ListProjectImportsInput,
-  ListProjectImportsResult,
+  ListProjectImportsWireResult,
+  ListProjectImportThreadsInput,
+  ListProjectImportThreadsResult,
 } from "./projectImport";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -49,6 +53,7 @@ import {
   ApprovalRequestId,
   CheckpointRef,
   CommandId,
+  EnvironmentId,
   EventId,
   IsoDateTime,
   MessageId,
@@ -72,6 +77,8 @@ export const ORCHESTRATION_WS_METHODS = {
   settleTurnDispatch: "orchestration.settleTurnDispatch",
   importThread: "orchestration.importThread",
   listProjectImports: "orchestration.listProjectImports",
+  listProjectImportThreads: "orchestration.listProjectImportThreads",
+  findProjectImportSessions: "orchestration.findProjectImportSessions",
   importProject: "orchestration.importProject",
   loadProjectImportHistory: "orchestration.loadProjectImportHistory",
   regenerateThreadTitle: "orchestration.regenerateThreadTitle",
@@ -580,6 +587,10 @@ export const OrchestrationMessageSource = Schema.Literals([
 export type OrchestrationMessageSource = typeof OrchestrationMessageSource.Type;
 
 export const PROVIDER_SEND_TURN_MAX_INPUT_CHARS = 120_000;
+// A downscaled copy of a sent image that clients show in the transcript instead
+// of downloading the original. It is optional: hosts serve the original when no
+// thumbnail was stored.
+export const ATTACHMENT_THUMBNAIL_MAX_BYTES = 256 * 1024;
 export const MAX_PINNED_PROJECTS = 3;
 const CHAT_ATTACHMENT_ID_MAX_CHARS = 128;
 export const CHAT_ASSISTANT_SELECTION_TEXT_MAX_CHARS = 4_000;
@@ -824,6 +835,7 @@ export type OrchestrationMessage = typeof OrchestrationMessage.Type;
 
 export const ThreadHandoff = Schema.Struct({
   sourceThreadId: ThreadId,
+  sourceEnvironmentId: Schema.optional(EnvironmentId),
   // Handoff metadata is durable: a removed source provider must not make the
   // whole thread row (and with it the thread list) undecodable.
   sourceProvider: PersistedProviderKind,
@@ -914,12 +926,31 @@ export const OrchestrationThreadActivityTone = Schema.Literals([
 ]);
 export type OrchestrationThreadActivityTone = typeof OrchestrationThreadActivityTone.Type;
 
+// Activity payloads arrive via JSON.parse (SQLite payload_json and WebSocket JSON
+// RPC frames), where nested JSON validity is already guaranteed by the parser.
+// Validating the top-level value in O(1) instead of recursively walking every
+// nested node via Schema.Json avoids ~15–20 ms of redundant traversal per large
+// thread snapshot while keeping the exact Schema.Json type and wire codec.
+const ActivityPayloadJson: Schema.Codec<Schema.Json, Schema.Json> = Schema.declare(
+  (input): input is Schema.Json =>
+    input === null ||
+    typeof input === "string" ||
+    typeof input === "boolean" ||
+    (typeof input === "number" && Number.isFinite(input)) ||
+    typeof input === "object",
+  {
+    identifier: "ActivityPayloadJson",
+    toCodecJson: () => Schema.link<Schema.Json>()(Schema.Any, SchemaTransformation.passthrough()),
+    toJsonSchema: () => ({}),
+  },
+);
+
 export const OrchestrationThreadActivity = Schema.Struct({
   id: EventId,
   tone: OrchestrationThreadActivityTone,
   kind: TrimmedNonEmptyString,
   summary: TrimmedNonEmptyString,
-  payload: Schema.Json,
+  payload: ActivityPayloadJson,
   turnId: Schema.NullOr(TurnId),
   /** Provider runtime sequence, or the orchestration event sequence when `sequenceSource` says so. */
   sequence: Schema.optional(NonNegativeInt),
@@ -1615,6 +1646,14 @@ const ThreadHandoffCreateCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+// Only the checked handoff receiver may create a thread with foreign provenance.
+const ThreadRemoteHandoffCreateCommand = Schema.Struct({
+  ...ThreadHandoffCreateCommand.fields,
+  type: Schema.Literal("thread.remote-handoff.create"),
+  sourceEnvironmentId: EnvironmentId,
+  sourceProvider: PersistedProviderKind,
+});
+
 const ThreadForkCreateCommand = Schema.Struct({
   type: Schema.Literal("thread.fork.create"),
   commandId: CommandId,
@@ -1640,7 +1679,11 @@ const ThreadForkCreateCommand = Schema.Struct({
   sidechatSourceThreadId: SidechatSourceThreadId,
   /** Fork from a specific turn: the source message the imported transcript ends at. */
   throughMessageId: Schema.optional(MessageId),
-  importedMessages: Schema.Array(ThreadHandoffImportedMessage),
+  /** Side chats can copy the complete stored transcript without uploading it over RPC. */
+  importedMessages: Schema.Union([
+    Schema.Array(ThreadHandoffImportedMessage),
+    Schema.Literal("source-thread"),
+  ]),
   createdAt: IsoDateTime,
 });
 
@@ -2244,6 +2287,8 @@ const ThreadTurnDiffCompleteCommand = Schema.Struct({
   files: Schema.Array(OrchestrationCheckpointFile),
   assistantMessageId: Schema.optional(MessageId),
   checkpointTurnCount: NonNegativeInt,
+  providerTurnSucceeded: Schema.optional(Schema.Literal(true)),
+  providerTurnFailed: Schema.optional(Schema.Literal(true)),
   preserveLatestTurn: Schema.optional(Schema.Boolean),
   checkpointRevertTurnCount: Schema.optional(NonNegativeInt),
   createdAt: IsoDateTime,
@@ -2356,6 +2401,7 @@ const ThreadUsageLimitCancelCommand = Schema.Struct({
 });
 
 const InternalOrchestrationCommand = Schema.Union([
+  ThreadRemoteHandoffCreateCommand,
   ThreadUsageLimitAdmitCommand,
   ThreadUsageLimitSourceCommand,
   ThreadUsageLimitScheduleCommand,
@@ -2879,6 +2925,10 @@ export const ThreadTurnDiffCompletedPayload = Schema.Struct({
   files: Schema.Array(OrchestrationCheckpointFile),
   assistantMessageId: Schema.NullOr(MessageId),
   completedAt: IsoDateTime,
+  /** Canonical capture of a successful provider turn whose Git baseline was unavailable. */
+  providerTurnSucceeded: Schema.optional(Schema.Literal(true)),
+  /** Canonical capture driven by a failed provider turn rather than a file diff error. */
+  providerTurnFailed: Schema.optional(Schema.Literal(true)),
   preserveLatestTurn: Schema.optional(Schema.Boolean),
 });
 
@@ -3486,7 +3536,15 @@ export const OrchestrationRpcSchemas = {
     input: OrchestrationImportThreadInput,
     output: OrchestrationImportThreadResult,
   },
-  listProjectImports: { input: ListProjectImportsInput, output: ListProjectImportsResult },
+  listProjectImports: { input: ListProjectImportsInput, output: ListProjectImportsWireResult },
+  listProjectImportThreads: {
+    input: ListProjectImportThreadsInput,
+    output: ListProjectImportThreadsResult,
+  },
+  findProjectImportSessions: {
+    input: FindProjectImportSessionsInput,
+    output: FindProjectImportSessionsResult,
+  },
   importProject: { input: ImportProjectInput, output: ImportProjectResult },
   loadProjectImportHistory: {
     input: LoadProjectImportHistoryInput,

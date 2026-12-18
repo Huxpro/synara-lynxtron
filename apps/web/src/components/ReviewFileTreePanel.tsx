@@ -48,7 +48,7 @@ export function ReviewFileTreeSearchHeader(props: {
   };
 
   return (
-    <div className="flex shrink-0 items-center gap-1.5 border-b border-border/65 p-2">
+    <div className="flex shrink-0 items-center gap-1.5 border-b border-border p-2">
       <SearchInput
         autoFocus={props.autoFocus}
         disabled={props.disabled}
@@ -156,7 +156,7 @@ const ReviewFileTreeNodes = memo(function ReviewFileTreeNodes(props: {
                   selected={false}
                   leading={<DisclosureChevron open={open} className="opacity-75" />}
                   label={node.name}
-                  labelClassName="font-medium text-foreground/80"
+                  labelClassName="font-medium text-muted-foreground"
                 />
               }
             />

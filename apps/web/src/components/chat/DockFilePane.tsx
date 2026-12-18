@@ -19,6 +19,7 @@ export function DockFilePane(props: {
   onAskWhyInChat?: ((reference: ChatFileReference) => void) | undefined;
   onCommentInChat?: ((comment: FileCommentSelection) => void) | undefined;
   onClosePreview?: (() => void) | undefined;
+  onOpenDirectory?: ((filePath: string) => Promise<boolean> | boolean) | undefined;
 }) {
   const { t } = useTranslation();
 
@@ -37,6 +38,7 @@ export function DockFilePane(props: {
       onAskWhyInChat={props.onAskWhyInChat}
       onCommentInChat={props.onCommentInChat}
       onClosePreview={props.onClosePreview}
+      onOpenDirectory={props.onOpenDirectory}
     />
   );
 }

@@ -44,6 +44,7 @@ const RAIL_PANEL_ITEM_LABELS = { home: "Home", spaces: "Spaces" } as const;
 /** Upstream's `sidebarNavDescriptors` labels for the rail's route items. */
 const RAIL_ROUTE_ITEM_LABELS = {
   inbox: "Inbox",
+  canvas: "Synara Design",
   kanban: "Kanban",
   tasks: "Tasks",
   pullRequests: "Code review",
@@ -90,6 +91,7 @@ export const RAIL_HUGEICON_GLYPH_NAMES: Readonly<
 > = {
   home: { idle: "HomeIcon", active: "HomeIcon" },
   inbox: { idle: "InboxIcon", active: "InboxIcon" },
+  canvas: { idle: "CanvasIcon", active: "CanvasIcon" },
   pullRequests: { idle: "CodeReviewIcon", active: "CodeReviewIcon" },
   automations: { idle: "ClockIcon", active: "ClockIcon" },
   tasks: { idle: "TasksIcon", active: "TasksIcon" },

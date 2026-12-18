@@ -2329,8 +2329,6 @@ export function Composer({
                     {!isVoiceRecording && !isVoiceTranscribing && activeModelSelection ? (
                       <ComposerModelPicker
                         openRequest={recoveryModelOpenRequest}
-                        hideModelLabel={!footerPlan.showModelLabel}
-                        hideStatusLabel={!footerPlan.showTraitsLabel}
                         modelSelection={activeModelSelection as never}
                         // Wait for the shared coordinator summary before allowing a provider switch.
                         lockedProvider={

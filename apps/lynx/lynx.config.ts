@@ -197,6 +197,20 @@ export const lynxAnnotationUrlRule = {
     modulePath: path.resolve(rootPath, "src/platform/annotationUrl.lynx.ts"),
   },
 };
+// Upstream modules that construct an `Intl` formatter while they load. The Lynx
+// main thread has no `Intl` and loads every module; see `loadTimeIntl.lynx.ts`.
+// Add a file here when a launch stops on "ReferenceError: Intl is not defined".
+export const LOAD_TIME_INTL_WEB_SOURCES: readonly string[] = ["lib/automationForm.ts"];
+export const lynxLoadTimeIntlRule = {
+  test: /\.[cm]?[jt]sx?$/,
+  include: LOAD_TIME_INTL_WEB_SOURCES.map((source) => path.join(webSourceRoot, source)),
+  enforce: "pre" as const,
+  loader: path.resolve(__dirname, "scripts/browser-environment-loader.mjs"),
+  options: {
+    globals: ["Intl"],
+    modulePath: path.resolve(rootPath, "src/platform/loadTimeIntl.lynx.ts"),
+  },
+};
 // Resolve the URL parser's npm punycode implementation, rather than the
 // unsupported Node builtin stub supplied by the Native bundler.
 export const lynxAnnotationPunycodeRule = {
@@ -592,6 +606,7 @@ export default defineConfig({
       config.module.rules ??= [];
       config.module.rules.push(lynxBrowserEnvironmentRule);
       config.module.rules.push(lynxAnnotationUrlRule);
+      config.module.rules.push(lynxLoadTimeIntlRule);
       config.module.rules.push(lynxAnnotationPunycodeRule);
       // Lynx has no `localStorage` (the wrapper injects the name with no
       // value). Upstream stores that persist through the bare global, and are

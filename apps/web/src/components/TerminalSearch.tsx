@@ -28,6 +28,20 @@ const SEARCH_DECORATIONS = {
 } satisfies NonNullable<ISearchOptions["decorations"]>;
 const SEARCH_DEBOUNCE_MS = 90;
 
+function buildSearchOptions(caseSensitive: boolean): ISearchOptions {
+  return {
+    caseSensitive,
+    regex: false,
+    decorations: SEARCH_DECORATIONS as NonNullable<ISearchOptions["decorations"]>,
+  };
+}
+
+function clearSearchTimer(timerRef: { current: ReturnType<typeof setTimeout> | null }): void {
+  if (timerRef.current === null) return;
+  clearTimeout(timerRef.current);
+  timerRef.current = null;
+}
+
 export function TerminalSearch({
   searchAddon,
   isOpen,
@@ -43,11 +57,7 @@ export function TerminalSearch({
   const [hasResults, setHasResults] = useState<boolean | null>(initialQuery ? false : null);
   const [caseSensitive, setCaseSensitive] = useState(initialCaseSensitive);
 
-  const searchOptions: ISearchOptions = {
-    caseSensitive,
-    regex: false,
-    decorations: SEARCH_DECORATIONS as NonNullable<ISearchOptions["decorations"]>,
-  };
+  const searchOptions = buildSearchOptions(caseSensitive);
 
   useEffect(() => {
     if (isOpen && inputRef.current) {
@@ -75,14 +85,8 @@ export function TerminalSearch({
     setHasResults(found);
   };
 
-  const clearSearchTimer = () => {
-    if (searchTimerRef.current === null) return;
-    clearTimeout(searchTimerRef.current);
-    searchTimerRef.current = null;
-  };
-
   const scheduleSearch = (nextQuery: string) => {
-    clearSearchTimer();
+    clearSearchTimer(searchTimerRef);
     if (!searchAddon || !nextQuery) {
       setHasResults(null);
       searchAddon?.clearDecorations();
@@ -115,17 +119,21 @@ export function TerminalSearch({
     if (searchAddon && query) {
       // Inline debounce (rather than scheduleSearch) so every state write in
       // this effect happens inside the timer, keeping it compiler-eligible.
-      clearSearchTimer();
+      clearSearchTimer(searchTimerRef);
+      const options = buildSearchOptions(caseSensitive);
       searchTimerRef.current = setTimeout(() => {
         searchTimerRef.current = null;
-        setHasResults(searchAddon.findNext(query, searchOptions));
+        setHasResults(searchAddon.findNext(query, options));
       }, SEARCH_DEBOUNCE_MS);
     }
-  }, [searchAddon, query, clearSearchTimer, caseSensitive, searchOptions]);
+  }, [searchAddon, query, caseSensitive]);
 
-  useEffect(() => () => clearSearchTimer(), [clearSearchTimer]);
+  useEffect(() => () => clearSearchTimer(searchTimerRef), []);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    // keyCode 229: Safari reports the composition-ending Enter after `isComposing` clears.
+    if (e.nativeEvent.isComposing) return;
+    if (e.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
       onClose();
@@ -144,7 +152,7 @@ export function TerminalSearch({
   if (!isOpen) return null;
 
   return (
-    <div className="absolute right-1 top-1 z-10 flex max-w-[calc(100%-0.5rem)] items-center rounded bg-popover/95 pl-2 pr-0.5 shadow-lg ring-1 ring-border/40 backdrop-blur">
+    <div className="absolute right-1 top-1 z-10 flex max-w-[calc(100%-0.5rem)] items-center rounded-lg border border-[color:var(--color-border)] bg-[var(--color-background-elevated-primary-opaque)] pl-2 pr-0.5">
       <input
         ref={inputRef}
         type="text"
@@ -163,34 +171,30 @@ export function TerminalSearch({
         <IconButton
           onClick={() => setCaseSensitive((v) => !v)}
           label={t("common:terminal_toggleCaseSensitive")}
+          variant="chrome"
+          aria-pressed={caseSensitive}
           className={cn(
-            "size-6 rounded-sm border-transparent bg-transparent shadow-none sm:size-6",
-            caseSensitive
-              ? "bg-primary/20 text-foreground"
-              : "text-muted-foreground hover:bg-muted-foreground/20 hover:text-foreground",
+            caseSensitive &&
+              "bg-[var(--color-background-button-secondary)] text-[var(--color-text-foreground)]",
           )}
         >
           <span className="text-ui-xs font-bold leading-none">{t("workspace:aa")}</span>
         </IconButton>
         <IconButton
           onClick={() => handleSearch("previous")}
-          className="size-6 rounded-sm border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-muted-foreground/20 hover:text-foreground sm:size-6"
+          variant="chrome"
           label={t("common:previousMatchShiftEnter")}
         >
           <ChevronUpIcon className="size-3.5" />
         </IconButton>
         <IconButton
           onClick={() => handleSearch("next")}
-          className="size-6 rounded-sm border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-muted-foreground/20 hover:text-foreground sm:size-6"
+          variant="chrome"
           label={t("common:nextMatchEnter")}
         >
           <ChevronDownIcon className="size-3.5" />
         </IconButton>
-        <IconButton
-          onClick={handleClose}
-          className="size-6 rounded-sm border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-muted-foreground/20 hover:text-foreground sm:size-6"
-          label={t("common:closeSearchEsc")}
-        >
+        <IconButton onClick={handleClose} variant="chrome" label={t("common:closeSearchEsc")}>
           <XIcon className="size-3.5" />
         </IconButton>
       </div>

@@ -1725,9 +1725,11 @@ export async function workflowJ5(context) {
       await driver.tap({ label: "Automation prompt" });
       await driver.type(prompt);
       // The local-checkout fallback warning must be acknowledged before Create.
+      // Electron: upstream's Checkbox (v1.8.1) draws a box and keeps its input
+      // hidden outside the dialog's box; a tap on that input closes the dialog.
       await driver.tap(
         pick(driver, {
-          electron: { selector: '[role="dialog"] input[type="checkbox"]' },
+          electron: { selector: '[role="dialog"] [data-slot="checkbox"]' },
           native: { label: /^Auto fallback may use local checkout\./ },
         }),
       );

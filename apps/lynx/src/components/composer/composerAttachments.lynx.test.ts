@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@rstest/core";
+import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@synara/contracts/attachmentLimits";
 
 import {
   releasePickedComposerFile,
@@ -141,14 +142,16 @@ describe("native composer picked-file intake", () => {
     expect(result.error).toBe("One selected file could not be validated.");
   });
 
-  it("enforces the shared eight-reference limit against existing draft items", async () => {
+  it("enforces the shared reference limit against existing draft items", async () => {
     const result = await resolvePickedComposerFiles({
-      existingAttachmentCount: 8,
+      existingAttachmentCount: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
       files: [picked()],
     });
     expect(result.files).toEqual([]);
     expect(result.rejectedTokens).toEqual(["11111111-1111-4111-8111-111111111111"]);
-    expect(result.error).toBe("You can attach up to 8 references per message.");
+    expect(result.error).toBe(
+      `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} references per message.`,
+    );
   });
 
   it("cancels already staged uploads when a later upload fails", async () => {

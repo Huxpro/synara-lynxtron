@@ -11,6 +11,7 @@
     "lib": ["ES2023"],
     "target": "ES2022",
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "paths": {
       "@assets": ["./src/assets"],
       "@assets/*": ["./src/assets/*"],

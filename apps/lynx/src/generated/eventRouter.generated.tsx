@@ -6,13 +6,15 @@
 // Except for these guarded patches of upstream defects, marked "LYNX PATCH"
 // below (apps/lynx/scripts/event-router-patches.mjs): drop-queued-thread-events-covered-by-snapshot.
 // Browser globals Lynx has no value for are bound to Lynx modules below
-// (EVENT_ROUTER_GLOBAL_PORTS): window.
+// (EVENT_ROUTER_GLOBAL_PORTS): window, document, navigator.
 
 import { subscribeWorkspaceKeybindings } from "~/lib/hosts/workspaceKeybindings";
 import { onControllerStateChange } from "~/lib/hosts/connectionClients";
 import {
   ORCHESTRATION_STREAM_OVERFLOW_CODE,
   ThreadId,
+  WS_STREAM_LIMITS,
+  type ProjectId,
   type OrchestrationEvent,
   type OrchestrationShellSnapshot,
   type OrchestrationShellStreamEvent,
@@ -22,8 +24,8 @@ import {
 } from "@synara/contracts";
 import { defaultTerminalTitleForCliKind } from "@synara/shared/terminalThreads";
 import { isThreadDetailEventFor } from "@synara/shared/threadDetailEvents";
-import { useNavigate, useParams } from "@tanstack/react-router";
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useNavigate, useParams, useRouter } from "@tanstack/react-router";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Throttler } from "@tanstack/react-pacer";
 import { settingsChangedBeyondNewThreadDefaults } from "@synara/shared/serverSettings";
@@ -31,6 +33,8 @@ import {
   isSessionOrLatestTurnRunning,
   isSessionOrLatestTurnStartingOrRunning,
 } from "~/session-logic";
+import { readSidebarUiState } from "~/components/Sidebar.uiState";
+import { terminalEventDispatcher } from "~/components/terminal/terminalEventDispatcher";
 import { toastManager } from "~/components/ui/toast";
 import { resolveAndPersistPreferredEditor } from "~/editorPreferences";
 import { invalidateAccountStatus } from "~/lib/accountReactQuery";
@@ -77,10 +81,14 @@ import { useProjectRunStore } from "~/projectRunStore";
 import { dockTerminalThreadId } from "~/lib/dockTerminalScope";
 import { useWorkspacePathsStore } from "~/workspacePathsStore";
 import {
+  getRetainedThreadDetailIdsSnapshot,
   isThreadDetailRetained,
+  isThreadDetailVisible,
   resolveThreadDetailSubscriptionLeaseIds,
+  retainThreadDetailSubscription,
   setVisibleThreadDetailIds,
   subscribeThreadDetailEvictions,
+  subscribeVisibleThreadDetailIds,
   useRetainedThreadDetailIds,
 } from "~/threadDetailSubscriptionRetention";
 import {
@@ -108,7 +116,10 @@ import {
   isTerminalThreadSessionStatus,
 } from "~/routes/-threadTerminalFence";
 import { getThreadFromState, getThreadsFromState } from "~/threadDerivation";
-import { coalesceOrchestrationUiEvents } from "~/orchestrationEventCoalescing";
+import {
+  coalesceOrchestrationUiEvents,
+  isDeferrableBackgroundDomainEvent,
+} from "~/orchestrationEventCoalescing";
 import {
   isLiveThreadStreamDelivering,
   isThreadDetailVerifiedInSync,
@@ -128,8 +139,12 @@ import { useDiffRouteSearch } from "~/hooks/useDiffRouteSearch";
 import { useComputerEventBridge } from "~/hooks/useComputerEventBridge";
 import { useDeviceEventBridge } from "~/hooks/useDeviceEventBridge";
 import { resolveSplitViewThreadIds, selectSplitView, useSplitViewStore } from "~/splitViewStore";
+import { useProjectAgentSummariesStore } from "~/components/chat/project/useProjectAgentSummaries";
+import { collectGroupProjectIds } from "~/lib/groupProjects";
+import { resolveChatIndexRestoreRoute } from "~/routes/-chatIndexRoute.logic";
 import { useRightDockStore } from "~/rightDockStore";
 import {
+  canvasDockHostId,
   GITHUB_INBOX_DOCK_HOST_ID,
   resolveVisibleDockSidechatThreadIds,
 } from "~/rightDockStore.logic";
@@ -152,8 +167,11 @@ import {
   shouldInvalidateProviderQueriesForEvent,
 } from "~/routes/-rootEventInvalidation";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
-import { useTranslation } from "~/i18n";
-import { lynxWindowTimers as window } from "../platform/windowTimers";
+import { t } from "~/i18n";
+import { runThenSettle } from "~/lib/settle";
+import { window } from "../platform/browserEnvironment.lynx";
+import { document } from "../platform/browserEnvironment.lynx";
+import { navigator } from "../platform/browserEnvironment.lynx";
 
 const SHELL_SNAPSHOT_BOOTSTRAP_FALLBACK_DELAY_MS = 1_500;
 
@@ -388,8 +406,8 @@ function releaseOrphanedThreadDetail(input: {
 }
 
 function EventRouter() {
-  const { t } = useTranslation();
-
+  // Effects use the module-level `t`: it reads the current catalog when a toast fires,
+  // so the subscription effect does not need to re-run for it.
   useDeviceEventBridge();
   useComputerEventBridge();
   const syncServerShellSnapshot = useStore((store) => store.syncServerShellSnapshot);
@@ -406,7 +424,9 @@ function EventRouter() {
   const serverThreadIds = useStore((store) => store.threadIds ?? EMPTY_THREAD_IDS);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const router = useRouter();
   const pathname = useCommittedPathname();
+  const canvasWorkId = useParams({ strict: false, select: (params) => params.workId ?? null });
   const routeThreadId = useParams({
     strict: false,
     select: (params) => (params.threadId ? ThreadId.makeUnsafe(params.threadId) : null),
@@ -438,13 +458,42 @@ function EventRouter() {
         dockStateByThreadId,
         hostThreadIds: isGitHubInboxRoute
           ? [...hostThreadIds, GITHUB_INBOX_DOCK_HOST_ID]
-          : hostThreadIds,
+          : canvasWorkId
+            ? [...hostThreadIds, canvasDockHostId(canvasWorkId)]
+            : hostThreadIds,
       }),
     ],
-    [dockStateByThreadId, hostThreadIds, isGitHubInboxRoute, routeSearch.view],
+    [canvasWorkId, dockStateByThreadId, hostThreadIds, isGitHubInboxRoute, routeSearch.view],
   );
   const retainedThreadIds = useRetainedThreadDetailIds();
+  const threadsHydrated = useStore((store) => store.threadsHydrated);
   const serverThreadIdSet = useMemo(() => new Set(serverThreadIds), [serverThreadIds]);
+  // Pipeline the remembered landing thread's detail subscription alongside
+  // `subscribeShell` when cold-booting onto `/`. Keeping the speculative lease
+  // alive once hydrated (if the thread exists in the shell snapshot) avoids a
+  // drop/resubscribe flicker in the single tick before `RestoreOrCreateChatRoute`
+  // navigates to `/$threadId`.
+  const speculativeRestoredThreadId = useMemo(() => {
+    if (pathname !== "/" || hostThreadIds.length > 0) {
+      return null;
+    }
+    const rememberedThreadId = readSidebarUiState().lastThreadRoute?.threadId?.trim();
+    if (!rememberedThreadId) {
+      return null;
+    }
+    const threadId = ThreadId.makeUnsafe(rememberedThreadId);
+    if (threadsHydrated && !serverThreadIdSet.has(threadId)) {
+      return null;
+    }
+    return threadId;
+  }, [hostThreadIds.length, pathname, serverThreadIdSet, threadsHydrated]);
+  const effectiveVisibleThreadIds = useMemo(
+    () =>
+      speculativeRestoredThreadId
+        ? [...visibleThreadIds, speculativeRestoredThreadId]
+        : visibleThreadIds,
+    [speculativeRestoredThreadId, visibleThreadIds],
+  );
   const sidebarThreadSummaryById = useStore((store) => store.sidebarThreadSummaryById);
   const sidechatThreadIdSet = useMemo(
     () =>
@@ -455,22 +504,49 @@ function EventRouter() {
       ),
     [serverThreadIds, sidebarThreadSummaryById],
   );
+  const sidechatThreadIdSetRef = useRef(sidechatThreadIdSet);
+  const currentVisibleThreadIdsRef = useRef(visibleThreadIds);
+  const nextRetainableVisibleThreadIds = useMemo(
+    () =>
+      visibleThreadIds.filter(
+        (threadId) => serverThreadIdSet.has(threadId) && !sidechatThreadIdSet.has(threadId),
+      ),
+    [serverThreadIdSet, sidechatThreadIdSet, visibleThreadIds],
+  );
+  const [stableRetainableVisibleThreadIds, setStableRetainableVisibleThreadIds] = useState(
+    nextRetainableVisibleThreadIds,
+  );
+  const retainableVisibleThreadIdsChanged = !arraysShallowEqual(
+    stableRetainableVisibleThreadIds,
+    nextRetainableVisibleThreadIds,
+  );
+  if (retainableVisibleThreadIdsChanged) {
+    setStableRetainableVisibleThreadIds(nextRetainableVisibleThreadIds);
+  }
+  const retainableVisibleThreadIds = retainableVisibleThreadIdsChanged
+    ? nextRetainableVisibleThreadIds
+    : stableRetainableVisibleThreadIds;
   // Stabilize the lease array by content: `serverThreads` re-emits on every
   // streaming update, and an identity-changing lease list would enqueue a no-op
   // subscription reconcile per render onto the serialized subscribe chain.
   const nextSubscribedThreadIds = resolveThreadDetailSubscriptionLeaseIds({
-    visibleThreadIds,
+    visibleThreadIds: effectiveVisibleThreadIds,
     retainedThreadIds,
     serverThreadIds: serverThreadIdSet,
     retentionExcludedThreadIds: sidechatThreadIdSet,
   });
-  const subscribedThreadIdsRef = useRef(nextSubscribedThreadIds);
-  const subscribedThreadIds = arraysShallowEqual(
-    subscribedThreadIdsRef.current,
+  const [stableSubscribedThreadIds, setStableSubscribedThreadIds] =
+    useState(nextSubscribedThreadIds);
+  const subscribedThreadIdsChanged = !arraysShallowEqual(
+    stableSubscribedThreadIds,
     nextSubscribedThreadIds,
-  )
-    ? subscribedThreadIdsRef.current
-    : nextSubscribedThreadIds;
+  );
+  if (subscribedThreadIdsChanged) {
+    setStableSubscribedThreadIds(nextSubscribedThreadIds);
+  }
+  const subscribedThreadIds = subscribedThreadIdsChanged
+    ? nextSubscribedThreadIds
+    : stableSubscribedThreadIds;
   const pathnameRef = useRef(pathname);
   const handledBootstrapThreadIdRef = useRef<string | null>(null);
   const visibleThreadIdsRef = useRef(subscribedThreadIds);
@@ -485,11 +561,26 @@ function EventRouter() {
   useEffect(() => {
     pathnameRef.current = pathname;
     visibleThreadIdsRef.current = subscribedThreadIds;
-    subscribedThreadIdsRef.current = subscribedThreadIds;
+    currentVisibleThreadIdsRef.current = visibleThreadIds;
+    sidechatThreadIdSetRef.current = sidechatThreadIdSet;
     // Retention must know what is on screen: an evicted visible thread keeps its
     // shell row and renders as an empty conversation until a snapshot lands.
     setVisibleThreadDetailIds(visibleThreadIds);
-  }, [pathname, subscribedThreadIds, visibleThreadIds]);
+  }, [pathname, sidechatThreadIdSet, subscribedThreadIds, visibleThreadIds]);
+
+  // Every viewed saved thread enters the bounded 15-minute LRU cache while
+  // visible so switching away releases its refCount to 0 without immediately
+  // wiping cached detail or interrupting-and-resubscribing its live stream.
+  useLayoutEffect(() => {
+    const releases = retainableVisibleThreadIds.map((threadId) =>
+      retainThreadDetailSubscription(threadId),
+    );
+    return () => {
+      for (const release of releases) {
+        release();
+      }
+    };
+  }, [retainableVisibleThreadIds]);
 
   useEffect(() => {
     const api = readNativeApi();
@@ -504,6 +595,35 @@ function EventRouter() {
     let pendingTurnDiffInvalidationThreadIds = new Set<ThreadId>();
     let pendingStudioOutputInvalidationThreadIds = new Set<ThreadId>();
     let pendingDomainEvents: OrchestrationEvent[] = [];
+    // Background threads' streaming deltas/activities coalesce at a lower cadence
+    // so offscreen agents keep running on the server without forcing 10Hz store
+    // commits in the renderer. Drained synchronously whenever a thread becomes
+    // visible or receives a non-deferrable lifecycle event.
+    const pendingBackgroundDomainEventsByThread = new Map<ThreadId, OrchestrationEvent[]>();
+    let backgroundDomainEventFlushTimer: number | null = null;
+    const BACKGROUND_DOMAIN_EVENT_FLUSH_VISIBLE_MS = 1_000;
+    const BACKGROUND_DOMAIN_EVENT_FLUSH_HIDDEN_MS = 2_500;
+    const QUERY_INVALIDATION_THROTTLE_MS = 1_000;
+    const MAX_CONSECUTIVE_INPUT_YIELD_DEFERRALS = 2;
+    let consecutiveInputYieldDeferrals = 0;
+    let inputYieldFlushTimer: number | null = null;
+    const hasPendingUserInput = (): boolean => {
+      if (typeof navigator === "undefined") return false;
+      const scheduling = (
+        navigator as Navigator & {
+          readonly scheduling?: { readonly isInputPending?: () => boolean };
+        }
+      ).scheduling;
+      return scheduling?.isInputPending?.() === true;
+    };
+    const isPureStreamingTextBatch = (events: ReadonlyArray<OrchestrationEvent>): boolean =>
+      events.length > 0 &&
+      events.every(
+        (event) =>
+          event.type === "thread.message-sent" &&
+          event.payload.role === "assistant" &&
+          event.payload.streaming === true,
+      );
     const immediatelyFlushedAssistantMessageIds = new Set<string>();
     // Set while a batched cursor-resume replay is being queued: the batch ends
     // with one synchronous flush, so no event inside it may flush on its own.
@@ -636,10 +756,10 @@ function EventRouter() {
     };
     // Repair paths never back off and never skip: they exist to fix a client that is
     // known (or suspected) to be out of sync, and delaying them delays recovery.
+    // An unsent local draft without an active turn dispatch is not out of sync;
+    // let its projection poll back off instead of polling SQLite every 5s forever.
     const hasThreadProjectionRepairPending = (threadId: ThreadId): boolean =>
-      threadProjectionTerminalFencePending.has(threadId) ||
-      isDraftThreadAwaitingProjection(threadId) ||
-      hasPendingTurnDispatch(threadId);
+      threadProjectionTerminalFencePending.has(threadId) || hasPendingTurnDispatch(threadId);
     const nextThreadProjectionReconcileDelayMs = (threadId: ThreadId): number => {
       if (hasThreadProjectionRepairPending(threadId)) {
         const entry = resolveThreadCatchupBackoff(threadId);
@@ -761,12 +881,19 @@ function EventRouter() {
 
     const reconcileThreadSubscriptions = async (threadIds: readonly ThreadId[]) => {
       const nextThreadIds = new Set(threadIds);
+      const activeCountBeforeRemovals = subscribedThreadIds.size;
       const removals = [...subscribedThreadIds].filter((threadId) => !nextThreadIds.has(threadId));
       const additions = [...nextThreadIds].filter((threadId) => !subscribedThreadIds.has(threadId));
+      if (removals.length === 0 && additions.length === 0) {
+        return;
+      }
 
-      // Release dropped leases before subscribing additions: the server enforces a
-      // per-client thread-stream budget, and subscribing while a stale lease still
-      // holds its slot gets the new thread's stream rejected at admission.
+      // Release dropped leases before subscribing additions when the server's
+      // per-client stream budget would otherwise be exceeded; when spare slots
+      // exist, issue subscriptions in parallel so switches do not wait on teardown.
+      const mustReleaseBeforeSubscribing =
+        removals.length > 0 &&
+        activeCountBeforeRemovals + additions.length > WS_STREAM_LIMITS.threadPerClient;
       for (const threadId of removals) {
         threadSnapshotSequenceById.delete(threadId);
         threadResumeSeedSequenceById.delete(threadId);
@@ -789,23 +916,38 @@ function EventRouter() {
       // no longer owns the entry, and eviction only runs from retention entries,
       // so without this the restored slices stay in the store forever.
       releaseOrphanedThreadDetail({ releasedThreadIds: removals });
-      await Promise.all(
-        removals.map((threadId) =>
-          api.orchestration.unsubscribeThread({ threadId }).catch(() => undefined),
-        ),
-      );
+      const unsubscribePromise =
+        removals.length > 0
+          ? Promise.all(
+              removals.map((threadId) =>
+                api.orchestration.unsubscribeThread({ threadId }).catch(() => undefined),
+              ),
+            )
+          : null;
+      if (mustReleaseBeforeSubscribing && unsubscribePromise) {
+        await unsubscribePromise;
+      }
 
       for (const threadId of additions) {
         beginThreadSubscription(threadId);
         subscribedThreadIds.add(threadId);
       }
-      await Promise.all(
-        additions.map((threadId) =>
-          api.orchestration
-            .subscribeThread(buildThreadSubscribeInput(threadId))
-            .catch(() => undefined),
-        ),
-      );
+      const subscribePromise =
+        additions.length > 0
+          ? Promise.all(
+              additions.map((threadId) =>
+                api.orchestration
+                  .subscribeThread(buildThreadSubscribeInput(threadId))
+                  .catch(() => undefined),
+              ),
+            )
+          : null;
+      if (subscribePromise) {
+        await subscribePromise;
+      }
+      if (!mustReleaseBeforeSubscribing && unsubscribePromise) {
+        await unsubscribePromise;
+      }
     };
 
     const enqueueThreadSubscriptionOperation = (operation: () => Promise<void>) => {
@@ -1045,10 +1187,13 @@ function EventRouter() {
       const refresh = (async () => {
         shellSnapshotSequence = -1;
         pendingShellEvents = [];
-        await api.orchestration
+        // Pipeline shell and active-thread subscriptions concurrently so the
+        // initial transcript streams alongside the sidebar snapshot instead of
+        // waiting an extra round trip.
+        const subscribeShellPromise = api.orchestration
           .subscribeShell()
           .catch(() => loadBootstrapShellSnapshotIfMissing(generation));
-        await enqueueThreadSubscriptionOperation(async () => {
+        const reconcileThreadsPromise = enqueueThreadSubscriptionOperation(async () => {
           threadSnapshotSequenceById.clear();
           threadResumeSeedSequenceById.clear();
           pendingThreadEventsById.clear();
@@ -1080,6 +1225,7 @@ function EventRouter() {
           );
           await reconcileThreadSubscriptions(visibleThreadIdsRef.current);
         });
+        await Promise.all([subscribeShellPromise, reconcileThreadsPromise]);
       })().finally(() => {
         if (scopedSubscriptionRefresh === refresh) {
           scopedSubscriptionRefresh = null;
@@ -1111,11 +1257,85 @@ function EventRouter() {
       removeOrphanedTerminalRuntimes(activeThreadIds);
     };
 
-    const flushPendingDomainEvents = () => {
-      if (pendingDomainEvents.length > 0) {
-        applyOrchestrationEventsHotPath(coalesceOrchestrationUiEvents(pendingDomainEvents));
-        pendingDomainEvents = [];
+    const clearBackgroundDomainEventFlushTimer = () => {
+      if (backgroundDomainEventFlushTimer !== null) {
+        window.clearTimeout(backgroundDomainEventFlushTimer);
+        backgroundDomainEventFlushTimer = null;
       }
+    };
+
+    const drainAllBackgroundDomainEvents = (): OrchestrationEvent[] => {
+      clearBackgroundDomainEventFlushTimer();
+      if (pendingBackgroundDomainEventsByThread.size === 0) {
+        return [];
+      }
+      const drained: OrchestrationEvent[] = [];
+      for (const events of pendingBackgroundDomainEventsByThread.values()) {
+        for (const event of events) {
+          drained.push(event);
+        }
+      }
+      pendingBackgroundDomainEventsByThread.clear();
+      return drained;
+    };
+
+    const applyBackgroundDomainEventsAfterForeground = (backgroundEvents: OrchestrationEvent[]) => {
+      if (backgroundEvents.length === 0) {
+        return;
+      }
+      // Every event still in `pendingBackgroundDomainEventsByThread` arrived after
+      // any queued non-deferrable event for that thread in `pendingDomainEvents`,
+      // so drain `pendingDomainEvents` first to preserve strict per-thread order.
+      if (pendingDomainEvents.length > 0) {
+        const combined = [...pendingDomainEvents, ...backgroundEvents];
+        pendingDomainEvents = [];
+        applyOrchestrationEventsHotPath(coalesceOrchestrationUiEvents(combined));
+        return;
+      }
+      applyOrchestrationEventsHotPath(coalesceOrchestrationUiEvents(backgroundEvents));
+    };
+
+    const flushPendingBackgroundDomainEvents = (onlyVisible = false) => {
+      if (pendingBackgroundDomainEventsByThread.size === 0) {
+        clearBackgroundDomainEventFlushTimer();
+        return;
+      }
+      if (!onlyVisible) {
+        const drained = drainAllBackgroundDomainEvents();
+        applyBackgroundDomainEventsAfterForeground(drained);
+        return;
+      }
+      const drained: OrchestrationEvent[] = [];
+      // Deleting the entry being visited is safe during Map iteration.
+      for (const [threadId, events] of pendingBackgroundDomainEventsByThread) {
+        if (!isThreadDetailVisible(threadId)) continue;
+        pendingBackgroundDomainEventsByThread.delete(threadId);
+        for (const event of events) {
+          drained.push(event);
+        }
+      }
+      if (pendingBackgroundDomainEventsByThread.size === 0) {
+        clearBackgroundDomainEventFlushTimer();
+      }
+      applyBackgroundDomainEventsAfterForeground(drained);
+    };
+
+    const scheduleBackgroundDomainEventFlush = () => {
+      if (backgroundDomainEventFlushTimer !== null || disposed) {
+        return;
+      }
+      const delayMs =
+        typeof document !== "undefined" && document.visibilityState === "hidden"
+          ? BACKGROUND_DOMAIN_EVENT_FLUSH_HIDDEN_MS
+          : BACKGROUND_DOMAIN_EVENT_FLUSH_VISIBLE_MS;
+      backgroundDomainEventFlushTimer = window.setTimeout(() => {
+        backgroundDomainEventFlushTimer = null;
+        if (disposed) return;
+        flushPendingBackgroundDomainEvents(false);
+      }, delayMs);
+    };
+
+    const flushPendingQueryInvalidations = () => {
       if (needsProviderInvalidation) {
         needsProviderInvalidation = false;
         pendingProjectFileInvalidationThreadIds = new Set();
@@ -1205,17 +1425,101 @@ function EventRouter() {
       }
     };
 
+    const queryInvalidationThrottler = new Throttler(
+      () => {
+        if (disposed) return;
+        flushPendingQueryInvalidations();
+      },
+      {
+        wait: QUERY_INVALIDATION_THROTTLE_MS,
+        leading: false,
+        trailing: true,
+      },
+    );
+
+    const hasPendingQueryInvalidations = () =>
+      needsProviderInvalidation ||
+      needsBroadGitInvalidation ||
+      pendingTurnDiffInvalidationThreadIds.size > 0 ||
+      pendingProjectFileInvalidationThreadIds.size > 0 ||
+      pendingStudioOutputInvalidationThreadIds.size > 0 ||
+      pendingGitInvalidationThreadIds.size > 0 ||
+      pendingLocalGitInvalidationThreadIds.size > 0;
+
+    const flushPendingDomainEvents = (options?: { readonly includeBackground?: boolean }) => {
+      if (inputYieldFlushTimer !== null) {
+        window.clearTimeout(inputYieldFlushTimer);
+        inputYieldFlushTimer = null;
+      }
+      consecutiveInputYieldDeferrals = 0;
+      if (options?.includeBackground) {
+        const backgroundEvents = drainAllBackgroundDomainEvents();
+        if (backgroundEvents.length > 0) {
+          pendingDomainEvents =
+            pendingDomainEvents.length > 0
+              ? [...pendingDomainEvents, ...backgroundEvents]
+              : backgroundEvents;
+        }
+      }
+      if (pendingDomainEvents.length > 0) {
+        applyOrchestrationEventsHotPath(coalesceOrchestrationUiEvents(pendingDomainEvents));
+        pendingDomainEvents = [];
+      }
+      if (
+        options?.includeBackground ||
+        needsProviderInvalidation ||
+        pendingTurnDiffInvalidationThreadIds.size > 0
+      ) {
+        queryInvalidationThrottler.cancel();
+        flushPendingQueryInvalidations();
+      } else if (hasPendingQueryInvalidations()) {
+        queryInvalidationThrottler.maybeExecute();
+      }
+    };
+
     // Every queued event already advanced its thread cursor, so any snapshot the
     // router accepts (at or past that cursor) contains it. Apply the queue first:
     // flushing it on top of the snapshot would re-append streamed deltas and
     // regress newer session state.
     const flushQueuedDomainEventsBeforeSnapshot = () => {
       domainEventFlushThrottler.cancel();
-      flushPendingDomainEvents();
+      flushPendingDomainEvents({ includeBackground: true });
     };
 
     const queueDomainEvent = (event: OrchestrationEvent) => {
-      pendingDomainEvents.push(event);
+      const eventThreadId =
+        "threadId" in event.payload ? ThreadId.makeUnsafe(String(event.payload.threadId)) : null;
+      const isVisible = eventThreadId === null ? true : isThreadDetailVisible(eventThreadId);
+      const deferBackground =
+        !queueingThreadReplayBatch &&
+        eventThreadId !== null &&
+        isDeferrableBackgroundDomainEvent(event, isVisible);
+
+      if (deferBackground) {
+        const existing = pendingBackgroundDomainEventsByThread.get(eventThreadId);
+        if (existing) {
+          existing.push(event);
+        } else {
+          pendingBackgroundDomainEventsByThread.set(eventThreadId, [event]);
+        }
+      } else {
+        // Preserve per-thread event order: drain any buffered background deltas
+        // for this thread ahead of a non-deferrable lifecycle/settled event.
+        if (eventThreadId !== null) {
+          const buffered = pendingBackgroundDomainEventsByThread.get(eventThreadId);
+          if (buffered && buffered.length > 0) {
+            pendingBackgroundDomainEventsByThread.delete(eventThreadId);
+            for (const bufferedEvent of buffered) {
+              pendingDomainEvents.push(bufferedEvent);
+            }
+          }
+          if (pendingBackgroundDomainEventsByThread.size === 0) {
+            clearBackgroundDomainEventFlushTimer();
+          }
+        }
+        pendingDomainEvents.push(event);
+      }
+
       if (shouldInvalidateProviderQueriesForEvent(event)) {
         needsProviderInvalidation = true;
       }
@@ -1240,6 +1544,15 @@ function EventRouter() {
         } else {
           needsBroadGitInvalidation = true;
         }
+      }
+      if (deferBackground) {
+        scheduleBackgroundDomainEventFlush();
+        if (needsProviderInvalidation || pendingTurnDiffInvalidationThreadIds.size > 0) {
+          domainEventFlushThrottler.maybeExecute();
+        } else if (hasPendingQueryInvalidations()) {
+          queryInvalidationThrottler.maybeExecute();
+        }
+        return;
       }
       if (
         shouldFlushDomainEventImmediately(event, immediatelyFlushedAssistantMessageIds) &&
@@ -1331,11 +1644,16 @@ function EventRouter() {
       try {
         const snapshot = await api.orchestration.getThreadDetailSnapshot({ threadId });
         if (
-          snapshot === null ||
           disposed ||
           threadSubscriptionGenerationById.get(threadId) !== subscriptionGeneration ||
           !canApplyThreadSnapshot({ threadId, leasedThreadIds: subscribedThreadIds })
         ) {
+          return;
+        }
+        if (snapshot === null) {
+          if (isDraftThreadAwaitingProjection(threadId)) {
+            noteThreadReconcileResult(threadId, true);
+          }
           return;
         }
         const currentSequence = threadSnapshotSequenceById.get(threadId) ?? -1;
@@ -1457,19 +1775,65 @@ function EventRouter() {
       }
     };
 
-    const domainEventFlushThrottler = new Throttler(
-      () => {
-        flushPendingDomainEvents();
-      },
-      {
-        wait: 100,
-        leading: false,
-        trailing: true,
-      },
-    );
+    const flushAfterInput = () => {
+      if (
+        isPureStreamingTextBatch(pendingDomainEvents) &&
+        hasPendingUserInput() &&
+        consecutiveInputYieldDeferrals < MAX_CONSECUTIVE_INPUT_YIELD_DEFERRALS
+      ) {
+        consecutiveInputYieldDeferrals += 1;
+        if (inputYieldFlushTimer === null) {
+          inputYieldFlushTimer = window.setTimeout(() => {
+            inputYieldFlushTimer = null;
+            if (disposed) return;
+            flushAfterInput();
+          }, 16);
+        }
+        return;
+      }
+      flushPendingDomainEvents();
+    };
+    const domainEventFlushThrottler = new Throttler(flushAfterInput, {
+      wait: 100,
+      leading: false,
+      trailing: true,
+    });
 
     reconcileThreadSubscriptionsRef.current = (threadIds) =>
       enqueueThreadSubscriptionReconcile(threadIds);
+
+    // Kick off the target thread's detail subscription as soon as navigation begins,
+    // overlapping snapshot IO with React rendering the chat surface instead of waiting
+    // 15–35 ms for the post-commit layout effect to send subscribeThread.
+    const unsubRouterBeforeLoad = router.subscribe(
+      "onBeforeLoad",
+      ({ toLocation, pathChanged }) => {
+        if (disposed || !pathChanged) {
+          return;
+        }
+        const match = /^\/([^/]+)$/.exec(toLocation.pathname);
+        if (!match) {
+          return;
+        }
+        let candidateId: ThreadId;
+        try {
+          candidateId = ThreadId.makeUnsafe(decodeURIComponent(match[1]!));
+        } catch {
+          return;
+        }
+        const state = useStore.getState();
+        if (!state.threadShellById?.[candidateId] || subscribedThreadIds.has(candidateId)) {
+          return;
+        }
+        const nextIds = resolveThreadDetailSubscriptionLeaseIds({
+          visibleThreadIds: [candidateId, ...currentVisibleThreadIdsRef.current],
+          retainedThreadIds: getRetainedThreadDetailIdsSnapshot(),
+          serverThreadIds: new Set(state.threadIds ?? EMPTY_THREAD_IDS),
+          retentionExcludedThreadIds: sidechatThreadIdSetRef.current,
+        });
+        void enqueueThreadSubscriptionReconcile(nextIds);
+      },
+    );
 
     const unsubShellEvent = api.orchestration.onShellEvent((item) => {
       if (item.kind === "snapshot") {
@@ -1482,6 +1846,64 @@ function EventRouter() {
         flushShellBuffer(item.snapshot.snapshotSequence);
         removeOrphanedTerminalsForCurrentState();
         reconcileMissingSubscribedThreadProjections(promotedDraftThreadIds);
+        // When cold-booting onto `/`, kick off the remembered-thread route
+        // transition in the same tick as shell+thread hydration so React mounts
+        // Sidebar and ChatView in one commit instead of rendering `/` first.
+        if (pathnameRef.current === "/") {
+          const rawSearch = window.location.hash.includes("?")
+            ? window.location.hash.slice(window.location.hash.indexOf("?"))
+            : window.location.search;
+          const splitViewState = useSplitViewStore.getState();
+          const storeState = useStore.getState();
+          const threadIds = storeState.threadIds ?? EMPTY_THREAD_IDS;
+          const lastThreadRoute = readSidebarUiState().lastThreadRoute;
+          if (
+            !new URLSearchParams(rawSearch).has("space") &&
+            splitViewState.hasHydrated &&
+            threadIds.length > 0 &&
+            lastThreadRoute
+          ) {
+            const workspacePaths = useWorkspacePathsStore.getState();
+            const groupProjectIds = collectGroupProjectIds(storeState.projects, workspacePaths);
+            const draftProjectIdByThreadId = new Map<string, ProjectId>();
+            for (const [draftThreadId, draft] of Object.entries(
+              useComposerDraftStore.getState().draftThreadsByThreadId,
+            )) {
+              if (draft.entryPoint === "chat" && draft.promotedTo === undefined) {
+                draftProjectIdByThreadId.set(draftThreadId, draft.projectId);
+              }
+            }
+            const availableSplitViewIds = new Set(
+              Object.keys(splitViewState.splitViewsById).filter(
+                (splitViewId) => splitViewState.splitViewsById[splitViewId],
+              ),
+            );
+            const rememberedSplitView = lastThreadRoute.splitViewId
+              ? splitViewState.splitViewsById[lastThreadRoute.splitViewId]
+              : undefined;
+            const restorableRoute = resolveChatIndexRestoreRoute({
+              lastThreadRoute,
+              availableSplitViewIds,
+              threadIds,
+              sidebarThreadSummaryById: storeState.sidebarThreadSummaryById,
+              groupProjectIds,
+              summariesByProjectId: useProjectAgentSummariesStore.getState().summariesByProjectId,
+              draftProjectIdByThreadId,
+              rememberedSplitViewThreadIds: rememberedSplitView
+                ? resolveSplitViewThreadIds(rememberedSplitView)
+                : undefined,
+              landingSpace: null,
+            });
+            if (restorableRoute) {
+              void navigate({
+                to: "/$threadId",
+                params: { threadId: ThreadId.makeUnsafe(restorableRoute.threadId) },
+                replace: true,
+                search: () => ({ splitViewId: restorableRoute.splitViewId }),
+              });
+            }
+          }
+        }
         return;
       }
 
@@ -1676,15 +2098,18 @@ function EventRouter() {
         // the per-event path, then commit them in a single store update so a
         // stale cached turn does not flicker through its intermediate states.
         queueingThreadReplayBatch = true;
-        try {
-          for (const event of item.events) {
-            applyThreadStreamEvent(event);
-          }
-        } finally {
-          queueingThreadReplayBatch = false;
-        }
+        runThenSettle(
+          () => {
+            for (const event of item.events) {
+              applyThreadStreamEvent(event);
+            }
+          },
+          () => {
+            queueingThreadReplayBatch = false;
+          },
+        );
         domainEventFlushThrottler.cancel();
-        flushPendingDomainEvents();
+        flushPendingDomainEvents({ includeBackground: true });
         return;
       }
       applyThreadStreamEvent(item.event);
@@ -1782,7 +2207,53 @@ function EventRouter() {
       pendingThreadEventsById.set(threadId, createPreSnapshotThreadEventBuffer());
       void refreshThreadSnapshot(threadId);
     });
+    const pendingHibernatedTerminalAckBytes = new Map<
+      string,
+      { threadId: string; terminalId: string; bytes: number }
+    >();
+    let hibernatedTerminalAckTimer: number | null = null;
+    const flushHibernatedTerminalAcks = () => {
+      if (hibernatedTerminalAckTimer !== null) {
+        window.clearTimeout(hibernatedTerminalAckTimer);
+        hibernatedTerminalAckTimer = null;
+      }
+      if (pendingHibernatedTerminalAckBytes.size === 0) return;
+      const entries = [...pendingHibernatedTerminalAckBytes.values()];
+      pendingHibernatedTerminalAckBytes.clear();
+      const ackOutput = api.terminal.ackOutput;
+      if (typeof ackOutput !== "function") return;
+      for (const entry of entries) {
+        void ackOutput(entry).catch(() => undefined);
+      }
+    };
     const unsubTerminalEvent = api.terminal.onEvent((event) => {
+      if (
+        event.type === "output" &&
+        !terminalEventDispatcher.hasListeners(event.threadId, event.terminalId)
+      ) {
+        // Keep backend PTY flow control moving when a background thread's xterm
+        // runtime is hibernated/disposed so background commands never stall.
+        const bytes = event.byteLength ?? event.data.length;
+        if (bytes > 0) {
+          const key = `${event.threadId}::${event.terminalId}`;
+          const existing = pendingHibernatedTerminalAckBytes.get(key);
+          if (existing) {
+            existing.bytes += bytes;
+          } else {
+            pendingHibernatedTerminalAckBytes.set(key, {
+              threadId: event.threadId,
+              terminalId: event.terminalId,
+              bytes,
+            });
+          }
+          if ((existing?.bytes ?? bytes) >= 32_768) {
+            flushHibernatedTerminalAcks();
+          } else if (hibernatedTerminalAckTimer === null) {
+            hibernatedTerminalAckTimer = window.setTimeout(flushHibernatedTerminalAcks, 200);
+          }
+        }
+        return;
+      }
       const terminalThreadId = ThreadId.makeUnsafe(event.threadId);
       if (event.type === "activity") {
         const terminalStore = useTerminalStateStore.getState();
@@ -1824,18 +2295,21 @@ function EventRouter() {
       }
       invalidateLocalServers();
     });
-    // The channel's initial snapshot may have arrived before this listener was
-    // registered, so seed from the authoritative registry on mount.
-    void api.projects
-      .listDevServers()
-      .then(({ servers }) => {
-        if (disposed) {
-          return;
-        }
-        useProjectRunStore.getState().replaceAll(servers);
-        invalidateLocalServers();
-      })
-      .catch(() => undefined);
+    const seedDevServers = () => {
+      // The channel's initial snapshot may have arrived before this listener was
+      // registered, so seed from the authoritative registry once the primary
+      // orchestration subscriptions have been dispatched.
+      void api.projects
+        .listDevServers()
+        .then(({ servers }) => {
+          if (disposed) {
+            return;
+          }
+          useProjectRunStore.getState().replaceAll(servers);
+          invalidateLocalServers();
+        })
+        .catch(() => undefined);
+    };
     const unsubWelcome = onServerWelcome((payload) => {
       void (async () => {
         setServerWorkspacePaths({
@@ -1994,8 +2468,43 @@ function EventRouter() {
       }
     });
     subscribed = true;
-    void ensureScopedSubscriptions();
+    void ensureScopedSubscriptions().finally(() => {
+      if (!disposed) {
+        seedDevServers();
+      }
+    });
+    const unsubscribeVisibleThreads = subscribeVisibleThreadDetailIds(() => {
+      if (disposed) return;
+      flushPendingBackgroundDomainEvents(true);
+    });
+    let hiddenCatchupTickCount = 0;
+    const handleDocumentVisibilityChange = () => {
+      if (disposed || document.visibilityState !== "visible") return;
+      hiddenCatchupTickCount = 0;
+      flushPendingBackgroundDomainEvents(true);
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleDocumentVisibilityChange);
+    }
     const threadDetailCatchupInterval = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        hiddenCatchupTickCount += 1;
+        let hasUrgentPendingDispatch = false;
+        for (const threadId of subscribedThreadIds) {
+          if (hasPendingTurnDispatch(threadId)) {
+            hasUrgentPendingDispatch = true;
+            break;
+          }
+        }
+        // When the window is hidden/unfocused, throttle non-urgent catchup ticks
+        // to every 5th tick (~7.5s instead of 1.5s). Agent work runs server-side
+        // and Remote/iOS clients connect directly to the server.
+        if (!hasUrgentPendingDispatch && hiddenCatchupTickCount % 5 !== 0) {
+          return;
+        }
+      } else {
+        hiddenCatchupTickCount = 0;
+      }
       const now = Date.now();
       let availableProjectionReconcileSlots = Math.max(
         0,
@@ -2085,8 +2594,14 @@ function EventRouter() {
     }, THREAD_DETAIL_CATCHUP_INTERVAL_MS);
 
     return () => {
-      flushPendingDomainEvents();
+      flushPendingDomainEvents({ includeBackground: true });
       disposed = true;
+      clearBackgroundDomainEventFlushTimer();
+      flushHibernatedTerminalAcks();
+      unsubscribeVisibleThreads();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleDocumentVisibilityChange);
+      }
       if (shellSnapshotFallbackTimer !== null) {
         window.clearTimeout(shellSnapshotFallbackTimer);
         shellSnapshotFallbackTimer = null;
@@ -2107,6 +2622,11 @@ function EventRouter() {
       threadCatchupBackoffById.clear();
       lastLiveThreadEventAtById.clear();
       domainEventFlushThrottler.cancel();
+      queryInvalidationThrottler.cancel();
+      if (inputYieldFlushTimer !== null) {
+        window.clearTimeout(inputYieldFlushTimer);
+        inputYieldFlushTimer = null;
+      }
       reconcileThreadSubscriptionsRef.current = null;
       unregisterEmptyRouteRestoreRefresh();
       unregisterShellSnapshotRefresh();
@@ -2126,6 +2646,7 @@ function EventRouter() {
       );
       unsubShellEvent();
       unsubThreadEvent();
+      unsubRouterBeforeLoad();
       unsubThreadStreamFailure();
       unsubShellStreamFailure();
       unsubThreadDetailEviction();
@@ -2145,6 +2666,7 @@ function EventRouter() {
     navigate,
     queryClient,
     removeOrphanedTerminalStates,
+    router,
     setProjectExpanded,
     setServerWorkspacePaths,
     syncServerShellSnapshot,

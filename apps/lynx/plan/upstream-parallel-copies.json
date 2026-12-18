@@ -134,7 +134,7 @@
       "upstream": "apps/web/src/components/chat/TimelineWorkEntryRow.tsx",
       "symbols": ["providerModelLabel"],
       "copies": ["apps/lynx/src/app/ProviderHandoffDivider.lynx.tsx"],
-      "sha256": "f05051e22f91b7bb6531de6d5304e542b0adb84e57c4fc6051d7a8d70f54b382"
+      "sha256": "eb387ec8548d0e430a7a5b8d1b820caa66adc7cdb146d33ad77904236886ad4c"
     },
     {
       "upstream": "apps/web/src/components/chat/rightDockPaneMeta.tsx",
@@ -144,7 +144,7 @@
         "RIGHT_DOCK_PANE_LABEL_KEYS"
       ],
       "copies": ["apps/web/src/components/chat/rightDockLauncher.logic.ts"],
-      "sha256": "368cf559c0b206fd0a0eecf6867eb05e7d86ee4b1c6921c9a30b327ca7288ce2"
+      "sha256": "f41ef189fdaa2c2e1f5178e40daed0ee9360513aeb2f916b49ebd29960cf49b1"
     },
     {
       "upstream": "apps/web/src/components/chat/useChatProviderModels.ts",

@@ -881,6 +881,13 @@ export class WsTransport {
       : Promise.resolve(this.latestServerSettingsSnapshot);
   }
 
+  /**
+   * Upstream starts the shell and open-thread streams before the app subscribes, to save
+   * a round trip at boot. Lynx starts them on the app's own subscribe, so this does nothing
+   * (upstream's only caller is its connection client, which Lynx replaces).
+   */
+  prefetchStartupStreams(_threadId: string | null): void {}
+
   onThreadStreamFailure(listener: (failure: WsThreadStreamFailure) => void): () => void {
     this.threadStreamFailureListeners.add(listener);
     return () => {

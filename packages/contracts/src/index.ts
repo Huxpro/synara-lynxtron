@@ -1,3 +1,4 @@
+export * from "./canvasLibrary";
 export * from "./account";
 export * from "./hostAuth";
 export * from "./hostSecrets";
@@ -70,7 +71,9 @@ export * from "./remotePairing";
 export * from "./remoteResources";
 
 export * from "./remoteAgentGateway";
+export * from "./remoteThreadHandoff";
 export * from "./todo";
+export * from "./secretRequest";
 export * from "./inboxRecaps";
 export * from "./productAnalytics";
 export * from "./reliability";
@@ -82,3 +85,5 @@ export * from "./accountBilling";
 export * from "./uiLocale";
 
 export * from "./usageLimit";
+
+export * from "./designCanvas";

@@ -153,10 +153,10 @@ describe("thread page read path over the shared store", () => {
   it("is loading until the detail snapshot of the leased thread arrives, then shows it", async () => {
     await mount(THREAD_1);
     expect(read).toEqual({ data: undefined, error: null, isPending: true });
-    // Opening the page leases the thread's stream; the page itself requests
-    // nothing. (Upstream's startup leases the route thread, then re-leases it
-    // once the shell subscription is up: two opens on a cold start.)
-    expect(calls(`subscribeThread:${THREAD_1}`)).toBe(2);
+    // Opening the page leases the thread's stream, once; the page itself requests
+    // nothing. (Upstream starts the shell and the route thread together now, so
+    // a cold start no longer opens the thread a second time.)
+    expect(calls(`subscribeThread:${THREAD_1}`)).toBe(1);
     expect(calls("getThreadDetailSnapshot")).toBe(0);
 
     // The shell alone names the thread but cannot tell "empty" from "not loaded".
@@ -275,7 +275,7 @@ describe("thread page read path over the shared store", () => {
     });
     expect(rowTexts()).toEqual(["Question", "Hello world"]);
     // Streaming never leased the thread again or asked for its projection.
-    expect(calls(`subscribeThread:${THREAD_1}`)).toBe(2);
+    expect(calls(`subscribeThread:${THREAD_1}`)).toBe(1);
   });
 
   it("does not render a delta twice when a snapshot replaces the thread inside the flush window", async () => {
@@ -352,7 +352,7 @@ describe("thread page read path over the shared store", () => {
 
     await mount(THREAD_1);
     expect(read).toEqual({ data: undefined, error: null, isPending: true });
-    expect(calls(`subscribeThread:${THREAD_1}`)).toBe(2);
+    expect(calls(`subscribeThread:${THREAD_1}`)).toBe(1);
     act(() => {
       pushShell(shellThread(THREAD_1, "One"));
       fake.pushThread(threadSnapshot(8, "Hello world"));

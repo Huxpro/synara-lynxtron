@@ -50,8 +50,9 @@ describe("Native composer footer responsiveness", () => {
     expect(composerSource).toContain(
       "const footerPlan = composerFooterPlanForTier(footerTier.tier, true);",
     );
-    expect(composerSource).toContain("hideModelLabel={!footerPlan.showModelLabel}");
-    expect(composerSource).toContain("hideStatusLabel={!footerPlan.showTraitsLabel}");
+    // Upstream never hides the model or the effort name; the tiers hide other labels.
+    expect(composerSource).not.toContain("hideModelLabel=");
+    expect(composerSource).not.toContain("hideStatusLabel=");
     expect(composerSource).toContain(
       "footerRowWidth <= COMPOSER_RUNTIME_LABEL_MIN_FOOTER_WIDTH_PX",
     );

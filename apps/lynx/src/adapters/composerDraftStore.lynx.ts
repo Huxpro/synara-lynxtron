@@ -27,6 +27,7 @@ import {
   providerMentionReferencesEqual,
   providerSkillReferencesEqual,
 } from "@synara-web/lib/composerMentions";
+import type { DraftThreadState } from "@synara-web/composerDraftDomain";
 import type { PastedTextDraft } from "@synara-web/lib/composerPastedText";
 import { normalizeFileCommentSelection, type FileCommentDraft } from "@synara-web/lib/fileComments";
 import {
@@ -135,9 +136,10 @@ interface LynxComposerDraftStoreState {
    * shows before the server knows it). Lynx creates the server thread before it
    * routes to it, so the registry is always empty here; the member exists
    * because upstream's session sync (`EventRouter`) reads it to keep draft
-   * threads' terminal state alive.
+   * threads' terminal state alive and to restore the last route. It carries
+   * upstream's entry type so that code type-checks.
    */
-  readonly draftThreadsByThreadId: Readonly<Record<string, never>>;
+  readonly draftThreadsByThreadId: Readonly<Record<string, DraftThreadState>>;
   /**
    * Upstream's last picked selection per provider account, which a handoff
    * target defaults to (`resolveThreadHandoffModelSelection`). Lynx offers each

@@ -40,6 +40,19 @@ export const UPSTREAM_DOM_MODULES = [
   { file: "../web/src/components/ui/input.tsx", reason: "imported by ExecutionFolderPicker.tsx" },
   { file: "../web/src/components/ui/sheet.tsx", reason: "imported by ui/sidebar.tsx" },
   { file: "../web/src/components/ui/skeleton.tsx", reason: "imported by ui/sidebar.tsx" },
+  {
+    file: "../web/src/lib/hosts/FolderPathInput.tsx",
+    reason: "imported by ExecutionFolderPicker.tsx",
+  },
+  {
+    file: "../web/src/components/ui/autocomplete.tsx",
+    reason: "imported by lib/hosts/FolderPathInput.tsx",
+  },
+  {
+    file: "../web/src/components/ui/kbd.tsx",
+    reason:
+      "contextMenuFallback.ts imports it relatively; the bundle loads adapters/contextMenuFallback.lynx.ts",
+  },
 ];
 
 /** Groups `tsc --pretty false` output into one entry per diagnostic, with its file. */

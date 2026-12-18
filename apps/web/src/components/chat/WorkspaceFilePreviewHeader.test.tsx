@@ -16,7 +16,9 @@ describe("WorkspaceFilePreviewHeader", () => {
       "utf8",
     );
     expect(source).toContain('role="radiogroup"');
-    expect(source).toContain('aria-label={t("workspace:workspaceFilePreviewHeader_markdownView")}');
+    // The group names the kind it switches (Markdown or HTML).
+    expect(source).toContain('t("workspace:workspaceFilePreviewHeader_markdownView")');
+    expect(source).toContain("aria-label={groupLabel}");
     expect(source).toContain("onMarkdownPreviewChange(segment.rendered)");
     expect(source).toContain("defaultOpen={props.actionMenuDefaultOpen}");
   });

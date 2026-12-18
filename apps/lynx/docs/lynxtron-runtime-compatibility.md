@@ -161,7 +161,10 @@ of the bundle, so a module that touches `Intl` while it loads (upstream's
 `@synara/shared/uiLocale` builds `Intl.Locale` values at the top level) stops the
 main thread before the first element: `ReferenceError: Intl is not defined`,
 then "Snapshot not found" for every patch. Such a module needs a Lynx port in
-`lynxResourceReplacements`; `src/platform/i18n.lynx.ts` is the example.
+`lynxResourceReplacements`; `src/platform/i18n.lynx.ts` is the example. A module
+that only keeps a formatter in a constant (upstream's `lib/automationForm.ts`,
+v1.8.1) needs no port: list it in `LOAD_TIME_INTL_WEB_SOURCES` (lynx.config.ts),
+which binds its `Intl` to `src/platform/loadTimeIntl.lynx.ts`.
 
 There are no browser globals. The loader binds the bare names `window`,
 `document`, `localStorage` and the others in `BROWSER_ENVIRONMENT_GLOBALS` to

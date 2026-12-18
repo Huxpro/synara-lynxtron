@@ -97,12 +97,19 @@ describe("thread detail reads outside the thread page", () => {
     await settle();
   }
 
-  const pushShell = () =>
+  // `secondIsSideChat`: upstream keeps an ordinary viewed thread leased for its
+  // 15-minute retention window; a side chat is excluded and released on close.
+  const pushShell = (secondIsSideChat = false) =>
     fake.pushShell({
       kind: "snapshot",
       snapshot: {
         ...makeShellSnapshot(shellThread(THREAD_1, "One")),
-        threads: [shellThread(THREAD_1, "One"), shellThread(THREAD_2, "Two")],
+        threads: [
+          shellThread(THREAD_1, "One"),
+          secondIsSideChat
+            ? { ...shellThread(THREAD_2, "Two"), sidechatSourceThreadId: THREAD_1 }
+            : shellThread(THREAD_2, "Two"),
+        ],
       },
     } as never);
   const calls = (prefix: string) => fake.calls.filter((call) => call.startsWith(prefix)).length;
@@ -186,7 +193,7 @@ describe("thread detail reads outside the thread page", () => {
 
   it("leases the dock's active Side thread and shows it from the store", async () => {
     await mount(THREAD_2);
-    act(() => pushShell());
+    act(() => pushShell(true));
     await settle();
     // Not leased yet: the shell row alone is "loading", and nothing asks for it.
     expect(calls(`subscribeThread:${THREAD_2}`)).toBe(0);
@@ -199,7 +206,9 @@ describe("thread detail reads outside the thread page", () => {
     });
     storeRightDockThreadState(THREAD_1, withSide);
     await settle();
-    // The mirror into upstream's dock store, then the lease reconcile.
+    // The mirror into upstream's dock store, the render in which upstream settles its
+    // lease list (kept in state), then the lease reconcile.
+    await settle();
     await settle();
     expect(calls(`subscribeThread:${THREAD_2}`)).toBe(1);
 
