@@ -32,12 +32,11 @@
   background-color: var(--primary);
 }
 
-/* `data-highlighted:bg-primary/90`. */
+/* Keeps the primary fill where LxMenuItem's hover would turn the button grey. */
 .AppRailAccountMenu .AppRailAccountSignIn.ui-hover,
-.AppRailAccountMenu .AppRailAccountSignIn.ui-pressed,
+.AppRailAccountMenu .AppRailAccountSignIn.ui-focus,
 .AppRailAccountMenu .AppRailAccountSignIn.LxMenuItem--highlighted {
   background-color: var(--primary);
-  opacity: 0.9;
 }
 
 .AppRailAccountSignIn .LxMenuItem__row {
