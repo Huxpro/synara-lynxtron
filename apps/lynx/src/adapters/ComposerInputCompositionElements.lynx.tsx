@@ -22,13 +22,14 @@ interface ComposerHostElementProps {
 export function ComposerInputShellElement(
   props: ComposerHostElementProps & {
     readonly focused: boolean;
+    readonly layout: "block" | "row";
     readonly overflowVisible: boolean;
     readonly providerClassName?: string;
   },
 ) {
   return (
     <view
-      className={`ComposerInputShellLynx${props.focused ? " ComposerInputShellLynx--focused" : ""}`}
+      className={`ComposerInputShellLynx${props.focused ? " ComposerInputShellLynx--focused" : ""}${props.layout === "row" ? " ComposerInputShellLynx--row" : ""}`}
     >
       {props.children}
     </view>
@@ -38,13 +39,14 @@ export function ComposerInputShellElement(
 export function ComposerInputSurfaceElement(
   props: ComposerHostElementProps & {
     readonly focused: boolean;
+    readonly layout: "block" | "row";
     readonly overflowVisible: boolean;
     readonly providerClassName?: string;
   },
 ) {
   return (
     <view
-      className={`ComposerInputSurfaceLynx${props.focused ? " ComposerInputSurfaceLynx--focused" : ""}`}
+      className={`ComposerInputSurfaceLynx${props.focused ? " ComposerInputSurfaceLynx--focused" : ""}${props.layout === "row" ? " ComposerInputSurfaceLynx--row" : ""}`}
     >
       {props.children}
     </view>
@@ -109,6 +111,27 @@ export function ComposerFooterLeadingElement(
       <view className="ComposerFooterLeadingContentLynx" bindlayoutchange={reportWidth}>
         {props.children}
       </view>
+    </view>
+  );
+}
+
+/** The row under a thread composer's surface: access mode on the left, model and context on the right. */
+export function ComposerStatusRowElement(props: ComposerHostElementProps) {
+  const reportWidth = useFooterWidthReport("row");
+  return (
+    <view className="ComposerStatusRowLynx" bindlayoutchange={reportWidth}>
+      {props.children}
+    </view>
+  );
+}
+
+/** One of the single-row composer's two control clusters beside the editor. */
+export function ComposerRowClusterElement(
+  props: ComposerHostElementProps & { readonly side: "leading" | "actions" },
+) {
+  return (
+    <view className={`ComposerRowClusterLynx ComposerRowClusterLynx--${props.side}`}>
+      {props.children}
     </view>
   );
 }

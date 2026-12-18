@@ -1,0 +1,114 @@
+/* Upstream `.chat-composer-shell[data-composer-tray]`: a grey tray around the surface
+   (`--composer-tray-tone`, `--composer-tray-border`, radius = surface radius + 4px + 1px). */
+.ComposerInputShellLynx {
+  padding: 4px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 3.5%, transparent);
+  border-radius: 24.2px;
+  background-color: color-mix(in oklab, var(--foreground) 2%, var(--background));
+}
+
+.SliceRoot--theme-dark .ComposerInputShellLynx {
+  border-color: color-mix(in srgb, var(--foreground) 7%, transparent);
+  background-color: color-mix(in oklab, var(--foreground) 4%, var(--background));
+}
+
+/* `data-composer-layout="row"`: a one-line draft makes the surface a pill of
+   [extras] [editor] [voice, send] (`grid-cols-[auto_minmax(0,1fr)_auto] gap-x-1 p-1.5`). */
+.ComposerInputSurfaceLynx--row {
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 9999px;
+}
+
+/* `COMPOSER_SINGLE_ROW_EDITOR_CLASS_NAME`: `min-w-0 px-1.5 py-1`. */
+.ComposerInputSurfaceLynx--row .ComposerEditorRegionLynx {
+  min-width: 0;
+  flex: 1;
+  padding: 4px 6px;
+}
+
+.ComposerRowClusterLynx {
+  display: flex;
+  flex-shrink: 0;
+  flex-direction: row;
+  align-items: center;
+  overflow: visible;
+}
+
+.ComposerRowClusterLynx--actions {
+  gap: 8px;
+}
+
+/* `[data-chat-composer-status-row]`: `min-h-8 gap-1 px-0.5 pb-0.5 pt-1`, its right group `gap-2 pr-0.5`. */
+.ComposerStatusRowLynx {
+  display: flex;
+  min-height: 32px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 2px 2px;
+  overflow: visible;
+}
+
+.ComposerStatusRowLynx .ComposerFooterActionsLynx {
+  padding-right: 2px;
+}
+
+/* The context meter's wrapper is `ms-1` after the pickers' `gap-2`. */
+.ComposerStatusRowLynx .ComposerContextWindowMeterLynx {
+  margin-left: 4px;
+}
+
+/* Upstream's extras and voice triggers are filled circles (`COMPOSER_ACTION_CIRCLE_CLASS_NAME`). */
+.ComposerInputSurfaceLynx .ComposerExtrasTriggerLynx,
+.ComposerInputSurfaceLynx .ComposerVoiceButtonLynx {
+  border-radius: 9999px;
+  background-color: var(--color-background-button-secondary);
+}
+
+/* Upstream ComposerModelMenuTrigger `hasTrailingEffortBars`: `pe-1`, and no chevron. */
+.SliceRoot .ComposerModelTriggerLynx.ComposerModelTriggerLynx--trailing-bars {
+  padding-right: 4px;
+}
+
+/* Upstream ComposerEffortBars: `-ms-[8.5px] -me-[3.5px] h-7 px-0.5`, 6px slots, 3px bars. The
+   control's 8px gap is taken back here. */
+.ComposerEffortBarsLynx {
+  height: 28px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  margin-left: -8.5px;
+  margin-right: -3.5px;
+  padding: 0 2px;
+  border-radius: 6px;
+}
+
+.ComposerEffortBarsLynx--disabled {
+  opacity: 0.5;
+}
+
+.ComposerEffortBarsLevelLynx {
+  width: 6px;
+  height: 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  /* The bars sit on the trigger label's baseline. */
+  padding-bottom: 10px;
+}
+
+.ComposerEffortBarLynx {
+  width: 3px;
+  border-radius: 1px;
+  background-color: var(--color-text-foreground-tertiary);
+}
+
+.ComposerEffortBarLynx--unfilled {
+  opacity: 0.25;
+}

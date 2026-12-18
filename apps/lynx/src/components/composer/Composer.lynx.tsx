@@ -18,6 +18,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "@lynx-js/react";
+import type { ReactNode } from "react";
 import { pendingRequestInstanceKey } from "@synara/shared/threadSummary";
 import { useStore } from "@synara-web/store";
 import { createThreadSelector } from "@synara-web/storeSelectors";
@@ -117,8 +118,11 @@ import {
 import { ComposerLifecycleStatus } from "@synara-web/components/chat/ComposerLifecycleStatus";
 import {
   ComposerFooterMeasureContext,
+  ComposerRowClusterElement,
+  ComposerStatusRowElement,
   type ComposerFooterMeasure,
 } from "../../adapters/ComposerInputCompositionElements.lynx";
+import { resolveComposerSingleRow, resolveComposerSurfaceWidthPx } from "./composerSingleRow.logic";
 import {
   formatComposerSkillChipLabel,
   formatComposerSlashCommandChipLabel,
@@ -205,6 +209,7 @@ import {
 } from "./composerMenuNavigation.logic";
 
 import "./composer.css";
+import "./composer-tray.css";
 
 type ComposerTokenSegment = Exclude<ComposerPromptSegment, { readonly type: "text" }>;
 const EMPTY_ASSISTANT_SELECTIONS: ReadonlyArray<ChatAssistantSelectionAttachment> = [];
@@ -372,6 +377,8 @@ interface ComposerProps {
   readonly draftId?: string;
   readonly workspaceRoot?: string | null;
   readonly emptyLanding?: boolean;
+  /** Upstream's empty-landing controls: the row inside the tray above the surface. */
+  readonly shellStart?: ReactNode;
   /**
    * Upstream's `boundProvider`: the provider a started thread runs on. The model picker
    * still offers every provider; sending with another one hands the thread off first.
@@ -429,6 +436,7 @@ export function Composer({
   draftId,
   workspaceRoot,
   emptyLanding = false,
+  shellStart,
   boundProvider,
   onOpenProviderSettings,
   placeholder: placeholderProp,
@@ -493,15 +501,13 @@ export function Composer({
   // Hosts with more context (approvals, question options, subagents) pass their own.
   const basePlaceholder =
     placeholderProp ??
-    (emptyLanding
-      ? "Ask for follow-up changes or attach images"
-      : resolveChatComposerPlaceholder({
-          approvalPending: false,
-          pendingQuestion: pendingUserInputCount > 0 ? { freeform: false } : null,
-          planFollowUp: false,
-          subagent: false,
-          phase: resolveSessionPhase(sessionStatus),
-        }));
+    resolveChatComposerPlaceholder({
+      approvalPending: false,
+      pendingQuestion: !emptyLanding && pendingUserInputCount > 0 ? { freeform: false } : null,
+      planFollowUp: false,
+      subagent: false,
+      phase: emptyLanding ? "ready" : resolveSessionPhase(sessionStatus),
+    });
   // Upstream's editor is `text-chat leading-relaxed`: a 1.625 line box. The shared helper
   // still returns whole lines of its older 19.5px line, so only its line count is used.
   const editorLineHeightPx = normalizedChatFontSizePx * COMPOSER_EDITOR_LINE_HEIGHT_RATIO;
@@ -539,12 +545,17 @@ export function Composer({
   const approvalPending = pending.activePendingApproval !== null;
   const pendingProgress = pending.activePendingProgress;
   const draft = approvalPending ? "" : pendingProgress ? pendingProgress.customAnswer : storedDraft;
-  const placeholder = approvalPending
-    ? "Resolve this approval request to continue"
-    : pendingProgress
-      ? pendingProgress.activeQuestion?.options.length === 0
-        ? "Type your answer to continue"
-        : "Type your own answer, or leave this blank to use the selected option"
+  const placeholder =
+    approvalPending || pendingProgress
+      ? resolveChatComposerPlaceholder({
+          approvalPending,
+          pendingQuestion: pendingProgress
+            ? { freeform: pendingProgress.activeQuestion?.options.length === 0 }
+            : null,
+          planFollowUp: false,
+          subagent: false,
+          phase: "ready",
+        })
       : basePlaceholder;
   const emptyEditorMinHeightPx =
     (resolveEmptyComposerEditorMinHeightPx({
@@ -1942,6 +1953,182 @@ export function Composer({
     !runtimeMode ||
     !interactionMode;
 
+  // Upstream `composerStatusBelow`: a thread's access, model and context controls sit in the
+  // tray under the surface; the empty landing keeps them in the surface's footer.
+  const statusBelow = !emptyLanding;
+  const singleRow = resolveComposerSingleRow({
+    eligible:
+      statusBelow &&
+      !approvalPending &&
+      !pendingProgress &&
+      !isVoiceRecording &&
+      !isVoiceTranscribing &&
+      !sendError &&
+      auxiliaryTokens.length === 0 &&
+      assistantSelections.length === 0 &&
+      fileComments.length === 0 &&
+      pastedTexts.length === 0 &&
+      files.length === 0 &&
+      images.length === 0,
+    text: draftProjection.displayText,
+    surfaceWidthPx:
+      footerRowWidth > 0 ? footerRowWidth : resolveComposerSurfaceWidthPx(availableWidth),
+    chatFontSizePx: normalizedChatFontSizePx,
+  });
+  const editorMinHeightPx = singleRow ? editorLineHeightPx : emptyEditorMinHeightPx;
+
+  const extrasControl = (
+    <ComposerExtrasMenuComposition
+      interactionMode={interactionMode ?? "default"}
+      supportsFastMode={supportsFastMode}
+      fastModeEnabled={activeTraitSelection?.fastModeEnabled ?? false}
+      imageAttachmentsAvailable={true}
+      onPickAttachments={() => {
+        "background only";
+        void pickNativeComposerFiles();
+      }}
+      onAddPhotos={() => {
+        "background only";
+        void pickNativeComposerFiles();
+      }}
+      onToggleFastMode={toggleFastMode}
+      onSetPlanMode={(enabled) => {
+        "background only";
+        void setPlanMode(enabled);
+      }}
+    />
+  );
+  const runtimeControl =
+    !isVoiceRecording && !isVoiceTranscribing ? (
+      <ComposerRuntimeModeControlComposition
+        hideLabel={
+          footerRowWidth > 0
+            ? footerRowWidth <= COMPOSER_RUNTIME_LABEL_MIN_FOOTER_WIDTH_PX
+            : compactFooter
+        }
+        runtimeMode={runtimeMode}
+        onRuntimeModeChange={(nextRuntimeMode) => {
+          "background only";
+          void setRuntimeMode(nextRuntimeMode);
+        }}
+      />
+    ) : null;
+  const sendErrorText = sendError ? <text className="ComposerSendError">{sendError}</text> : null;
+  const contextMeter =
+    !isVoiceRecording &&
+    !isVoiceTranscribing &&
+    footerPlan.showContextMeter &&
+    contextWindow &&
+    contextWindowDisplay ? (
+      <ComposerContextWindowMeterElement
+        display={contextWindowDisplay}
+        usage={contextWindow}
+        cumulativeCostUsd={cumulativeCostUsd}
+      />
+    ) : null;
+  const voiceRecorder =
+    isVoiceRecording || isVoiceTranscribing ? (
+      <ComposerVoiceRecorderBar
+        durationLabel={`${Math.floor(voiceDurationMs / 60000)}:${Math.floor(
+          (voiceDurationMs % 60000) / 1000,
+        )
+          .toString()
+          .padStart(2, "0")}`}
+        waveformLevels={voiceWaveformLevels}
+        transcribing={isVoiceTranscribing}
+        onCancel={() => {
+          if (isVoiceRecording) {
+            void submitVoiceRecording();
+            return;
+          }
+          cancelVoiceRecording();
+        }}
+        onSubmit={() => void submitVoiceRecording()}
+      />
+    ) : null;
+  const modelPicker =
+    !isVoiceRecording && !isVoiceTranscribing && activeModelSelection ? (
+      <ComposerModelPicker
+        openRequest={recoveryModelOpenRequest}
+        modelSelection={activeModelSelection as never}
+        // Wait for the shared coordinator summary before allowing a provider switch.
+        lockedProvider={
+          !projectAgentSummariesLoaded || coordinatorThreadIds.has(threadId)
+            ? activeModelSelection.provider
+            : null
+        }
+        catalogProvider={discoveryProvider ?? activeModelSelection.provider}
+        rememberedSelectionFor={(provider) =>
+          draftModelSelectionByProvider?.[provider] as ModelSelection | undefined
+        }
+        initialOpen={Boolean(initialModelMenuProvider)}
+        runtimeModels={runtimeModelCatalog?.models ?? []}
+        modelsLoading={runtimeModelsPending || (runtimeModelsFetching && !runtimeModelCatalog)}
+        providers={providerStatuses ?? serverConfig?.providers ?? []}
+        onCatalogProviderChange={(provider) => {
+          "background only";
+          setModelCatalogProvider(provider);
+        }}
+        onModelSelectionChange={(nextModelSelection) => {
+          "background only";
+          // Upstream's pick also becomes the provider's sticky selection, which
+          // a later handoff to that provider defaults to.
+          useComposerDraftStore
+            .getState()
+            .setModelSelectionAndSticky(brandedThreadId, nextModelSelection);
+          setModelCatalogProvider(null);
+        }}
+        onOpenProviderSettings={onOpenProviderSettings}
+      />
+    ) : null;
+  const voiceButton =
+    !isVoiceRecording && !isVoiceTranscribing && showVoiceNotesControl ? (
+      <ComposerVoiceButton
+        disabled={isSending || isConnecting || !workspaceRoot}
+        onActivate={() => void startVoiceRecording()}
+      />
+    ) : null;
+  const primaryControl = pendingProgress ? (
+    <Button
+      variant="default"
+      size="sm"
+      className="ComposerPendingSubmitLynx"
+      aria-label={
+        pending.activePendingIsResponding
+          ? "Submitting..."
+          : pendingProgress.isLastQuestion
+            ? "Submit answers"
+            : "Next question"
+      }
+      disabled={
+        pending.activePendingIsResponding ||
+        (pendingProgress.isLastQuestion
+          ? !pending.activePendingResolvedAnswers
+          : !pendingProgress.canAdvance)
+      }
+      onClick={() => {
+        "background only";
+        void activatePrimaryAction();
+      }}
+    >
+      {pending.activePendingIsResponding
+        ? "Submitting..."
+        : pendingProgress.isLastQuestion
+          ? "Submit answers"
+          : "Next question"}
+    </Button>
+  ) : !isVoiceRecording && !isVoiceTranscribing ? (
+    <ComposerPrimaryActionComposition
+      mode={isRunning ? "stop" : isSending || isConnecting ? "sending" : "send"}
+      accessibleLabel={isConnecting ? "Connecting" : undefined}
+      disabled={!isRunning && sendDisabled}
+      onActivate={() => {
+        "background only";
+        void activatePrimaryAction();
+      }}
+    />
+  ) : null;
+
   return (
     <>
       {pending.activePendingApproval ? (
@@ -1988,8 +2175,35 @@ export function Composer({
           onCancel={pending.onCancelActivePendingUserInput}
         />
       ) : null}
-      <ComposerInputSurfaceComposition focused={focused}>
-        <ComposerEditorRegionComposition>
+      <ComposerInputSurfaceComposition
+        focused={focused}
+        layout={singleRow ? "row" : "block"}
+        shellStart={shellStart}
+        shellEnd={
+          statusBelow && !approvalPending ? (
+            <ComposerFooterMeasureContext.Provider value={footerMeasure}>
+              <ComposerStatusRowElement>
+                <ComposerFooterContentComposition
+                  compact={compactFooter}
+                  leading={runtimeControl}
+                  actions={
+                    <>
+                      {modelPicker}
+                      {contextMeter}
+                    </>
+                  }
+                />
+              </ComposerStatusRowElement>
+            </ComposerFooterMeasureContext.Provider>
+          ) : null
+        }
+      >
+        {singleRow ? (
+          <ComposerRowClusterElement key="row-leading" side="leading">
+            {extrasControl}
+          </ComposerRowClusterElement>
+        ) : null}
+        <ComposerEditorRegionComposition key="editor">
           {!pendingProgress && !approvalPending && composerTrigger?.kind === "slash-command" ? (
             <ComposerCommandMenuComposition
               items={composerMenuItems}
@@ -2085,11 +2299,11 @@ export function Composer({
             style={
               {
                 "--type-composer-editor-size": `${normalizedChatFontSizePx}px`,
-                "--composer-empty-editor-height": `${emptyEditorMinHeightPx}px`,
+                "--composer-empty-editor-height": `${editorMinHeightPx}px`,
                 // Lynx drops custom properties set through `style`, so the empty editor's
                 // height (upstream `min-h-[2lh]`) is also set directly.
                 ...(draftProjection.displayText.length === 0
-                  ? { minHeight: `${emptyEditorMinHeightPx}px` }
+                  ? { minHeight: `${editorMinHeightPx}px` }
                   : {}),
               } as Record<string, string>
             }
@@ -2108,7 +2322,10 @@ export function Composer({
               className={`ComposerTextarea${
                 draftProjection.displayTokens.length > 0 ? " ComposerTextarea--projected" : ""
               }${draftProjection.displayText.length === 0 ? " ComposerTextarea--empty" : ""}`}
-              style={{ fontSize: `${normalizedChatFontSizePx}px` }}
+              style={{
+                fontSize: `${normalizedChatFontSizePx}px`,
+                ...(singleRow ? { height: `${editorLineHeightPx}px` } : {}),
+              }}
               aria-label="Message composer"
               accessibility-element={true}
               accessibility-label="Message composer"
@@ -2117,7 +2334,7 @@ export function Composer({
               default-value={draftProjection.displayText}
               placeholder={placeholder}
               maxlength={8000}
-              maxlines={nativeEditorMaxLines}
+              maxlines={singleRow ? 1 : nativeEditorMaxLines}
               enable-scroll-bar={true}
               confirm-type="send"
               bindconfirm={() => {
@@ -2250,170 +2467,57 @@ export function Composer({
             />
           </view>
         </ComposerEditorRegionComposition>
-        {!approvalPending ? (
-          <ComposerFooterMeasureContext.Provider value={footerMeasure}>
+        {singleRow ? (
+          <ComposerRowClusterElement key="row-actions" side="actions">
+            {voiceButton}
+            {primaryControl}
+          </ComposerRowClusterElement>
+        ) : null}
+        {approvalPending || singleRow ? null : statusBelow ? (
+          <ComposerFooterRowComposition key="footer">
+            <ComposerFooterContentComposition
+              voiceBusy={isVoiceRecording || isVoiceTranscribing}
+              leading={
+                <>
+                  {extrasControl}
+                  {sendErrorText}
+                </>
+              }
+              actions={
+                <>
+                  {voiceRecorder}
+                  {voiceButton}
+                  {primaryControl}
+                </>
+              }
+            />
+          </ComposerFooterRowComposition>
+        ) : (
+          <ComposerFooterMeasureContext.Provider key="footer" value={footerMeasure}>
             <ComposerFooterRowComposition compact={compactFooter}>
               <ComposerFooterContentComposition
                 compact={compactFooter}
                 voiceBusy={isVoiceRecording || isVoiceTranscribing}
                 leading={
                   <>
-                    <ComposerExtrasMenuComposition
-                      interactionMode={interactionMode ?? "default"}
-                      supportsFastMode={supportsFastMode}
-                      fastModeEnabled={activeTraitSelection?.fastModeEnabled ?? false}
-                      imageAttachmentsAvailable={true}
-                      onPickAttachments={() => {
-                        "background only";
-                        void pickNativeComposerFiles();
-                      }}
-                      onAddPhotos={() => {
-                        "background only";
-                        void pickNativeComposerFiles();
-                      }}
-                      onToggleFastMode={toggleFastMode}
-                      onSetPlanMode={(enabled) => {
-                        "background only";
-                        void setPlanMode(enabled);
-                      }}
-                    />
-                    {!isVoiceRecording && !isVoiceTranscribing ? (
-                      <ComposerRuntimeModeControlComposition
-                        hideLabel={
-                          footerRowWidth > 0
-                            ? footerRowWidth <= COMPOSER_RUNTIME_LABEL_MIN_FOOTER_WIDTH_PX
-                            : compactFooter
-                        }
-                        runtimeMode={runtimeMode}
-                        onRuntimeModeChange={(nextRuntimeMode) => {
-                          "background only";
-                          void setRuntimeMode(nextRuntimeMode);
-                        }}
-                      />
-                    ) : null}
-                    {sendError ? <text className="ComposerSendError">{sendError}</text> : null}
+                    {extrasControl}
+                    {runtimeControl}
+                    {sendErrorText}
                   </>
                 }
                 actions={
                   <>
-                    {!isVoiceRecording &&
-                    !isVoiceTranscribing &&
-                    footerPlan.showContextMeter &&
-                    contextWindow &&
-                    contextWindowDisplay ? (
-                      <ComposerContextWindowMeterElement
-                        display={contextWindowDisplay}
-                        usage={contextWindow}
-                        cumulativeCostUsd={cumulativeCostUsd}
-                      />
-                    ) : null}
-                    {isVoiceRecording || isVoiceTranscribing ? (
-                      <ComposerVoiceRecorderBar
-                        durationLabel={`${Math.floor(voiceDurationMs / 60000)}:${Math.floor(
-                          (voiceDurationMs % 60000) / 1000,
-                        )
-                          .toString()
-                          .padStart(2, "0")}`}
-                        waveformLevels={voiceWaveformLevels}
-                        transcribing={isVoiceTranscribing}
-                        onCancel={() => {
-                          if (isVoiceRecording) {
-                            void submitVoiceRecording();
-                            return;
-                          }
-                          cancelVoiceRecording();
-                        }}
-                        onSubmit={() => void submitVoiceRecording()}
-                      />
-                    ) : null}
-                    {!isVoiceRecording && !isVoiceTranscribing && activeModelSelection ? (
-                      <ComposerModelPicker
-                        openRequest={recoveryModelOpenRequest}
-                        modelSelection={activeModelSelection as never}
-                        // Wait for the shared coordinator summary before allowing a provider switch.
-                        lockedProvider={
-                          !projectAgentSummariesLoaded || coordinatorThreadIds.has(threadId)
-                            ? activeModelSelection.provider
-                            : null
-                        }
-                        catalogProvider={discoveryProvider ?? activeModelSelection.provider}
-                        rememberedSelectionFor={(provider) =>
-                          draftModelSelectionByProvider?.[provider] as ModelSelection | undefined
-                        }
-                        initialOpen={Boolean(initialModelMenuProvider)}
-                        runtimeModels={runtimeModelCatalog?.models ?? []}
-                        modelsLoading={
-                          runtimeModelsPending || (runtimeModelsFetching && !runtimeModelCatalog)
-                        }
-                        providers={providerStatuses ?? serverConfig?.providers ?? []}
-                        onCatalogProviderChange={(provider) => {
-                          "background only";
-                          setModelCatalogProvider(provider);
-                        }}
-                        onModelSelectionChange={(nextModelSelection) => {
-                          "background only";
-                          // Upstream's pick also becomes the provider's sticky selection, which
-                          // a later handoff to that provider defaults to.
-                          useComposerDraftStore
-                            .getState()
-                            .setModelSelectionAndSticky(brandedThreadId, nextModelSelection);
-                          setModelCatalogProvider(null);
-                        }}
-                        onOpenProviderSettings={onOpenProviderSettings}
-                      />
-                    ) : null}
-                    {!isVoiceRecording && !isVoiceTranscribing && showVoiceNotesControl ? (
-                      <ComposerVoiceButton
-                        disabled={isSending || isConnecting || !workspaceRoot}
-                        onActivate={() => void startVoiceRecording()}
-                      />
-                    ) : null}
-                    {pendingProgress ? (
-                      <Button
-                        variant="default"
-                        size="sm"
-                        className="ComposerPendingSubmitLynx"
-                        aria-label={
-                          pending.activePendingIsResponding
-                            ? "Submitting..."
-                            : pendingProgress.isLastQuestion
-                              ? "Submit answers"
-                              : "Next question"
-                        }
-                        disabled={
-                          pending.activePendingIsResponding ||
-                          (pendingProgress.isLastQuestion
-                            ? !pending.activePendingResolvedAnswers
-                            : !pendingProgress.canAdvance)
-                        }
-                        onClick={() => {
-                          "background only";
-                          void activatePrimaryAction();
-                        }}
-                      >
-                        {pending.activePendingIsResponding
-                          ? "Submitting..."
-                          : pendingProgress.isLastQuestion
-                            ? "Submit answers"
-                            : "Next question"}
-                      </Button>
-                    ) : !isVoiceRecording && !isVoiceTranscribing ? (
-                      <ComposerPrimaryActionComposition
-                        mode={isRunning ? "stop" : isSending || isConnecting ? "sending" : "send"}
-                        accessibleLabel={isConnecting ? "Connecting" : undefined}
-                        disabled={!isRunning && sendDisabled}
-                        onActivate={() => {
-                          "background only";
-                          void activatePrimaryAction();
-                        }}
-                      />
-                    ) : null}
+                    {contextMeter}
+                    {voiceRecorder}
+                    {modelPicker}
+                    {voiceButton}
+                    {primaryControl}
                   </>
                 }
               />
             </ComposerFooterRowComposition>
           </ComposerFooterMeasureContext.Provider>
-        ) : null}
+        )}
         <ComposerLifecycleStatus
           operation={sendError ? "error" : isStopping ? "stopping" : isSending ? "sending" : "idle"}
           sessionStatus={sessionStatus}

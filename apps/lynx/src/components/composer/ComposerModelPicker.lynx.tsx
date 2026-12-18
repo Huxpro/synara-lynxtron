@@ -20,6 +20,7 @@ import {
   buildProviderTabRows,
   buildStarredModelOptionsPatch,
   buildStarredTabRows,
+  composerModelDisplayName,
   MODEL_PICKER_SHORTCUT_ROW_LIMIT,
   modelPickerShortcutRowIndex,
   resolveStarredTraits,
@@ -28,10 +29,13 @@ import {
   type ComposerModelPickerTab,
 } from "@synara-web/components/chat/ComposerModelPicker.logic";
 import { buildComposerProviderPickerItems } from "@synara-web/components/chat/ComposerProviderPickerItems";
+import { ComposerEffortBars } from "./ComposerEffortBars.lynx";
 import {
   getComposerTraitSelection,
   planComposerEffortChange,
+  planComposerEffortSetIndex,
   resolveComposerEffortLadderIndex,
+  resolveComposerOrderedEffortLadder,
   resolveComposerTraitStatusLabel,
   showsComposerFastModeBadge,
   supportsComposerFastModeControl,
@@ -155,8 +159,30 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
     }),
   );
   const statusLabel = resolveComposerTraitStatusLabel(currentSelection);
+  const effortBarsLadder = resolveComposerOrderedEffortLadder(currentSelection);
+  const setEffortIndex = (index: number) => {
+    "background only";
+    const plan = planComposerEffortSetIndex({
+      provider: activeProvider,
+      selection: currentSelection,
+      prompt: "",
+      index,
+    });
+    if (plan?.kind !== "options") return;
+    props.onModelSelectionChange(
+      buildModelSelection(
+        props.modelSelection.provider,
+        props.modelSelection.model,
+        buildNextProviderOptions(
+          props.modelSelection.provider,
+          props.modelSelection.options,
+          plan.patch,
+        ),
+      ),
+    );
+  };
   const liveLabel = {
-    modelLabel,
+    modelLabel: composerModelDisplayName(activeProvider, modelLabel),
     statusLabel,
     showsFastBadge: showsComposerFastModeBadge(currentSelection),
   };
@@ -181,7 +207,7 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
         <MenuTrigger
           className={`ComposerModelTriggerLynx ComposerModelTriggerLynx--menu${
             open ? " ComposerModelTriggerLynx--open" : ""
-          }${props.disabled ? " ComposerModelTriggerLynx--disabled" : ""}`}
+          }${effortBarsLadder ? " ComposerModelTriggerLynx--trailing-bars" : ""}${props.disabled ? " ComposerModelTriggerLynx--disabled" : ""}`}
           ariaLabel="Change model and reasoning"
           disabled={props.disabled}
         >
@@ -212,7 +238,7 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
                 <text className="ComposerModelTriggerPlaceholderLynx">Select effort</text>
               ) : null}
             </view>
-            <ComposerModelTriggerChevronElement />
+            {effortBarsLadder ? null : <ComposerModelTriggerChevronElement />}
           </view>
         </MenuTrigger>
         <MenuPopup
@@ -230,6 +256,13 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
           />
         </MenuPopup>
       </Menu>
+      {effortBarsLadder ? (
+        <ComposerEffortBars
+          ladder={effortBarsLadder}
+          disabled={props.disabled}
+          onSetIndex={setEffortIndex}
+        />
+      ) : null}
     </view>
   );
 }

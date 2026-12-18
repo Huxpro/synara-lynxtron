@@ -41,10 +41,8 @@ describe("landing composer fidelity contract", () => {
     expect(routerSource).toContain("<OpenThreadTabStrip activeThreadId={null} />");
     expect(routerSource).toContain("<ComposerColumnFrameSurface>");
     expect(routerSource).toContain("<LandingComposer");
-    // The context tray sits above the composer, as upstream's empty-landing controls do.
-    expect(landingSource.indexOf("<EmptyThreadContextTray")).toBeLessThan(
-      landingSource.indexOf("<Composer\n        availableWidth={props.availableWidth}"),
-    );
+    // The context tray is the first row inside the composer's tray, as upstream's empty-landing controls are.
+    expect(landingSource).toMatch(/<Composer\s+shellStart=\{\s*<EmptyThreadContextTray/);
     // The heading floats in the space above a bottom-anchored composer.
     expect(routerSource).toContain('<view className="ThreadsLandingBody">');
     expect(routerSource).toContain('<view className="ThreadsLandingHero">');

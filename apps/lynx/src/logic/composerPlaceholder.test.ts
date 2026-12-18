@@ -1,32 +1,28 @@
 import { describe, expect, it } from "@rstest/core";
 
 import {
-  DEFAULT_CHAT_COMPOSER_PLACEHOLDER,
   resolveChatComposerPlaceholder,
   resolveEmptyComposerEditorMinHeightPx,
   resolveSessionPhase,
 } from "./composerPlaceholder";
 
 describe("composer placeholder", () => {
-  it("describes the shared mention and slash-command affordances", () => {
-    expect(DEFAULT_CHAT_COMPOSER_PLACEHOLDER).toBe(
-      "Ask anything, @tag files/folders, or use / to show available commands",
-    );
-  });
-
   it("reserves the wrapped placeholder height across pane widths", () => {
-    expect(
-      resolveEmptyComposerEditorMinHeightPx({ availableWidthPx: 1024, chatFontSizePx: 18 }),
-    ).toBe(39);
-    expect(
-      resolveEmptyComposerEditorMinHeightPx({ availableWidthPx: 328, chatFontSizePx: 18 }),
-    ).toBe(58.5);
+    const wrapping = {
+      chatFontSizePx: 18,
+      placeholder: "Add feedback to refine the plan, or leave this blank to implement it",
+    };
+    expect(resolveEmptyComposerEditorMinHeightPx({ ...wrapping, availableWidthPx: 1024 })).toBe(39);
+    expect(resolveEmptyComposerEditorMinHeightPx({ ...wrapping, availableWidthPx: 328 })).toBe(
+      58.5,
+    );
+    expect(resolveEmptyComposerEditorMinHeightPx({ ...wrapping, availableWidthPx: 192 })).toBe(
+      97.5,
+    );
+    expect(resolveEmptyComposerEditorMinHeightPx({ ...wrapping, availableWidthPx: 0 })).toBe(39);
     expect(
       resolveEmptyComposerEditorMinHeightPx({ availableWidthPx: 192, chatFontSizePx: 18 }),
-    ).toBe(117);
-    expect(resolveEmptyComposerEditorMinHeightPx({ availableWidthPx: 0, chatFontSizePx: 18 })).toBe(
-      39,
-    );
+    ).toBe(39);
   });
 });
 
@@ -47,10 +43,10 @@ describe("resolveChatComposerPlaceholder", () => {
       "Type your answer to continue",
     );
     expect(resolveChatComposerPlaceholder({ ...idle, pendingQuestion: { freeform: false } })).toBe(
-      "Type your own answer, or leave this blank to use the selected option",
+      "Or type your own answer…",
     );
     expect(resolveChatComposerPlaceholder({ ...idle, subagent: true })).toBe(
-      "Message this subagent while it works",
+      "Message this subagent",
     );
   });
 
@@ -59,9 +55,9 @@ describe("resolveChatComposerPlaceholder", () => {
       "Ask for follow-up changes",
     );
     expect(resolveChatComposerPlaceholder({ ...idle, phase: "disconnected" })).toBe(
-      "Ask for follow-up changes or attach images",
+      "Do anything in Synara",
     );
-    expect(resolveChatComposerPlaceholder(idle)).toBe(DEFAULT_CHAT_COMPOSER_PLACEHOLDER);
+    expect(resolveChatComposerPlaceholder(idle)).toBe("Do anything in Synara");
   });
 
   it("reads a missing or closed session as disconnected", () => {

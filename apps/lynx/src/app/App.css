@@ -201,19 +201,32 @@
   background-color: var(--background);
 }
 
+/* Upstream rail layout `--app-rail-card-radii`. */
 .SliceRoot--viewport-md-up .AppMain--sidebar-open {
-  border-top-left-radius: 14.4px;
-  border-bottom-left-radius: 14.4px;
-  box-shadow:
-    inset 1px 0 0 rgba(0, 0, 0, 0.08),
-    -6.5px 0 12px -10px rgba(0, 0, 0, 0.1);
+  border-bottom-right-radius: 13px;
   overflow: hidden;
 }
 
-.SliceRoot--theme-dark.SliceRoot--viewport-md-up .AppMain--sidebar-open {
-  box-shadow:
-    inset 1px 0 0 rgba(255, 255, 255, 0.03),
-    -6.5px 0 12px -10px rgba(0, 0, 0, 0.36);
+/* Upstream `.chat-content-card::after`: a hairline frame around the content block below the
+   44px top strip (`--app-rail-inset-border`, `--app-rail-block-radii`). Lynx has no
+   pseudo-elements, so the frame is its own non-interactive view. */
+.AppMainInsetFrame {
+  position: absolute;
+  top: 44px;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 30;
+  border: 0.5px solid rgba(0, 0, 0, 0.1);
+  border-radius: 0 13px 13px 0;
+}
+
+.SliceRoot--theme-dark .AppMainInsetFrame {
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.AppMain--sidebar-closed .AppMainInsetFrame {
+  border-radius: 13px;
 }
 
 .AppMain--sidebar-closed .AppWindowDragRegion--padded,
@@ -699,6 +712,18 @@
   background-size: 100% 1px;
 }
 
+/* Upstream `[data-sidebar-layout="rail"] .app-top-bar { background-image: none }`: a route's
+   top bar has no divider of its own; the content frame's top edge is the line. */
+.AppMain .ThreadPageHeader,
+.AppMain .ThreadsLandingHeader,
+.AppMain .AutomationsHeader,
+.AppMain .AutomationDetailHeader,
+.AppMain .AutomationDetailNotFoundHeader,
+.AppMain .AutomationDetailActionsHeader,
+.AppMain .SharedKanbanRouteHeader {
+  background-image: none;
+}
+
 .Page {
   display: flex;
   flex-direction: column;
@@ -1090,7 +1115,8 @@
   flex-shrink: 0;
   flex-direction: column;
   margin-top: -20px;
-  padding-bottom: 16px;
+  /* Upstream's composer column under a thread: `pb-1.5`. */
+  padding-bottom: 6px;
 }
 
 .SliceRoot--viewport-short-height .ThreadTranscriptColumn {

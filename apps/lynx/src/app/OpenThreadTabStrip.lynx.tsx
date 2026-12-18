@@ -19,6 +19,12 @@ import { useRouter } from "@tanstack/react-router";
 import terminalSvg from "@synara-central-icons/console.svg?raw";
 
 import { useComposerDraftStore } from "@synara-web/composerDraftStore";
+import { useLatestProjectStore } from "@synara-web/latestProjectStore";
+import {
+  resolveCurrentProjectTargetId,
+  resolveLatestProjectTargetIdWithFallback,
+  resolveNewThreadTarget,
+} from "@synara-web/lib/projectShortcutTargets";
 import {
   buildOpenThreadTabs,
   canKeepOpenThreadTab,
@@ -32,15 +38,20 @@ import {
 import { useOpenThreadTabsStore } from "@synara-web/openThreadTabsStore";
 import { getNextVisibleSidebarThreadId } from "@synara-web/components/SidebarThreadNavigation.logic";
 import { showThreadContextMenu } from "@synara-web/lib/threadContextMenu";
+import { useSpacesUiStore } from "@synara-web/spacesUiStore";
 import { useStore } from "@synara-web/store";
 import { selectThreadTerminalState, useTerminalStateStore } from "@synara-web/terminalStateStore";
 import { useEffect, useRef, useState } from "@lynx-js/react";
 import { useShallow } from "zustand/react/shallow";
+import { t } from "~/i18n";
 import { useTheme } from "../adapters/useTheme.lynx";
 import { OpenAIProviderIcon } from "../components/OpenAIProviderIcon.lynx";
+import { Button } from "../components/ui/button";
+import { PlusIcon } from "../lib/icons.lynx";
 import { colorizeLynxSvg } from "../lib/themedSvg.lynx";
 import {
   CONTENT_TAB_METRICS,
+  CONTENT_TAB_TRAILING_ACTION_PX,
   contentTabListStyle,
   EditorSurfaceTab,
 } from "./EditorSurfaceTab.lynx";
@@ -171,6 +182,25 @@ export function OpenThreadTabStrip(props: {
     "background only";
     void router.navigate(threadId ? { to: "/$threadId", params: { threadId } } : { to: "/" });
   };
+  // Upstream's `onNewThreadFromHeader`: the shown thread's project, else the latest one used.
+  const startNewThread = () => {
+    "background only";
+    const state = useStore.getState();
+    if (!state.threadsHydrated) return;
+    const spaceId = useSpacesUiStore.getState().activeSpaceId;
+    const projects = state.projects.filter((project) => (project.spaceId ?? null) === spaceId);
+    const shownProjectId = activeThreadId
+      ? (state.sidebarThreadSummaryById[activeThreadId]?.projectId ?? null)
+      : null;
+    const target = resolveNewThreadTarget({
+      currentProjectId: resolveCurrentProjectTargetId(projects, shownProjectId),
+      latestUsableProjectId: resolveLatestProjectTargetIdWithFallback(
+        projects,
+        useLatestProjectStore.getState().latestProjectId,
+      ),
+    });
+    router.history.push(target ? `/new-thread/${encodeURIComponent(target.projectId)}` : "/");
+  };
   // The route's thread as of the latest render, for closes that finish after a navigation.
   const routeThreadIdRef = useRef(activeThreadId);
   routeThreadIdRef.current = activeThreadId;
@@ -216,7 +246,10 @@ export function OpenThreadTabStrip(props: {
     void getRectByRef(listRef, true)
       .then((rect) => {
         if (dragSessionRef.current?.key !== threadId) return;
-        dragGeometryRef.current = { listLeft: rect.left, listWidth: rect.width };
+        dragGeometryRef.current = {
+          listLeft: rect.left,
+          listWidth: rect.width - CONTENT_TAB_TRAILING_ACTION_PX,
+        };
       })
       .catch(() => {
         // Without the row's position there is no slot to drop on; the drag stays inert.
@@ -348,7 +381,7 @@ export function OpenThreadTabStrip(props: {
         <view
           ref={listRef}
           className="OpenThreadTabStripList"
-          style={contentTabListStyle(tabs.length)}
+          style={contentTabListStyle(tabs.length, CONTENT_TAB_TRAILING_ACTION_PX)}
         >
           {tabs.map((tab) => {
             const active = tab.threadId === activeThreadId;
@@ -384,6 +417,15 @@ export function OpenThreadTabStrip(props: {
               />
             );
           })}
+          <Button
+            className="OpenThreadTabStripNewThread"
+            size="xs"
+            variant="chrome"
+            aria-label={t("chat:newThreadInWorkspace")}
+            onClick={startNewThread}
+          >
+            <PlusIcon className="OpenThreadTabStripNewThreadIcon" size={14} />
+          </Button>
         </view>
       </scroll-view>
       {draggingThreadId ? (

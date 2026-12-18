@@ -5,15 +5,15 @@
   align-self: center;
 }
 
-/* Upstream's empty-landing controls: an unfilled row directly above the composer, full
-   composer width (`min-h-8 px-1.5 py-1 gap-x-1.5`), so the project / environment / branch
-   chips sit near the shell edges. */
+/* Upstream's empty-landing controls: the first row inside the composer tray, above the
+   surface (`min-h-7 px-1 pb-1 pt-0.5 gap-x-1.5`), so the project / environment / branch
+   chips sit near the tray edges. */
 .EmptyThreadContextTray.LandingComposerTray {
   width: 100%;
   max-width: none;
-  min-height: 36px;
+  min-height: 34px;
   margin: 0;
-  padding: 4px 6px;
+  padding: 2px 4px 4px;
   border-radius: 0;
   background-color: transparent;
 }

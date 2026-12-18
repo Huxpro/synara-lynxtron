@@ -88,9 +88,31 @@ describe("Lynx composer model picker", () => {
     webStorage.removeItem(STARRED_MODELS_STORAGE_KEY);
   });
 
+  it("shows one bar per reasoning level after the trigger, and a tap sets that level", () => {
+    const props = renderPicker();
+    const bars = all(".ComposerEffortBarsLynx .ComposerEffortBarLynx");
+    expect(bars.length).toBeGreaterThan(1);
+    const filled = bars.filter(
+      (bar) => !bar.getAttribute("class")?.includes("ComposerEffortBarLynx--unfilled"),
+    );
+    // "Low" is not the top level, so some bars stay unfilled.
+    expect(filled.length).toBeGreaterThan(0);
+    expect(filled.length).toBeLessThan(bars.length);
+    expect(elementTree.root?.querySelector(".ComposerModelTriggerChevronLynx")).toBeNull();
+
+    const levels = all(".ComposerEffortBarsLynx .ComposerEffortBarsLevelLynx");
+    fireEvent.tap(levels[levels.length - 1]!);
+    expect(props.onModelSelectionChange).toHaveBeenCalledTimes(1);
+    const next = (props.onModelSelectionChange as ReturnType<typeof rs.fn>).mock.calls[0]![0] as {
+      readonly options?: { readonly reasoningEffort?: string };
+    };
+    expect(next.options?.reasoningEffort).not.toBe("low");
+  });
+
   it("labels the trigger with the model and effort, then covers it while open", async () => {
     renderPicker();
-    expect(query(".ComposerModelTriggerLabelLynx").textContent).toBe("GPT-5.6 Luna");
+    // Upstream `composerModelDisplayName`: the trigger drops the provider's family prefix.
+    expect(query(".ComposerModelTriggerLabelLynx").textContent).toBe("5.6 Luna");
     expect(query(".ComposerModelTriggerMetaLynx").textContent).toBe("Low");
     expect(elementTree.root?.querySelector(".ComposerModelTriggerPlaceholderLynx")).toBeNull();
 

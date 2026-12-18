@@ -289,7 +289,7 @@ export function ThreadHeaderActions(props: {
                 className="ThreadHeaderTextAction"
                 disabled={!project || busy || !handoffAllowed || handoffTargets.length === 0}
                 size="xs"
-                variant="chrome-outline"
+                variant="chrome"
               />
             }
           >

@@ -48,7 +48,7 @@ export function SponsorLandingBanner() {
     <view className="SponsorLandingBanner">
       <view className={open.className} {...open.eventProps}>
         <view className="SponsorLandingBannerIcon">
-          <StarIcon color={semanticIconColor("accent")} size={20} />
+          <StarIcon color={semanticIconColor("primary")} size={20} />
         </view>
         <view className="SponsorLandingBannerCopy">
           <text className="SponsorLandingBannerTitle" text-maxline="1">

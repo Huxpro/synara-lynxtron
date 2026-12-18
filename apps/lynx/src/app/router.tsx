@@ -23,6 +23,7 @@ import {
 } from "@lynx-js/react";
 import type { InputRef } from "@lynx-js/lynx-ui";
 import { useQuery } from "@tanstack/react-query";
+import { gitStatusQueryOptions } from "@synara-web/lib/gitReactQuery";
 import type {
   GitReadWorkingTreeDiffResult,
   ProviderKind,
@@ -473,6 +474,10 @@ function ThreadsLandingPage(props: {
     : null;
   const environmentProject = selectedProject ?? landingBootstrap?.homeProject ?? null;
   const environmentVisible = environmentOpen && environmentProject !== null;
+  // Upstream's tray names the checkout's current branch until another one is picked.
+  const { data: selectedProjectGitStatus } = useQuery(
+    gitStatusQueryOptions(selectedProject?.workspaceRoot || null, selectedProject !== null),
+  );
   useEffect(() => {
     if (!envModeTouchedRef.current && landingBootstrap?.generalSettings.defaultThreadEnvMode) {
       setEnvMode(landingBootstrap.generalSettings.defaultThreadEnvMode);
@@ -565,6 +570,7 @@ function ThreadsLandingPage(props: {
                 onOpenProviderSettings={() => history.push("/settings/providers")}
                 containerKind={props.containerKind}
                 branch={branch}
+                currentBranch={selectedProjectGitStatus?.branch ?? null}
                 envMode={envMode}
                 initialModelProvider={initialModelProvider}
                 initialProjectId={selectedProjectId}
@@ -3470,6 +3476,7 @@ export function SliceRouter({
         <AppShellFrame key="product-route-shell" sidebar={sidebar}>
           <view className={`AppMain AppMain--sidebar-${panelOpen ? "open" : "closed"}`}>
             {page}
+            <view className="AppMainInsetFrame" user-interaction-enabled={false} />
           </view>
         </AppShellFrame>
       )}

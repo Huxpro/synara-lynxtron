@@ -1,5 +1,4 @@
-export const DEFAULT_CHAT_COMPOSER_PLACEHOLDER =
-  "Ask anything, @tag files/folders, or use / to show available commands";
+import { t } from "~/i18n";
 
 export type ChatComposerSessionPhase = "disconnected" | "connecting" | "running" | "ready";
 
@@ -17,11 +16,7 @@ export function resolveSessionPhase(status: string | null | undefined): ChatComp
   return "ready";
 }
 
-/**
- * The thread composer's placeholder, from the most specific pending interaction down to
- * the session phase: an approval, a pending question (free-form or with options), a plan
- * awaiting feedback, a subagent thread, a live turn, then a disconnected session.
- */
+/** The thread composer's placeholder, in upstream's order: the most specific pending interaction first. */
 export function resolveChatComposerPlaceholder(input: {
   readonly approvalPending: boolean;
   /** The active pending question, if any; `freeform` when it offers no options. */
@@ -30,19 +25,16 @@ export function resolveChatComposerPlaceholder(input: {
   readonly subagent: boolean;
   readonly phase: ChatComposerSessionPhase;
 }): string {
-  if (input.approvalPending) return "Resolve this approval request to continue";
+  if (input.approvalPending) return t("chat:placeholder_resolveApproval");
   if (input.pendingQuestion) {
     return input.pendingQuestion.freeform
-      ? "Type your answer to continue"
-      : "Type your own answer, or leave this blank to use the selected option";
+      ? t("chat:placeholder_typeAnswer")
+      : t("chat:orTypeYourOwnAnswer");
   }
-  if (input.planFollowUp) {
-    return "Add feedback to refine the plan, or leave this blank to implement it";
-  }
-  if (input.subagent) return "Message this subagent while it works";
-  if (input.phase === "running") return "Ask for follow-up changes";
-  if (input.phase === "disconnected") return "Ask for follow-up changes or attach images";
-  return DEFAULT_CHAT_COMPOSER_PLACEHOLDER;
+  if (input.planFollowUp) return t("chat:placeholder_refinePlan");
+  if (input.subagent) return t("chat:messageThisSubagent");
+  if (input.phase === "running") return t("chat:placeholder_followUp");
+  return t("chat:doAnythingInSynara");
 }
 
 const COMPOSER_EDITOR_HORIZONTAL_CHROME_PX = 68;
@@ -53,7 +45,7 @@ export function resolveEmptyComposerEditorMinHeightPx(input: {
   readonly chatFontSizePx: number;
   readonly placeholder?: string;
 }): number {
-  const placeholder = input.placeholder ?? DEFAULT_CHAT_COMPOSER_PLACEHOLDER;
+  const placeholder = input.placeholder ?? t("chat:doAnythingInSynara");
   const availableWidthPx =
     Number.isFinite(input.availableWidthPx) && (input.availableWidthPx ?? 0) > 0
       ? input.availableWidthPx!
