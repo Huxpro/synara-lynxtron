@@ -80,6 +80,7 @@ Stage 1 runs one upstream release at a time, not as one merge. A dry run against
 | v1.6.8 → v1.8.1 |     130 | 16 + lock | Upstream adds Synara Design (a canvas pane), HTML file previews and up to 20 attachments, and starts the route thread's stream together with the shell. Lynx's event router gets `document` and `navigator` ports, one module gets an `Intl` for the main thread, and the lease tests follow upstream's new timing     | certified launch; results below                                 |
 | v1.8.1 → v2.0.0 |      22 |         2 | Upstream retires Synara Beta, adds Mates (SynMate) and Inbox chat recaps, and removes every first-launch popup. Lynx drops its AppSnap welcome dialog, gets a port of the recaps store's one query, and lists Mates as not ported                                                                                      | certified launch; results below                                 |
 | v2.0.0 → v2.1.0 |     104 |  5 + lock | Upstream lets a mate change engine in place, consolidates thread persistence and composer logic, adds keyboard commands for the right dock, and hides the transcript scrollbar until used. Lynx reads the completion summary through upstream's new exported reader, which removes one fork edit from an upstream file | certified launch; results below                                 |
+| v2.1.0 → v2.2.0 |      26 |  3 + lock | Upstream adds Synara Artifacts (a dock pane and published pages, for Alto subscribers) and extends Mates. No Lynx source changed; the parallel-copy manifest records two new pane labels                                                                                                                               | certified launch; results below                                 |
 
 Result at v1.0.4 (Native, dark, 1280×820; the other three configurations not run):
 
@@ -337,6 +338,24 @@ What v2.1.0 changed for Lynx:
 - **Upstream's send-time handoff gate reads `providerSwitchBlocked`**, which differs from `handoffDisabled` only in a mate's chat. The Lynx copies are unchanged; the parallel-copy manifest tracks the new text.
 - **A completion candidate carries the reply's first line** (shown by a mate's notification). Lynx passes none.
 - **Not ported, visible on Electron only:** keyboard commands for the right dock and its terminal, the floating browser beside the composer, the auto-hiding transcript scrollbar, collapsing the right sidebar with its last tab.
+
+Result at v2.2.0 (Native, dark, 1280×820):
+
+| Check                                             | Result                                                                                                                                                                            |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Root `bun run typecheck`; lint; `i18n:check`      | pass; 0 errors; 0 errors                                                                                                                                                          |
+| Lynx rstest; Lynx script tests; harness tests     | 1819 pass, 0 fail; 224 pass; 153 pass                                                                                                                                             |
+| Contracts suite (33 files); server `http`         | 244 pass; pass                                                                                                                                                                    |
+| Server `localImageRoute`                          | 18 pass, 3 fail. Upstream's own v2.2.0 test file fails the same three in this worktree: they place fixtures "outside the allowed roots" under the checkout, which is under `/tmp` |
+| `compare:desktop` launch                          | certified on the first build                                                                                                                                                      |
+| Native error console; untranslated keys on Native | empty; none                                                                                                                                                                       |
+| J3 on Native; J4, J5, J6 on both                  | pass                                                                                                                                                                              |
+| J3 on Electron                                    | same Retry failure                                                                                                                                                                |
+| Cells; increments                                 | identical to v2.1.0 in every cell; 1/7                                                                                                                                            |
+| Bundle                                            | 9,127,009 bytes (+41,818)                                                                                                                                                         |
+| Not run                                           | J1, J2, J7; light theme and 1440×900; the browser pair; the full web and server suites; packaging; `migrations:check`                                                             |
+
+Not ported at v2.2.0, visible on Electron only: the Artifact dock pane and artifact publishing, "Mark all as read" in the Activity header, image previews below a mate's reply.
 
 Rules this produced:
 

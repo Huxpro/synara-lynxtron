@@ -146,6 +146,7 @@ const isStaleNativeSessionLoadError = (
 
 export interface ProviderServiceLiveOptions {
   readonly codexImportHome?: string;
+  readonly isMateCoordinator?: (threadId: ThreadId) => Effect.Effect<boolean, unknown>;
   readonly canonicalEventLogPath?: string;
   readonly canonicalEventLogger?: EventNdjsonLogger;
   readonly runtimeIdleStopMs?: number;
@@ -1112,6 +1113,20 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         ? options?.codexImportHome
         : undefined;
     };
+    const isMateCoordinator = (threadId: ThreadId, operation: string) =>
+      options?.isMateCoordinator
+        ? options
+            .isMateCoordinator(threadId)
+            .pipe(
+              Effect.mapError((cause) =>
+                toValidationError(
+                  operation,
+                  "Could not verify Mate conversation ownership.",
+                  cause,
+                ),
+              ),
+            )
+        : Effect.succeed(false);
     const ensureProviderEnabled = (provider: ProviderKind, operation: string) =>
       options?.providerIsEnabled
         ? options.providerIsEnabled(provider).pipe(
@@ -2671,6 +2686,17 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 : {}),
             });
             const codexImportHome = codexImportHomeForBinding(binding);
+            if (
+              binding.provider === "codex" &&
+              !codexImportHome &&
+              (yield* isMateCoordinator(threadId, input.operation))
+            ) {
+              // Only a full start can replay the transcript into a new private session.
+              return yield* toValidationError(
+                input.operation,
+                "Start the Mate chat before resuming it privately.",
+              );
+            }
             const currentContinuationIdentity =
               hasPersistedResumeCursor && binding.provider === resolved.instance.driver
                 ? yield* prepareContinuationIdentityForCompatibility({
@@ -3360,13 +3386,39 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 outcomeOptions?.startFreshForAccountHandoff === true &&
                 persistedBinding?.provider === resolved.instance.driver &&
                 persistedProviderInstanceId !== resolved.instance.instanceId;
-              const codexImportHome =
+              const boundPrivateHome =
                 resolved.instance.driver === "codex"
                   ? codexImportHomeForBinding(persistedBinding)
                   : undefined;
+              const startPrivateMate =
+                resolved.instance.driver === "codex" &&
+                !boundPrivateHome &&
+                (yield* isMateCoordinator(threadId, "ProviderService.startSession"));
+              const codexImportHome = startPrivateMate
+                ? options?.codexImportHome
+                : boundPrivateHome;
+              if (startPrivateMate && !codexImportHome) {
+                return yield* toValidationError(
+                  "ProviderService.startSession",
+                  "Private Codex storage is unavailable.",
+                );
+              }
+              const exactPersistedLaunchMatch =
+                persistedBinding !== undefined &&
+                persistedLaunchMatchesExactly({
+                  binding: persistedBinding,
+                  provider: resolved.instance.driver,
+                  providerInstanceId: resolved.instance.instanceId,
+                  providerOptions: resolved.providerOptions,
+                  credentialsFingerprintKey,
+                });
+              // A pre-isolation cursor points into the user's Codex history. Leave it intact
+              // and let the reactor seed a new private thread from Synara's transcript once.
+              const freshContinuation =
+                freshAccountHandoff || (startPrivateMate && exactPersistedLaunchMatch);
               const hasExplicitResumeCursor = input.resumeCursor !== undefined;
               const currentContinuationIdentity =
-                !freshAccountHandoff &&
+                !freshContinuation &&
                 ((hasExplicitResumeCursor && resolved.instance.driver === "codex") ||
                   persistedBinding?.provider === resolved.instance.driver)
                   ? yield* prepareContinuationIdentityForCompatibility({
@@ -3385,15 +3437,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               const bindingMatchesResolvedInstance =
                 persistedBinding?.provider === resolved.instance.driver &&
                 persistedProviderInstanceId === resolved.instance.instanceId;
-              const exactPersistedLaunchMatch =
-                persistedBinding !== undefined &&
-                persistedLaunchMatchesExactly({
-                  binding: persistedBinding,
-                  provider: resolved.instance.driver,
-                  providerInstanceId: resolved.instance.instanceId,
-                  providerOptions: resolved.providerOptions,
-                  credentialsFingerprintKey,
-                });
               const continuationCompatible =
                 persistedBinding !== undefined &&
                 persistedContinuationMatchesLaunch({
@@ -3425,7 +3468,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 persistedBinding !== undefined &&
                 !continuationResetRequested &&
                 !abandonsOtherProviderContinuation &&
-                !freshAccountHandoff &&
+                !freshContinuation &&
                 ((!hasAvailableResumeCursor && !exactPersistedLaunchMatch) ||
                   (hasAvailableResumeCursor && !continuationCompatible)) &&
                 (providerUsesProtectedNativeContinuation(persistedBinding.provider) ||
@@ -3444,7 +3487,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 );
               }
               const effectiveResumeCursor =
-                freshAccountHandoff || input.forkSourceResumeCursor !== undefined
+                freshContinuation || input.forkSourceResumeCursor !== undefined
                   ? undefined
                   : (input.resumeCursor ??
                     // A replacement retired for another account or endpoint must
@@ -3590,7 +3633,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   persistedPriorTranscriptBootstrapPending ||
                   staleSessionFallbackOccurred ||
                   abandonsOtherProviderContinuation ||
-                  freshAccountHandoff ||
+                  freshContinuation ||
                   ((nativeResumeAttempted ||
                     outcomeOptions?.registerPriorTranscriptBootstrapOnFreshStart === true) &&
                     !nativeResumeSucceeded);
@@ -3605,7 +3648,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   ...session,
                   providerInstanceId: resolved.instance.instanceId,
                   // An account can start before it has a cursor to persist.
-                  ...(freshAccountHandoff && session.resumeCursor === undefined
+                  ...(freshContinuation && session.resumeCursor === undefined
                     ? { resumeCursor: null }
                     : {}),
                 };
@@ -3974,6 +4017,14 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           return null;
         }
         const effectiveProviderOptions = resolvedSource.providerOptions;
+        // A native fork inherits the source store. Keep ordinary forks on the transcript path.
+        if (
+          sourceBinding.provider === "codex" &&
+          ((yield* isMateCoordinator(input.sourceThreadId, "ProviderService.forkThread")) ||
+            (yield* isMateCoordinator(input.threadId, "ProviderService.forkThread")))
+        ) {
+          return null;
+        }
         const codexImportHome = codexImportHomeForBinding(sourceBinding);
         const hasSourceResumeCursor = hasResumeCursor(sourceBinding.resumeCursor);
         const currentContinuationIdentity = hasSourceResumeCursor
