@@ -54,10 +54,10 @@ describe("app rail glyphs", () => {
   it("draws them from upstream's paths, not the Tabler stand-ins", () => {
     expect(railSource).not.toContain('"../../lib/icons.lynx"');
     expect(railSource).not.toContain("PullRequestCompareIcon");
-    // Home07Icon's roof, and the solid hub: upstream's own drawings and options.
+    // Home07Icon's roof, and the hub's stroke glyph (upstream v1.0.4 dropped its solid
+    // active twin): upstream's own drawings and options.
     expect(HUGEICON_SVG.HomeIcon).toContain('stroke-width="1.5"');
     expect(HUGEICON_SVG.HomeIcon).toContain('viewBox="0 0 24 24"');
-    expect(HUGEICON_SVG.HubActiveIcon).toContain('fill="currentColor"');
     expect(HUGEICON_SVG.HubIcon).toContain('fill="none"');
     expect(hugeiconSvg("HomeIcon", 2)).toContain('stroke-width="2"');
     expect(hugeiconSvg("HomeIcon", 2)).not.toContain('stroke-width="1.5"');

@@ -601,8 +601,7 @@ describe("Lynx WsTransport compat", () => {
     await rs.advanceTimersByTimeAsync(250);
     await flushHostWithFakeTimers();
     const [retried] = [...host.streams.values()];
-    // Rebuilt by upstream's buildThreadSubscribeInput: no cursor, the 100-message window.
-    expect(retried?.payload).toEqual({ threadId, messageWindow: { limit: 100 } });
+    expect(retried?.payload).toEqual({ threadId });
     expect(failures).toEqual([]);
   });
 
@@ -757,8 +756,7 @@ describe("Lynx WsTransport compat", () => {
     const reopened = [...host.streams.values()].find(
       (stream) => stream.tag === ORCHESTRATION_WS_METHODS.subscribeThread,
     );
-    // Rebuilt by upstream's buildThreadSubscribeInput: no cursor, the 100-message window.
-    expect(reopened?.payload).toEqual({ threadId, messageWindow: { limit: 100 } });
+    expect(reopened?.payload).toEqual({ threadId });
     expect(reopened?.streamId).not.toBe(threadStream!.streamId);
   });
 

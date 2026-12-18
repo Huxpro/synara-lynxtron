@@ -44,8 +44,9 @@ import "./transcript-row-cards.css";
 type TextStyle = Record<string, string>;
 
 /**
- * The running turn's header: the settled "Worked for 12s" line's twin, not
- * collapsible and counting up, over the same full-width divider.
+ * The running turn's header: the settled "Worked 12s" line's twin, not
+ * collapsible and counting up, over the same full-width divider. Wording as
+ * upstream's `TurnHeaderLine` (kind "live") since v1.0.2.
  */
 export function TranscriptWorkingHeader(props: { readonly startedAt: string }) {
   const [nowIso, setNowIso] = useState(() => new Date().toISOString());
@@ -57,7 +58,7 @@ export function TranscriptWorkingHeader(props: { readonly startedAt: string }) {
   return (
     <view className="TranscriptWorkingHeader">
       <text className="TranscriptWorkingHeaderLabel">
-        {`Working for ${formatClockElapsed(props.startedAt, nowIso) ?? "0s"}`}
+        {`Working ${formatClockElapsed(props.startedAt, nowIso) ?? "0s"}`}
       </text>
       <view className="TranscriptWorkingHeaderDivider" />
     </view>

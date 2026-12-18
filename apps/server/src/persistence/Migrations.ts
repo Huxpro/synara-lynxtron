@@ -16,6 +16,10 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { MigrationLineageError, MigrationSchemaTooNewError } from "./Errors.ts";
 
 // Import all migrations statically
+import {
+  FORK_RETIRED_MIGRATION_IDENTITIES,
+  repairRevertedOptionalMcpConcurrency,
+} from "./forkRevertedMigrations.ts";
 import Migration0001 from "./Migrations/001_OrchestrationEvents.ts";
 import Migration0002 from "./Migrations/002_OrchestrationCommandReceipts.ts";
 import Migration0003 from "./Migrations/003_CheckpointDiffBlobs.ts";
@@ -150,6 +154,7 @@ import Migration0131 from "./Migrations/131_ProjectSourceFolders.ts";
 import Migration0132 from "./Migrations/132_ExternalMcpTurnCapacityRecovery.ts";
 import Migration0133 from "./Migrations/133_ProjectionTurnsWorkspaceInitialization.ts";
 import Migration0134 from "./Migrations/134_ProjectionThreadsForkSourceMessage.ts";
+import Migration0135 from "./Migrations/135_ProjectionMessageTurnActivityIndex.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -300,6 +305,7 @@ export const migrationEntries = [
   [132, "ExternalMcpTurnCapacityRecovery", Migration0132],
   [133, "ProjectionTurnsWorkspaceInitialization", Migration0133],
   [134, "ProjectionThreadsForkSourceMessage", Migration0134],
+  [135, "ProjectionMessageTurnActivityIndex", Migration0135],
 ] as const;
 
 export const makeMigrationLoader = (throughId?: number) =>
@@ -430,12 +436,24 @@ export const planMigrationLineageAliasRepairs = (
       // a stale table degrades to the old behavior instead of corrupting one.
       canonicalMigrationNamesById.get(alias.currentId) === alias.historicalName,
   );
-  if (applicable.length === 0) {
+  // Fork: identities this fork's earlier builds recorded for a migration that
+  // upstream reverted (forkRevertedMigrations.ts). The row is removed, so the
+  // migration upstream registers at that ID today runs.
+  const retired = FORK_RETIRED_MIGRATION_IDENTITIES.filter(
+    (identity) =>
+      recordedNamesById.get(identity.id) === identity.name &&
+      canonicalMigrationNamesById.get(identity.id) !== identity.name,
+  );
+  if (applicable.length === 0 && retired.length === 0) {
     return [];
   }
 
   const repaired = new Map(recordedNamesById);
   const repairs: MigrationLineageAliasRepair[] = [];
+  for (const identity of retired) {
+    repaired.delete(identity.id);
+    repairs.push({ kind: "remove", migrationId: identity.id });
+  }
   for (const alias of applicable) {
     const canonicalName = canonicalMigrationNamesById.get(alias.historicalId);
     if (alias.historicalSlotRequiresRerun || canonicalName === undefined) {
@@ -612,6 +630,8 @@ export const runMigrations = ({ toMigrationInclusive }: RunMigrationsOptions = {
         : `Running migrations 1 through ${toMigrationInclusive}...`,
     );
     const executedMigrations = yield* run({ loader: makeMigrationLoader(toMigrationInclusive) });
+    // Fork: see forkRevertedMigrations.ts.
+    yield* repairRevertedOptionalMcpConcurrency;
     yield* Effect.log("Migrations ran successfully").pipe(
       Effect.annotateLogs({ migrations: executedMigrations.map(([id, name]) => `${id}_${name}`) }),
     );

@@ -33,11 +33,11 @@
       "symbols": [],
       "fragments": [
         "const latestTurnSettled = latestTurnSettledByProvider && !hasLiveTurnTail;",
-        "const phase = derivePhase(activeThread?.session ?? null); const isConnecting = phase === \"connecting\" || threadDetailSyncState === \"cached\";",
+        "const phase = derivePhase(activeThread?.session ?? null); const isConnecting = phase === \"connecting\";",
         "const hasLiveTurn = phase === \"running\";",
         "const activeTurnIdForTranscript = latestTurnSettled ? null : (activeThread?.session?.activeTurnId ?? activeLatestTurnId);",
         "const isWorking = hasLiveTurn || isSendBusy || isConnecting || isRevertingCheckpoint || isAwaitingTurnStart;",
-        "const activeTurnLayoutLive = threadDetailSyncState === \"cached\" ? !latestTurnSettled : isWorking || !latestTurnSettled;",
+        "const activeTurnLayoutLive = isWorking || !latestTurnSettled;",
         "const activeWorkStartedAt = hasLiveTurnTail ? (activeLatestTurn?.startedAt ?? null) : hasLiveTurn ? deriveActiveWorkStartedAt(activeLatestTurn, activeThread?.session ?? null, null) : null;",
         "const activeTurnInProgress = activeTurnLayoutLive || keepSettledActiveTurnLayout;",
         "const providerHandoffPendingForSend = activeThread !== undefined && boundProvider !== null && selectedProvider !== boundProvider;",

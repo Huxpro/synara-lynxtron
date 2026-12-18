@@ -42,8 +42,8 @@ node $C/compare.mjs "$OUT/out" main dark
 node $C/offsets.mjs "$OUT/out/main-web-dark.0.raw" "$OUT/out/main-lynx-dark.0.raw" "Heading level one" 30
 
 # expanded work log (scroll offsets differ: the Web list is virtualized)
-CLICK_TEXT="Worked for 13s" START_TOP=1900 bun run browser:run -- $C/capture.sh web  message-formats-main-v1 dark expanded 2
-CLICK_TEXT="Worked for 13s" START_TOP=2300 bun run browser:run -- $C/capture.sh lynx message-formats-main-v1 dark expanded 2
+CLICK_TEXT="Worked 13s" START_TOP=1900 bun run browser:run -- $C/capture.sh web  message-formats-main-v1 dark expanded 2
+CLICK_TEXT="Worked 13s" START_TOP=2300 bun run browser:run -- $C/capture.sh lynx message-formats-main-v1 dark expanded 2
 
 node scripts/message-formats-fixture.mjs --stop-live-turn ws://127.0.0.1:<serverPort>
 ```
@@ -106,7 +106,7 @@ node scripts/message-formats-desktop.mjs --thread failed --out "$OUT" --blocks -
   - Until 2026-10-10 that gesture also sent the list to its top in one scroll event (`scrollTop` 4928 → 4, `eventSource` 2), with real mouse input too. The engine reveals the moving end of a selection in the nearest scroll-view ancestor of the text (`TextView::BringIntoView` in `clay/ui/component/text/text_view.cc`) and uses a position measured inside the text element as an offset in that scroller's content; for a paragraph in a transcript row the scroller was the list and the offset a few pixels. Selectable markdown now sits in a scroll-view of its own that cannot scroll (`textSelectionScrollScope.logic.ts`), so the reveal ends there. Workflow J2 selects reply text by dragging and fails if the transcript moves.
   - A wheel or trackpad scroll has no press, so it never took this path.
   - Row estimates are about twice the real height for long markdown answers (1950 against 831 for the first answer; `scrollHeight` 6191 before the rows are measured, 3941 after). The list corrects its offset as each row is bound, so nothing jumps, but the scroll indicator's thumb grows while scrolling up.
-- `--click-text "Worked for 13s"` expands a work log first. It works on Native; the Electron click does not land yet, so the expanded state has no Native ↔ Electron numbers.
+- `--click-text "Worked 13s"` expands a work log first. It works on Native; the Electron click does not land yet, so the expanded state has no Native ↔ Electron numbers.
 
 Row heights at 1280×820, dark, default chat font size (Electron / Native before / Native after the fixes of this pass). Light gives the same heights on the main and failed threads.
 

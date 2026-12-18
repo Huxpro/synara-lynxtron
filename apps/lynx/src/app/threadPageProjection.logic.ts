@@ -111,13 +111,6 @@ export interface TranscriptTurnActivity {
  * Upstream also counts state of its own component as working (a send in
  * flight, a checkpoint revert) and holds the live layout for 180ms after a
  * settle; neither is store state, so neither is here.
- *
- * Since upstream v1.0.2 a thread restored from the thread-detail cache
- * (`threadDetailSyncById[id] === "cached"`) counts as connecting and keeps the
- * layout live only while its turn is unsettled. Lynx never restores from that
- * cache: only upstream's `wsTransport.ts` adopts the cache identity
- * (`adoptVerifiedThreadCacheIdentity`), and Lynx replaces that class. If the
- * Lynx transport starts adopting it, add the cached case here.
  */
 export function resolveTranscriptTurnActivity(
   thread: Pick<Thread, "latestTurn" | "session" | "messages" | "activities">,

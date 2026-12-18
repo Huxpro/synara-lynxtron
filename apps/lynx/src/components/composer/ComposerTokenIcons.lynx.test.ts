@@ -147,11 +147,12 @@ describe("Composer token icon fidelity", () => {
     );
     expect(source).toContain("usage={contextWindow}");
     expect(source).toContain("deriveCumulativeCostUsd(activities)");
-    // Upstream's gauge glyph: its own sector path and geometry, not a stroked arc.
-    expect(elements).toContain("contextWindowMeterSectorPath(");
-    expect(elements).toContain("CONTEXT_WINDOW_METER_GEOMETRY");
-    expect(elements).not.toContain('<path d=\"M 8 2 A');
-    expect(elements).not.toContain("stroke-dashoffset");
+    // Upstream's glyph since v1.0.4: a track ring and a dash-offset arc of the
+    // same radius, started at 12 o'clock. The sector gauge before it is gone.
+    expect(elements).not.toContain("contextWindowMeterSectorPath");
+    expect(elements).toContain("const radius = 6;");
+    expect(elements).toContain("stroke-dashoffset");
+    expect(elements).toContain('transform="rotate(-90 8 8)"');
     expect(elements).toContain("Automatically compacts its context when needed.");
     expect(elements).toContain("Model window:");
     expect(elements).toContain("Session cost:");

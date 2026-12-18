@@ -6,8 +6,6 @@ import { colorizeLynxSvg } from "../lib/themedSvg.lynx";
 import { useTheme } from "./useTheme.lynx";
 import { useLynxInteractiveState } from "./useLynxInteractiveState";
 import {
-  CONTEXT_WINDOW_METER_GEOMETRY,
-  contextWindowMeterSectorPath,
   formatContextWindowTokens,
   formatCostUsd,
   type ContextWindowMeterDisplay,
@@ -141,16 +139,14 @@ export function ComposerContextWindowMeterElement(props: {
   const initialOpenRef = useRef(props.initialOpen);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { resolvedTheme, semanticIconColor } = useTheme();
-  // Upstream's gauge: a filled sector over a faint disc inside a closed outline ring. Never
-  // an empty dial once anything is used: a sliver keeps "some" distinct from "none".
-  const percentage = props.display.normalizedPercentage;
-  const sectorPath = contextWindowMeterSectorPath(percentage > 0 ? Math.max(percentage, 4) : 0);
-  const { center, outlineRadius, pieRadius } = CONTEXT_WINDOW_METER_GEOMETRY;
+  // Upstream v1.0.4's glyph: a 2-unit track ring with the used share drawn over
+  // it as a round-capped arc from 12 o'clock (ContextWindowMeter.tsx).
+  const radius = 6;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = circumference - (props.display.normalizedPercentage / 100) * circumference;
   const dark = resolvedTheme === "dark";
   const mutedColor = semanticIconColor("secondary");
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="${center}" cy="${center}" r="${outlineRadius}" fill="none" stroke="${mutedColor}" stroke-opacity="${dark ? 0.55 : 0.45}" stroke-width="1.5"/><circle cx="${center}" cy="${center}" r="${pieRadius}" fill="${mutedColor}" fill-opacity="${dark ? 0.3 : 0.2}"/>${
-    sectorPath ? `<path d="${sectorPath}" fill="${semanticIconColor("primary")}"/>` : ""
-  }</svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="${radius}" fill="none" stroke="${mutedColor}" stroke-opacity="${dark ? 0.4 : 0.25}" stroke-width="2"/><circle cx="8" cy="8" r="${radius}" fill="none" stroke="${semanticIconColor("primary")}" stroke-width="2" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(3)}" stroke-dashoffset="${dashOffset.toFixed(3)}" transform="rotate(-90 8 8)"/></svg>`;
   const popoverRows = [
     { tone: "title" as const, text: "Context window" },
     ...(props.pendingWindowLabel

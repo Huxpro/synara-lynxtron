@@ -78,4 +78,4 @@ The table is in [`docs/lynxtron-runtime-compatibility.md`](../../docs/lynxtron-r
 - **Lynx for Web dialog enter.** A dialog holds `opacity: 0; scale(0.98)` for about 380 ms and then jumps to place, before and after the upgrade. Native was not measured. A menu opened inside that window is anchored 5 px off.
 - **J7 on Electron** fails at the Claude model row; **J1 Stop on Native** is the known #35.
 - **ReactLynx patch removal** needs the host-input probe run on unpatched 0.130.0.
-- `apps/lynx/scripts/capture.sh` still calls the removed skill CLI; nothing current uses it.
+- `apps/lynx/scripts/capture.sh` called the removed skill CLI and nothing current used it; deleted with the v1.0.4 merge (the plan log still names it, as history).

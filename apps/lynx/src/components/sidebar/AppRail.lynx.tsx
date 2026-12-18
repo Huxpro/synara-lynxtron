@@ -92,7 +92,7 @@ export const RAIL_HUGEICON_GLYPH_NAMES: Readonly<
   automations: { idle: "ClockIcon", active: "ClockIcon" },
   tasks: { idle: "TasksIcon", active: "TasksIcon" },
   spaces: { idle: "FoldersIcon", active: "FoldersIcon" },
-  studio: { idle: "HubIcon", active: "HubActiveIcon" },
+  studio: { idle: "HubIcon", active: "HubIcon" },
 };
 
 /**
