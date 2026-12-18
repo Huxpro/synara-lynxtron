@@ -6,7 +6,7 @@ on:
   pull_request:
   push:
     branches:
-      - huxcx/lynxtron-port-current-state
+      - main
   # Only for the `rerun` job at the bottom; the gates skip this event.
   workflow_run:
     workflows: [CI]
