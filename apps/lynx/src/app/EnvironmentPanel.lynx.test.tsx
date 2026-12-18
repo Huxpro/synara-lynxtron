@@ -16,8 +16,8 @@ describe("Lynx Environment panel", () => {
     expect(panelSource).toContain("<ChevronRightIcon");
     expect(panelSource).not.toContain("EnvironmentDisclosureChevron--open");
     expect(panelSource).not.toMatch(/<ChevronDownIcon[\s\S]{0,120}EnvironmentDisclosureChevron/);
-    expect(panelSource.match(/<EnvironmentDisclosureHeader/g)).toHaveLength(3);
-    expect(panelSource.match(/<EnvironmentDisclosureContent/g)).toHaveLength(3);
+    expect(panelSource.match(/<EnvironmentDisclosureHeader/g)).toHaveLength(4);
+    expect(panelSource.match(/<EnvironmentDisclosureContent/g)).toHaveLength(4);
   });
 
   it("routes actionable rows through the shared keyboard and focus interaction state", () => {
@@ -533,6 +533,7 @@ describe("Lynx Environment panel", () => {
     );
     expect(panelSource).toContain("readSettingsGeneralProjection(");
     for (const key of [
+      "showEnvironmentActions",
       "showEnvironmentUsage",
       "showEnvironmentRepository",
       "showEnvironmentPullRequest",

@@ -6,30 +6,17 @@ import {
   serverConfigQueryOptions,
   serverSettingsQueryOptions,
 } from "@synara-web/lib/serverReactQuery";
-import type { KeybindingRule, ModelSelection, ProjectScript } from "@synara/contracts";
+import type { ModelSelection, ProjectScript } from "@synara/contracts";
 import type { ThreadHandoffTarget } from "@synara-web/lib/threadHandoff";
 import type { ThreadHeaderActionState } from "../logic/threadHeaderActions";
-import {
-  addProjectAction,
-  deleteProjectAction,
-  updateProjectAction,
-} from "../logic/projectActionScripts";
-import {
-  decodeProjectScriptKeybindingRule,
-  keybindingValueForCommand,
-} from "@synara-web/lib/projectScriptKeybindings";
 import { newCommandId } from "@synara-web/lib/utils";
 import { t } from "~/i18n";
-import { projectScriptRuntimeEnv } from "@synara/shared/projectScripts";
-import { commandForProjectScript, nextProjectScriptId } from "@synara-web/projectScripts";
-import { DEFAULT_THREAD_TERMINAL_ID } from "@synara-web/types";
 import handoffSvg from "@synara-central-icons/arrow-left-right.svg?raw";
 
 import { ensureNativeApi } from "~/nativeApi";
 import { PlusIcon, SettingsIcon } from "../lib/icons.lynx";
 import { colorizeLynxSvg } from "../lib/themedSvg.lynx";
 import { useTheme } from "../adapters/useTheme.lynx";
-import { platformTerminal } from "../platform/terminal";
 import { Button } from "../components/ui/button";
 import {
   Menu,
@@ -46,7 +33,7 @@ import { OpenAIProviderIcon } from "../components/OpenAIProviderIcon.lynx";
 import type { ThreadHeaderSummary } from "./queries";
 import { withLeasedThreadDetail } from "./threadDetailLease.lynx";
 import { resolveNativeThreadHandoffTargets } from "./threadHandoff.lynx";
-import { ProjectActionEditor, type ProjectActionEditorValue } from "./ProjectActionEditor.lynx";
+import { useProjectActions } from "./useProjectActions.lynx";
 
 import "./thread-header-actions.css";
 
@@ -76,22 +63,6 @@ export function ProjectActionAddButton(props: {
   );
 }
 
-/**
- * Drops every binding of one project-script command. Upstream's `reset` edit
- * restores the shipped bindings, which for a project-script command (none
- * shipped) leaves it unassigned.
- */
-function resetProjectScriptKeybinding(scriptId: string) {
-  "background only";
-  return ensureNativeApi().server.editKeybindings({
-    edits: [{ type: "reset", command: commandForProjectScript(scriptId) }],
-  });
-}
-
-function commandId(prefix: string): never {
-  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}` as never;
-}
-
 export function ThreadHeaderActions(props: {
   readonly actionState: Pick<ThreadHeaderActionState, "showHandoff" | "showProjectActions">;
   readonly onNavigateToThread: (threadId: string) => void;
@@ -102,14 +73,16 @@ export function ThreadHeaderActions(props: {
   readonly compact: boolean;
 }) {
   const { semanticIconColor } = useTheme();
-  const [actionDialogOpen, setActionDialogOpen] = useState(false);
-  const [editingScript, setEditingScript] = useState<ProjectScript | null>(null);
-  const [editingKeybinding, setEditingKeybinding] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useProjectAgentSummaries();
   const thread = props.thread;
   const project = props.project;
+  const projectActions = useProjectActions({
+    project,
+    thread,
+    onOpenTerminal: props.onOpenTerminal,
+  });
   // Upstream's config and settings queries; session sync invalidates both, so
   // the hand-off targets follow a provider being enabled, disabled or going down.
   const serverConfig = useQuery(serverConfigQueryOptions());
@@ -161,121 +134,10 @@ export function ThreadHeaderActions(props: {
     }
   }
 
-  async function runScript(script: ProjectScript) {
-    "background only";
-    if (!thread || !project || busy) return;
-    setBusy(true);
-    setError(null);
-    props.onOpenTerminal();
-    try {
-      await platformTerminal.open({
-        threadId: thread.id as never,
-        terminalId: DEFAULT_THREAD_TERMINAL_ID,
-        cwd: thread.worktreePath ?? project.cwd,
-        env: projectScriptRuntimeEnv({
-          project,
-          worktreePath: thread.worktreePath,
-        }),
-        cols: 120,
-        rows: 30,
-      });
-      await platformTerminal.write({
-        threadId: thread.id as never,
-        terminalId: DEFAULT_THREAD_TERMINAL_ID,
-        data: `${script.command}\r`,
-      });
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : `Failed to run ${script.name}.`);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function openActionEditor() {
-    setError(null);
-    setEditingScript(null);
-    setEditingKeybinding(null);
-    setActionDialogOpen(true);
-  }
-
-  async function openEditActionEditor(script: ProjectScript) {
-    "background only";
-    setError(null);
-    setEditingScript(script);
-    setEditingKeybinding(null);
-    setActionDialogOpen(true);
-    const config = await ensureNativeApi()
-      .server.getConfig()
-      .catch(() => null);
-    setEditingKeybinding(
-      config
-        ? keybindingValueForCommand(config.keybindings, commandForProjectScript(script.id))
-        : null,
-    );
-  }
-
-  async function saveAction(value: ProjectActionEditorValue) {
-    "background only";
-    if (!project || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const scriptId =
-        editingScript?.id ??
-        nextProjectScriptId(
-          value.name,
-          project.scripts.map((script) => script.id),
-        );
-      const scripts = editingScript
-        ? updateProjectAction(project.scripts, scriptId, value)
-        : addProjectAction(project.scripts, scriptId, value);
-      await ensureNativeApi().orchestration.dispatchCommand({
-        type: "project.meta.update",
-        commandId: commandId("lynx-project-action"),
-        projectId: project.id as never,
-        scripts,
-      });
-      const keybindingRule = decodeProjectScriptKeybindingRule({
-        keybinding: value.keybinding,
-        command: commandForProjectScript(scriptId),
-      });
-      if (keybindingRule) {
-        await ensureNativeApi().server.upsertKeybinding({
-          rule: keybindingRule as KeybindingRule,
-        });
-      } else {
-        await resetProjectScriptKeybinding(scriptId);
-      }
-      setActionDialogOpen(false);
-      setEditingScript(null);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not add project action.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function deleteAction() {
-    "background only";
-    if (!project || !editingScript || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await ensureNativeApi().orchestration.dispatchCommand({
-        type: "project.meta.update",
-        commandId: commandId("lynx-project-action-delete"),
-        projectId: project.id as never,
-        scripts: deleteProjectAction(project.scripts, editingScript.id),
-      });
-      await resetProjectScriptKeybinding(editingScript.id);
-      setActionDialogOpen(false);
-      setEditingScript(null);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not delete project action.");
-    } finally {
-      setBusy(false);
-    }
-  }
+  // Upstream's rule: the header offers actions only once the project has some;
+  // adding the first one lives in the Environment panel's Actions section.
+  const showProjectActionMenu =
+    props.actionState.showProjectActions && (project?.scripts.length ?? 0) > 0;
 
   return (
     <>
@@ -332,15 +194,15 @@ export function ThreadHeaderActions(props: {
           </MenuPopup>
         </Menu>
       ) : null}
-      {props.actionState.showProjectActions && (project?.scripts.length ?? 0) > 0 ? (
+      {showProjectActionMenu ? (
         <Menu>
           <MenuTrigger
             ariaLabel="Add action"
-            disabled={!project || busy}
+            disabled={!project || projectActions.busy}
             render={
               <Button
                 className="ThreadHeaderTextAction"
-                disabled={!project || busy}
+                disabled={!project || projectActions.busy}
                 size="xs"
                 variant="chrome-outline"
               />
@@ -352,7 +214,7 @@ export function ThreadHeaderActions(props: {
             {project?.scripts.map((script) => (
               <MenuItem
                 key={script.id}
-                onClick={() => void runScript(script)}
+                onClick={() => projectActions.run(script)}
                 trailing={
                   <Button
                     size="icon-xs"
@@ -361,7 +223,7 @@ export function ThreadHeaderActions(props: {
                     onClick={(event) => {
                       event.preventDefault();
                       event.stopPropagation();
-                      void openEditActionEditor(script);
+                      projectActions.openEdit(script);
                     }}
                   >
                     <SettingsIcon size={14} color="var(--color-icon-secondary)" />
@@ -371,47 +233,19 @@ export function ThreadHeaderActions(props: {
                 <text>{script.name}</text>
               </MenuItem>
             ))}
-            <MenuItem onClick={openActionEditor}>
+            <MenuItem onClick={projectActions.openAdd}>
               <PlusIcon size={14} color="var(--color-icon-secondary)" />
               <text>Add action</text>
             </MenuItem>
           </MenuPopup>
         </Menu>
-      ) : props.actionState.showProjectActions ? (
-        <ProjectActionAddButton
-          compact={props.compact}
-          disabled={!project || busy}
-          onActivate={openActionEditor}
-        />
       ) : null}
-      {props.actionState.showHandoff || props.actionState.showProjectActions ? (
+      {props.actionState.showHandoff || showProjectActionMenu ? (
         <view className="ThreadHeaderActionDivider" />
       ) : null}
-      <ProjectActionEditor
-        key={`${editingScript?.id ?? "new"}-${actionDialogOpen ? "open" : "closed"}-${editingKeybinding ?? ""}`}
-        busy={busy}
-        error={error}
-        initialValue={
-          editingScript
-            ? {
-                command: editingScript.command,
-                icon: editingScript.icon,
-                keybinding: editingKeybinding,
-                name: editingScript.name,
-                runOnWorktreeCreate: editingScript.runOnWorktreeCreate,
-              }
-            : undefined
-        }
-        open={actionDialogOpen}
-        onOpenChange={(open) => {
-          setActionDialogOpen(open);
-          if (!open) setEditingScript(null);
-        }}
-        onDelete={editingScript ? deleteAction : undefined}
-        onSave={saveAction}
-      />
-      {error && !actionDialogOpen ? (
-        <text className="ThreadHeaderActionInlineError">{error}</text>
+      {projectActions.editor}
+      {(error ?? projectActions.error) ? (
+        <text className="ThreadHeaderActionInlineError">{error ?? projectActions.error}</text>
       ) : null}
     </>
   );

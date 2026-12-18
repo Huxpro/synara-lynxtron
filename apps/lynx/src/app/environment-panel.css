@@ -1121,3 +1121,44 @@
 .SliceRoot--viewport-compact .EnvironmentSurface {
   width: min(288px, calc(100vw - 24px));
 }
+
+.EnvironmentActions {
+  display: flex;
+  flex-direction: column;
+}
+
+.EnvironmentActionsToolbar {
+  display: flex;
+  padding-right: 8px;
+  justify-content: flex-end;
+}
+
+.EnvironmentActionsEmpty {
+  padding: 0 8px 4px;
+  color: var(--muted-foreground);
+  font-size: var(--app-font-size-ui-sm, 12px);
+  line-height: 1.375;
+}
+
+.EnvironmentActionRow {
+  display: flex;
+  padding-right: 8px;
+  align-items: center;
+}
+
+.EnvironmentActionRun {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  border-radius: 10px;
+}
+
+.EnvironmentActionRun.ui-hover,
+.EnvironmentActionRun.ui-focus,
+.EnvironmentActionRun.ui-pressed {
+  background-color: var(--color-background-elevated-secondary);
+}
+
+.EnvironmentActionButton {
+  flex-shrink: 0;
+}

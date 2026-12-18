@@ -13,6 +13,7 @@ export type SettingsGeneralValues = {
   readonly showChatsSection: boolean;
   readonly showStudioSection: boolean;
   readonly environmentPanelDefaultOpen: boolean;
+  readonly showEnvironmentActions: boolean;
   readonly showEnvironmentUsage: boolean;
   readonly showEnvironmentRepository: boolean;
   readonly showEnvironmentPullRequest: boolean;
@@ -184,6 +185,15 @@ export const SETTINGS_GENERAL_SECTIONS: readonly SettingsGeneralSectionDefinitio
           "Show the Editor section (in-app editor view and Open in editor picker) in the chat Environment panel.",
         ariaLabel: "Show the Editor section in the Environment panel",
         resetLabel: "editor section",
+      },
+      {
+        kind: "boolean",
+        key: "showEnvironmentActions",
+        title: "Actions",
+        description:
+          "Show the Actions section in the chat Environment panel. The project's actions run from the top bar; this section is where they are added, edited, and deleted.",
+        ariaLabel: "Show the Actions section in the Environment panel",
+        resetLabel: "actions section",
       },
       {
         kind: "boolean",

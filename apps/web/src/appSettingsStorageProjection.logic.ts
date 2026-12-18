@@ -62,6 +62,7 @@ export const DEFAULT_SETTINGS_GENERAL_VALUES: SettingsGeneralValues = {
   showChatsSection: true,
   showStudioSection: true,
   environmentPanelDefaultOpen: false,
+  showEnvironmentActions: true,
   showEnvironmentUsage: true,
   showEnvironmentRepository: true,
   showEnvironmentPullRequest: true,
@@ -150,6 +151,11 @@ export function readSettingsGeneralProjection(
       record,
       "environmentPanelDefaultOpen",
       DEFAULT_SETTINGS_GENERAL_VALUES.environmentPanelDefaultOpen,
+    ),
+    showEnvironmentActions: booleanValue(
+      record,
+      "showEnvironmentActions",
+      DEFAULT_SETTINGS_GENERAL_VALUES.showEnvironmentActions,
     ),
     showEnvironmentUsage: booleanValue(
       record,

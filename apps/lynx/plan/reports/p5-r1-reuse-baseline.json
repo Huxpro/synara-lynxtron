@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-18T09:11:44.069Z",
+  "generatedAt": "2026-12-18T12:12:48.209Z",
   "config": "plan/reuse-audit.config.json",
   "metric": {
     "scope": "apps/web/src TS/TSX reachable from configured route/shell entries",
@@ -12,7 +12,7 @@
   "screenSet": ["threads", "thread", "settings", "projects", "kanban", "pull-requests"],
   "lynxGraph": {
     "entries": ["src/app/index.tsx"],
-    "modules": 1069,
+    "modules": 1070,
     "externalImports": [
       "@base-ui/react/autocomplete",
       "@base-ui/react/checkbox",
@@ -315,7 +315,7 @@
       "synaraClientImporters": 0,
       "useQueryCallSites": 13,
       "refetchIntervalSites": 1,
-      "routerTsxLines": 3513
+      "routerTsxLines": 3530
     }
   },
   "screens": [
@@ -332,7 +332,7 @@
       "lynxConceptualEntries": ["src/app/router.tsx", "src/components/sidebar/Sidebar.lynx.tsx"],
       "graph": {
         "modules": 1279,
-        "loc": 283919,
+        "loc": 283935,
         "externalImports": [
           "@base-ui/react/alert-dialog",
           "@base-ui/react/autocomplete",
@@ -631,7 +631,7 @@
       "targetClassification": {
         "SHARED": {
           "modules": 1205,
-          "loc": 268901
+          "loc": 268917
         },
         "PATCHED": {
           "modules": 1,
@@ -648,11 +648,11 @@
       },
       "eligible": {
         "modules": 1257,
-        "loc": 278149
+        "loc": 278165
       },
       "currentReuse": {
         "modules": 437,
-        "loc": 108075,
+        "loc": 108091,
         "modulePercent": 34.77,
         "locPercent": 38.86,
         "gatePercent": 34.77
@@ -725,7 +725,7 @@
         },
         {
           "path": "apps/web/src/appSettingsStorageProjection.logic.ts",
-          "loc": 399,
+          "loc": 405,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -9465,7 +9465,7 @@
         },
         {
           "path": "apps/web/src/components/settings/SettingsGeneralComposition.logic.ts",
-          "loc": 225,
+          "loc": 235,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -17841,7 +17841,7 @@
       "lynxConceptualEntries": ["src/components/sidebar/Sidebar.lynx.tsx"],
       "graph": {
         "modules": 626,
-        "loc": 154396,
+        "loc": 154412,
         "externalImports": [
           "@base-ui/react/alert-dialog",
           "@base-ui/react/autocomplete",
@@ -18007,7 +18007,7 @@
       "targetClassification": {
         "SHARED": {
           "modules": 571,
-          "loc": 143439
+          "loc": 143455
         },
         "PATCHED": {
           "modules": 1,
@@ -18024,11 +18024,11 @@
       },
       "eligible": {
         "modules": 617,
-        "loc": 152060
+        "loc": 152076
       },
       "currentReuse": {
         "modules": 364,
-        "loc": 94409,
+        "loc": 94425,
         "modulePercent": 59,
         "locPercent": 62.09,
         "gatePercent": 59
@@ -18101,7 +18101,7 @@
         },
         {
           "path": "apps/web/src/appSettingsStorageProjection.logic.ts",
-          "loc": 399,
+          "loc": 405,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -20246,7 +20246,7 @@
         },
         {
           "path": "apps/web/src/components/settings/SettingsGeneralComposition.logic.ts",
-          "loc": 225,
+          "loc": 235,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -25638,7 +25638,7 @@
       "lynxConceptualEntries": ["src/app/Transcript.tsx", "src/components/composer/Composer.tsx"],
       "graph": {
         "modules": 1440,
-        "loc": 325855,
+        "loc": 325871,
         "externalImports": [
           "@base-ui/react/alert-dialog",
           "@base-ui/react/autocomplete",
@@ -25947,7 +25947,7 @@
       "targetClassification": {
         "SHARED": {
           "modules": 1361,
-          "loc": 307785
+          "loc": 307801
         },
         "PATCHED": {
           "modules": 1,
@@ -25964,11 +25964,11 @@
       },
       "eligible": {
         "modules": 1416,
-        "loc": 317457
+        "loc": 317473
       },
       "currentReuse": {
         "modules": 448,
-        "loc": 109381,
+        "loc": 109397,
         "modulePercent": 31.64,
         "locPercent": 34.46,
         "gatePercent": 31.64
@@ -26041,7 +26041,7 @@
         },
         {
           "path": "apps/web/src/appSettingsStorageProjection.logic.ts",
-          "loc": 399,
+          "loc": 405,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -37208,7 +37208,7 @@
         },
         {
           "path": "apps/web/src/components/settings/SettingsGeneralComposition.logic.ts",
-          "loc": 225,
+          "loc": 235,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -45848,7 +45848,7 @@
       "lynxConceptualEntries": ["src/app/SettingsPage.tsx"],
       "graph": {
         "modules": 1389,
-        "loc": 308218,
+        "loc": 308234,
         "externalImports": [
           "@base-ui/react/alert-dialog",
           "@base-ui/react/autocomplete",
@@ -46157,7 +46157,7 @@
       "targetClassification": {
         "SHARED": {
           "modules": 1314,
-          "loc": 293169
+          "loc": 293185
         },
         "PATCHED": {
           "modules": 1,
@@ -46174,11 +46174,11 @@
       },
       "eligible": {
         "modules": 1367,
-        "loc": 302448
+        "loc": 302464
       },
       "currentReuse": {
         "modules": 440,
-        "loc": 108669,
+        "loc": 108685,
         "modulePercent": 32.19,
         "locPercent": 35.93,
         "gatePercent": 32.19
@@ -46251,7 +46251,7 @@
         },
         {
           "path": "apps/web/src/appSettingsStorageProjection.logic.ts",
-          "loc": 399,
+          "loc": 405,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -56421,7 +56421,7 @@
         },
         {
           "path": "apps/web/src/components/settings/SettingsGeneralComposition.logic.ts",
-          "loc": 225,
+          "loc": 235,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -65244,7 +65244,7 @@
       "lynxConceptualEntries": ["src/app/FeatureListsPage.tsx"],
       "graph": {
         "modules": 1308,
-        "loc": 289234,
+        "loc": 289250,
         "externalImports": [
           "@base-ui/react/alert-dialog",
           "@base-ui/react/autocomplete",
@@ -65544,7 +65544,7 @@
       "targetClassification": {
         "SHARED": {
           "modules": 1234,
-          "loc": 274216
+          "loc": 274232
         },
         "PATCHED": {
           "modules": 1,
@@ -65561,11 +65561,11 @@
       },
       "eligible": {
         "modules": 1286,
-        "loc": 283464
+        "loc": 283480
       },
       "currentReuse": {
         "modules": 439,
-        "loc": 108964,
+        "loc": 108980,
         "modulePercent": 34.14,
         "locPercent": 38.44,
         "gatePercent": 34.14
@@ -65638,7 +65638,7 @@
         },
         {
           "path": "apps/web/src/appSettingsStorageProjection.logic.ts",
-          "loc": 399,
+          "loc": 405,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -74769,7 +74769,7 @@
         },
         {
           "path": "apps/web/src/components/settings/SettingsGeneralComposition.logic.ts",
-          "loc": 225,
+          "loc": 235,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -83251,7 +83251,7 @@
       "lynxConceptualEntries": ["src/app/FeatureListsPage.tsx"],
       "graph": {
         "modules": 1308,
-        "loc": 289235,
+        "loc": 289251,
         "externalImports": [
           "@base-ui/react/alert-dialog",
           "@base-ui/react/autocomplete",
@@ -83551,7 +83551,7 @@
       "targetClassification": {
         "SHARED": {
           "modules": 1234,
-          "loc": 274217
+          "loc": 274233
         },
         "PATCHED": {
           "modules": 1,
@@ -83568,11 +83568,11 @@
       },
       "eligible": {
         "modules": 1286,
-        "loc": 283465
+        "loc": 283481
       },
       "currentReuse": {
         "modules": 439,
-        "loc": 108964,
+        "loc": 108980,
         "modulePercent": 34.14,
         "locPercent": 38.44,
         "gatePercent": 34.14
@@ -83645,7 +83645,7 @@
         },
         {
           "path": "apps/web/src/appSettingsStorageProjection.logic.ts",
-          "loc": 399,
+          "loc": 405,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -92776,7 +92776,7 @@
         },
         {
           "path": "apps/web/src/components/settings/SettingsGeneralComposition.logic.ts",
-          "loc": 225,
+          "loc": 235,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -101258,7 +101258,7 @@
       "lynxConceptualEntries": ["src/app/FeatureListsPage.tsx"],
       "graph": {
         "modules": 1358,
-        "loc": 302099,
+        "loc": 302115,
         "externalImports": [
           "@base-ui/react/alert-dialog",
           "@base-ui/react/autocomplete",
@@ -101562,7 +101562,7 @@
       "targetClassification": {
         "SHARED": {
           "modules": 1280,
-          "loc": 284327
+          "loc": 284343
         },
         "PATCHED": {
           "modules": 1,
@@ -101579,11 +101579,11 @@
       },
       "eligible": {
         "modules": 1334,
-        "loc": 293701
+        "loc": 293717
       },
       "currentReuse": {
         "modules": 449,
-        "loc": 109834,
+        "loc": 109850,
         "modulePercent": 33.66,
         "locPercent": 37.4,
         "gatePercent": 33.66
@@ -101656,7 +101656,7 @@
         },
         {
           "path": "apps/web/src/appSettingsStorageProjection.logic.ts",
-          "loc": 399,
+          "loc": 405,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",
@@ -111592,7 +111592,7 @@
         },
         {
           "path": "apps/web/src/components/settings/SettingsGeneralComposition.logic.ts",
-          "loc": 225,
+          "loc": 235,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
           "currentReuse": "SHARED",

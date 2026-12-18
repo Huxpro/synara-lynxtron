@@ -61,21 +61,32 @@ describe("Lynx Editor view", () => {
     expect(routerSource).toContain("subscribeOpenThreadPathInTerminal(");
     expect(routerSource).toContain("consumeOpenThreadPathInTerminal(threadId)");
     expect(routerSource).toContain('data: "cd " + quotePosixShellArgument(intent.cwd) + "\\r"');
-    expect(actionsSource).toContain('type: "project.meta.update"');
-    expect(actionsSource).toContain("<ProjectActionEditor");
-    expect(actionsSource).toContain("addProjectAction(project.scripts");
-    expect(actionsSource).toContain("updateProjectAction(project.scripts");
-    expect(actionsSource).toContain("deleteProjectAction(project.scripts");
-    expect(actionsSource).toContain("await ensureNativeApi().server.upsertKeybinding({");
-    expect(actionsSource).toContain("rule: keybindingRule as KeybindingRule,");
-    expect(actionsSource).toContain("await resetProjectScriptKeybinding(");
-    expect(actionsSource).toContain('edits: [{ type: "reset", command: commandForProjectScript(');
+    // Adding, editing, deleting and running project actions is one hook shared by the
+    // header menu and the Environment panel's Actions section.
+    const projectActionsSource = source("./useProjectActions.lynx.tsx");
+    expect(actionsSource).toContain("useProjectActions({");
+    expect(environmentSource).toContain("useProjectActions({");
+    expect(projectActionsSource).toContain('type: "project.meta.update"');
+    expect(projectActionsSource).toContain("<ProjectActionEditor");
+    expect(projectActionsSource).toContain("addProjectAction(project.scripts");
+    expect(projectActionsSource).toContain("updateProjectAction(project.scripts");
+    expect(projectActionsSource).toContain("deleteProjectAction(project.scripts");
+    expect(projectActionsSource).toContain("await ensureNativeApi().server.upsertKeybinding({");
+    expect(projectActionsSource).toContain("rule: keybindingRule as KeybindingRule,");
+    expect(projectActionsSource).toContain("await resetProjectScriptKeybinding(");
+    expect(projectActionsSource).toContain(
+      'edits: [{ type: "reset", command: commandForProjectScript(',
+    );
     expect(actionsSource).toContain("aria-label={`Edit ${script.name}`}");
+    // Upstream's rule: the header offers actions only once the project has some; the first
+    // one is added from the Environment panel.
     expect(actionsSource).toContain(
       "props.actionState.showProjectActions && (project?.scripts.length ?? 0) > 0",
     );
-    expect(actionsSource).toContain(") : props.actionState.showProjectActions ? (");
-    expect(actionsSource).toContain("onClick={openActionEditor}");
+    expect(actionsSource).not.toContain(") : props.actionState.showProjectActions ? (");
+    expect(actionsSource).toContain("onClick={projectActions.openAdd}");
+    expect(environmentSource).toContain('aria-label={t("workspace:scripts_addActionTitle")}');
+    expect(environmentSource).toContain('{t("workspace:noProjectActions")}');
     expect(environmentSource).toContain("Toggle environment panel");
   });
 

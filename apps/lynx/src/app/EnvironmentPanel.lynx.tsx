@@ -78,7 +78,9 @@ import {
   CopyIcon,
   DeviceLaptopIcon,
   GitBranchIcon,
+  PlusIcon,
   RefreshCwIcon,
+  SettingsIcon,
 } from "../lib/icons.lynx";
 import { colorizeLynxSvg } from "../lib/themedSvg.lynx";
 import { useTheme } from "../adapters/useTheme.lynx";
@@ -145,6 +147,15 @@ import {
   type ThreadRecapSummary,
 } from "./queries";
 import type { EnvironmentBootstrapData } from "./environmentBootstrap.lynx";
+
+import { ScriptIcon } from "./ProjectActionEditor.lynx";
+import {
+  useProjectActions,
+  type ProjectActionsProject,
+  type ProjectActionsThread,
+} from "./useProjectActions.lynx";
+
+import { t } from "~/i18n";
 
 import "./environment-panel.css";
 
@@ -281,6 +292,79 @@ function EnvironmentInteractiveRow(props: {
 
 function EnvironmentSectionLabel({ children }: { readonly children: string }) {
   return <text className="EnvironmentSectionLabel">{children}</text>;
+}
+
+function EnvironmentActions(props: {
+  readonly project: ProjectActionsProject;
+  readonly thread: ProjectActionsThread | null;
+  readonly onOpenTerminal: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const actions = useProjectActions({
+    project: props.project,
+    thread: props.thread,
+    onOpenTerminal: props.onOpenTerminal,
+  });
+  const scripts = props.project.scripts;
+  return (
+    <view className="EnvironmentSection">
+      <EnvironmentDisclosureHeader
+        label={t("workspace:actions")}
+        open={open}
+        onOpenChange={setOpen}
+      />
+      <EnvironmentDisclosureContent className="EnvironmentActions" open={open}>
+        <view className="EnvironmentActionsToolbar">
+          <Button
+            className="EnvironmentActionButton"
+            size="icon-xs"
+            variant="ghost"
+            aria-label={t("workspace:scripts_addActionTitle")}
+            disabled={actions.busy}
+            onClick={actions.openAdd}
+          >
+            <PlusIcon size={14} color="var(--color-icon-secondary)" />
+          </Button>
+        </view>
+        {scripts.length === 0 ? (
+          <text className="EnvironmentActionsEmpty">{t("workspace:noProjectActions")}</text>
+        ) : (
+          scripts.map((script) => (
+            <view className="EnvironmentActionRow" key={script.id}>
+              <EnvironmentInteractiveRow
+                accessibleLabel={t("workspace:run", { value0: script.name })}
+                baseClassName="EnvironmentActionRun"
+                disabled={actions.busy || !props.thread}
+                onActivate={() => actions.run(script)}
+              >
+                <EnvironmentRow
+                  icon={<ScriptIcon icon={script.icon} role="option" />}
+                  label={script.name}
+                  trailing={script.runOnWorktreeCreate ? t("workspace:projectActionSetup") : null}
+                />
+              </EnvironmentInteractiveRow>
+              <Button
+                className="EnvironmentActionButton"
+                size="icon-xs"
+                variant="ghost"
+                aria-label={t("workspace:edit", { value0: script.name })}
+                disabled={actions.busy}
+                onClick={() => actions.openEdit(script)}
+              >
+                <SettingsIcon size={14} color="var(--color-icon-secondary)" />
+              </Button>
+            </view>
+          ))
+        )}
+        {actions.error ? (
+          <text className="EnvironmentGitActionStatus EnvironmentGitActionStatus--error">
+            {actions.error}
+          </text>
+        ) : null}
+      </EnvironmentDisclosureContent>
+      {actions.editor}
+    </view>
+  );
 }
 
 function EnvironmentLocalServers(props: {
@@ -2100,7 +2184,10 @@ export function EnvironmentPanel(props: {
   readonly onJumpToPinnedMessage: (messageId: string) => void;
   readonly onOpenChanges: () => void;
   readonly onOpenEditorView: () => void;
+  readonly onOpenTerminal: () => void;
   readonly open: boolean;
+  readonly project: ProjectActionsProject | null;
+  readonly thread: ProjectActionsThread | null;
   readonly pinnedMessages: readonly PinnedMessage[];
   readonly pinnedMessageTextById: Readonly<Record<string, string>>;
   readonly projectId: string;
@@ -2233,6 +2320,17 @@ export function EnvironmentPanel(props: {
               <text className="EnvironmentGitActionStatus EnvironmentGitActionStatus--error">
                 Could not initialize Git
               </text>
+            ) : null}
+
+            {!props.bootstrapOnly && visibility.showEnvironmentActions && props.project ? (
+              <>
+                <view className="EnvironmentDivider" />
+                <EnvironmentActions
+                  project={props.project}
+                  thread={props.thread}
+                  onOpenTerminal={props.onOpenTerminal}
+                />
+              </>
             ) : null}
 
             <EnvironmentLocalServers

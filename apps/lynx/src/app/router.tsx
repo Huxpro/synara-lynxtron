@@ -606,7 +606,10 @@ function ThreadsLandingPage(props: {
             onJumpToPinnedMessage={() => {}}
             onOpenChanges={() => {}}
             onOpenEditorView={() => {}}
+            onOpenTerminal={() => {}}
             open={environmentVisible}
+            project={null}
+            thread={null}
             pinnedMessages={[]}
             pinnedMessageTextById={{}}
             projectId={environmentProject.id}
@@ -2527,6 +2530,20 @@ function ThreadPage(props: ThreadPageProps) {
               closeEnvironmentForAction();
               history.push("/settings/general");
             }}
+            onOpenTerminal={() => {
+              closeEnvironmentForAction();
+              setTerminalOpen(true);
+            }}
+            project={
+              currentProject
+                ? {
+                    id: currentProject.id,
+                    cwd: currentProject.cwd,
+                    scripts: currentProject.scripts,
+                  }
+                : null
+            }
+            thread={{ id: currentThread.id, worktreePath: currentThread.worktreePath ?? null }}
           />
         ) : null}
       </view>

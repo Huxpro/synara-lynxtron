@@ -546,11 +546,11 @@ Not ported in the backdrop: click ripples, the "gradient" style (animated; nothi
 
 Every remaining difference on the landing and the thread comes from three unported features:
 
-| Difference                                                                                | Cause                                                                          | Size                                                                 |
-| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
-| Rail: no Mates item (so "More" sits 42px higher), no account control at the bottom        | Mates (upstream v2.0.0)                                                        | Feature: its own routes, shell and account                           |
-| Landing tray: no "This computer" chip; Kanban and PR headers: no "Computer" control       | Remote hosts (`components/hosts/ComputerPicker.tsx`)                           | Feature: workspace sessions and connections                          |
-| Thread header: an "Add action" button upstream no longer has (it shifts hand-off by 36px) | Upstream moved it to the Environment panel's Actions section, which Lynx lacks | Small: port `EnvironmentActionsSection`, then drop the header button |
+| Difference                                                                          | Cause                                                                                                                                                          | Size                                        |
+| ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| Rail: no Mates item (so "More" sits 42px higher), no account control at the bottom  | Mates (upstream v2.0.0)                                                                                                                                        | Feature: its own routes, shell and account  |
+| Landing tray: no "This computer" chip; Kanban and PR headers: no "Computer" control | Remote hosts (`components/hosts/ComputerPicker.tsx`)                                                                                                           | Feature: workspace sessions and connections |
+| ~~Thread header: an "Add action" button upstream no longer has~~                    | Done 2026-12-18: the Environment panel has upstream's Actions section and the header offers actions only once the project has some. Thread cell 42/49 to 44/49 | —                                           |
 
 Smaller, visible on a close look: the sponsor banner's dismiss button shows without hover; header and tab chips differ slightly in fill; the transcript's last line sits about 8px higher than Electron's.
 

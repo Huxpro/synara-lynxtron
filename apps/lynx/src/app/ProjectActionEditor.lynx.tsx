@@ -33,7 +33,10 @@ const SCRIPT_ICONS: ReadonlyArray<{ readonly id: ProjectScriptIcon; readonly lab
 
 type ScriptIconRole = "trigger" | "option";
 
-function ScriptIcon(props: { readonly icon: ProjectScriptIcon; readonly role: ScriptIconRole }) {
+export function ScriptIcon(props: {
+  readonly icon: ProjectScriptIcon;
+  readonly role: ScriptIconRole;
+}) {
   const { svgColors } = useTheme();
   const color = props.role === "trigger" ? svgColors.foreground80 : svgColors.foreground;
   const size = props.role === "trigger" ? 18 : 16;
