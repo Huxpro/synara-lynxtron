@@ -504,6 +504,26 @@ export function resolveShellWindowPresentation(backgroundLaunch: boolean): Shell
   };
 }
 
+/**
+ * Where a background launch puts its window when the comparison harness asks for
+ * it off-screen: past the bottom-right corner of every display, so it does not
+ * cover the user's work. macOS keeps a corner sliver on a display. The harness
+ * reads the tree through the DevTool, not the screen.
+ */
+export function resolveOffscreenWindowOrigin(
+  displays: ReadonlyArray<{
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  }>,
+): { readonly x: number; readonly y: number } {
+  return {
+    x: Math.max(...displays.map((bounds) => bounds.x + bounds.width)) + 200,
+    y: Math.max(...displays.map((bounds) => bounds.y + bounds.height)) + 200,
+  };
+}
+
 export function shouldAcquireShellSingleInstanceLock(
   allowParallelInstance: string | undefined,
 ): boolean {

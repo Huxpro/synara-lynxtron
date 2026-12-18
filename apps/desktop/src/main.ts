@@ -6666,7 +6666,21 @@ function createWindow(): BrowserWindow {
     // Automated launches (comparison harness) must not take focus from the user;
     // maximizing would show and focus the window, and the harness sizes it.
     if (process.env.SYNARA_BACKGROUND_LAUNCH === "1") {
+      // The harness sends the window past the bottom-right corner so it does not cover
+      // the user's work (macOS keeps a corner sliver on a display). macOS also pulls a
+      // window back on-screen when it is ordered in, so the move follows the show; the
+      // window is transparent in between.
+      const offscreen = process.env.SYNARA_BACKGROUND_WINDOW_OFFSCREEN === "1";
+      if (offscreen) window.setOpacity(0);
       window.showInactive();
+      if (offscreen) {
+        const displays = screen.getAllDisplays().map((display) => display.bounds);
+        window.setPosition(
+          Math.max(...displays.map((bounds) => bounds.x + bounds.width)) + 200,
+          Math.max(...displays.map((bounds) => bounds.y + bounds.height)) + 200,
+        );
+        window.setOpacity(1);
+      }
       emitDesktopWindowState(window);
       return;
     }
@@ -6740,7 +6754,10 @@ function createWindow(): BrowserWindow {
 
   if (isDevelopment) {
     void window.loadURL(process.env.VITE_DEV_SERVER_URL as string);
-    window.webContents.openDevTools({ mode: "detach" });
+    // A background launch (comparison harness) shows no extra window; it debugs over the CDP port.
+    if (process.env.SYNARA_BACKGROUND_LAUNCH !== "1") {
+      window.webContents.openDevTools({ mode: "detach" });
+    }
   } else {
     void window.loadURL(desktopIdentity.entryUrl);
   }

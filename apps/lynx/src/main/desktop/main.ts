@@ -43,6 +43,7 @@ import {
   resolveNativeRendererCommand,
   resolveShellPaths,
   resolveShellUserDataDir,
+  resolveOffscreenWindowOrigin,
   resolveShellWindowPresentation,
   SHELL_WINDOW_MIN_HEIGHT,
   SHELL_WINDOW_MIN_WIDTH,
@@ -1345,7 +1346,18 @@ app.whenReady().then(() => {
   });
 
   if (windowPresentation.showInactiveAfterSetup) {
+    const offscreen = process.env.SYNARA_BACKGROUND_WINDOW_OFFSCREEN === "1";
+    // macOS pulls a window back onto a display when it is ordered in, so the move
+    // follows the show; the window is transparent in between and never seen.
+    if (offscreen) w.setOpacity(0);
     w.showInactive();
+    if (offscreen) {
+      const origin = resolveOffscreenWindowOrigin(
+        screen.getAllDisplays().map((display) => display.bounds),
+      );
+      w.setPosition(origin.x, origin.y);
+      w.setOpacity(1);
+    }
   } else if (windowPresentation.showAfterSetup) {
     w.show();
   }

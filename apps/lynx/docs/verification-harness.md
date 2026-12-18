@@ -66,6 +66,7 @@ Physical-input list, certifiable only with Computer Use or by a person: IME and 
 ## Rules that hold everywhere
 
 - Stop only processes you started. Never terminate unrelated Chrome, Lynxtron, Lynx Explorer, or other apps; other projects run Lynxtron on adjacent DevTool ports.
+- A launch shows nothing on screen: both windows move past the bottom-right corner of the displays right after they open, and Electron opens no DevTools window. Cells and workflows read the trees, so they do not need the windows visible. Pass `--onscreen-windows` to see them, for screenshots at a milestone or a Computer Use pass (`--regular-app` implies it).
 - Never bring an app forward to drive it: no `open -a`, AppleScript activation, `show()`/`focus()` menu commands, or deep links used only as a harness shortcut.
 - Take the Lynx DevTool port from the run manifest or from the owned PID with `lsof`, never from memory or list order.
 - The scripts reach the DevTool through `scripts/lynx-devtool-connector.mjs`, which loads the connector from the `agent-lynx` devDependency of `apps/lynx` (`LYNX_DEVTOOL_CONNECTOR` overrides it). Client ids are `desktop:localhost:<port>`. A Desktop DebugRouter serves one connection, so everything goes through agent-lynx's shared daemon; `--no-daemon` or a second connector on the same port ends the other's requests with an EOF. Another checkout's daemon probing 8901–8920 does the same for a moment, which is why reads are retried and input never is.

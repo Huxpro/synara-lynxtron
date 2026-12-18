@@ -110,6 +110,11 @@ export const DEFAULT_DESKTOP_COMPARISON_OPTIONS = Object.freeze({
   // that resolve targets from the running-application list (Computer Use) can
   // find them. A regular app gets a Dock icon and may take focus once at launch.
   regularApp: false,
+  // Both windows move past the bottom-right corner of the displays (macOS keeps a
+  // corner sliver visible) and Electron opens no DevTools window, so a launch does
+  // not cover the user's work; cells and workflows read the trees, not the screen.
+  // --onscreen-windows (or --regular-app, for Computer Use) shows them.
+  onscreenWindows: false,
   // Appends the message-formats fixture threads (scripts/message-formats-fixture.mjs)
   // to the cloned seed before the backend starts. The launch still certifies on the
   // canonical thread; the extra threads are reached from the sidebar.
@@ -138,6 +143,10 @@ export function parseDesktopComparisonArgs(argv) {
     }
     if (argument === "--regular-app") {
       options.regularApp = true;
+      continue;
+    }
+    if (argument === "--onscreen-windows") {
+      options.onscreenWindows = true;
       continue;
     }
     if (argument === "--message-formats") {
@@ -1000,6 +1009,9 @@ export function desktopComparisonCommands(options, paths, authToken, electronExe
         SYNARA_ALLOW_PARALLEL_INSTANCE: "1",
         // Both renderers open inactive so a comparison never steals focus.
         SYNARA_BACKGROUND_LAUNCH: "1",
+        ...(options.onscreenWindows || options.regularApp
+          ? {}
+          : { SYNARA_BACKGROUND_WINDOW_OFFSCREEN: "1" }),
         SYNARA_DESKTOP_AUTH_TOKEN: authToken,
         // Desktop main only honors a userData override on a marked source build;
         // without both, Electron would open the person's real Synara profile.
@@ -1023,6 +1035,9 @@ export function desktopComparisonCommands(options, paths, authToken, electronExe
         NODE_ENV: "production",
         SYNARA_ALLOW_PARALLEL_INSTANCE: "1",
         SYNARA_BACKGROUND_LAUNCH: "1",
+        ...(options.onscreenWindows || options.regularApp
+          ? {}
+          : { SYNARA_BACKGROUND_WINDOW_OFFSCREEN: "1" }),
         SYNARA_ENABLE_DEVTOOL: "1",
         SYNARA_LYNX_USER_DATA_DIR: paths.lynxUserDataDir,
         SYNARA_MANAGED_RELAUNCH: "1",

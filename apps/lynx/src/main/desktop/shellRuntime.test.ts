@@ -28,6 +28,7 @@ import {
   resolveNativeRendererCommand,
   resolveRestoredBounds,
   resolveShellUserDataDir,
+  resolveOffscreenWindowOrigin,
   resolveShellWindowPresentation,
   shouldAcquireShellSingleInstanceLock,
   writeJsonAtomic,
@@ -408,6 +409,15 @@ describe("shellRuntime", () => {
       showAfterSetup: true,
       showInactiveAfterSetup: false,
     });
+  });
+
+  it("places an off-screen window past the bottom-right corner of every display", () => {
+    expect(
+      resolveOffscreenWindowOrigin([
+        { x: 0, y: 0, width: 1728, height: 1117 },
+        { x: 1728, y: -200, width: 2560, height: 1440 },
+      ]),
+    ).toEqual({ x: 4488, y: 1440 });
   });
 
   it("only bypasses the application lock for the explicit validation override", () => {

@@ -191,6 +191,7 @@ describe("Electron and Lynxtron comparison launcher", () => {
       skipLynxDevtool: true,
       skipBuild: true,
       regularApp: false,
+      onscreenWindows: false,
       messageFormats: false,
     });
   });
@@ -738,6 +739,8 @@ describe("Electron and Lynxtron comparison launcher", () => {
     expect(commands.electron.args).toContain("--disable-backgrounding-occluded-windows");
     expect(commands.electron.env.SYNARA_BACKGROUND_LAUNCH).toBe("1");
     expect(commands.lynx.env.SYNARA_BACKGROUND_LAUNCH).toBe("1");
+    expect(commands.electron.env.SYNARA_BACKGROUND_WINDOW_OFFSCREEN).toBe("1");
+    expect(commands.lynx.env.SYNARA_BACKGROUND_WINDOW_OFFSCREEN).toBe("1");
     expect(commands.electron.args).toContain(
       "--user-data-dir=/repo/.synara-desktop-comparison/electron-profile",
     );

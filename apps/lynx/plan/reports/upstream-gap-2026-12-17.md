@@ -452,7 +452,7 @@ What v2.4.1 changed for Lynx:
 
 Harness and workflow changes at v2.4.1:
 
-- **Electron opens a second window.** Since v2.4.0 a launch also creates an 800×600 "Synara (Dev)" window at the top-left of the display (the notch island or mini chat host). The comparison does not use it.
+- **Electron's second window is DevTools.** The 800×600 "Synara (Dev)" window at the top-left of the display is the detached DevTools every dev build opens, not something v2.4.0 added.
 
 Result at `upstream/main` (`1a3c6de30`; Native, dark, 1280×820):
 
@@ -469,6 +469,18 @@ Result at `upstream/main` (`1a3c6de30`; Native, dark, 1280×820):
 | Increments                                                       | 1/7                                                                                                         |
 | Bundle                                                           | 9,214,522 bytes (+168)                                                                                      |
 | Not run                                                          | J1, J2, J7; light theme and 1440×900; the browser pair; the web, server and desktop suites; packaging       |
+
+Harness change after the last rung: a launch shows nothing on screen.
+
+| What appeared on every launch                                                                                                                     | Now                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A detached DevTools window, 800×600 at the top-left (upstream opens it in every dev build; at v2.4.1 this was mistaken for the notch island host) | not opened when `SYNARA_BACKGROUND_LAUNCH=1`; the harness debugs over the CDP port                                                                                                                   |
+| The Electron and Lynxtron windows, 1280×820, inactive but on top                                                                                  | moved past the bottom-right corner of the displays right after they open, transparent until moved. Measured on a 2560×1440 display: both at x=1963, y=2390, reported off-screen by the window server |
+
+- Setting the position before the window is shown does not work: macOS moved both windows back to x=1280. Moving only to the right leaves a 40px strip (x=2520).
+- `--onscreen-windows` restores the old behavior; `--regular-app` implies it.
+- Same build, both ways: launch certified, the six cells identical. **The model-menu increment reads differently**: the Native menu is 296×376 with more model rows off-screen and 296×312 on-screen; Electron's is the same both ways. 30 controls match either way and the increment fails either way. Cause not found; a real pointer over an on-screen window is one candidate.
+- Not checked off-screen: workflows J3–J6 at the final corner position (they passed at x=2520), `comparison-colours` and the other screenshot tools, light theme, 1440×900.
 
 Rules this produced:
 
