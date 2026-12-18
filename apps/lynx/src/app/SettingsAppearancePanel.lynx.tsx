@@ -8,7 +8,7 @@
 // Not rendered: upstream's App section (app icon, custom title bar), which exists only on
 //   the Electron desktop bridge.
 
-import type { ReactNode } from "@lynx-js/react";
+import { useState, type ReactNode } from "@lynx-js/react";
 import {
   DEFAULT_THEME_STATE,
   areThemePacksEqual,
@@ -49,6 +49,15 @@ import { DEFAULT_CHAT_WIDTH, isChatWidthMode, type ChatWidthMode } from "@synara
 import { toastManager } from "../components/ui/toast.lynx";
 import { CHAT_WIDTH_OPTIONS } from "./chatWidthSetting.logic";
 import { setChatWidthSetting, useChatWidthSetting } from "./chatWidthSetting.lynx";
+import {
+  EMPTY_CHAT_BACKGROUND_OPTIONS,
+  MAX_EMPTY_CHAT_BACKDROP_INTENSITY,
+  emptyChatBackgroundPatch,
+  normalizeEmptyChatBackdropIntensity,
+  resolveEmptyChatBackgroundChoice,
+  resolveEmptyChatBackdropSettings,
+} from "./emptyChatBackdrop.logic";
+import { mergeStoredAppSettings, readStoredAppSettingsRecord } from "./storedAppSettings.lynx";
 import { ThemePackEditor } from "./ThemePackEditor.lynx";
 import "./settings-appearance-panel.css";
 
@@ -195,6 +204,24 @@ export function SettingsAppearancePanel(props: {
       });
     });
   };
+  // The landing page reads these two straight from the stored record, as upstream's
+  // ChatView reads them from app settings.
+  const [backdrop, setBackdrop] = useState(() => {
+    const record = readStoredAppSettingsRecord();
+    return {
+      choice: resolveEmptyChatBackgroundChoice(record),
+      intensity: Math.round(resolveEmptyChatBackdropSettings(record).opacity * 100),
+    };
+  });
+  const changeBackdrop = (patch: Readonly<Record<string, unknown>>) => {
+    "background only";
+    mergeStoredAppSettings(patch);
+    const record = readStoredAppSettingsRecord();
+    setBackdrop({
+      choice: resolveEmptyChatBackgroundChoice(record),
+      intensity: Math.round(resolveEmptyChatBackdropSettings(record).opacity * 100),
+    });
+  };
   const row = (
     key: SettingsAppearanceKey,
     title: string,
@@ -286,6 +313,49 @@ export function SettingsAppearancePanel(props: {
           })}
         </SettingsAppearanceThemePacksElement>
       </view>
+
+      <SettingsAppearanceSectionElement title="Effects">
+        <SettingsAppearanceCardElement>
+          <SettingsAppearanceRowElement
+            title="Empty chat background"
+            description="A dithered backdrop behind empty chats."
+            resetLabel="empty chat background"
+            changed={backdrop.choice !== "temple"}
+            onReset={() => changeBackdrop(emptyChatBackgroundPatch("temple"))}
+          >
+            <SettingsAppearanceSegmentedControlElement
+              value={backdrop.choice}
+              ariaLabel="Empty chat background"
+              options={EMPTY_CHAT_BACKGROUND_OPTIONS}
+              onChange={(value) => {
+                if (value === "temple" || value === "off")
+                  changeBackdrop(emptyChatBackgroundPatch(value));
+              }}
+            />
+          </SettingsAppearanceRowElement>
+          <SettingsAppearanceRowElement
+            title="Backdrop intensity"
+            description="Dim the backdrop to make the heading and composer easier to read."
+            resetLabel="backdrop intensity"
+            changed={backdrop.intensity !== MAX_EMPTY_CHAT_BACKDROP_INTENSITY}
+            onReset={() =>
+              changeBackdrop({ emptyChatBackdropIntensity: MAX_EMPTY_CHAT_BACKDROP_INTENSITY })
+            }
+            terminal
+          >
+            <SettingsAppearanceNumberControlElement
+              value={backdrop.intensity}
+              suffix="%"
+              ariaLabel="Backdrop intensity in percent"
+              onChange={(value) =>
+                changeBackdrop({
+                  emptyChatBackdropIntensity: normalizeEmptyChatBackdropIntensity(value),
+                })
+              }
+            />
+          </SettingsAppearanceRowElement>
+        </SettingsAppearanceCardElement>
+      </SettingsAppearanceSectionElement>
 
       <SettingsAppearanceSectionElement title="Typography and spacing">
         <SettingsAppearanceCardElement>
