@@ -6,8 +6,8 @@ import { retainComposerAttachmentSend } from "./composerAttachmentOwnership.lynx
 import type { ComposerRecoveryActions } from "../../app/TranscriptCardActions.lynx";
 import { getThreadFromState } from "@synara-web/threadDerivation";
 import {
-  canContinueFailedTurn,
-  FAILED_TURN_CONTINUATION_PROMPT,
+  canResumeTurn,
+  RESUME_TURN_COMMAND_TYPE,
 } from "../../generated/transcriptCardActions.generated";
 import type { TurnId } from "@synara/contracts";
 import {
@@ -651,10 +651,7 @@ export function Composer({
   const sendInFlightRef = useRef(false);
   const [isStopping, setIsStopping] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  const planProviderHandoffForSend = useComposerProviderHandoff({
-    threadId,
-    boundProvider: emptyLanding ? null : (boundProvider ?? null),
-  });
+  const planProviderHandoffForSend = useComposerProviderHandoff({ threadId });
   const [expandedImage, setExpandedImage] = useState<NativeExpandedImagePreview | null>(null);
   const [modelCatalogProvider, setModelCatalogProvider] = useState<ProviderKind | null>(
     initialModelMenuProvider,
@@ -1639,7 +1636,7 @@ export function Composer({
   const [recoveryModelOpenRequest, setRecoveryModelOpenRequest] = useState(0);
   const recoveryActionsRef = useRef<ComposerRecoveryActions | null>(null);
   recoveryActionsRef.current = {
-    continueFailedTurn: (turnId) => activatePrimaryAction(turnId),
+    continueFailedTurn: () => resumeFailedTurn(),
     openModelPicker: () => {
       "background only";
       setRecoveryModelOpenRequest((value) => value + 1);
@@ -1656,18 +1653,38 @@ export function Composer({
     return () => onRecoveryActions?.(null);
   }, [threadId, onRecoveryActions]);
 
-  async function activatePrimaryAction(recoveryTurnId?: TurnId) {
+  // Upstream's Continue task (`onResumeTurn` in useChatTurnFollowUps.ts): the server
+  // continues the failed turn and no chat message is added. Not ported: upstream first
+  // saves a model picked since the failure; here that model applies from the next message.
+  async function resumeFailedTurn() {
     "background only";
+    const current = getThreadFromState(useStore.getState(), threadId as never);
     if (
-      recoveryTurnId &&
-      !canContinueFailedTurn(
-        getThreadFromState(useStore.getState(), threadId as never),
-        recoveryTurnId,
-        true,
-        true,
-      )
+      !canResumeTurn(current, true, true, sendInFlightRef) ||
+      hasActiveComposerSend(threadId as never)
     )
       return;
+    sendInFlightRef.current = true;
+    setIsSending(true);
+    setSendError(null);
+    try {
+      await ensureNativeApi().orchestration.dispatchCommand({
+        type: RESUME_TURN_COMMAND_TYPE,
+        commandId: createComposerDispatchId("command") as never,
+        threadId: threadId as never,
+        createdAt: new Date().toISOString() as never,
+      });
+    } catch (error) {
+      console.error("[slice] failed to resume turn", error);
+      setSendError("Could not resume task.");
+    } finally {
+      sendInFlightRef.current = false;
+      setIsSending(false);
+    }
+  }
+
+  async function activatePrimaryAction() {
+    "background only";
     if (approvalPending) return;
     if (pendingProgress?.activeQuestion) {
       const editor = await readNativeEditorSnapshot(draft);
@@ -1703,41 +1720,38 @@ export function Composer({
       return;
     }
 
-    let text = FAILED_TURN_CONTINUATION_PROMPT;
-    if (!recoveryTurnId) {
-      const nativeEditor = await readNativeEditorSnapshot(draft);
-      if (!nativeEditor) {
-        setSendError("Unable to read the current draft. Try again.");
-        return;
-      }
-      if (nativeEditor.isComposing) {
-        setSendError("Finish the current text composition before sending.");
-        return;
-      }
-      nativeSelectionRef.current = {
-        selectionStart: nativeEditor.selectionStart,
-        selectionEnd: nativeEditor.selectionEnd,
-      };
-      nativeEditorSnapshotRef.current = nativeEditor;
-      const projectedEditor = applyNativeComposerDisplayEdit({
-        projection: draftProjectionRef.current,
-        displayText: nativeEditor.value,
-        displaySelectionStart: nativeEditor.selectionStart,
-        displaySelectionEnd: nativeEditor.selectionEnd,
-      });
-      if (projectedEditor.canonicalText !== draft) {
-        setPrompt(brandedThreadId, projectedEditor.canonicalText);
-        setMentions(brandedThreadId, projectedEditor.mentions);
-        setSkills(brandedThreadId, projectedEditor.skills);
-        setTerminalContexts(brandedThreadId, projectedEditor.terminalContexts);
-      }
-      text = buildComposerSendText({
-        prompt: projectedEditor.canonicalText,
-        pastedTexts,
-        fileComments,
-        terminalContexts: projectedEditor.terminalContexts,
-      });
+    const nativeEditor = await readNativeEditorSnapshot(draft);
+    if (!nativeEditor) {
+      setSendError("Unable to read the current draft. Try again.");
+      return;
     }
+    if (nativeEditor.isComposing) {
+      setSendError("Finish the current text composition before sending.");
+      return;
+    }
+    nativeSelectionRef.current = {
+      selectionStart: nativeEditor.selectionStart,
+      selectionEnd: nativeEditor.selectionEnd,
+    };
+    nativeEditorSnapshotRef.current = nativeEditor;
+    const projectedEditor = applyNativeComposerDisplayEdit({
+      projection: draftProjectionRef.current,
+      displayText: nativeEditor.value,
+      displaySelectionStart: nativeEditor.selectionStart,
+      displaySelectionEnd: nativeEditor.selectionEnd,
+    });
+    if (projectedEditor.canonicalText !== draft) {
+      setPrompt(brandedThreadId, projectedEditor.canonicalText);
+      setMentions(brandedThreadId, projectedEditor.mentions);
+      setSkills(brandedThreadId, projectedEditor.skills);
+      setTerminalContexts(brandedThreadId, projectedEditor.terminalContexts);
+    }
+    const text = buildComposerSendText({
+      prompt: projectedEditor.canonicalText,
+      pastedTexts,
+      fileComments,
+      terminalContexts: projectedEditor.terminalContexts,
+    });
     if (
       (!text && files.length === 0 && images.length === 0 && fileComments.length === 0) ||
       sendInFlightRef.current ||
@@ -1773,19 +1787,6 @@ export function Composer({
           // The outgoing draft leaves the composer before anything asynchronous, as
           // upstream's does: what the user types while a handoff waits is a new draft.
           take: () => {
-            if (recoveryTurnId)
-              return {
-                prompt: FAILED_TURN_CONTINUATION_PROMPT,
-                assistantSelections: [],
-                files: [],
-                images: [],
-                nonPersistedImageIds: [],
-                fileComments: [],
-                mentions: [],
-                pastedTexts: [],
-                terminalContexts: [],
-                skills: [],
-              };
             const outgoing = draftStore.takeDraftContent(brandedThreadId);
             if (outgoing) {
               outgoingPickedTokens = [...outgoing.images, ...outgoing.files].map(
@@ -1848,7 +1849,6 @@ export function Composer({
           // By thread id in the draft store, so it also reaches a composer that was
           // remounted while the attempt ran; the editor follows the store.
           restore: (outgoing) => {
-            if (recoveryTurnId) return false;
             draftRestored = draftStore.restoreDraftContent(brandedThreadId, outgoing);
             return draftRestored;
           },

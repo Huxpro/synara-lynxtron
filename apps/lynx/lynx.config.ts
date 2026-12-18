@@ -11,8 +11,8 @@ import type { CompilerOptions, Config } from "@lynx-js/type-config";
 import { pluginTypeCheck } from "@rsbuild/plugin-type-check";
 import { pluginRspeedyDevReady } from "@lynx-js/lynxtron-dev-plugins/rspeedy";
 import { createRequire } from "node:module";
-import { fileURLToPath, pathToFileURL } from "url";
-import path from "path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import path from "node:path";
 
 // Lynx's template encoder (@lynx-js/tasm) and the Lynxtron runtime honor this page
 // config, but @lynx-js/type-config does not declare it yet.
@@ -210,7 +210,7 @@ export const lynxAnnotationPunycodeRule = {
     },
   },
 };
-console.log("rootPath: ", path.resolve(rootPath, "./src/assets"));
+console.log("rootPath:", path.resolve(rootPath, "./src/assets"));
 export default defineConfig({
   server: {
     // 5971 to avoid colliding with other local rspeedy dev servers (5969/5970

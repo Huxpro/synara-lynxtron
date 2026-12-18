@@ -33,15 +33,16 @@
       "symbols": [],
       "fragments": [
         "const latestTurnSettled = latestTurnSettledByProvider && !hasLiveTurnTail;",
-        "const phase = derivePhase(activeThread?.session ?? null); const isConnecting = phase === \"connecting\";",
+        "const phase = derivePhase(activeThread?.session ?? null);",
+        "const isConnecting = phase === \"connecting\";",
         "const hasLiveTurn = phase === \"running\";",
         "const activeTurnIdForTranscript = latestTurnSettled ? null : (activeThread?.session?.activeTurnId ?? activeLatestTurnId);",
         "const isWorking = hasLiveTurn || isSendBusy || isConnecting || isRevertingCheckpoint || isAwaitingTurnStart;",
         "const activeTurnLayoutLive = isWorking || !latestTurnSettled;",
         "const activeWorkStartedAt = hasLiveTurnTail ? (activeLatestTurn?.startedAt ?? null) : hasLiveTurn ? deriveActiveWorkStartedAt(activeLatestTurn, activeThread?.session ?? null, null) : null;",
         "const activeTurnInProgress = activeTurnLayoutLive || keepSettledActiveTurnLayout;",
-        "if ( !activeThread || boundProvider === null || targetProvider === boundProvider || !handoffDisabled ) { return true; }",
-        "const targetName = PROVIDER_DISPLAY_NAMES[targetProvider] ?? targetProvider; toastManager.add({ type: \"error\", title: `Cannot switch to ${targetName} yet`, description: \"Wait for the current turn to finish and answer any pending request, then send again.\", });",
+        "if ( !activeThread || !handoffDisabled || !turnNeedsProviderHandoff({ thread: activeThread, modelSelection: target }) ) { return true; }",
+        "const targetName = target.provider === activeThread.modelSelection.provider ? (providerInstances.find((instance) => instance.instanceId === target.instanceId) ?.label ?? target.provider) : (PROVIDER_DISPLAY_NAMES[target.provider] ?? target.provider); toastManager.add({ type: \"error\", title: `Cannot switch to ${targetName} yet`, description: \"Wait for the current turn to finish and answer any pending request, then send again.\", });",
         "await continueThreadHandoff( threadForSend, selectionForSend.provider, selectionForSend.instanceId, selectionForSend, );",
         "allowProviderHandoff: isServerThread && !isCoordinatorConversation,",
         "title: \"Could not hand off this thread\",",
@@ -68,8 +69,8 @@
       "symbols": [],
       "fragments": [
         "id: `handoff-here:${target.instanceId}`, label: t(\"workspace:inThisThread\", { value0: target.label }), standaloneLabel: t(\"workspace:handoffToInThisThread\", { value0: target.label }),",
-        "id: `handoff:${target.instanceId}`, label: continueHandoffTargets.length > 0 ? t(\"workspace:inANewThread\", { value0: target.label }) : target.label, standaloneLabel: t(\"workspace:handoffTo\", { value0: target.label }),",
-        "...(index === 0 && continueHandoffTargets.length > 0 ? { separatorBefore: true } : {}),",
+        "id: `handoff:${target.instanceId}`, label: t(\"workspace:inANewThread\", { value0: target.label }), standaloneLabel: t(\"workspace:handoffTo\", { value0: target.label }),",
+        "...(index === 0 ? { separatorBefore: true } : {}),",
         "{ id: \"handoff\", label: t(\"workspace:handoff\"), icon: THREAD_CONTEXT_MENU_ICONS.handoff },"
       ],
       "copies": ["apps/lynx/src/app/threadHandoff.lynx.ts"],
@@ -127,7 +128,7 @@
         "<span className=\"shrink-0\"> {failed ? t(\"chat:handoffFailed\") : t(\"chat:contextHandoff\")} </span>"
       ],
       "copies": ["apps/lynx/src/app/ProviderHandoffDivider.lynx.tsx"],
-      "sha256": "3ec963d673df50766ccc808934288f1f80a40e5f283a2d795b609ddc616f3775"
+      "sha256": "eea5a3925aed2fa0b20e86248d39f3b1ebfd8587077effec0203d9f5c8a23a51"
     },
     {
       "upstream": "apps/web/src/components/chat/TimelineWorkEntryRow.tsx",
@@ -247,7 +248,7 @@
         "CODE_REFERENCE_REGEX"
       ],
       "copies": ["apps/web/src/lib/codeFenceCore.ts"],
-      "sha256": "21933e8df98649c414a76b5e81aa8138c14758ec2abf9b8265488b4750ae6711"
+      "sha256": "c4ab5c8b81ef94a6e9ac1ab227a5b951ff42cf2df627ad02e6071ffdd6600b2a"
     },
     {
       "upstream": "apps/web/src/lib/pdf/pdfZoom.ts",

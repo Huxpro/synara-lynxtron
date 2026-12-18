@@ -224,7 +224,7 @@
   /* defined-by-name: color-mix(in srgb, var(--color-border) 60%, transparent) */
   --app-surface-divider: rgba(252, 252, 252, 0.042353);
   /* defined-by-name: color-mix(in srgb, var(--color-border-focus) 60%, transparent) */
-  --control-focus-ring-color: rgba(245, 128, 86, 0.378824);
+  --control-focus-ring-color: rgba(245, 128, 86, 0.6);
   /* defined-by-name: color-mix(in srgb, var(--foreground) 30%, transparent) */
   --control-input-focus-border: rgba(252, 252, 252, 0.3);
   /* defined-by-name: color-mix(in srgb, var(--destructive) 72%, var(--color-white)) */
@@ -284,7 +284,7 @@
   /* color-mix(in srgb, var(--color-blue-500) 72%, var(--color-white)) */
   --color-mix-aa63857863: rgba(102, 163, 255, 1);
   /* color-mix(in srgb, var(--color-border-focus) 60%, transparent) */
-  --color-mix-b5be8b7cf8: rgba(245, 128, 86, 0.378824);
+  --color-mix-b5be8b7cf8: rgba(245, 128, 86, 0.6);
   /* color-mix(in srgb, var(--color-border) 60%, transparent) */
   --color-mix-6971004966: rgba(252, 252, 252, 0.042353);
   /* color-mix(in srgb, var(--color-border) 80%, transparent) */

@@ -276,7 +276,7 @@
   --color-background-surface-under: #101010;
   --color-background-user-message: rgba(252, 252, 252, 0.026);
   --color-border: rgba(252, 252, 252, 0.072);
-  --color-border-focus: rgba(245, 128, 86, 0.63);
+  --color-border-focus: rgb(245, 128, 86);
   --color-border-heavy: rgba(252, 252, 252, 0.118);
   --color-border-light: rgba(252, 252, 252, 0.046);
   --color-decoration-added: #00a240;
@@ -290,7 +290,7 @@
   --color-simple-scrim: rgba(252, 252, 252, 0.052);
   --color-text-accent: rgb(245, 128, 86);
   --color-text-button-primary: #111111;
-  --color-text-button-secondary: #686868;
+  --color-text-button-secondary: #fcfcfc;
   --color-text-button-tertiary: rgba(252, 252, 252, 0.38);
   --color-text-foreground: #fcfcfc;
   --color-text-foreground-secondary: rgba(252, 252, 252, 0.58);
@@ -316,7 +316,7 @@
   --color-token-dropdown-background: rgb(23, 23, 23);
   --color-token-editor-background: rgb(33, 33, 33);
   --color-token-editor-foreground: #fcfcfc;
-  --color-token-focus-border: rgba(245, 128, 86, 0.63);
+  --color-token-focus-border: rgb(245, 128, 86);
   --color-token-foreground: #fcfcfc;
   --color-token-input-background: rgba(23, 23, 23, 0.96);
   --color-token-input-border: rgba(252, 252, 252, 0.072);
@@ -384,10 +384,10 @@
   --primary-hover-fill: #e4e4e4;
   --primary-outline-state-border: rgba(252, 252, 252, 0.32);
   --primary-outline-state-surface: rgba(252, 252, 252, 0.04);
-  --ring: rgba(245, 128, 86, 0.63);
+  --ring: rgb(245, 128, 86);
   --secondary: rgba(252, 252, 252, 0.026);
   --secondary-button-state-surface: #161616;
-  --secondary-foreground: #686868;
+  --secondary-foreground: #fcfcfc;
   --secondary-outline-state-surface: #111111;
   --sidebar: #111111;
   --sidebar-accent: rgba(252, 252, 252, 0.039);

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 
 import {
   DEFAULT_DESKTOP_COMPARISON_OPTIONS,
+  COMPARISON_ACKNOWLEDGED_ANNOUNCEMENT_KEYS,
   COMPARISON_RENDERER_STORAGE_KEYS,
   comparisonDockOpenExpression,
   comparisonDockReadyExpression,
@@ -52,9 +53,17 @@ import {
   resolveDesktopComparisonPaths,
   writeComparisonRendererState,
 } from "./dev-electron-lynxtron.mjs";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { platform, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 describe("Electron and Lynxtron comparison launcher", () => {
   it("uses the canonical fixture seed and matched dimensions by default", () => {
@@ -607,6 +616,9 @@ describe("Electron and Lynxtron comparison launcher", () => {
       "synara:right-dock-state:v1": '{"state":{"browser":true}}',
       "synara:safari-access-onboarding:v1": '"later"',
       "synara:remote-connections-announcement:v1": '{"acknowledged":true}',
+      "synara:ios-beta-announcement:v1": '{"acknowledged":true}',
+      "synara:product-analytics-announcement:v1": '{"acknowledged":true}',
+      "synara:beta-welcome:v1": '{"acknowledged":true}',
     });
     expect(reloadCount).toBe(1);
 
@@ -1093,6 +1105,23 @@ describe("Electron and Lynxtron comparison launcher", () => {
     expect(comparisonRendererResetExpression("dark", "acknowledged", null, null, "/w")).toContain(
       `'${key}'`,
     );
+  });
+
+  it("acknowledges every one-time announcement upstream stores", () => {
+    const sourceRoot = fileURLToPath(new URL("../apps/web/src/", import.meta.url));
+    const keys = readdirSync(sourceRoot, { recursive: true })
+      .filter((name) => /\.tsx?$/.test(name) && !/\.(test|browser)\.tsx?$/.test(name))
+      .map((name) => readFileSync(join(sourceRoot, name), "utf8"))
+      .filter((source) => source.includes("acknowledged: Schema.Boolean"))
+      .flatMap((source) =>
+        [...source.matchAll(/"(synara:[a-z0-9-]+-(?:announcement|welcome):v\d+)"/g)].map(
+          (m) => m[1],
+        ),
+      );
+    expect(keys.length).toBeGreaterThan(0);
+    expect(
+      [...new Set(keys)].filter((key) => key !== "synara:appsnap-welcome:v1").toSorted(),
+    ).toEqual([...COMPARISON_ACKNOWLEDGED_ANNOUNCEMENT_KEYS].toSorted());
   });
 
   it("copies only canonical visual/settings state into the owned Lynx KV", () => {

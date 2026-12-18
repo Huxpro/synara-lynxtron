@@ -38,8 +38,10 @@ import {
   type OrchestrationShellStreamItem,
   type ProjectFileChangeEvent,
   type ProjectWatchFileInput,
+  type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
+  type ServerSettingsUpdatedPayload,
   type WsBootstrapNegotiateResult,
   type WsCompatibilityError,
   type WsPush,
@@ -844,6 +846,41 @@ export class WsTransport {
     return false;
   }
 
+  /**
+   * Upstream's server queries seed an empty cache from what the config and settings
+   * streams last pushed (`serverReactQuery.ts`, v1.6.8), with upstream's ten-second age
+   * limit on the config snapshot. They may also wait for a first push that is still on
+   * its way; this transport never makes them wait, so they ask the server instead.
+   */
+  private latestServerConfigSnapshot: ServerConfig | null = null;
+  private latestServerConfigSnapshotAtMs = 0;
+  private latestServerSettingsSnapshot: ServerSettingsUpdatedPayload["settings"] | null = null;
+
+  getLatestServerConfigSnapshot(): ServerConfig | null {
+    if (this.latestServerConfigSnapshot === null) return null;
+    if (Date.now() - this.latestServerConfigSnapshotAtMs > 10_000) {
+      this.latestServerConfigSnapshot = null;
+    }
+    return this.latestServerConfigSnapshot;
+  }
+
+  getLatestServerSettingsSnapshot(): ServerSettingsUpdatedPayload["settings"] | null {
+    return this.latestServerSettingsSnapshot;
+  }
+
+  waitForInitialServerConfigSnapshot(_timeoutMs?: number): Promise<ServerConfig | null> | null {
+    const snapshot = this.getLatestServerConfigSnapshot();
+    return snapshot === null ? null : Promise.resolve(snapshot);
+  }
+
+  waitForInitialServerSettingsSnapshot(
+    _timeoutMs?: number,
+  ): Promise<ServerSettingsUpdatedPayload["settings"] | null> | null {
+    return this.latestServerSettingsSnapshot === null
+      ? null
+      : Promise.resolve(this.latestServerSettingsSnapshot);
+  }
+
   onThreadStreamFailure(listener: (failure: WsThreadStreamFailure) => void): () => void {
     this.threadStreamFailureListeners.add(listener);
     return () => {
@@ -934,6 +971,8 @@ export class WsTransport {
       this.latestPushByChannel.clear();
       this.sequence = 0;
       resetThreadDetailResumeCursors();
+      this.latestServerConfigSnapshot = null;
+      this.latestServerSettingsSnapshot = null;
       useDeviceStateStore.getState().clear();
       useComputerStateStore.getState().clear();
     }
@@ -1050,11 +1089,15 @@ export class WsTransport {
           {},
           (event: ServerConfigStreamEvent) => {
             if (event.type === "snapshot") {
+              this.latestServerConfigSnapshot = event.config;
+              this.latestServerConfigSnapshotAtMs = Date.now();
               this.emit(WS_CHANNELS.serverConfigUpdated, {
                 issues: event.config.issues,
                 providers: event.config.providers,
               });
             } else if (event.type === "configUpdated") {
+              // A partial update: the snapshot no longer describes the server.
+              this.latestServerConfigSnapshot = null;
               this.emit(WS_CHANNELS.serverConfigUpdated, event.payload);
             }
           },
@@ -1075,7 +1118,10 @@ export class WsTransport {
           "server.settings",
           WS_METHODS.subscribeServerSettings,
           {},
-          (payload) => this.emit(WS_CHANNELS.serverSettingsUpdated, payload as never),
+          (payload: ServerSettingsUpdatedPayload) => {
+            this.latestServerSettingsSnapshot = payload.settings;
+            this.emit(WS_CHANNELS.serverSettingsUpdated, payload);
+          },
           restart,
         );
         return;

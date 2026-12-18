@@ -579,6 +579,12 @@ interface ClaudeSessionContext {
   // failed turn may never get a terminal task message for it; turn end
   // publishes that evidence so the task cannot stay live forever.
   readonly foregroundTasks: Map<string, string | undefined>;
+  // Root only. Steers queued into a live turn that the CLI has not started
+  // reading yet (command uuid -> steered turn id). The CLI reads a queued
+  // message only when it builds its next model request, so a foreground Bash
+  // call or subagent would hold the steer until it returns, often minutes.
+  // While one is pending, that foreground work moves to the background.
+  readonly pendingSteers: Map<string, TurnId>;
   // Root only. Foreground tasks settled at turn end. Late progress from the
   // aborted task is dropped so it cannot mark the task live again.
   readonly turnEndSettledTaskIds: Set<string>;
@@ -1675,6 +1681,9 @@ const CLAUDE_CONTEXT_USAGE_TIMEOUT_MS = 1_000;
 // The SDK's interrupt resolves only once the CLI acknowledges it; a wedged CLI
 // would otherwise stall the caller (and the provider command reactor) forever.
 const CLAUDE_INTERRUPT_TIMEOUT = Duration.seconds(10);
+// Moving foreground work aside for a steer is best effort: the steer is already
+// queued, so a wedged CLI must not hold the stream handler that requested it.
+const CLAUDE_STEER_BACKGROUND_TIMEOUT = Duration.seconds(10);
 export const buildEmbeddedClaudeSystemPromptAppend = (
   gatewayControlAvailable: boolean,
   enableComputerControl = false,
@@ -1924,6 +1933,26 @@ function nativeProviderRefs(
       ? { providerItemId: ProviderItemId.makeUnsafe(options.providerItemId) }
       : {}),
   };
+}
+
+// True while a steer queued into the live turn has not reached the model.
+function hasPendingSteer(context: ClaudeSessionContext): boolean {
+  const liveTurnId = context.turnState?.turnId;
+  if (liveTurnId === undefined) return false;
+  for (const steeredTurnId of context.pendingSteers.values()) {
+    if (steeredTurnId === liveTurnId) return true;
+  }
+  return false;
+}
+
+// The CLI reports a queued command's progress by the uuid it was sent with.
+// Once it leaves "queued" the model has the steer (or the CLI dropped it).
+function handleCommandLifecycleMessage(
+  context: ClaudeSessionContext,
+  message: { readonly command_uuid?: unknown; readonly state?: unknown },
+): void {
+  if (typeof message.command_uuid !== "string" || message.state === "queued") return;
+  context.pendingSteers.delete(message.command_uuid);
 }
 
 function extractAssistantTextBlocks(message: SDKMessage): Array<string> {
@@ -2302,6 +2331,25 @@ function sdkNativeItemId(message: SDKMessage): string | undefined {
   return undefined;
 }
 
+// Claude reports each running main-agent tool's liveness every 30 s as a
+// heartbeat `tool_progress`: its id is the synthetic `<tool id>-heartbeat-<n>`
+// and its parent is the tool itself. It is progress of that tool, not of a
+// child, so it routes and projects under the tool's own id.
+function claudeHeartbeatOwnToolUseId(
+  message: Extract<SDKMessage, { type: "tool_progress" }>,
+): string | undefined {
+  const toolUseId = message.parent_tool_use_id;
+  return typeof toolUseId === "string" &&
+    toolUseId.length > 0 &&
+    message.tool_use_id.startsWith(`${toolUseId}-heartbeat-`)
+    ? toolUseId
+    : undefined;
+}
+
+function toolProgressToolUseId(message: Extract<SDKMessage, { type: "tool_progress" }>): string {
+  return claudeHeartbeatOwnToolUseId(message) ?? message.tool_use_id;
+}
+
 function parentToolUseId(message: SDKMessage): string | undefined {
   if (
     message.type !== "assistant" &&
@@ -2309,6 +2357,9 @@ function parentToolUseId(message: SDKMessage): string | undefined {
     message.type !== "stream_event" &&
     message.type !== "tool_progress"
   ) {
+    return undefined;
+  }
+  if (message.type === "tool_progress" && claudeHeartbeatOwnToolUseId(message) !== undefined) {
     return undefined;
   }
   return typeof message.parent_tool_use_id === "string" && message.parent_tool_use_id.length > 0
@@ -3674,6 +3725,9 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
       result?: SDKResultMessage,
     ): Effect.Effect<void> =>
       Effect.gen(function* () {
+        // Only the live turn owns steers. One the CLI still holds runs as its
+        // own next turn, where foreground work no longer delays it.
+        context.pendingSteers.clear();
         // A terminal foreground turn cannot retain its root callbacks once the
         // UI can no longer answer them. Agent callbacks remain actionable until
         // their own task has provider-terminal evidence or the session stops;
@@ -4217,6 +4271,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           taskTurnIds: new Map(),
           terminalTaskIds: new Set(),
           foregroundTasks: new Map(),
+          pendingSteers: new Map(),
           turnEndSettledTaskIds: new Set(),
           settledSubagentToolUseIds: new Map(),
           subagentToolOwners: new Map(),
@@ -5468,6 +5523,29 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         return true;
       });
 
+    // Moves foreground work (a Bash call or a subagent) to the background so the
+    // CLI reaches its next model request, where it reads the queued steer. The
+    // work keeps running and reports through task_notification. Without a tool
+    // use id every foreground task moves (the CLI's Ctrl+B). Forked: the steer
+    // is already queued, and a failure only means it waits for the work instead.
+    const releaseForegroundWorkForSteer = (
+      context: ClaudeSessionContext,
+      toolUseId?: string,
+    ): Effect.Effect<void> =>
+      Effect.tryPromise(() => context.query.backgroundTasks(toolUseId)).pipe(
+        Effect.timeoutOption(CLAUDE_STEER_BACKGROUND_TIMEOUT),
+        Effect.catch((error) =>
+          Effect.logWarning("claude.steer.background_failed", {
+            threadId: context.session.threadId,
+            ...(toolUseId !== undefined ? { toolUseId } : {}),
+            detail: toMessage(error, "Claude could not move foreground work to the background."),
+          }),
+        ),
+        Effect.asVoid,
+        Effect.forkIn(adapterScope),
+        Effect.asVoid,
+      );
+
     // Cancels a waiting edge-block retry, optionally only for one turn. True
     // when a retry was waiting: the idle CLI then owes that turn no result.
     const cancelPendingEdgeBlockRetry = (
@@ -6237,6 +6315,10 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
               context.turnState !== undefined
             ) {
               context.foregroundTasks.set(message.task_id, startedOwner.run?.toolUseId);
+              // Work that started after a steer would otherwise hold it until it returns.
+              if (hasPendingSteer(context) && typeof message.tool_use_id === "string") {
+                yield* releaseForegroundWorkForSteer(context, message.tool_use_id);
+              }
             }
             if (message.task_type === "local_workflow") {
               context.liveWorkflowTaskIds.add(message.task_id);
@@ -6443,10 +6525,6 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
               },
             });
             return;
-          case "commands_changed":
-            // A refreshed slash-command list. supportedCommands() already returns the
-            // latest push, and commands are read on demand, so there is nothing to show.
-            return;
           case "background_tasks_changed": {
             // REPLACE semantics: the payload is the full live background set.
             // Announce only newly backgrounded work with a one-line notice;
@@ -6534,7 +6612,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             ...base,
             type: "tool.progress",
             payload: {
-              toolUseId: message.tool_use_id,
+              toolUseId: toolProgressToolUseId(message),
               toolName: message.tool_name,
               elapsedSeconds: message.elapsed_time_seconds,
               ...(message.task_id ? { summary: `task:${message.task_id}` } : {}),
@@ -6662,8 +6740,9 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         // Progress of a tool a subagent opened (async Bash progress carries the
         // Bash id, not the Task id) belongs on that subagent's child thread.
         if (message.type === "tool_progress") {
+          const progressToolUseId = toolProgressToolUseId(message);
           const ownerToolUseId =
-            context.subagentToolOwners.get(message.tool_use_id) ??
+            context.subagentToolOwners.get(progressToolUseId) ??
             (typeof message.parent_tool_use_id === "string"
               ? context.subagentToolOwners.get(message.parent_tool_use_id)
               : undefined);
@@ -6677,10 +6756,15 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             }
             return;
           }
+          // A heartbeat only beats while its call runs: one that lands after the
+          // call finished is stale and must not reopen its row.
           if (
-            !findInFlightTool(context, message.tool_use_id) &&
-            !parentToolUseId(message) &&
-            !Array.from(context.subagentToolUseIdByTaskId.values()).includes(message.tool_use_id)
+            !findInFlightTool(context, progressToolUseId) &&
+            (claudeHeartbeatOwnToolUseId(message) !== undefined ||
+              (!parentToolUseId(message) &&
+                !Array.from(context.subagentToolUseIdByTaskId.values()).includes(
+                  progressToolUseId,
+                )))
           ) {
             return;
           }
@@ -6699,6 +6783,17 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         }
 
         yield* ensureThreadId(context, message);
+
+        // Not in the SDK's declared message union yet; it carries no transcript content.
+        const untypedMessage = message as {
+          readonly type: string;
+          readonly command_uuid?: unknown;
+          readonly state?: unknown;
+        };
+        if (untypedMessage.type === "command_lifecycle") {
+          handleCommandLifecycleMessage(context, untypedMessage);
+          return;
+        }
 
         switch (message.type) {
           case "stream_event":
@@ -7693,10 +7788,8 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
                   ? "default"
                   : undefined));
         const settings = {
-          // Pin only explicit non-native overrides. Otherwise Claude Code owns
-          // resolution via server tuning, settings.json, and
-          // CLAUDE_CODE_AUTO_COMPACT_WINDOW.
-          autoCompactEnabled: true,
+          // Pass an explicit window override when selected, and leave the
+          // auto-compact switch and defaults to the native Claude profile.
           ...(requestedAutoCompactWindowTokens !== undefined
             ? { autoCompactWindow: requestedAutoCompactWindowTokens }
             : {}),
@@ -7988,6 +8081,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             taskTurnIds: new Map(),
             terminalTaskIds: new Set(),
             foregroundTasks: new Map(),
+            pendingSteers: new Map(),
             turnEndSettledTaskIds: new Set(),
             settledSubagentToolUseIds: new Map(),
             subagentToolOwners: new Map(),
@@ -8769,13 +8863,20 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
                 : requireOriginalTurn.pipe(Effect.andThen(Effect.failCause(cause))),
             ),
           );
+          // The uuid makes the CLI report when the model reads the steer.
+          const commandUuid = yield* Random.nextUUIDv4;
+          const steerMessage = { ...message, uuid: commandUuid } as SDKUserMessage;
           // The queue is unbounded. Keep ownership validation and admission in
           // one callback so cooperative yielding cannot admit this steer to T2.
-          const enqueued = yield* Effect.sync(() =>
-            originalTurn()
-              ? Queue.offerUnsafe(context.promptQueue, { type: "message", message })
-              : undefined,
-          );
+          const enqueued = yield* Effect.sync(() => {
+            if (!originalTurn()) return undefined;
+            const offered = Queue.offerUnsafe(context.promptQueue, {
+              type: "message",
+              message: steerMessage,
+            });
+            if (offered) context.pendingSteers.set(commandUuid, liveTurnState.turnId);
+            return offered;
+          });
           if (enqueued === undefined) return yield* staleTurnError();
           if (!enqueued)
             return yield* toRequestError(
@@ -8785,6 +8886,10 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             );
           // The steer itself resumes a CLI idle between edge-block retries.
           yield* cancelPendingEdgeBlockRetry(context, liveTurnState.turnId);
+          // Foreground work already running would hold the steer until it returns.
+          if (context.foregroundTasks.size > 0) {
+            yield* releaseForegroundWorkForSteer(context);
+          }
 
           const steerText = input.input?.trim();
           if (steerText) {

@@ -27,6 +27,10 @@ import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Throttler } from "@tanstack/react-pacer";
 import { settingsChangedBeyondNewThreadDefaults } from "@synara/shared/serverSettings";
+import {
+  isSessionOrLatestTurnRunning,
+  isSessionOrLatestTurnStartingOrRunning,
+} from "~/session-logic";
 import { toastManager } from "~/components/ui/toast";
 import { resolveAndPersistPreferredEditor } from "~/editorPreferences";
 import { invalidateAccountStatus } from "~/lib/accountReactQuery";
@@ -49,6 +53,7 @@ import { useStore } from "~/store";
 import { EMPTY_THREAD_IDS } from "~/storeState";
 import { selectThreadTerminalState, useTerminalStateStore } from "~/terminalStateStore";
 import { terminalActivityFromEvent } from "~/terminalActivity";
+import { withWorkspaceKeybindings } from "~/lib/hosts/workspaceKeybindings";
 import {
   onServerConfigUpdated,
   onServerProviderStatusesUpdated,
@@ -56,6 +61,7 @@ import {
   onServerWelcome,
   onThreadStreamFailure,
   onShellStreamFailure,
+  readLatestServerConfigSnapshot,
 } from "~/wsNativeApi";
 import { addWsTransportStateListener } from "~/wsTransportEvents";
 import { providerQueryKeys } from "~/lib/providerReactQuery";
@@ -272,8 +278,7 @@ function isThreadDetailEventForThread(event: OrchestrationEvent, threadId: Threa
 function shouldPollThreadDetailCatchup(threadId: ThreadId): boolean {
   const thread = getThreadFromState(useStore.getState(), threadId);
   return (
-    thread?.session?.orchestrationStatus === "running" ||
-    thread?.latestTurn?.state === "running" ||
+    isSessionOrLatestTurnRunning(thread?.session?.orchestrationStatus, thread?.latestTurn?.state) ||
     hasPendingTurnDispatch(threadId)
   );
 }
@@ -349,9 +354,10 @@ function isPendingInteractionDetailMissing(threadId: ThreadId): boolean {
 function shouldReconcileThreadProjection(threadId: ThreadId): boolean {
   const thread = getThreadFromState(useStore.getState(), threadId);
   return (
-    thread?.session?.orchestrationStatus === "starting" ||
-    thread?.session?.orchestrationStatus === "running" ||
-    thread?.latestTurn?.state === "running" ||
+    isSessionOrLatestTurnStartingOrRunning(
+      thread?.session?.orchestrationStatus,
+      thread?.latestTurn?.state,
+    ) ||
     thread?.messages.some((message) => message.role === "assistant" && message.streaming) ===
       true ||
     isPendingInteractionDetailMissing(threadId) ||
@@ -1006,7 +1012,14 @@ function EventRouter() {
     let transportOpen = false;
     const unsubTransportOpenCount = addWsTransportStateListener(
       (state) => {
-        if (state === "open" && !transportOpen) transportOpenCount += 1;
+        if (state === "open" && !transportOpen) {
+          transportOpenCount += 1;
+          // Boot hydrates from subscribeConfig. A reconnect must replace any
+          // config left in React Query from the previous socket.
+          if (transportOpenCount > 1) {
+            void refreshServerConfigAfterTransportOpen(queryClient).catch(() => undefined);
+          }
+        }
         transportOpen = state === "open";
       },
       { replayCurrent: true },
@@ -1415,30 +1428,30 @@ function EventRouter() {
           if (threadProjectionReconcilePendingById.get(threadId) === subscriptionGeneration) {
             threadProjectionReconcilePendingById.delete(threadId);
             void reconcileThreadProjection(threadId).catch(() => undefined);
-            return;
-          }
-          if (projectionAttemptFailed) {
-            // A failed reconcile is not evidence of a quiet healthy stream.
-            // Retry it at the base cadence, while preserving backoff when the
-            // snapshot was merely superseded by newer live events.
-            resolveThreadCatchupBackoff(threadId).reconcileNoopStreak = 0;
-          }
-          // Never retire the fence on a still-running snapshot or one taken at
-          // the exact session-set sequence before buffered assistant finals land.
-          if (projectionConfirmed && projectionSatisfiesTerminalFence) {
-            clearThreadProjectionTerminalFence(threadId);
-          }
-          if (
-            threadProjectionTerminalFencePending.has(threadId) ||
-            shouldReconcileThreadProjection(threadId) ||
-            isDraftThreadAwaitingProjection(threadId)
-          ) {
-            nextThreadProjectionReconcileAtById.set(
-              threadId,
-              Date.now() + nextThreadProjectionReconcileDelayMs(threadId),
-            );
           } else {
-            nextThreadProjectionReconcileAtById.delete(threadId);
+            if (projectionAttemptFailed) {
+              // A failed reconcile is not evidence of a quiet healthy stream.
+              // Retry it at the base cadence, while preserving backoff when the
+              // snapshot was merely superseded by newer live events.
+              resolveThreadCatchupBackoff(threadId).reconcileNoopStreak = 0;
+            }
+            // Never retire the fence on a still-running snapshot or one taken at
+            // the exact session-set sequence before buffered assistant finals land.
+            if (projectionConfirmed && projectionSatisfiesTerminalFence) {
+              clearThreadProjectionTerminalFence(threadId);
+            }
+            if (
+              threadProjectionTerminalFencePending.has(threadId) ||
+              shouldReconcileThreadProjection(threadId) ||
+              isDraftThreadAwaitingProjection(threadId)
+            ) {
+              nextThreadProjectionReconcileAtById.set(
+                threadId,
+                Date.now() + nextThreadProjectionReconcileDelayMs(threadId),
+              );
+            } else {
+              nextThreadProjectionReconcileAtById.delete(threadId);
+            }
           }
         }
       }
@@ -1481,6 +1494,10 @@ function EventRouter() {
       }
       shellSnapshotSequence = item.sequence;
       toastManager.close("stream-overflow:shell");
+      const previousSessionStatus =
+        item.kind === "thread-upserted"
+          ? (useStore.getState().threadSessionById?.[item.thread.id]?.status ?? null)
+          : null;
       applyShellEvent(item);
       if (item.kind === "thread-upserted") {
         reconcilePromotedDraftsFromShellThreads([item.thread]);
@@ -1498,7 +1515,12 @@ function EventRouter() {
         item.thread.session !== null &&
         isTerminalThreadSessionStatus(item.thread.session.status)
       ) {
-        armThreadProjectionTerminalFence(item.thread.id, item.sequence);
+        if (
+          previousSessionStatus === null ||
+          !isTerminalThreadSessionStatus(previousSessionStatus)
+        ) {
+          armThreadProjectionTerminalFence(item.thread.id, item.sequence);
+        }
       } else if (
         item.kind === "thread-upserted" &&
         subscribedThreadIds.has(item.thread.id) &&
@@ -1865,7 +1887,15 @@ function EventRouter() {
     );
     let subscribed = false;
     const unsubServerConfigUpdated = onServerConfigUpdated((payload) => {
-      void queryClient.invalidateQueries({ queryKey: serverQueryKeys.config() });
+      const streamSnapshot = readLatestServerConfigSnapshot();
+      if (streamSnapshot !== null) {
+        queryClient.setQueryData<ServerConfig>(serverQueryKeys.config(), (current) => {
+          const hydrated = withWorkspaceKeybindings(streamSnapshot);
+          return current ? { ...hydrated, providers: current.providers } : hydrated;
+        });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: serverQueryKeys.config() });
+      }
       if (!subscribed) return;
       const issue = payload.issues.find((entry) => entry.kind.startsWith("keybindings."));
       if (!issue) {
@@ -1938,15 +1968,6 @@ function EventRouter() {
     const unsubControllerState = onControllerStateChange((state) => {
       if (state === "open") void invalidateAccountStatus(queryClient).catch(() => undefined);
     });
-    const unsubWsTransportState = addWsTransportStateListener(
-      (state) => {
-        if (state !== "open") return;
-        // Reopening the socket is a projection boundary. React Query otherwise
-        // keeps the previous infinite-stale config and can strand "Checking".
-        void refreshServerConfigAfterTransportOpen(queryClient).catch(() => undefined);
-      },
-      { replayCurrent: true },
-    );
     const unsubServerSettingsUpdated = onServerSettingsUpdated((payload) => {
       const previousSettings = queryClient.getQueryData<ServerSettingsView>(
         serverQueryKeys.settings(),
@@ -1961,8 +1982,10 @@ function EventRouter() {
       }
       // A composer pick only moves the shared new-chat defaults, which the push
       // already carries whole; refetching on each one would only add load.
+      // Likewise, initial hydration (`previousSettings === undefined`) already
+      // placed the authoritative server snapshot in cache via `setQueryData`.
       if (
-        previousSettings === undefined ||
+        previousSettings !== undefined &&
         settingsChangedBeyondNewThreadDefaults(previousSettings, payload.settings)
       ) {
         void queryClient.invalidateQueries({
@@ -2112,7 +2135,6 @@ function EventRouter() {
       unsubServerConfigUpdated();
       unsubWorkspaceKeybindings?.();
       unsubProviderStatusesUpdated();
-      unsubWsTransportState();
       unsubControllerState();
       unsubTransportOpenCount();
       unsubServerSettingsUpdated();

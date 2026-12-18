@@ -48,10 +48,7 @@ import { useThreadHandoff } from "../generated/threadHandoff.generated";
 import { OpenAIProviderIcon } from "../components/OpenAIProviderIcon.lynx";
 import type { ThreadHeaderSummary } from "./queries";
 import { withLeasedThreadDetail } from "./threadDetailLease.lynx";
-import {
-  resolveNativeContinueHandoffTargets,
-  resolveNativeThreadHandoffTargets,
-} from "./threadHandoff.lynx";
+import { resolveNativeThreadHandoffTargets } from "./threadHandoff.lynx";
 import { ProjectActionEditor, type ProjectActionEditorValue } from "./ProjectActionEditor.lynx";
 
 import "./thread-header-actions.css";
@@ -124,7 +121,6 @@ export function ThreadHeaderActions(props: {
     providerSettings: serverSettings.data?.providers ?? null,
     providerStatuses: serverConfig.data?.providers ?? [],
   });
-  const continueHandoffTargets = resolveNativeContinueHandoffTargets(thread, handoffTargets);
   const handoffAllowed = handoffTargets.length > 0;
   // Upstream's hook: `continueThreadHandoff` keeps the thread and switches who runs its
   // next turn; `createThreadHandoff` opens a new thread with the imported transcript.
@@ -311,23 +307,19 @@ export function ThreadHeaderActions(props: {
             side="bottom"
             sideOffset={4}
           >
-            {continueHandoffTargets.length > 0 ? (
-              <>
-                <MenuGroup className="ThreadHeaderHandoffGroup--this-thread">
-                  <MenuGroupLabel>{t("chat:continueInThisThread")}</MenuGroupLabel>
-                  {continueHandoffTargets.map((target) => (
-                    <MenuItem
-                      key={target.instanceId}
-                      onClick={() => void handOff(target, "this-thread")}
-                    >
-                      <OpenAIProviderIcon provider={target.provider} />
-                      <text className="ThreadHeaderHandoffItemLabel">{target.label}</text>
-                    </MenuItem>
-                  ))}
-                </MenuGroup>
-                <MenuSeparator />
-              </>
-            ) : null}
+            <MenuGroup className="ThreadHeaderHandoffGroup--this-thread">
+              <MenuGroupLabel>{t("chat:continueInThisThread")}</MenuGroupLabel>
+              {handoffTargets.map((target) => (
+                <MenuItem
+                  key={target.instanceId}
+                  onClick={() => void handOff(target, "this-thread")}
+                >
+                  <OpenAIProviderIcon provider={target.provider} />
+                  <text className="ThreadHeaderHandoffItemLabel">{target.label}</text>
+                </MenuItem>
+              ))}
+            </MenuGroup>
+            <MenuSeparator />
             <MenuGroup className="ThreadHeaderHandoffGroup--new-thread">
               <MenuGroupLabel>{t("chat:continueInANewThread")}</MenuGroupLabel>
               {handoffTargets.map((target) => (

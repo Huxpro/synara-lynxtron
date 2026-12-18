@@ -81,6 +81,8 @@ export function resolveProviderHandoffDividerLabel(info: ProviderHandoffInfo): s
 // fast-mode bolt, then the effort label.
 function HandoffEndpoint(props: {
   readonly selection: ModelSelection;
+  /** Set when both ends share a provider: the account is what changed. */
+  readonly accountLabel?: string | undefined;
   readonly fastModeNotice?: FastModeNotice | null | undefined;
   readonly tone: "muted" | "target" | "failed";
   readonly struck?: boolean;
@@ -95,6 +97,9 @@ function HandoffEndpoint(props: {
       }`}
     >
       <OpenAIProviderIcon provider={props.selection.provider} />
+      {props.accountLabel ? (
+        <text className="ProviderHandoffEndpointAccount">{props.accountLabel}</text>
+      ) : null}
       <text className="ProviderHandoffEndpointModel" text-maxline="1">
         {summary?.modelLabel ?? props.selection.model}
       </text>
@@ -160,6 +165,16 @@ export function ProviderHandoffDivider(props: { readonly info: ProviderHandoffIn
   const [open, setOpen] = useState(false);
   const present = useLynxDisclosurePresence(open);
   const failed = info.status === "failed";
+  const source = info.sourceModelSelection;
+  const target = info.targetModelSelection;
+  // Upstream (v1.6.8): a handoff between two accounts of one provider names the accounts.
+  // Lynx has no account list (provider accounts are not ported), so it shows upstream's
+  // fallback, the account's instance id.
+  const switchesAccount =
+    source.provider === target.provider &&
+    (source.instanceId ?? source.provider) !== (target.instanceId ?? target.provider);
+  const accountLabelFor = (selection: ModelSelection) =>
+    switchesAccount ? (selection.instanceId ?? selection.provider) : undefined;
   const interaction = useLynxInteractiveState({
     baseClassName: `ProviderHandoffDividerButton${
       failed ? " ProviderHandoffDividerButton--failed" : ""
@@ -191,7 +206,8 @@ export function ProviderHandoffDivider(props: { readonly info: ProviderHandoffIn
             {failed ? t("chat:handoffFailed") : t("chat:contextHandoff")}
           </text>
           <HandoffEndpoint
-            selection={info.sourceModelSelection}
+            selection={source}
+            accountLabel={accountLabelFor(source)}
             fastModeNotice={info.sourceFastModeNotice}
             tone={failed ? "failed" : "muted"}
           />
@@ -201,7 +217,8 @@ export function ProviderHandoffDivider(props: { readonly info: ProviderHandoffIn
             size={12}
           />
           <HandoffEndpoint
-            selection={info.targetModelSelection}
+            selection={target}
+            accountLabel={accountLabelFor(target)}
             fastModeNotice={info.targetFastModeNotice}
             struck={failed}
             tone={failed ? "failed" : "target"}

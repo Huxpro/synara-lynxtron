@@ -29,7 +29,7 @@ export function PanelStateMessageElement(props: {
         props.fill === "full" ? "h-full min-h-0" : "flex-1",
         props.density === "comfortable"
           ? "p-6 text-ui leading-snug text-muted-foreground"
-          : "px-5 text-ui leading-snug text-muted-foreground/70",
+          : "px-5 text-ui leading-snug text-muted-foreground",
         props.className,
       )}
     >

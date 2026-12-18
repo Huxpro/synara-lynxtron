@@ -355,6 +355,8 @@ export function ComponentsLabPage(props: ComponentsLabPageProps) {
                           className="max-h-full max-w-full object-contain"
                         />
                       ) : (
+                        // The preview is this app's own page, same origin.
+                        // oxlint-disable-next-line react/iframe-missing-sandbox
                         <iframe
                           key={electronPreviewUrl}
                           title={`Electron preview: ${selectedStory.title} · ${selectedState}`}
@@ -385,6 +387,8 @@ export function ComponentsLabPage(props: ComponentsLabPageProps) {
                         />
                       </div>
                     ) : lynxRelayReady ? (
+                      // The preview is this app's own page, same origin.
+                      // oxlint-disable-next-line react/iframe-missing-sandbox
                       <iframe
                         key={lynxPreviewUrl}
                         title={`Lynx preview: ${selectedStory.title} · ${selectedState}`}

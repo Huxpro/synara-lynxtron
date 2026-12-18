@@ -11,7 +11,7 @@
 //   (`generated/threadHandoff.generated.ts`).
 // Layer: L3 orchestration (Lynx), pure
 
-import { PROVIDER_DISPLAY_NAMES, type ProviderKind } from "@synara/contracts";
+import { PROVIDER_DISPLAY_NAMES, type ModelSelection, type ProviderKind } from "@synara/contracts";
 import { canCreateThreadHandoff } from "@synara-web/lib/threadHandoff";
 import { derivePendingApprovals, derivePendingUserInputs } from "@synara-web/session-logic";
 import type { Thread } from "@synara-web/types";
@@ -46,17 +46,26 @@ export interface ProviderHandoffSendRefusal {
  * `canSendWithProviderHandoff` of `ChatView.tsx`: a send that would hand the
  * thread off is refused up front, before anything is dispatched, while the
  * thread cannot be handed off (a running turn, a pending approval or question).
- * `null` lets the send proceed.
+ * `null` lets the send proceed. Since v1.6.8 a handoff is also a switch to another
+ * account of the thread's own provider (`turnNeedsProviderHandoff`), named by its
+ * account label; the Lynx composer has no account list, so it passes none and the
+ * provider's name is shown.
  */
 export function resolveProviderHandoffSendRefusal(input: {
-  readonly providerHandoffPendingForSend: boolean;
+  readonly needsProviderHandoff: boolean;
   readonly handoffDisabled: boolean;
-  readonly selectedProvider: ProviderKind;
+  readonly threadProvider: ProviderKind;
+  readonly target: Pick<ModelSelection, "provider" | "instanceId">;
+  readonly targetAccountLabel?: string | undefined;
 }): ProviderHandoffSendRefusal | null {
-  if (!input.providerHandoffPendingForSend || !input.handoffDisabled) {
+  if (!input.handoffDisabled || !input.needsProviderHandoff) {
     return null;
   }
-  const targetName = PROVIDER_DISPLAY_NAMES[input.selectedProvider] ?? input.selectedProvider;
+  const providerName = PROVIDER_DISPLAY_NAMES[input.target.provider] ?? input.target.provider;
+  const targetName =
+    input.target.provider === input.threadProvider
+      ? (input.targetAccountLabel ?? providerName)
+      : providerName;
   return {
     title: `Cannot switch to ${targetName} yet`,
     description:

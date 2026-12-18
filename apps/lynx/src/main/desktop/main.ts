@@ -16,7 +16,7 @@ import {
 } from "./hostServices";
 import { resolveSynaraWsUrl } from "./runtimeEndpoint.logic";
 import { fetchEditorIconDataUrl } from "./editorIcon";
-import path from "path";
+import path from "node:path";
 import {
   appendShellLog,
   buildSynaraRelaunchArguments,
@@ -349,7 +349,7 @@ function loadLynxBundle(w: LynxWindow): void {
   }
   const loadOptions = {
     data: {
-      ...(startupInitData ?? {}),
+      ...startupInitData,
       initialRoute: route,
       initialSystemDark: readCurrentSystemDark(),
       // The live backend for this window. The renderer bundle carries no
@@ -859,7 +859,7 @@ app.whenReady().then(() => {
   }
 
   // Handle bridge calls from Lynx UI
-  // @ts-ignore
+  // @ts-expect-error -- "-lynx-invoke" is not in Lynxtron's window event typings
   w.on("-lynx-invoke", async (callback: EventCallback, name: string, data: any) => {
     // In our architecture, UI calls NativeModules.bridge.request({ method, params })
     if (name !== "timerSleep") {

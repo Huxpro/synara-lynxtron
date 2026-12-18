@@ -317,7 +317,7 @@ describe("ThemePack boolean interaction contract", () => {
           ?.getAttribute("default-value"),
       ).toBe("codex-theme-v1:valid"),
     );
-    fireEvent.tap(elementTree.root?.querySelector(".SharedThemePackImportSubmit")!);
+    fireEvent.tap(elementTree.root!.querySelector(".SharedThemePackImportSubmit")!);
 
     expect(onImport).toHaveBeenCalledWith("codex-theme-v1:valid");
     await waitFor(() =>
@@ -337,7 +337,7 @@ describe("ThemePack boolean interaction contract", () => {
     });
     render(<ThemePackImportActionElement variant="dark" onImport={onImport} />);
 
-    fireEvent.tap(elementTree.root?.querySelector(".SharedThemePackImportTriggerHost")!);
+    fireEvent.tap(elementTree.root!.querySelector(".SharedThemePackImportTriggerHost")!);
     const textarea = await waitFor(() =>
       elementTree.root?.querySelector(".SharedThemePackImportTextarea"),
     );
@@ -354,7 +354,7 @@ describe("ThemePack boolean interaction contract", () => {
           ?.getAttribute("default-value"),
       ).toBe("codex-theme-v1:wrong"),
     );
-    fireEvent.tap(elementTree.root?.querySelector(".SharedThemePackImportSubmit")!);
+    fireEvent.tap(elementTree.root!.querySelector(".SharedThemePackImportSubmit")!);
 
     expect(onImport).toHaveBeenCalledWith("codex-theme-v1:wrong");
     await waitFor(() => {
@@ -394,7 +394,7 @@ describe("ThemePack boolean interaction contract", () => {
       <ThemePackImportActionElement variant="light" onImport={() => {}} />,
     );
     const open = async () => {
-      fireEvent.tap(elementTree.root?.querySelector(".SharedThemePackImportTriggerHost")!);
+      fireEvent.tap(elementTree.root!.querySelector(".SharedThemePackImportTriggerHost")!);
       await waitFor(() =>
         expect(elementTree.root?.querySelector(".SharedThemePackImportDialog")).not.toBeNull(),
       );
@@ -412,15 +412,15 @@ describe("ThemePack boolean interaction contract", () => {
     };
 
     await open();
-    fireEvent.tap(elementTree.root?.querySelector(".SharedThemePackImportCancel")!);
+    fireEvent.tap(elementTree.root!.querySelector(".SharedThemePackImportCancel")!);
     await expectRestored();
 
     await open();
-    fireEvent.tap(elementTree.root?.querySelector(".SharedThemePackImportClose")!);
+    fireEvent.tap(elementTree.root!.querySelector(".SharedThemePackImportClose")!);
     await expectRestored();
 
     await open();
-    fireEvent.keydown(elementTree.root?.querySelector(".SharedThemePackImportDialog")!, {
+    fireEvent.keydown(elementTree.root!.querySelector(".SharedThemePackImportDialog")!, {
       key: "Escape",
     });
     await expectRestored();

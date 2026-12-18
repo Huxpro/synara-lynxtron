@@ -46,8 +46,8 @@ export function failedTestNames(log) {
 }
 
 /**
- * @param {{ attempt: number, jobs: Array<{ name: string, conclusion: string | null }>, shardLog: string | null }} input
- * @returns {{ rerun: boolean, reason: string }}
+ * @param {{ attempt: number, jobs: Array<{ name: string, conclusion: string | null }>, shardLog: string | null }} input the run attempt, its jobs and the failed shard's log
+ * @returns {{ rerun: boolean, reason: string }} whether to rerun, and why
  */
 export function decideRerun({ attempt, jobs, shardLog }) {
   if (attempt !== 1)

@@ -406,6 +406,8 @@ export type ProjectAppearance =
 // so it gets the fallback below — the common emoji blocks as plain surrogate ranges.
 const EMOJI_PATTERN_SOURCE = "\\p{Extended_Pictographic}|\\p{Regional_Indicator}|\\u{20E3}";
 const EMOJI_FALLBACK_PATTERN =
+  // U+20E3 (combining keycap) is matched on its own on purpose.
+  // oxlint-disable-next-line no-misleading-character-class
   /[\u2600-\u27BF\u20E3]|\uD83C[\uDDE6-\uDDFF\uDF00-\uDFFF]|\uD83D[\uDC00-\uDEFF]|\uD83E[\uDD00-\uDFFF]/;
 let emojiPattern: RegExp | undefined;
 let graphemeSegmenter: Intl.Segmenter | null | undefined;

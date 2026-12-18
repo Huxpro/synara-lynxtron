@@ -6,7 +6,6 @@ import { DEFAULT_PROVIDER_ORDER } from "@synara-web/providerOrdering";
 import {
   nativeProviderHandoffAvailable,
   buildNativeThreadHandoffMenuItems,
-  resolveNativeContinueHandoffTargets,
   resolveNativeThreadHandoffMenuAction,
   resolveNativeThreadHandoffTargets,
 } from "./threadHandoff.lynx";
@@ -108,9 +107,6 @@ describe("Native thread handoff service", () => {
       { provider: "claudeAgent", instanceId: "claudeAgent", label: "Claude" },
       { provider: "opencode", instanceId: "opencode", label: "OpenCode" },
     ]);
-    // Every other provider can also take over the same thread.
-    expect(resolveNativeContinueHandoffTargets(eligibleThread, targets)).toEqual(targets);
-    expect(resolveNativeContinueHandoffTargets(undefined, targets)).toEqual([]);
     expect(
       resolveNativeThreadHandoffTargets(
         {
@@ -152,7 +148,7 @@ describe("Native thread handoff service", () => {
   it("builds the thread menu's Handoff submenu as upstream's sidebar does", () => {
     const claude = { provider: "claudeAgent", instanceId: "claudeAgent", label: "Claude" } as never;
     const cursor = { provider: "cursor", instanceId: "cursor", label: "Cursor" } as never;
-    expect(buildNativeThreadHandoffMenuItems([claude, cursor], [claude, cursor])).toEqual([
+    expect(buildNativeThreadHandoffMenuItems([claude, cursor])).toEqual([
       {
         id: "handoff",
         label: "Handoff",
@@ -166,21 +162,30 @@ describe("Native thread handoff service", () => {
       },
     ]);
     // One choice collapses to a plain row with its full label.
-    expect(buildNativeThreadHandoffMenuItems([claude], [])).toEqual([
-      { id: "handoff:claudeAgent", label: "Handoff to Claude", separatorBefore: true },
+    // One target is still two choices: in this thread, or in a new one.
+    expect(buildNativeThreadHandoffMenuItems([claude])).toEqual([
+      {
+        id: "handoff",
+        label: "Handoff",
+        separatorBefore: true,
+        submenu: [
+          { id: "handoff-here:claudeAgent", label: "Claude in this thread" },
+          { id: "handoff:claudeAgent", label: "Claude in a new thread", separatorBefore: true },
+        ],
+      },
     ]);
-    expect(buildNativeThreadHandoffMenuItems([], [])).toEqual([]);
+    expect(buildNativeThreadHandoffMenuItems([])).toEqual([]);
 
-    expect(
-      resolveNativeThreadHandoffMenuAction("handoff-here:cursor", [claude, cursor], [cursor]),
-    ).toEqual({ destination: "this-thread", target: cursor });
-    expect(
-      resolveNativeThreadHandoffMenuAction("handoff:claudeAgent", [claude, cursor], [cursor]),
-    ).toEqual({ destination: "new-thread", target: claude });
-    // A target the thread cannot continue on is not reachable by a stale id.
-    expect(
-      resolveNativeThreadHandoffMenuAction("handoff-here:claudeAgent", [claude, cursor], [cursor]),
-    ).toBeNull();
-    expect(resolveNativeThreadHandoffMenuAction("rename", [claude], [claude])).toBeNull();
+    expect(resolveNativeThreadHandoffMenuAction("handoff-here:cursor", [claude, cursor])).toEqual({
+      destination: "this-thread",
+      target: cursor,
+    });
+    expect(resolveNativeThreadHandoffMenuAction("handoff:claudeAgent", [claude, cursor])).toEqual({
+      destination: "new-thread",
+      target: claude,
+    });
+    // A target that is no longer offered is not reachable by a stale id.
+    expect(resolveNativeThreadHandoffMenuAction("handoff-here:claudeAgent", [cursor])).toBeNull();
+    expect(resolveNativeThreadHandoffMenuAction("rename", [claude])).toBeNull();
   });
 });

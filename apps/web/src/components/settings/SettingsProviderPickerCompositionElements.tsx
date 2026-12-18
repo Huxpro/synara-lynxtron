@@ -61,7 +61,7 @@ function SortableProviderPickerItem(props: {
       </div>
       <Switch
         checked={!props.item.hidden}
-        onCheckedChange={(checked) => props.onHiddenChange(props.item.provider, !Boolean(checked))}
+        onCheckedChange={(checked) => props.onHiddenChange(props.item.provider, !checked)}
         aria-label={`Show ${props.item.title} in the provider picker`}
       />
     </div>

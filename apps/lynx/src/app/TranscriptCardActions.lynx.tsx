@@ -18,10 +18,7 @@ import { createThreadSelector } from "@synara-web/storeSelectors";
 import { getThreadFromState } from "@synara-web/threadDerivation";
 import { hasFileUndoSettled, type PendingFileUndo } from "@synara-web/components/ChatView.logic";
 import type { TurnId } from "@synara/contracts";
-import {
-  canContinueFailedTurn,
-  createUndoTurnFiles,
-} from "../generated/transcriptCardActions.generated";
+import { canResumeTurn, createUndoTurnFiles } from "../generated/transcriptCardActions.generated";
 export interface ComposerRecoveryActions {
   readonly continueFailedTurn: (turnId: TurnId) => Promise<void>;
   readonly openModelPicker: () => void;
@@ -33,6 +30,8 @@ interface CardActions {
   readonly recoveryDisabled: boolean;
   readonly composer: ComposerRecoveryActions | null;
 }
+// The composer owns the send in flight; `sendBusy` below already covers it here.
+const NO_SEND_IN_FLIGHT = { current: false } as const;
 const Context = createContext<CardActions>({
   isUndoing: false,
   recoverableTurnId: null,
@@ -69,7 +68,7 @@ export function TranscriptCardActionsProvider(props: {
   const recoveryDisabled =
     sendBusy ||
     !recoverableTurnId ||
-    !canContinueFailedTurn(thread, recoverableTurnId, props.composer, true);
+    !canResumeTurn(thread, props.composer, true, NO_SEND_IN_FLIGHT);
   const undo = useStableCallback(async (counts: readonly number[]) => {
     "background only";
     if (undoClaim.current) return;

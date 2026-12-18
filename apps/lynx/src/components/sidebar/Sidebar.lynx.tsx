@@ -168,7 +168,6 @@ import {
 import {
   buildNativeThreadHandoffMenuItems,
   fetchNativeThreadHandoffProviderContext,
-  resolveNativeContinueHandoffTargets,
   resolveNativeThreadHandoffMenuAction,
   resolveNativeThreadHandoffTargets,
 } from "../../app/threadHandoff.lynx";
@@ -659,11 +658,10 @@ export function Sidebar({
     const handoffTargets = handoffProviders
       ? resolveNativeThreadHandoffTargets(detail, handoffProviders)
       : [];
-    const continueHandoffTargets = resolveNativeContinueHandoffTargets(detail, handoffTargets);
     const action = (await showContextMenu(
       buildThreadContextMenuItems({
         isPinned,
-        middleItems: buildNativeThreadHandoffMenuItems(handoffTargets, continueHandoffTargets),
+        middleItems: buildNativeThreadHandoffMenuItems(handoffTargets),
         copyPathAvailable: workspaceRoot.length > 0,
         openPathInTerminalAvailable: workspaceRoot.length > 0,
         extraItems,
@@ -686,11 +684,7 @@ export function Sidebar({
       useStore.getState().markThreadUnread(thread.id as never);
       return;
     }
-    const handoffAction = resolveNativeThreadHandoffMenuAction(
-      action,
-      handoffTargets,
-      continueHandoffTargets,
-    );
+    const handoffAction = resolveNativeThreadHandoffMenuAction(action, handoffTargets);
     if (handoffAction) {
       const { destination, target } = handoffAction;
       try {

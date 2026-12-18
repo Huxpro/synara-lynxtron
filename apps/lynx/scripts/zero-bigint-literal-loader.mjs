@@ -42,7 +42,7 @@ function collectZeroBigIntLiterals(node, parent, edits) {
     });
     return;
   }
-  for (const key in node) {
+  for (const key of Object.keys(node)) {
     const value = node[key];
     if (Array.isArray(value)) {
       for (const child of value) {
@@ -70,5 +70,7 @@ export function rewriteZeroBigIntLiterals(source) {
 }
 
 export default function zeroBigIntLiteralLoader(source, map, meta) {
+  // A webpack loader receives its context as `this`.
+  // oxlint-disable-next-line no-this-in-exported-function
   this.callback(null, rewriteZeroBigIntLiterals(source), map, meta);
 }

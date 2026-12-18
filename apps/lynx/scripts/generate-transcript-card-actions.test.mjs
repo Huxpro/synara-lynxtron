@@ -14,7 +14,8 @@ test("extracts upstream plan, undo and recovery decisions", () => {
   assert.match(output, /toSorted\(\(left, right\) => right - left\)/);
   assert.match(output, /scope: "files"/);
   assert.match(output, /current\.hasPendingApprovals/);
-  assert.match(output, /avoid repeating them and resume the remaining work/);
+  assert.match(output, /sendInFlightRef\.current/);
+  assert.match(output, /thread\.turn\.resume/);
 });
 test("fails closed on absent or duplicated callback", () => {
   assert.throws(

@@ -1,5 +1,5 @@
-import { Fragment, type ReactNode } from "react";
+import type { ReactNode } from "react";
 
 export function AppShellFrameElement({ children }: { readonly children?: ReactNode | undefined }) {
-  return <Fragment>{children}</Fragment>;
+  return <>{children}</>;
 }

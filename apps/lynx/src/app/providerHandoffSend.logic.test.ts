@@ -58,25 +58,30 @@ function handoffActivity(
 
 describe("in-thread provider handoff on send", () => {
   it("refuses the send up front, with upstream's toast copy, while the thread cannot hand off", () => {
-    expect(
-      resolveProviderHandoffSendRefusal({
-        providerHandoffPendingForSend: true,
-        handoffDisabled: true,
-        selectedProvider: "claudeAgent",
-      }),
-    ).toEqual({
+    const refused = {
+      needsProviderHandoff: true,
+      handoffDisabled: true,
+      threadProvider: "codex",
+      target: { provider: "claudeAgent" },
+    } as const;
+    expect(resolveProviderHandoffSendRefusal(refused)).toEqual({
       title: "Cannot switch to Claude yet",
       description:
         "Wait for the current turn to finish and answer any pending request, then send again.",
     });
-    for (const input of [
-      { providerHandoffPendingForSend: false, handoffDisabled: true },
-      { providerHandoffPendingForSend: true, handoffDisabled: false },
-    ]) {
-      expect(
-        resolveProviderHandoffSendRefusal({ ...input, selectedProvider: "claudeAgent" }),
-      ).toBeNull();
-    }
+    expect(
+      resolveProviderHandoffSendRefusal({ ...refused, needsProviderHandoff: false }),
+    ).toBeNull();
+    expect(resolveProviderHandoffSendRefusal({ ...refused, handoffDisabled: false })).toBeNull();
+    // Another account of the thread's own provider is named by its account label.
+    expect(
+      resolveProviderHandoffSendRefusal({
+        ...refused,
+        threadProvider: "claudeAgent",
+        target: { provider: "claudeAgent", instanceId: "claude-work" as never },
+        targetAccountLabel: "Work",
+      })?.title,
+    ).toBe("Cannot switch to Work yet");
   });
 
   it("disables the handoff by upstream's rule: busy, nothing to carry, or an imported-only thread", () => {

@@ -39,7 +39,8 @@
     "build:desktop": "turbo run build --filter=@synara/desktop --filter=@synara/cli",
     "postinstall": "node scripts/patch-workspace-typescript.ts && effect-tsgo patch --typescript --typescript-package @typescript/native",
     "prepare": "node scripts/install-git-hooks.ts",
-    "typecheck": "effect-tsgo patch --typescript --typescript-package @typescript/native && turbo run typecheck",
+    "typecheck": "node scripts/typecheck.ts && turbo run typecheck --filter=@synara/lynx",
+    "typecheck:tsc": "effect-tsgo patch --typescript --typescript-package @typescript/native && turbo run typecheck",
     "typecheck:native": "bun run typecheck",
     "typecheck:legacy": "turbo run typecheck:legacy",
     "lint": "oxlint --report-unused-disable-directives && bun run server-sync-fs:check",
@@ -47,8 +48,10 @@
     "test": "turbo run test",
     "test:web:focused": "bun run --cwd apps/web test",
     "brand:check": "node scripts/check-brand-identity.ts",
+    "bundle-size:check": "node scripts/check-bundle-size.ts --mode portable",
     "windows-runtime:check": "node scripts/check-windows-runtime-boundary.ts",
     "migrations:check": "node scripts/check-migration-lineage.ts",
+    "perf:budget": "node scripts/check-server-perf-budgets.ts",
     "test:desktop-smoke": "turbo run smoke-test --filter=@synara/desktop",
     "test:device": "bun scripts/device-helper-smoke.ts",
     "test:device:probe": "bun scripts/device-helper-smoke.ts --probe-only",
@@ -90,6 +93,7 @@
     "oxlint": "^1.55.0",
     "postcss": "^8.5.19",
     "preact": "npm:@lynx-js/internal-preact@11.0.0-rc.1-20261204064228-0223bd3",
+    "tsrs": "0.25.0-ts7.1.0-beta",
     "turbo": "^2.9.14",
     "vitest": "catalog:"
   },
@@ -117,10 +121,10 @@
     "yaml": "^2.8.3"
   },
   "engines": {
-    "bun": "^1.4.4",
+    "bun": "^1.4.5",
     "node": "^24.13.1"
   },
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.4.5",
   "msw": {
     "workerDirectory": [
       "apps/web/public"
