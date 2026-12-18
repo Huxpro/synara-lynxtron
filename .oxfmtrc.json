@@ -3,7 +3,6 @@
   "ignorePatterns": [
     "apps/lynx/spikes",
     "shots",
-    "apps/lynx/plan/reports/**/*.json",
     ".plans",
     ".p10-view",
     ".p10-view-native",
