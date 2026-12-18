@@ -46,6 +46,7 @@ import { toastManager } from "../ui/toast.lynx";
 import { AppRailHelp } from "./AppRailHelp.lynx";
 import { AppRailUsage } from "./AppRailUsage.lynx";
 import { useHiddenRailItems } from "./railItemVisibility.lynx";
+import { MATES_MARK_SVG } from "../../generated/matesMark.generated";
 import "./app-rail.css";
 
 /** Upstream's `APP_RAIL_LABEL_KEYS` (`AppRail.tsx`) for the two panel items, in English. */
@@ -134,6 +135,9 @@ function RailGlyph(props: { readonly id: RailItemId | "more"; readonly active: b
   const { svgColors } = useTheme();
   const color = props.active ? svgColors.foreground : svgColors.sectionLabelForeground;
   const variant = props.active ? "active" : "idle";
+  // Upstream's `MatesMarkIcon`: SynMate's own mark, the same at rest and active.
+  if (props.id === "mates")
+    return <svg className="AppRailGlyph" content={colorizeLynxSvg(MATES_MARK_SVG, color)} />;
   const hugeicon = RAIL_HUGEICON_GLYPH_NAMES[props.id];
   if (hugeicon) return <Hugeicon className="AppRailGlyph" name={hugeicon[variant]} color={color} />;
   const central = RAIL_CENTRAL_GLYPH_SVG[props.id as keyof typeof RAIL_CENTRAL_GLYPH_SVG];
@@ -257,8 +261,8 @@ function AppRail(props: { readonly onHome: () => void }) {
   const availability = {
     studioAvailable: true,
     inboxAvailable: true,
-    // Mates (upstream v2.0.0) is not ported; the rail does not offer it.
-    matesAvailable: false,
+    // Mates (upstream v2.0.0) is not ported; like Synara Design, its rail item says so.
+    matesAvailable: true,
   };
   const itemIds = buildRailItemOrder({
     order: itemOrder,

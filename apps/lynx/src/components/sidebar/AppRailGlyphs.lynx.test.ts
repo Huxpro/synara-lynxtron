@@ -14,7 +14,8 @@ const railSource = readFileSync(new URL("./AppRail.lynx.tsx", import.meta.url), 
 
 /**
  * `{ id: [idle, active] }` from upstream's `RAIL_SINGLE_GLYPHS` table (`RAIL_HUGEICON_GLYPHS`
- * before v2.0.0). Mates is left out: its glyph is SynMate's own mark, and Lynx has no Mates.
+ * before v2.0.0). Mates is left out: its glyph is SynMate's own mark, not a Hugeicon, and
+ * has its own test below.
  */
 function upstreamHugeiconGlyphs(): Record<string, readonly [string, string]> {
   const table = /const RAIL_SINGLE_GLYPHS[^=]*=\s*\{([\s\S]*?)\n\};/.exec(upstreamRail)?.[1];
@@ -32,6 +33,23 @@ function upstreamHugeiconGlyphs(): Record<string, readonly [string, string]> {
 }
 
 describe("app rail glyphs", () => {
+  it("draws upstream's Mates mark, generated from its component", async () => {
+    const { generatedSource } = await import("../../../scripts/generate-mates-mark.mjs");
+    const upstreamMark = readFileSync(
+      new URL("../../../../web/src/components/mates/MatesMarkIcon.tsx", import.meta.url),
+      "utf8",
+    );
+    const generated = readFileSync(
+      new URL("../../generated/matesMark.generated.ts", import.meta.url),
+      "utf8",
+    );
+    // Stale after an upstream change: run `bun run generate:mates-mark`.
+    expect(generated).toBe(generatedSource(upstreamMark));
+    expect(railSource).toContain('if (props.id === "mates")');
+    expect(railSource).toContain("colorizeLynxSvg(MATES_MARK_SVG, color)");
+    expect(railSource).toContain("matesAvailable: true,");
+  });
+
   it("names the same Hugeicon as upstream for every rail item, at rest and active", () => {
     const upstream = upstreamHugeiconGlyphs();
     expect(Object.keys(upstream).length).toBeGreaterThan(0);
