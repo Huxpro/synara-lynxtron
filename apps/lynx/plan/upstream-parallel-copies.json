@@ -21,14 +21,11 @@
       "upstream": "apps/web/src/components/ChatView.tsx",
       "symbols": [],
       "fragments": [
-        "const latestTurnSettled = latestTurnSettledByProvider && !hasLiveTurnTail;",
         "const phase = derivePhase(activeThread?.session ?? null);",
         "const isConnecting = phase === \"connecting\";",
         "const hasLiveTurn = phase === \"running\";",
-        "const activeTurnIdForTranscript = latestTurnSettled ? null : (activeThread?.session?.activeTurnId ?? activeLatestTurnId);",
         "const isWorking = hasLiveTurn || isSendBusy || isConnecting || isRevertingCheckpoint || isAwaitingTurnStart;",
         "const activeTurnLayoutLive = isWorking || !latestTurnSettled;",
-        "const activeWorkStartedAt = hasLiveTurnTail ? (activeLatestTurn?.startedAt ?? null) : hasLiveTurn ? deriveActiveWorkStartedAt(activeLatestTurn, activeThread?.session ?? null, null) : null;",
         "const activeTurnInProgress = activeTurnLayoutLive || keepSettledActiveTurnLayout;",
         "if ( !activeThread || !providerSwitchBlocked || !turnNeedsProviderHandoff({ thread: activeThread, modelSelection: target }) ) { return true; }",
         "const targetName = target.provider === activeThread.modelSelection.provider ? (providerInstances.find((instance) => instance.instanceId === target.instanceId) ?.label ?? target.provider) : (PROVIDER_DISPLAY_NAMES[target.provider] ?? target.provider); toastManager.add({ type: \"error\", title: `Cannot switch to ${targetName} yet`, description: \"Wait for the current turn to finish and answer any pending request, then send again.\", });",
@@ -120,7 +117,7 @@
       "sha256": "4afcf0bae35b5431857776391c25da3a007b20ac35ac4753db4da5cabe7c6e50"
     },
     {
-      "upstream": "apps/web/src/components/chat/TimelineWorkEntryRow.tsx",
+      "upstream": "apps/web/src/components/chat/workDetailSections.ts",
       "symbols": ["providerModelLabel"],
       "copies": ["apps/lynx/src/app/ProviderHandoffDivider.lynx.tsx"],
       "sha256": "eb387ec8548d0e430a7a5b8d1b820caa66adc7cdb146d33ad77904236886ad4c"
@@ -254,11 +251,16 @@
         "fitPageScale",
         "resolvePdfScale",
         "nextZoomScale",
-        "previousZoomScale",
-        "formatZoomPercent"
+        "previousZoomScale"
       ],
       "copies": ["packages/shared/src/pdfZoom.ts"],
-      "sha256": "eba15c51470aaf94b0cce5200076fa7657742f2e59251ce3f232433097004832"
+      "sha256": "aaee9c991ee7538ef09928a42bc010321ea0ba50faf4d65b64bf209be0047ee5"
+    },
+    {
+      "upstream": "apps/web/src/lib/zoomScale.ts",
+      "symbols": ["clampZoomScale", "nextZoomStep", "previousZoomStep", "formatZoomPercent"],
+      "copies": ["packages/shared/src/pdfZoom.ts"],
+      "sha256": "94f45c0bef9b01ff6164b4d8c50387ffeadf6d1c3b4f8d2c9391b62446c5332f"
     },
     {
       "upstream": "apps/web/src/lib/pin.tsx",

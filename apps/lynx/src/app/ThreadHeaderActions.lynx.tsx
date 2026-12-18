@@ -20,11 +20,8 @@ import {
 } from "@synara-web/lib/projectScriptKeybindings";
 import { newCommandId } from "@synara-web/lib/utils";
 import { t } from "~/i18n";
-import {
-  commandForProjectScript,
-  nextProjectScriptId,
-  projectScriptRuntimeEnv,
-} from "@synara-web/projectScripts";
+import { projectScriptRuntimeEnv } from "@synara/shared/projectScripts";
+import { commandForProjectScript, nextProjectScriptId } from "@synara-web/projectScripts";
 import { DEFAULT_THREAD_TERMINAL_ID } from "@synara-web/types";
 import handoffSvg from "@synara-central-icons/arrow-left-right.svg?raw";
 

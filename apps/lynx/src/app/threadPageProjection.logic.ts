@@ -27,14 +27,12 @@ import {
   isReasoningUpdateWorkEntry,
 } from "@synara-web/components/chat/agentActivity.logic";
 import {
-  deriveActiveWorkStartedAt,
+  deriveLatestTurnLiveness,
   derivePendingApprovals,
   derivePendingUserInputs,
   derivePhase,
   deriveTimelineEntries,
   deriveWorkLogEntries,
-  hasLiveTurnTailWork,
-  isLatestTurnSettled,
 } from "@synara-web/session-logic";
 import type { ThreadDetailSyncState } from "@synara-web/storeState";
 import type { Project, Thread } from "@synara-web/types";
@@ -99,9 +97,10 @@ export interface TranscriptTurnActivity {
 }
 
 /**
- * Whether a turn is live, by the rule upstream's `ChatView.tsx` applies before
- * it calls `MessagesTimeline`; `plan/upstream-parallel-copies.json` lists those
- * statements, so a change to them upstream fails the check.
+ * Whether a turn is live. Upstream's `deriveLatestTurnLiveness` (v2.4.1) decides
+ * settled, the transcript's turn and the work start; the working flags restate
+ * the statements `ChatView.tsx` builds around it, which
+ * `plan/upstream-parallel-copies.json` lists so a change upstream fails the check.
  *
  * The session decides, not `latestTurn.state`: the store reducer puts a turn
  * back to "running" whenever a streaming assistant message of that turn
@@ -115,27 +114,20 @@ export interface TranscriptTurnActivity {
 export function resolveTranscriptTurnActivity(
   thread: Pick<Thread, "latestTurn" | "session" | "messages" | "activities">,
 ): TranscriptTurnActivity {
-  const latestTurn = thread.latestTurn ?? null;
   const session = thread.session ?? null;
-  const hasLiveTurnTail = hasLiveTurnTailWork({
-    latestTurn,
+  const liveness = deriveLatestTurnLiveness({
+    latestTurn: thread.latestTurn ?? null,
     messages: thread.messages,
     activities: thread.activities,
     session,
   });
-  const latestTurnSettled = isLatestTurnSettled(latestTurn, session) && !hasLiveTurnTail;
   const phase = derivePhase(session);
-  const hasLiveTurn = phase === "running";
-  const isWorking = hasLiveTurn || phase === "connecting";
+  const isWorking = phase === "running" || phase === "connecting";
   return {
     isWorking,
-    activeTurnInProgress: isWorking || !latestTurnSettled,
-    activeTurnId: latestTurnSettled ? null : (session?.activeTurnId ?? latestTurn?.turnId ?? null),
-    activeTurnStartedAt: hasLiveTurnTail
-      ? (latestTurn?.startedAt ?? null)
-      : hasLiveTurn
-        ? deriveActiveWorkStartedAt(latestTurn, session, null)
-        : null,
+    activeTurnInProgress: isWorking || !liveness.settled,
+    activeTurnId: liveness.activeTurnId,
+    activeTurnStartedAt: liveness.workStartedAt,
   };
 }
 

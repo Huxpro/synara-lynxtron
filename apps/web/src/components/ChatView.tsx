@@ -121,7 +121,7 @@ import {
   mergeProjectInstructionsIntoThreadNotes,
   useProjectInstructionsStore,
 } from "~/projectInstructionsStore";
-import { projectScriptRuntimeEnv } from "~/projectScripts";
+import { projectScriptRuntimeEnv } from "@synara/shared/projectScripts";
 import {
   resolveAppModelSelection,
   resolveAssistantDeliveryMode,
@@ -240,15 +240,13 @@ import { AutomationDialog, automationsForThread } from "../routes/-automations.s
 import {
   deriveActiveBackgroundTasksState,
   deriveActiveTaskListState,
-  deriveActiveWorkStartedAt,
   derivePhase,
   deriveRunningSubagentTasks,
   deriveTimelineEntries,
   findLatestProposedPlan,
   findSidebarProposedPlan,
   hasActionableProposedPlan,
-  hasLiveTurnTailWork,
-  isLatestTurnSettled,
+  deriveLatestTurnLiveness,
   isSessionAliveForSubagents,
   runningSessionActiveTurnId,
   type ActiveTaskListState,
@@ -257,6 +255,7 @@ import {
   resolveSplitViewFocusedThreadId,
   selectSplitView,
   useSplitViewStore,
+  type SplitView,
   type SplitViewPanePanelState,
 } from "../splitViewStore";
 import { useStore } from "../store";
@@ -404,11 +403,7 @@ import { COMPOSER_STACKED_PANEL_ICON_CLASS_NAME } from "./chat/composerStackedPa
 import { ComposerPullRequestAutoFixHint } from "./chat/ComposerPullRequestAutoFixHint";
 import { ComposerReferenceAttachments } from "./chat/ComposerReferenceAttachments";
 import { ComposerSlashStatusDialog } from "./chat/ComposerSlashStatusDialog";
-import {
-  scanSubagentRunCards,
-  subagentRunPhaseStatusKind,
-  summarizeRunningAgents,
-} from "./chat/SubagentRunCard.logic";
+import { subagentRunPhaseStatusKind, summarizeRunningAgents } from "./chat/SubagentRunCard.logic";
 import { collectLeaves } from "../splitView.logic";
 import { useOpenSubagentThread } from "./chat/useOpenSubagentThread";
 import { useSubagentRunControls } from "./chat/useSubagentRunControls";
@@ -697,6 +692,78 @@ function countTaskIdsOutside(
   return taskIds.filter((taskId) => !excludedIds.has(taskId)).length;
 }
 
+// V8 shares a render's closure context, so memoized command handlers in ChatView can pin prior transcripts across switches.
+function useChatThreadActions(
+  activeSplitView: SplitView | null,
+  projectId: ProjectId | null,
+  navigate: ReturnType<typeof useNavigate>,
+  t: ReturnType<typeof useTranslation>["t"],
+) {
+  const { handleNewThread } = useHandleNewThread();
+  const { handleNewChat } = useHandleNewChat();
+  const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
+  const deletePlaceholderTerminalThread = useCallback(
+    async (terminalThreadId: ThreadId) => {
+      const api = readNativeApi();
+      if (!api) return;
+      // Body in a nested function: React Compiler's BuildHIR cannot lower value blocks (?., ??, ternary) directly inside a `try` and bails out.
+      const deleteEmptyTerminalThread = async () => {
+        await api.orchestration.dispatchCommand({
+          type: "thread.delete",
+          commandId: newCommandId(),
+          threadId: terminalThreadId,
+        });
+        void reconcileDeletedThreadFromClient({
+          threadId: terminalThreadId,
+          removeDeletedThreadFromClientState:
+            useStore.getState().removeDeletedThreadFromClientState,
+        });
+        useComposerDraftStore.getState().clearDraftThread(terminalThreadId);
+        useTerminalStateStore.getState().clearTerminalState(terminalThreadId);
+        removeThreadFromSplitViews(terminalThreadId);
+        if (activeSplitView) {
+          const nextSplitView = useSplitViewStore.getState().splitViewsById[activeSplitView.id];
+          const nextThreadId = nextSplitView
+            ? resolveSplitViewFocusedThreadId(nextSplitView)
+            : null;
+          if (nextSplitView && nextThreadId) {
+            await navigate({
+              to: "/$threadId",
+              params: { threadId: nextThreadId },
+              replace: true,
+              search: () => ({ splitViewId: nextSplitView.id }),
+            });
+            return;
+          }
+        }
+        await handleNewChat();
+      };
+
+      try {
+        await deleteEmptyTerminalThread();
+      } catch (error) {
+        console.error("Failed to delete empty terminal thread after closing its last terminal", {
+          threadId: terminalThreadId,
+          error,
+        });
+      }
+    },
+    [activeSplitView, handleNewChat, navigate, removeThreadFromSplitViews],
+  );
+  const handleClearConversation = useCallback(async () => {
+    if (!projectId) {
+      toastManager.add({
+        type: "warning",
+        title: t("chat:clearIsUnavailable"),
+        description: t("chat:openAProjectBeforeStartingAFreshThread"),
+      });
+      return;
+    }
+    await handleNewThread(projectId, { entryPoint: "chat" });
+  }, [projectId, handleNewThread, t]);
+  return { deletePlaceholderTerminalThread, handleClearConversation, handleNewThread };
+}
+
 export default function ChatView({
   threadId,
   hideHeader: hideHeaderProp,
@@ -759,14 +826,11 @@ export default function ChatView({
   const composerTranscriptInsetPx = composerTranscriptBottomInsetPx(composerOverlayHeightPx);
   const navigate = useNavigate();
   const designCanvasAccess = useDesignCanvasAccess();
-  const { handleNewThread } = useHandleNewThread();
-  const { handleNewChat } = useHandleNewChat();
   const { continueThreadHandoff, createThreadHandoff } = useThreadHandoff();
   const rawSearch = useDiffRouteSearch();
   const activeSplitView = useSplitViewStore(
     useMemo(() => selectSplitView(rawSearch.splitViewId ?? null), [rawSearch.splitViewId]),
   );
-  const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
   const { resolvedTheme } = useTheme();
   const queryClient = useQueryClient();
   const createWorktreeMutation = useMutation(
@@ -1150,7 +1214,12 @@ export default function ChatView({
       activeLatestTurnId !== activeThread.session.activeTurnId),
   );
   const threadActivities = activeThread?.activities ?? EMPTY_ACTIVITIES;
-  const hasLiveTurnTail = hasLiveTurnTailWork({
+  const {
+    settled: latestTurnSettled,
+    live: latestTurnLive,
+    activeTurnId: activeTurnIdForTranscript,
+    workStartedAt: activeWorkStartedAt,
+  } = deriveLatestTurnLiveness({
     latestTurn: activeLatestTurn,
     messages: activeThread?.messages ?? EMPTY_MESSAGES,
     activities: threadActivities,
@@ -1187,65 +1256,12 @@ export default function ChatView({
     activeRateLimitBannerDismissalKey === dismissedRateLimitBannerKey
       ? null
       : enabledRateLimitStatus;
-  const latestTurnSettledByProvider = isLatestTurnSettled(
-    activeLatestTurn,
-    activeThread?.session ?? null,
-  );
-  const latestTurnSettled = latestTurnSettledByProvider && !hasLiveTurnTail;
-  // isLatestTurnSettled treats a non-existent turn as unsettled, so gate live-turn UI on an actually-started turn.
-  const latestTurnLive = Boolean(activeLatestTurn?.startedAt) && !latestTurnSettled;
   const activeProjectId = activeThread?.projectId ?? draftThread?.projectId ?? null;
   const activeProject = useStore(
     useMemo(() => createProjectSelector(activeProjectId), [activeProjectId]),
   );
-  const deletePlaceholderTerminalThread = useCallback(
-    async (terminalThreadId: ThreadId) => {
-      const api = readNativeApi();
-      if (!api) return;
-      // Body in a nested function: React Compiler's BuildHIR cannot lower value blocks (?., ??, ternary) directly inside a `try` and bails out.
-      const deleteEmptyTerminalThread = async () => {
-        await api.orchestration.dispatchCommand({
-          type: "thread.delete",
-          commandId: newCommandId(),
-          threadId: terminalThreadId,
-        });
-        void reconcileDeletedThreadFromClient({
-          threadId: terminalThreadId,
-          removeDeletedThreadFromClientState:
-            useStore.getState().removeDeletedThreadFromClientState,
-        });
-        useComposerDraftStore.getState().clearDraftThread(terminalThreadId);
-        useTerminalStateStore.getState().clearTerminalState(terminalThreadId);
-        removeThreadFromSplitViews(terminalThreadId);
-        if (activeSplitView) {
-          const nextSplitView = useSplitViewStore.getState().splitViewsById[activeSplitView.id];
-          const nextThreadId = nextSplitView
-            ? resolveSplitViewFocusedThreadId(nextSplitView)
-            : null;
-          if (nextSplitView && nextThreadId) {
-            await navigate({
-              to: "/$threadId",
-              params: { threadId: nextThreadId },
-              replace: true,
-              search: () => ({ splitViewId: nextSplitView.id }),
-            });
-            return;
-          }
-        }
-        await handleNewChat();
-      };
-
-      try {
-        await deleteEmptyTerminalThread();
-      } catch (error) {
-        console.error("Failed to delete empty terminal thread after closing its last terminal", {
-          threadId: terminalThreadId,
-          error,
-        });
-      }
-    },
-    [activeSplitView, handleNewChat, navigate, removeThreadFromSplitViews],
-  );
+  const { deletePlaceholderTerminalThread, handleClearConversation, handleNewThread } =
+    useChatThreadActions(activeSplitView, activeProject?.id ?? null, navigate, t);
   const {
     terminalState,
     terminalFocusRequestId,
@@ -1630,6 +1646,9 @@ export default function ChatView({
     backgroundedSubagentToolUseIds,
     subagentTaskEnds,
     subagentRuntimeRetired,
+    subagentRunParentId: runningSubagentRunParentId,
+    subagentRunLiveTurnId,
+    subagentCardScan,
     subagentRootSessionStatus,
     subagentThreadRunRow,
     composerSubagentStripItems,
@@ -1642,29 +1661,6 @@ export default function ChatView({
     latestTurnLive,
     keepMissingCheckpointNotices: !environmentEnabled,
   });
-  const runningSubagentRunParentId = activeThread?.parentThreadId ?? activeThread?.id ?? null;
-  const subagentRunLiveTurnId = latestTurnLive ? activeLatestTurnId : null;
-  const subagentCardScan = useMemo(
-    () =>
-      scanSubagentRunCards({
-        entries: workLogEntries,
-        threads: subagentRunThreads,
-        parentThreadId: runningSubagentRunParentId,
-        liveTurnId: subagentRunLiveTurnId,
-        taskEndByToolUseId: subagentTaskEnds,
-        backgroundedProviderThreadIds: backgroundedSubagentToolUseIds,
-        runtimeRetired: subagentRuntimeRetired,
-      }),
-    [
-      backgroundedSubagentToolUseIds,
-      runningSubagentRunParentId,
-      subagentRunLiveTurnId,
-      subagentRunThreads,
-      subagentRuntimeRetired,
-      subagentTaskEnds,
-      workLogEntries,
-    ],
-  );
   const runningSubagentRun = subagentCardScan.latestRunningCard;
   const isSubagentThreadView = Boolean(activeThread?.parentThreadId);
   const runningSubagentTasks = useMemo(
@@ -1896,10 +1892,6 @@ export default function ChatView({
     armLocalDispatchAckFallback,
   } = localDispatchState;
   const hasLiveTurn = phase === "running";
-  // Providers that clear activeTurnId on every terminal event (Claude) would collapse the newest answer into a closed "Worked for" mid-work.
-  const activeTurnIdForTranscript = latestTurnSettled
-    ? null
-    : (activeThread?.session?.activeTurnId ?? activeLatestTurnId);
   // Resolve the edit target from raw sequence-ordered messages like the server; createdAt-sorted rows can show the button on a rejected message.
   const editableUserMessageId = useMemo(() => {
     if (!activeThread || !isServerThread) {
@@ -1957,11 +1949,6 @@ export default function ChatView({
   const [keepSettledActiveTurnLayout, setKeepSettledActiveTurnLayout] = useState(false);
   const previousActiveTurnLayoutLiveRef = useRef(activeTurnLayoutLive);
   const previousActiveTurnLayoutKeyRef = useRef<string | null>(null);
-  const activeWorkStartedAt = hasLiveTurnTail
-    ? (activeLatestTurn?.startedAt ?? null)
-    : hasLiveTurn
-      ? deriveActiveWorkStartedAt(activeLatestTurn, activeThread?.session ?? null, null)
-      : null;
   const activeTurnLayoutKey =
     activeThreadId === null ? null : `${activeThreadId}:${activeLatestTurn?.turnId ?? "idle"}`;
   const activeTurnInProgress = activeTurnLayoutLive || keepSettledActiveTurnLayout;
@@ -5251,17 +5238,7 @@ export default function ChatView({
         params: { threadId: nextThreadId },
         ...(options?.splitViewId ? { search: () => ({ splitViewId: options.splitViewId }) } : {}),
       }),
-    handleClearConversation: async () => {
-      if (!activeProject) {
-        toastManager.add({
-          type: "warning",
-          title: t("chat:clearIsUnavailable"),
-          description: t("chat:openAProjectBeforeStartingAFreshThread"),
-        });
-        return;
-      }
-      await handleNewThread(activeProject.id, { entryPoint: "chat" });
-    },
+    handleClearConversation,
     handleInteractionModeChange,
     openForkTargetPicker: () => {
       setComposerCommandPicker("fork-target");
@@ -5915,7 +5892,6 @@ export default function ChatView({
       ? { onCheckoutPullRequestRequest: openPullRequestDialog }
       : {}),
   };
-  const showTrailingBranchToolbar = !activeThreadIsSidechat && isGitRepo && !environmentEnabled;
   const mateComposerStatusRow = composerStatusTarget ? (
     <div
       ref={composerStatusRowRef}
@@ -6020,7 +5996,6 @@ export default function ChatView({
             {...branchToolbarProps}
             className="mx-0 min-w-0 flex-1 !justify-start !px-0 !pb-0 !pt-0"
             showBranchSelector={isGitRepo}
-            showEnvironmentPicker={false}
           />
         ) : null}
       </div>
@@ -6255,11 +6230,6 @@ export default function ChatView({
         className="@container flex min-h-8 w-full min-w-0 flex-wrap items-center gap-1 px-0.5 pb-0.5 pt-1"
       >
         <RuntimeUsageControls {...runtimeUsageControlsProps} className="shrink-0" />
-        {showTrailingBranchToolbar ? (
-          <BranchToolbar {...branchToolbarProps} className="min-w-0 flex-[1_0_9rem] px-1 py-0" />
-        ) : (
-          <div className="min-w-0 flex-1" />
-        )}
         <div className="ml-auto flex min-w-0 shrink items-center gap-2 pr-0.5">
           {composerPickerControls}
           {composerContextMeter ? <span className="ms-1 flex">{composerContextMeter}</span> : null}

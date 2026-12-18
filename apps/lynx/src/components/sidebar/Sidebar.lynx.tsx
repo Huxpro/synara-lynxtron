@@ -109,7 +109,7 @@ import {
   selectPrimaryProjectRunCommand,
   upsertProjectRunCommandScripts,
 } from "@synara-web/projectRunTargets";
-import { projectScriptRuntimeEnv } from "@synara-web/projectScripts";
+import { projectScriptRuntimeEnv } from "@synara/shared/projectScripts";
 import {
   SidebarChatNewElement,
   SidebarChatSortElement,
