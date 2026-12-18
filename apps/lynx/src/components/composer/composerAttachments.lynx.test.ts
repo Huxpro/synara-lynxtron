@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@rstest/core";
-import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@synara/contracts/attachmentLimits";
+import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "../../../../../packages/contracts/src/attachmentLimits";
 
 import {
   releasePickedComposerFile,

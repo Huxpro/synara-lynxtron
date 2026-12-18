@@ -23,10 +23,6 @@
       "types": "./src/artifactLimits.ts",
       "import": "./src/artifactLimits.ts"
     },
-    "./attachmentLimits": {
-      "types": "./src/attachmentLimits.ts",
-      "import": "./src/attachmentLimits.ts"
-    },
     "./uiLocale": {
       "types": "./src/uiLocale.ts",
       "import": "./src/uiLocale.ts"

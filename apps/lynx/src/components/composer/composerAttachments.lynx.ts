@@ -7,7 +7,7 @@ import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-} from "@synara/contracts/attachmentLimits";
+} from "../../../../../packages/contracts/src/attachmentLimits";
 
 import { bridgeCall } from "../../platform/bridge";
 import type { PickedFile } from "../../platform/dialogs";
