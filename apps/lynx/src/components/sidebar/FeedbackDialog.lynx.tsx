@@ -1,4 +1,4 @@
-import { createElement, useState } from "@lynx-js/react";
+import { createElement, useEffect, useState } from "@lynx-js/react";
 import { FEEDBACK_CATEGORIES, type FeedbackCategory } from "@synara-web/feedback";
 import { t } from "~/i18n";
 
@@ -40,8 +40,14 @@ function FeedbackCategoryChip(props: {
 export function FeedbackDialogLynx(props: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
+  /** The category an opening dialog starts on; upstream's "Report a bug" passes "bug". */
+  readonly initialCategory?: FeedbackCategory | null;
 }) {
   const [category, setCategory] = useState<FeedbackCategory | null>(null);
+  const initialCategory = props.initialCategory ?? null;
+  useEffect(() => {
+    if (props.open) setCategory(initialCategory);
+  }, [props.open, initialCategory]);
   const [details, setDetails] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
@@ -86,7 +92,9 @@ export function FeedbackDialogLynx(props: {
     <Dialog open={props.open} onOpenChange={handleOpenChange}>
       <DialogPopup className="FeedbackDialogLynx" showCloseButton={!isSending}>
         <DialogHeader className="FeedbackDialogHeader">
-          <DialogTitle className="FeedbackDialogTitle">Share feedback</DialogTitle>
+          <DialogTitle className="FeedbackDialogTitle">
+            {category === "bug" ? t("workspace:reportABug") : t("common:shareFeedback")}
+          </DialogTitle>
         </DialogHeader>
         <DialogPanel className="FeedbackDialogPanel">
           <view

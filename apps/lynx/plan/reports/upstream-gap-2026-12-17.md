@@ -479,8 +479,26 @@ Harness change after the last rung: a launch shows nothing on screen.
 
 - Setting the position before the window is shown does not work: macOS moved both windows back to x=1280. Moving only to the right leaves a 40px strip (x=2520).
 - `--onscreen-windows` restores the old behavior; `--regular-app` implies it.
-- Same build, both ways: launch certified, the six cells identical. **The model-menu increment reads differently**: the Native menu is 296×376 with more model rows off-screen and 296×312 on-screen; Electron's is the same both ways. 30 controls match either way and the increment fails either way. Cause not found; a real pointer over an on-screen window is one candidate.
-- Not checked off-screen: workflows J3–J6 at the final corner position (they passed at x=2520), `comparison-colours` and the other screenshot tools, light theme, 1440×900.
+- Same build, both ways: launch certified, the six cells identical. **The model-menu increment is not stable between runs**: the Native menu was 296×376 with more model rows in two off-screen runs, and 296×312 in one on-screen run and in a later off-screen run. Electron's menu was the same every time; 30 controls matched and the increment failed every time. Window position does not explain it; cause not found.
+- J3 on Native and J4–J6 pass at the final corner position (the run after the two ports below).
+- Not checked off-screen: `comparison-colours` and the other screenshot tools, light theme, 1440×900.
+
+Ports after the ladder (first batch): the two that moved controls in every cell.
+
+| Cell (controls within 2px) | `upstream/main`, before | after                                                                                                  |
+| -------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------ |
+| landing                    | 32/43                   | 37/45                                                                                                  |
+| thread                     | 30/45                   | 35/47                                                                                                  |
+| settings                   | 15/20                   | 18/21                                                                                                  |
+| kanban                     | 14/19                   | 17/20                                                                                                  |
+| pr                         | 24/27                   | 27/28                                                                                                  |
+| automations                | 15/18                   | 18/19                                                                                                  |
+| Increments passing         | 1/7                     | 1/7 (landing-diff-dock 40/51 → 45/53, add-panel-menu 48/60 → 53/62, settings-appearance 15/26 → 18/27) |
+
+- **"Report a bug" in the rail.** `AppRailHelp` renders upstream's button above Help and opens the feedback dialog through upstream's `feedbackDialogStore` (`openBugReport`); the dialog starts on the bug category and takes upstream's title. This is what put the two usage rings 42px off in all six cells. On Native, driven through the DevTool: the tap opens the dialog titled "Report a bug" with the Bug chip selected. Nothing was sent.
+- **"Mark all as read" in the Projects header.** `SidebarListSectionHeaderMarkAllReadElement` uses upstream's `collectUnreadActivityThreads` and `markActivityThreadsRead`; like upstream it stays in the row, dimmed and inert, when nothing is unread. The sweep itself was not exercised live: the fixture has no unread chat.
+- Checks: Lynx typecheck and lint pass; Lynx rstest 1827 pass (three new tests); launch certified; Native console empty; J3 on Native and J4–J6 pass; bundle 9,219,434 bytes.
+- **Still different in every cell:** the rail's "More" sits 42px higher on Native because Electron has a Mates item above it, and Electron's account control ("Sign in") has no Native counterpart; Native has a Settings button there instead.
 
 Rules this produced:
 

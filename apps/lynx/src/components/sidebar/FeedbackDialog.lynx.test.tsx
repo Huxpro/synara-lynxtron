@@ -95,6 +95,25 @@ describe("Native Feedback dialog parity", () => {
     expect(bug.getAttribute("class")).toContain("FeedbackCategoryChip--selected");
   });
 
+  it("opens as upstream's bug report when the rail button asks for the bug category", async () => {
+    render(<FeedbackDialogLynx open onOpenChange={() => undefined} initialCategory="bug" />);
+
+    await waitFor(() =>
+      expect(elementTree.root?.querySelector(".FeedbackDialogTitle")?.textContent).toBe(
+        "Report a bug",
+      ),
+    );
+    expect(
+      elementTree.root
+        ?.querySelector('[accessibility-label="Bug feedback"]')
+        ?.getAttribute("class"),
+    ).toContain("FeedbackCategoryChip--selected");
+
+    const railSource = readFileSync(new URL("./AppRailHelp.lynx.tsx", import.meta.url), "utf8");
+    expect(railSource).toContain("useFeedbackDialogStore((state) => state.openBugReport)");
+    expect(railSource).toContain("<AppRailBugReport onOpen={openBugReport} />");
+  });
+
   it("sends the category and redacted details, and nothing about the session", () => {
     const report = buildFeedbackReport({
       category: "bug",

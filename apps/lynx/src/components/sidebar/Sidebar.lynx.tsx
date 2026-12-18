@@ -114,6 +114,7 @@ import {
   SidebarChatNewElement,
   SidebarChatSortElement,
   SidebarListSectionHeaderAddProjectElement,
+  SidebarListSectionHeaderMarkAllReadElement,
   SidebarListSectionHeaderSortElement,
   SidebarListSectionHeaderToggleProjectsElement,
 } from "~/components/SidebarListSectionHeaderElements";
@@ -185,7 +186,9 @@ import {
 } from "./sidebarStatusGlyph.logic";
 import { useThreadSettledOverrides } from "./useThreadSettledOverrides.lynx";
 import {
+  collectUnreadActivityThreads,
   hasActivityNeedingAttention,
+  markActivityThreadsRead,
   resolveActivityPriorityTier,
 } from "@synara-web/components/SidebarActivityView.logic";
 import folderClosedSvg from "@synara-central-icons/folder-2.svg?raw";
@@ -518,6 +521,11 @@ export function Sidebar({
     );
     return (data?.kanbanThreads ?? []).filter((thread) => !studioProjectIds.has(thread.projectId));
   }, [data]);
+  // Upstream's Projects header sweep: every unread chat, whatever the list shows.
+  const unreadActivityThreads = useMemo(
+    () => collectUnreadActivityThreads(activityThreads),
+    [activityThreads],
+  );
   const pinnedThreadIdSet = useMemo(
     () =>
       new Set<ThreadId>([
@@ -1829,6 +1837,14 @@ export function Sidebar({
                             onActivate={toggleAllProjects}
                           />
                         ) : null}
+                        <SidebarListSectionHeaderMarkAllReadElement
+                          disabled={unreadActivityThreads.length === 0}
+                          onActivate={() =>
+                            markActivityThreadsRead(unreadActivityThreads, (threadId, readAt) =>
+                              useStore.getState().markThreadVisited(threadId, readAt),
+                            )
+                          }
+                        />
                         <SidebarListSectionHeaderSortElement
                           projectSortOrder={projectSortOrder}
                           threadSortOrder={threadSortOrder}

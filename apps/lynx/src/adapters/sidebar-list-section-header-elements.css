@@ -53,6 +53,11 @@
   pointer-events: auto;
 }
 
+/* Web: aria-disabled:opacity-40, and the action stays in the row. */
+.SharedSidebarListSectionHeader.ui-hover .SharedSidebarListSectionHeaderAction--disabled {
+  opacity: 0.4;
+}
+
 .SharedSidebarListSectionHeaderAction.ui-hover,
 .SharedSidebarListSectionHeaderAction.ui-pressed {
   color: var(--foreground);
