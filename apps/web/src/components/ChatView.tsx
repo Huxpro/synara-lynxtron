@@ -7,6 +7,7 @@ import {
 } from "@synara/shared/computerInvocation";
 import { resolveComputerControlDefault } from "../computerControlMode";
 import {
+  type Mate,
   MessageId,
   OrchestrationThreadActivity,
   PROVIDER_DISPLAY_NAMES,
@@ -28,7 +29,10 @@ import {
   type ThreadGoalAchievement,
   type TurnId,
 } from "@synara/contracts";
-import { resolveLatestTailUserMessageEditTarget } from "@synara/shared/conversationEdit";
+import {
+  failedTailTurnHintFor,
+  resolveLatestTailUserMessageEditTarget,
+} from "@synara/shared/conversationEdit";
 import {
   getModelCapabilities,
   resolveApiModelId,
@@ -217,6 +221,7 @@ import {
 } from "../lib/threadEnvironment";
 import {
   canCreateThreadHandoff,
+  canSwitchThreadProviderNow,
   deriveBlockedProviderHandoff,
   ProviderHandoffBackgroundTasksError,
   resolveAvailableHandoffTargets,
@@ -253,6 +258,7 @@ import {
   type SplitViewPanePanelState,
 } from "../splitViewStore";
 import { useStore } from "../store";
+import { mateEngineSync, saveMateEngineNow } from "../mates/mateEngineSync";
 import { useIsMateProject } from "../mates/mateHubs";
 import { useMateRuleAction } from "./mates/thread/useMateRuleOffer";
 import { useCreateProjectDialogStore } from "../createProjectDialogStore";
@@ -293,6 +299,7 @@ import {
   canApplyComposerFocus,
   commitAfterRuntimeModePersistence,
   derivePromptHistoryFromMessages,
+  deriveRevertTurnCountIndex,
   hasFileUndoSettled,
   resolveActiveThreadTitle,
   type TurnDispatchSettings,
@@ -399,6 +406,7 @@ import {
   subagentRunPhaseStatusKind,
   summarizeRunningAgents,
 } from "./chat/SubagentRunCard.logic";
+import { collectLeaves } from "../splitView.logic";
 import { useOpenSubagentThread } from "./chat/useOpenSubagentThread";
 import { useSubagentRunControls } from "./chat/useSubagentRunControls";
 import type { SubagentThreadPresentation } from "./chat/SubagentThreadIntro";
@@ -410,7 +418,7 @@ import { useExpandedImagePreview } from "./chat/useExpandedImagePreview";
 import { ExpiredSidechatNotice } from "./chat/ExpiredSidechatNotice";
 import type { MessagesTimelineController } from "./chat/MessagesTimeline";
 import {
-  buildTurnDiffSummaryByAssistantMessageId,
+  deriveTurnDiffSummaryIndex,
   deriveTurnTimingByTurnId,
 } from "./chat/MessagesTimeline.logic";
 import { NewChatComputerPicker } from "./hosts/ComputerPicker";
@@ -454,7 +462,7 @@ import { useProjectInstructionsSource } from "./chat/project/useProjectInstructi
 import { resolveProjectPanelEnabled } from "./chat/auxiliary/auxiliaryPanel.logic";
 import { useAuxiliarySurface } from "./chat/auxiliary/useAuxiliarySurface";
 import {
-  createGroupNeedsAttentionSelector,
+  createGroupAttentionCountSelector,
   type GroupNeedsAttentionGroup,
 } from "./chat/project/groupOverview.logic";
 import { usePinnedMessageActions } from "./chat/environment/usePinnedMessageActions";
@@ -645,6 +653,7 @@ interface ChatViewProps {
   panelState?: SplitViewPanePanelState;
   onToggleDiffPanel?: () => void;
   onToggleRightDock?: () => void;
+  onToggleDockTerminal?: () => void;
   onToggleBrowserPanel?: () => void;
   onToggleDevicePanel?: () => void;
   onOpenBrowserUrl?: (url: string) => void;
@@ -678,6 +687,12 @@ interface ChatViewProps {
   renderHubApprovals?: (input: HubPendingApprovalsProps) => ReactNode;
   /** The composer's resting placeholder in place of "Do anything in Synara" (a mate's chat). */
   composerPlaceholder?: string;
+  /**
+   * Mates (Beta): the mate whose chat this is. Its composer's model picker is the mate's engine:
+   * every provider is offered, and a pick is saved on the mate (its chat, check-ins and next
+   * sessions run on it) rather than on this thread alone.
+   */
+  mateEngine?: Pick<Mate, "id" | "modelSelection"> | null;
   /** Where the row of permission, model and context controls goes instead of under the
    * composer: a mate chat's top bar, beside the mate's name. Null until that element mounts. */
   composerStatusTarget?: HTMLElement | null;
@@ -716,6 +731,7 @@ export default function ChatView({
   panelState,
   onToggleDiffPanel,
   onToggleRightDock,
+  onToggleDockTerminal,
   onToggleBrowserPanel,
   onToggleDevicePanel,
   onOpenBrowserUrl,
@@ -731,6 +747,7 @@ export default function ChatView({
   composerPlaceholder,
   composerStatusTarget: composerStatusTargetProp,
   composerReply,
+  mateEngine,
 }: ChatViewProps) {
   const { t } = useTranslation();
 
@@ -792,6 +809,7 @@ export default function ChatView({
   const isEditorRail = presentationMode === "editor";
   const environmentEnabled = !isEditorRail && !hideHeader;
   const isInactiveSplitPane = surfaceMode === "split" && !isFocusedPane;
+  const draftState = useChatComposerDraft({ threadId });
   const {
     composerDraft,
     prompt,
@@ -818,7 +836,6 @@ export default function ChatView({
     setComposerDraftInteractionMode,
     setComposerDraftComputerControlMode,
     setComposerDraftComputerControl,
-    enqueueQueuedComposerTurn,
     insertQueuedComposerTurn,
     removeQueuedComposerTurnFromDraft,
     removeComposerDraftFile,
@@ -834,11 +851,6 @@ export default function ChatView({
     clearProjectDraftThreadId,
     promptRef,
     composerAssistantSelectionsRef,
-    composerBrowserAnnotationsRef,
-    composerTerminalContextsRef,
-    composerFileCommentsRef,
-    composerPastedTextsRef,
-    composerPullRequestContextsRef,
     composerCursor,
     setComposerCursor,
     composerTrigger,
@@ -869,7 +881,7 @@ export default function ChatView({
     removeComposerPullRequestContextFromDraft,
     removeComposerBrowserAnnotationFromDraft,
     showComposerPastedTextInField,
-  } = useChatComposerDraft({ threadId });
+  } = draftState;
   const draftThread = useComposerDraftStore(
     (store) => store.draftThreadsByThreadId[threadId] ?? null,
   );
@@ -1589,6 +1601,25 @@ export default function ChatView({
   const isCoordinatorConversation = Boolean(
     activeThread && coordinatorThreadIds.has(activeThread.id),
   );
+  // A mate changes engine only while its chat is idle (the same rule its send applies below
+  // with this client's busy and pending state): a follow-up during a turn steers that turn,
+  // which a switch of provider would restart.
+  const mateEngineSwitchable =
+    mateEngine != null &&
+    activeThread != null &&
+    canSwitchThreadProviderNow({ thread: activeThread });
+  const providerModels = useChatProviderModels({
+    threadId,
+    activeThread,
+    activeProject,
+    composerDraft,
+    settings,
+    newChatDefault,
+    resolvedThreadWorktreePath,
+    // Same gate as the Hand off menu: a coordinator is one per-group identity. A mate's chat
+    // changes engine in place (the mate keeps its one chat), so it may pick any provider.
+    allowProviderHandoff: isServerThread && (!isCoordinatorConversation || mateEngineSwitchable),
+  });
   const {
     lockedProvider,
     boundProvider,
@@ -1617,21 +1648,12 @@ export default function ChatView({
     selectedModelForPickerWithCustomFallback,
     showComposerModelBootstrapSkeleton,
     searchableModelOptions,
-  } = useChatProviderModels({
-    threadId,
-    activeThread,
-    activeProject,
-    composerDraft,
-    settings,
-    newChatDefault,
-    resolvedThreadWorktreePath,
-    // Same gate as the Hand off menu: a coordinator is one per-group identity.
-    allowProviderHandoff: isServerThread && !isCoordinatorConversation,
-  });
+  } = providerModels;
   useLiveThreadModelSelection({
     threadId,
-    serverModelSelection: serverThread?.modelSelection,
+    serverModelSelection: mateEngine ? mateEngine.modelSelection : serverThread?.modelSelection,
     composerModelSelection: selectedModelSelection,
+    ...(mateEngine ? { sync: mateEngineSync } : {}),
   });
   useDraftProviderPrewarm({
     threadId,
@@ -1660,20 +1682,19 @@ export default function ChatView({
   });
   // Cursor model variants always render collapsed in the composer picker.
   const showExpandedCursorModelVariants = false;
-  const {
-    selectedComposerSkills,
-    selectedComposerMentions,
-    selectedComposerSkillsRef,
-    selectedComposerMentionsRef,
-    updateSelectedComposerSkills,
-    updateSelectedComposerMentions,
-  } = useComposerReferences({
+  const composerReferences = useComposerReferences({
     threadId,
     selectedProvider,
     prompt,
     composerSkills,
     composerMentions,
   });
+  const {
+    selectedComposerSkills,
+    selectedComposerMentions,
+    updateSelectedComposerSkills,
+    updateSelectedComposerMentions,
+  } = composerReferences;
   // A command enables only this draft's turn. Settings remains a separate
   // explicit default; clearing the draft removes request activation.
   const computerControlMode = resolveComputerInvocationMode({
@@ -1811,6 +1832,16 @@ export default function ChatView({
     }, 0);
     return () => window.clearTimeout(settle);
   }, [setOpenAgentActivityId, agentActivityTimelineState.detailById, openAgentActivityId]);
+  const pendingInteractions = useChatPendingInteractions({
+    threadId,
+    activeThread,
+    runtimeMode,
+    promptRef,
+    setPrompt,
+    setComposerCursor,
+    setComposerTrigger,
+    setComposerHighlightedItemId,
+  });
   const {
     respondingRequestKeys,
     pendingApprovals,
@@ -1834,16 +1865,7 @@ export default function ChatView({
     onChangeActivePendingUserInputCustomAnswer,
     onAdvanceActivePendingUserInput,
     onPreviousActivePendingUserInputQuestion,
-  } = useChatPendingInteractions({
-    threadId,
-    activeThread,
-    runtimeMode,
-    promptRef,
-    setPrompt,
-    setComposerCursor,
-    setComposerTrigger,
-    setComposerHighlightedItemId,
-  });
+  } = pendingInteractions;
   // Mates (Beta): a mate's task thread offers "Always allow for <mate>" on a command approval.
   const approvalRuleAction = useMateRuleAction(
     threadId,
@@ -1959,25 +1981,7 @@ export default function ChatView({
     latestTurnSettled &&
     hasActionableProposedPlan(activeProposedPlan);
 
-  const {
-    localDispatch,
-    worktreeSetupResolutionRef,
-    worktreeSetupPendingAction,
-    setWorktreeSetupPendingAction,
-    turnTakenOver,
-    isSendBusy,
-    isAwaitingTurnStart,
-    isSettlingTurnDispatch,
-    activeWorktreeSetup,
-    isPreparingWorktree,
-    beginLocalDispatch,
-    failLocalDispatchWorktreeSetup,
-    resetLocalDispatch,
-    clearLocalDispatchWorktreeSetup,
-    onResolveWorktreeSetup,
-    armLocalDispatchAckFallback,
-    scheduleFailedWorktreeSetupDispatchReset,
-  } = useChatLocalDispatch({
+  const localDispatchState = useChatLocalDispatch({
     threadId,
     phase,
     activeLatestTurn,
@@ -1985,6 +1989,20 @@ export default function ChatView({
     activePendingApproval,
     activePendingUserInput,
   });
+  const {
+    localDispatch,
+    worktreeSetupPendingAction,
+    turnTakenOver,
+    isSendBusy,
+    isAwaitingTurnStart,
+    isSettlingTurnDispatch,
+    activeWorktreeSetup,
+    isPreparingWorktree,
+    beginLocalDispatch,
+    resetLocalDispatch,
+    onResolveWorktreeSetup,
+    armLocalDispatchAckFallback,
+  } = localDispatchState;
   const hasLiveTurn = phase === "running";
   // Providers that clear `activeTurnId` on every terminal event (Claude) would
   // otherwise leave the transcript with no active turn while work is still in
@@ -2006,6 +2024,7 @@ export default function ChatView({
     const editTarget = resolveLatestTailUserMessageEditTarget({
       messages: activeThread.messages,
       activeTurnId: runningSessionActiveTurnId(activeThread.session),
+      failedTailTurn: failedTailTurnHintFor(activeThread.latestTurn),
     });
     return editTarget.editable ? (editTarget.messageId as MessageId) : null;
   }, [activeThread, isServerThread]);
@@ -2018,39 +2037,31 @@ export default function ChatView({
   const canQueueFollowUp =
     (hasLiveTurn && activeThread?.session?.activeTurnId != null) ||
     (isAwaitingTurnStart && !isSendBusy);
-  const {
-    automationProjects,
-    automationThreads,
-    automationData,
-    automationDraftForm,
-    setAutomationDraftForm,
-    automationDraftWarnings,
-    setAutomationDraftWarnings,
-    setAutomationDraftWarningContext,
-    acknowledgedAutomationWarnings,
-    setAcknowledgedAutomationWarnings,
-    automationDraftOpen,
-    setAutomationDraftOpen,
-    setAutomationDraftDialogOpen,
-    isAutomationDraftSubmitting,
-    setIsAutomationDraftSubmitting,
-    automationDraftSubmittingRef,
-    pendingAutomationConversation,
-    setPendingAutomationConversation,
-    activeThreadIdRef,
-    pendingAutomationConversationRef,
-    hasLiveTurnRef,
-    isPendingSetupBubbleId,
-    cancelAutomationConversation,
-    toggleAutomationWarning,
-    updateAutomationDraftForm,
-    resetAutomationDraftState,
-  } = useChatAutomationSetup({
+  const automationState = useChatAutomationSetup({
     threadId,
     hasLiveTurn,
     promptRef,
     setComposerDraftPrompt,
   });
+  const {
+    automationProjects,
+    automationThreads,
+    automationData,
+    automationDraftForm,
+    automationDraftWarnings,
+    acknowledgedAutomationWarnings,
+    automationDraftOpen,
+    setAutomationDraftDialogOpen,
+    isAutomationDraftSubmitting,
+    setIsAutomationDraftSubmitting,
+    automationDraftSubmittingRef,
+    pendingAutomationConversation,
+    isPendingSetupBubbleId,
+    cancelAutomationConversation,
+    toggleAutomationWarning,
+    updateAutomationDraftForm,
+    resetAutomationDraftState,
+  } = automationState;
   // Keep Thinking through the post-ack gap where the server has the message /
   // turn request but the provider session is not live yet (common on first send).
   const isWorking =
@@ -2141,6 +2152,15 @@ export default function ChatView({
       activeThread,
       pendingAutomationConversation,
     });
+  const visibleQueuedComposerTurns = useMemo(() => {
+    if (optimisticUserMessages.length === 0 || queuedComposerTurns.length === 0) {
+      return queuedComposerTurns;
+    }
+    const optimisticQueueIds = new Set(
+      optimisticUserMessages.map((message) => message.queuedTurnId),
+    );
+    return queuedComposerTurns.filter((turn) => !optimisticQueueIds.has(turn.id));
+  }, [optimisticUserMessages, queuedComposerTurns]);
   const promptHistory = useMemo(() => {
     const activeMessages = activeThread?.messages ?? EMPTY_MESSAGES;
     // Optimistic messages exist only briefly after a send; skip the full-transcript
@@ -2291,6 +2311,21 @@ export default function ChatView({
       hasPendingUserInput: pendingUserInputs.length > 0,
     })
   );
+  // A mate has no Hand off menu (its chat is its one identity) but moves onto another engine in
+  // place under its picker's rule plus this client's state: idle, nothing waiting on the user.
+  const providerSwitchBlocked = mateEngine
+    ? !(
+        activeThread &&
+        mateEngineSwitchable &&
+        isServerThread &&
+        canSwitchThreadProviderNow({
+          thread: activeThread,
+          isBusy: isWorking,
+          hasPendingApprovals: pendingApprovals.length > 0,
+          hasPendingUserInput: pendingUserInputs.length > 0,
+        })
+      )
+    : handoffDisabled;
   // A handoff the source's background tasks refused stays explained above the
   // composer until the thread moves on or the user dismisses it.
   const activeThreadActivities = activeThread?.activities;
@@ -2473,28 +2508,20 @@ export default function ChatView({
     standaloneSidechatContext?.itemKind === "issue" ? t("settings:issue") : t("chat:pullRequest");
   const { turnDiffSummaries, inferredCheckpointTurnCountByTurnId } =
     useTurnDiffSummaries(activeThread);
-  const turnDiffSummaryByAssistantMessageId = useMemo(() => {
-    const messagesForDiffAnchoring: {
-      id: MessageId;
-      role: "user" | "assistant" | "system";
-      turnId: TurnId | null;
-    }[] = [];
-    for (const message of timelineMessages) {
-      messagesForDiffAnchoring.push({
-        id: message.id,
-        role: message.role,
-        turnId: message.turnId ?? null,
-      });
-    }
-    return buildTurnDiffSummaryByAssistantMessageId({
-      turnDiffSummaries: turnDiffSummaries.map((summary) => ({
-        ...summary,
-        checkpointTurnCount:
-          summary.checkpointTurnCount ?? inferredCheckpointTurnCountByTurnId[summary.turnId],
-      })),
-      messages: messagesForDiffAnchoring,
-    });
-  }, [inferredCheckpointTurnCountByTurnId, turnDiffSummaries, timelineMessages]);
+  // Both lookups below are keyed on their own inputs rather than the entries array,
+  // which is rebuilt on every streaming flush: a chunk that only grows assistant text
+  // leaves the diff anchors and the user-message list untouched, so the previous map
+  // (and every row memo keyed on its identity) is reused instead of re-derived.
+  const turnDiffSummaryByAssistantMessageId = useMemo(
+    () =>
+      deriveTurnDiffSummaryIndex({
+        threadId,
+        turnDiffSummaries,
+        messages: timelineMessages,
+        inferredCheckpointTurnCountByTurnId,
+      }).byAssistantMessageId,
+    [inferredCheckpointTurnCountByTurnId, threadId, timelineMessages, turnDiffSummaries],
+  );
   const activeLatestTurnForTiming = activeThread?.latestTurn ?? null;
   const turnTimingByTurnId = useMemo(
     () =>
@@ -2505,38 +2532,21 @@ export default function ChatView({
       }),
     [activeLatestTurnForTiming, threadActivities, turnDiffSummaries],
   );
-  const revertTurnCountByUserMessageId = useMemo(() => {
-    const byUserMessageId = new Map<MessageId, number>();
-    for (let index = 0; index < timelineEntries.length; index += 1) {
-      const entry = timelineEntries[index];
-      if (!entry || entry.kind !== "message" || entry.message.role !== "user") {
-        continue;
-      }
-
-      for (let nextIndex = index + 1; nextIndex < timelineEntries.length; nextIndex += 1) {
-        const nextEntry = timelineEntries[nextIndex];
-        if (!nextEntry || nextEntry.kind !== "message") {
-          continue;
-        }
-        if (nextEntry.message.role === "user") {
-          break;
-        }
-        const summary = turnDiffSummaryByAssistantMessageId.get(nextEntry.message.id);
-        if (!summary) {
-          continue;
-        }
-        const turnCount =
-          summary.checkpointTurnCount ?? inferredCheckpointTurnCountByTurnId[summary.turnId];
-        if (typeof turnCount !== "number") {
-          break;
-        }
-        byUserMessageId.set(entry.message.id, Math.max(0, turnCount - 1));
-        break;
-      }
-    }
-
-    return byUserMessageId;
-  }, [inferredCheckpointTurnCountByTurnId, timelineEntries, turnDiffSummaryByAssistantMessageId]);
+  const revertTurnCountByUserMessageId = useMemo(
+    () =>
+      deriveRevertTurnCountIndex({
+        threadId,
+        entries: timelineEntries,
+        turnDiffSummaryByAssistantMessageId,
+        inferredCheckpointTurnCountByTurnId,
+      }).byUserMessageId,
+    [
+      inferredCheckpointTurnCountByTurnId,
+      threadId,
+      timelineEntries,
+      turnDiffSummaryByAssistantMessageId,
+    ],
+  );
 
   const threadWorkspaceCwd = activeProject
     ? resolveSharedThreadWorkspaceCwd({
@@ -3565,6 +3575,8 @@ export default function ChatView({
     },
     [chooseAuxiliarySurface, setGroupPanelClosed, closeEnvironmentPanelAfterAction],
   );
+  const libraryReturnHub = useRef<ProjectId | null>(null);
+  const [activityVisit, setActivityVisit] = useState(0);
   const setLibraryFromAuxiliary = useCallback(
     (open: boolean) => {
       chooseAuxiliarySurface(open ? "library" : null);
@@ -3901,7 +3913,7 @@ export default function ChatView({
         canvasSelectionCard !== null,
       menuOpen: composerMenuOpen,
       hasLiveTurn: isWorking,
-      hasQueuedTurns: queuedComposerTurns.length > 0,
+      hasQueuedTurns: visibleQueuedComposerTurns.length > 0,
       hasPendingUserInput: pendingUserInputs.length > 0 || activePendingProgress !== null,
       isApprovalState: isComposerApprovalState,
       isReadOnly:
@@ -4398,6 +4410,8 @@ export default function ChatView({
 
   useChatKeyboardShortcuts({
     onToggleDevicePanel,
+    onToggleRightDock,
+    onToggleDockTerminal,
     onSplitSurface,
     surfaceMode,
     isFocusedPane,
@@ -4806,27 +4820,27 @@ export default function ChatView({
     ],
   );
 
-  const { createAutomationFromForm, prepareAutomationFormForCreate, submitAutomationDraft } =
-    useChatAutomationCreation({
-      threadId,
-      activeProject,
-      automationDraftSubmittingRef,
-      isServerThread,
-      activeThread,
-      providerOptionsForDispatch,
-      setIsAutomationDraftSubmitting,
-      queryClient,
-      clearComposerInput,
-      resetAutomationDraftState,
-      activeThreadAssociatedWorktree,
-      threadNotes,
-      selectedModelSelection,
-      runtimeMode,
-      interactionMode,
-      automationDraftForm,
-      automationDraftWarnings,
-      acknowledgedAutomationWarnings,
-    });
+  const automationCreation = useChatAutomationCreation({
+    threadId,
+    activeProject,
+    automationDraftSubmittingRef,
+    isServerThread,
+    activeThread,
+    providerOptionsForDispatch,
+    setIsAutomationDraftSubmitting,
+    queryClient,
+    clearComposerInput,
+    resetAutomationDraftState,
+    activeThreadAssociatedWorktree,
+    threadNotes,
+    selectedModelSelection,
+    runtimeMode,
+    interactionMode,
+    automationDraftForm,
+    automationDraftWarnings,
+    acknowledgedAutomationWarnings,
+  });
+  const { submitAutomationDraft } = automationCreation;
 
   const lateComposerSendHandlersRef = useRef<LateComposerSendHandlers | null>(null);
   const {
@@ -4835,6 +4849,7 @@ export default function ChatView({
     onSteerQueuedComposerTurn,
     onEditQueuedComposerTurn,
     queuePause,
+    steerInFlight,
     onResumeQueuedComposerTurns,
     onEditPausedQueuedComposerTurn,
   } = useChatQueuedTurns({
@@ -4890,7 +4905,7 @@ export default function ChatView({
       const target = modelSelection ?? selectedModelSelection;
       if (
         !activeThread ||
-        !handoffDisabled ||
+        !providerSwitchBlocked ||
         !turnNeedsProviderHandoff({ thread: activeThread, modelSelection: target })
       ) {
         return true;
@@ -4913,6 +4928,12 @@ export default function ChatView({
     async (threadForSend: Thread, selectionForSend: ModelSelection): Promise<void> => {
       // A send owns the thread and model captured before attachment/setup waits.
       // Later picker changes or navigation belong to the next send.
+      // A mate's chat runs on the mate's engine: the pick is stored on the mate first, which
+      // moves the chat; the turn then starts on it.
+      if (mateEngine) {
+        await saveMateEngineNow(threadForSend.id, selectionForSend);
+        return;
+      }
       await continueThreadHandoff(
         threadForSend,
         selectionForSend.provider,
@@ -4941,7 +4962,6 @@ export default function ChatView({
     sendInFlightRef,
     turnDispatchSettings,
     computerControlChangeSequence,
-    setComposerDraftComputerControlMode,
     showPlanFollowUpPrompt,
     activeProposedPlan,
     canQueueFollowUp,
@@ -4978,88 +4998,22 @@ export default function ChatView({
     planSidebarDismissedForTurnRef,
     setPlanSidebarOpen,
     settings,
-    isSendBusy,
-    worktreeSetupResolutionRef,
-    setWorktreeSetupPendingAction,
-    beginLocalDispatch,
-    clearLocalDispatchWorktreeSetup,
-    armLocalDispatchAckFallback,
-    failLocalDispatchWorktreeSetup,
-    scheduleFailedWorktreeSetupDispatchReset,
-    resetLocalDispatch,
     isVoiceTranscribing,
     waitForPendingComposerImages,
-    activePendingProgress,
-    activePendingUserInputKey,
-    pendingUserInputAnswersByRequestIdRef,
-    setPendingUserInputAnswersByRequestId,
-    composerEditorRef,
-    promptRef,
-    composerImages,
-    composerFiles,
-    composerAssistantSelections,
-    composerBrowserAnnotations,
-    composerFileComments,
-    composerTerminalContexts,
-    composerPastedTexts,
-    composerPullRequestContexts,
-    restoredQueuedSourceProposedPlanRef,
-    enqueueQueuedComposerTurn,
-    setComposerDraftPrompt,
-    setComposerTrigger,
-    clearProjectDraftThreadId,
-    setDraftThreadContext,
-    promptHistoryNavigationRef,
-    applyingPromptHistoryNavigationRef,
-    expectedPromptHistoryPromptRef,
-    clearComposerDraftContent,
-    setComposerDraftInteractionMode,
-    setComposerCursor,
-    setRestoredQueuedSourceProposedPlan,
-    composerImagesRef,
-    composerFilesRef,
-    composerAssistantSelectionsRef,
-    composerBrowserAnnotationsRef,
-    composerFileCommentsRef,
-    composerTerminalContextsRef,
-    composerPastedTextsRef,
-    composerPullRequestContextsRef,
-    setPrompt,
-    addComposerImagesToDraft,
-    addComposerFilesToDraft,
-    addComposerAssistantSelectionToDraft,
-    addComposerDraftBrowserAnnotations,
-    addComposerFileCommentToDraft,
-    addComposerTerminalContextsToDraft,
-    addComposerPastedTextsToDraft,
-    addComposerPullRequestContextsToDraft,
-    selectedComposerSkillsRef,
-    selectedComposerMentionsRef,
-    updateSelectedComposerSkills,
-    updateSelectedComposerMentions,
-    selectedProvider,
-    selectedModel,
-    selectedPromptEffort,
-    pendingAutomationConversationRef,
-    setPendingAutomationConversation,
-    pendingAutomationConversation,
-    activeThreadIdRef,
-    hasLiveTurnRef,
-    automationProjects,
-    setAutomationDraftWarningContext,
-    setAutomationDraftForm,
-    setAutomationDraftWarnings,
-    setAcknowledgedAutomationWarnings,
-    setAutomationDraftOpen,
     armTranscriptAutoFollow,
     tailAnchorScrollInFlightRef,
-    prepareAutomationFormForCreate,
-    createAutomationFromForm,
     providerStatuses,
     rememberCustomBinaryPathForDispatch,
     setOptimisticUserMessages,
     runProjectScript,
     persistThreadSettingsForNextTurn,
+    draftState,
+    providerModels,
+    composerReferences,
+    pendingInteractions,
+    localDispatchState,
+    automationState,
+    automationCreation,
   });
 
   const {
@@ -5179,7 +5133,7 @@ export default function ChatView({
       hasLiveWork: isWorking,
       hasPendingRequests: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
       hasUsageLimitRecovery: activeThread?.usageLimitRecovery != null,
-      hasQueuedTurns: queuedComposerTurns.length > 0,
+      hasQueuedTurns: visibleQueuedComposerTurns.length > 0,
       hasCacheReview: activeThread?.claudeCacheReview != null,
       deliveryBlocked: isProviderDeliveryBlockDetail(activeThread?.error),
     });
@@ -5701,6 +5655,7 @@ export default function ChatView({
     onSend,
     settings,
     hasLiveTurn,
+    isAwaitingTurnStart,
     isLocalFolderBrowserOpen,
     localDirectoryMenuRef,
     composerMenuItemsRef,
@@ -5776,6 +5731,45 @@ export default function ChatView({
     splitViewId: rawSearch.splitViewId ?? null,
     onNavigate: onNavigateToThread,
   });
+  const hubMembers = useMemo(() => new Set(hubApprovalThreadIds), [hubApprovalThreadIds]);
+  // An explicit full-screen request leaves any pane, including a split
+  // opened from this Hub. Back can still return to the original layout.
+  const openFullHubThread = useCallback(
+    (id: ThreadId) => {
+      storeOpenChatThreadPage(id);
+      return navigate({ to: "/$threadId", params: { threadId: id }, search: {} });
+    },
+    [navigate, storeOpenChatThreadPage],
+  );
+  const openHubDetail = useOpenSubagentThread({
+    hostThreadId: activeThreadIdForSubagentRuns,
+    splitViewId: rawSearch.splitViewId ?? null,
+    hubMemberIds: hubMembers,
+    onNavigate: onNavigateToThread,
+  });
+  const openHubThread = useCallback(
+    (id: ThreadId) => {
+      if (!isCoordinatorConversation || isMobileViewport || isMateChat || !hubMembers.has(id))
+        return onNavigateToThread(id);
+      openHubDetail(id);
+      return Promise.resolve();
+    },
+    [
+      isCoordinatorConversation,
+      isMobileViewport,
+      isMateChat,
+      hubMembers,
+      onNavigateToThread,
+      openHubDetail,
+    ],
+  );
+  const visibleHubThreads = useMemo(
+    () =>
+      activeSplitView
+        ? new Set(collectLeaves(activeSplitView.root).map((leaf) => leaf.threadId))
+        : undefined,
+    [activeSplitView],
+  );
   const subagentRunContext = useMemo(
     () =>
       activeThreadIdForSubagentRuns
@@ -6005,21 +5999,21 @@ export default function ChatView({
   // Only built when the Group panel applies — in every other chat view the
   // needs-attention selector has no consumer and stays empty. No manual
   // useMemo: the compiler owns this scope (see chatHotPath.compiler.test.ts).
-  const projectPanelAttentionGroups = new Map<ProjectId, GroupNeedsAttentionGroup>();
-  if (projectPanelEnabled && activeProject) {
-    const summary = summariesByProjectId.get(activeProject.id);
-    projectPanelAttentionGroups.set(activeProject.id, {
-      projectId: activeProject.id,
-      coordinatorThreadId: summary?.coordinatorThreadId ?? null,
-      memberThreadIds: new Set(summary?.memberThreadIds ?? []),
-      needsYouThreadIds: new Set(summary?.needsYouThreadIds ?? []),
-    });
-  }
-  const projectPanelNeedsAttention = useStore(
-    createGroupNeedsAttentionSelector({
-      groups: projectPanelAttentionGroups,
-    }),
-  );
+  const projectPanelGroup: GroupNeedsAttentionGroup | undefined =
+    projectPanelEnabled && activeProject
+      ? {
+          projectId: activeProject.id,
+          coordinatorThreadId:
+            summariesByProjectId.get(activeProject.id)?.coordinatorThreadId ?? null,
+          memberThreadIds: isCoordinatorConversation
+            ? hubMembers
+            : new Set(summariesByProjectId.get(activeProject.id)?.memberThreadIds ?? []),
+          needsYouThreadIds: new Set(
+            summariesByProjectId.get(activeProject.id)?.needsYouThreadIds ?? [],
+          ),
+        }
+      : undefined;
+  const attentionCount = useStore(createGroupAttentionCountSelector(projectPanelGroup));
   // "Use default" in group settings means the app default — the project's default
   // model first, then the user's default provider, never the active thread's model.
   const groupPanelDefaultModelSelection = useMemo<ModelSelection>(
@@ -6482,7 +6476,7 @@ export default function ChatView({
     onToggleDiff,
     onOpenAutomation: (definition: AutomationDefinition) => onOpenAutomation(definition.id),
     onOpenGithubRepository: openBrowserUrl,
-    onOpenThread: onNavigateToThread,
+    onOpenThread: openHubThread,
     onJumpToPinnedMessage: handleJumpToPinnedMessage,
     onTogglePinnedMessageDone: handleTogglePinnedMessageDone,
     onUnpinMessage: handleUnpinMessage,
@@ -6528,15 +6522,22 @@ export default function ChatView({
   const projectHeaderState = projectPanelEnabled
     ? {
         open: projectPanelVisible,
-        onOpenChange: setProjectFromAuxiliary,
-        attention:
-          activeProject === undefined ? false : projectPanelNeedsAttention.has(activeProject.id),
+        onOpenChange: (open: boolean) => {
+          libraryReturnHub.current = null;
+          if (open) setActivityVisit((visit) => visit + 1);
+          setProjectFromAuxiliary(open);
+        },
+        attention: attentionCount > 0,
+        attentionCount,
       }
     : null;
   const libraryHeaderState = projectPanelEnabled
     ? {
         open: libraryPanelVisible,
-        onOpenChange: setLibraryFromAuxiliary,
+        onOpenChange: (open: boolean) => {
+          libraryReturnHub.current = null;
+          setLibraryFromAuxiliary(open);
+        },
       }
     : null;
   const showComposerLiveChangesHeader = latestTurnLive && activeTurnLiveDiffState.hasChanges;
@@ -6666,7 +6667,7 @@ export default function ChatView({
               {workflowRunState ? (
                 <WorkflowRunCapsule
                   workflowRun={workflowRunState}
-                  onOpenThread={onNavigateToThread}
+                  onOpenThread={openHubThread}
                   onStop={onStopWorkflowRun}
                   onPause={onPauseWorkflowRun}
                   onResume={onResumeWorkflowRun}
@@ -6695,7 +6696,7 @@ export default function ChatView({
               {isServerThread ? (
                 <ComposerDelegatedThreadsCapsule
                   creatorThreadId={activeThread.id}
-                  onOpenThread={onNavigateToThread}
+                  onOpenThread={openHubThread}
                 />
               ) : null}
               {showComposerComputerControlEffortHint ? (
@@ -6750,7 +6751,7 @@ export default function ChatView({
               <ExpiredSidechatNotice onStartNew={startReplacementSidechat} />
             ) : null}
             <ComposerQueuedHeader
-              queuedTurns={queuedComposerTurns}
+              queuedTurns={visibleQueuedComposerTurns}
               onSteer={onSteerQueuedComposerTurn}
               onRemove={removeQueuedComposerTurn}
               onEdit={onEditQueuedComposerTurn}
@@ -6781,15 +6782,16 @@ export default function ChatView({
                   hubProjectId: activeThread.projectId,
                   coordinatorThreadId: activeThread.id,
                   openWorkerThreadId: openHubWorkerThreadId ?? null,
-                  onOpenThread: onNavigateToThread,
+                  onOpenThread: openHubThread,
                 })
               ) : (
                 <HubPendingApprovals
+                  visibleThreads={visibleHubThreads}
                   threadIds={hubApprovalThreadIds}
                   hubProjectId={activeThread.projectId}
                   coordinatorThreadId={activeThread.id}
                   openWorkerThreadId={openHubWorkerThreadId ?? null}
-                  onOpenThread={onNavigateToThread}
+                  onOpenThread={openHubThread}
                 />
               )
             ) : null}
@@ -7095,7 +7097,7 @@ export default function ChatView({
                             ? t("chat:placeholder_refinePlan")
                             : activeThread?.parentThreadId
                               ? t("chat:messageThisSubagent")
-                              : hasLiveTurn && !isMateChat
+                              : (hasLiveTurn || steerInFlight) && !isMateChat
                                 ? t("chat:placeholder_followUp")
                                 : standaloneSidechatContext
                                   ? t("chat:askAboutItem", { item: standaloneSidechatItemNoun })
@@ -7159,6 +7161,7 @@ export default function ChatView({
                   }
                   submission={{
                     phase,
+                    steerInFlight,
                     recoveryStopAvailable: isProviderDeliveryBlockDetail(activeThread?.error),
                     usageLimitStopAvailable:
                       activeThread?.usageLimitRecovery != null && phase !== "running",
@@ -7601,7 +7604,7 @@ export default function ChatView({
                       onDismissThreadError={dismissActiveThreadError}
                       onUnblockThread={unblockThread}
                       onOpenTurnDiff={onOpenTurnDiff}
-                      onOpenThread={onNavigateToThread}
+                      onOpenThread={openHubThread}
                       onOpenAutomation={onOpenAutomation}
                       computerControlEnabled={enableComputerControl}
                       onEnableComputerControl={handleEnableComputerControlFromDenial}
@@ -7776,6 +7779,11 @@ export default function ChatView({
           ) : null}
           {projectPanelEnabled ? (
             <ProjectPanel
+              key={String(activeProjectId) + ":" + activityVisit}
+              onOpenLibrary={() => {
+                libraryReturnHub.current = activeProjectId;
+                setLibraryFromAuxiliary(true);
+              }}
               open={projectPanelVisible}
               variant={environmentOverlayVariant}
               projectId={activeProjectId}
@@ -7786,7 +7794,8 @@ export default function ChatView({
               defaultModelSelection={groupPanelDefaultModelSelection}
               importedInstructions={projectInstructions}
               onOpenCoordinator={(threadId) => onNavigateToThread(threadId)}
-              onOpenThread={(threadId) => onNavigateToThread(threadId)}
+              onOpenThread={openHubThread}
+              onOpenFullThread={openFullHubThread}
               onOpenThreadSplit={onOpenThreadSplit}
               onOpenAutomation={onOpenAutomation}
               onClose={() => setProjectFromAuxiliary(false)}
@@ -7802,10 +7811,16 @@ export default function ChatView({
           {projectPanelEnabled && (libraryPanelVisible || hasOpenedLibrary) ? (
             <Suspense fallback={null}>
               <LibraryPanel
+                key={activeProjectId}
+                memberThreadIds={hubApprovalThreadIds}
                 open={libraryPanelVisible}
                 variant={environmentOverlayVariant}
                 projectId={activeProjectId}
-                onClose={() => setLibraryFromAuxiliary(false)}
+                onClose={() => {
+                  if (libraryReturnHub.current === activeProjectId) setProjectFromAuxiliary(true);
+                  else setLibraryFromAuxiliary(false);
+                  libraryReturnHub.current = null;
+                }}
               />
             </Suspense>
           ) : null}

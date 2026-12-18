@@ -30,10 +30,10 @@
         "const activeTurnLayoutLive = isWorking || !latestTurnSettled;",
         "const activeWorkStartedAt = hasLiveTurnTail ? (activeLatestTurn?.startedAt ?? null) : hasLiveTurn ? deriveActiveWorkStartedAt(activeLatestTurn, activeThread?.session ?? null, null) : null;",
         "const activeTurnInProgress = activeTurnLayoutLive || keepSettledActiveTurnLayout;",
-        "if ( !activeThread || !handoffDisabled || !turnNeedsProviderHandoff({ thread: activeThread, modelSelection: target }) ) { return true; }",
+        "if ( !activeThread || !providerSwitchBlocked || !turnNeedsProviderHandoff({ thread: activeThread, modelSelection: target }) ) { return true; }",
         "const targetName = target.provider === activeThread.modelSelection.provider ? (providerInstances.find((instance) => instance.instanceId === target.instanceId) ?.label ?? target.provider) : (PROVIDER_DISPLAY_NAMES[target.provider] ?? target.provider); toastManager.add({ type: \"error\", title: `Cannot switch to ${targetName} yet`, description: \"Wait for the current turn to finish and answer any pending request, then send again.\", });",
         "await continueThreadHandoff( threadForSend, selectionForSend.provider, selectionForSend.instanceId, selectionForSend, );",
-        "allowProviderHandoff: isServerThread && !isCoordinatorConversation,",
+        "allowProviderHandoff: isServerThread && (!isCoordinatorConversation || mateEngineSwitchable),",
         "title: \"Could not hand off this thread\",",
         "title: t(\"chat:toast_couldNotCreateHandoffThread\"),",
         "setComposerDraftModelSelectionAndSticky(activeThread.id, nextModelSelection);"

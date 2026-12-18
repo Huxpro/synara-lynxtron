@@ -19,7 +19,9 @@ import type { Thread } from "@synara-web/types";
 /**
  * `handoffDisabled` of `ChatView.tsx` for a store thread: upstream's
  * `canCreateThreadHandoff` with the thread's own busy and pending state. (A
- * group coordinator, which upstream also excludes, has no Lynx surface.)
+ * group coordinator, which upstream also excludes, has no Lynx surface. Since
+ * v2.1.0 upstream's send gate reads `providerSwitchBlocked`, which is this value
+ * everywhere but a mate's chat; Lynx has no Mates.)
  */
 export function isProviderHandoffDisabled(
   thread: Pick<

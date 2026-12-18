@@ -147,6 +147,8 @@ export function detectLynxTaskCompletionToasts(input: {
         turnId: `summary:${thread.latestTurnCompletedAt}` as never,
         completedAt: thread.latestTurnCompletedAt,
         assistantSummary: null,
+        // Only a mate's done notification shows it (upstream v2.1.0).
+        assistantFirstLine: null,
       });
       toasts.push({
         ...copy,

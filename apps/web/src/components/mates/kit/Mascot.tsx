@@ -1,7 +1,7 @@
 // FILE: Mascot.tsx
 // Purpose: SynMate's mascots: a soft 3D body baked ahead of time into an image
-//          (scripts/generate-mates-mascots.ts), a live SVG face on top, both moved with CSS
-//          transforms only. No WebGL or per-frame script runs in the app.
+//          (scripts/generate-mates-mascots.ts) with a live SVG face animated by CSS.
+//          No WebGL or per-frame script runs in the app.
 // Layer: SynMate kit
 // Exports: MateMascot, PebbleMascot, MascotSize, MascotMood
 
@@ -9,18 +9,13 @@ import type { MateMascotShape } from "@synara/contracts";
 import type { CSSProperties } from "react";
 
 import { FIGURE_DROP, FIGURE_SCALE, MASCOT_FACES } from "./mascotFaces.generated";
+import { mascotImageUrl } from "./mascotImages";
 import { mascotToneKey } from "./mascotTones";
 import type { MascotMood } from "./mood";
 import "./holobot.css";
 
 export type MascotSize = "tile" | "row" | "pill" | "card" | number;
 export type { MascotMood } from "./mood";
-
-const images = import.meta.glob<string>("./mascots/*.webp", {
-  eager: true,
-  query: "?no-inline",
-  import: "default",
-});
 
 /** Css pixels per named slot (holobot.css sizes the slot; this only picks the image). */
 const SLOT_PX: Record<Exclude<MascotSize, number>, number> = {
@@ -32,11 +27,6 @@ const SLOT_PX: Record<Exclude<MascotSize, number>, number> = {
 
 /** Below this a mate holds still: motion would not read and lists can hold many of them. */
 const MIN_MOVING_PX = 32;
-
-function image(shape: MateMascotShape, tone: string, px: number): string | undefined {
-  const master = px <= 48 ? 96 : 256;
-  return images[`./mascots/${shape}-${tone}-${master}.webp`];
-}
 
 function frame(size: MascotSize): { className: string; style?: CSSProperties; px: number } {
   return typeof size === "number"
@@ -53,9 +43,9 @@ function matePhase(seed: string): number {
   return ((hash >>> 0) % 8000) / 1000;
 }
 
-/** The two eyes, placed where they sit on the baked body. A happy mate also carries the ^ ^
- * arcs; holobot.css shows them in place of the round eyes. */
-function Face({ shape, happy }: { readonly shape: MateMascotShape; readonly happy: boolean }) {
+/** A working eye is a round-ended curve. Shortening it to a point makes a circle.
+ * A happy mate also carries the ^ ^ arcs used in the intro. */
+function Face({ shape, mood }: { readonly shape: MateMascotShape; readonly mood: MascotMood }) {
   const face = MASCOT_FACES[shape] ?? MASCOT_FACES.circle;
   return (
     <svg className="hb-mate__face" viewBox="0 0 100 100" aria-hidden>
@@ -68,8 +58,17 @@ function Face({ shape, happy }: { readonly shape: MateMascotShape; readonly happ
               key={`${eye.x}/${eye.y}`}
               transform={`translate(${eye.x} ${eye.y}) rotate(${eye.turn})`}
             >
-              <ellipse className="hb-mate__eye" cx={eye.cx} cy={eye.cy} rx={eye.rx} ry={eye.ry} />
-              {happy ? (
+              {mood === "working" ? (
+                <path
+                  className="hb-mate__eye"
+                  transform={`scale(${eye.ry / 10})`}
+                  d="M -0.6 -5 Q 1.8 0 -0.6 5"
+                  strokeWidth={(20 * eye.rx) / eye.ry}
+                />
+              ) : (
+                <ellipse className="hb-mate__eye" cx={eye.cx} cy={eye.cy} rx={eye.rx} ry={eye.ry} />
+              )}
+              {mood === "happy" ? (
                 <path
                   className="hb-mate__smile"
                   d={smileArc(eye)}
@@ -131,13 +130,13 @@ export function MateMascot({
             <>
               <img
                 className="hb-mate__img hb-mate__img--ink"
-                src={image(known, "ink", box.px)}
+                src={mascotImageUrl(known, "ink", box.px)}
                 alt=""
                 draggable={false}
               />
               <img
                 className="hb-mate__img hb-mate__img--paper"
-                src={image(known, "paper", box.px)}
+                src={mascotImageUrl(known, "paper", box.px)}
                 alt=""
                 draggable={false}
               />
@@ -145,12 +144,12 @@ export function MateMascot({
           ) : (
             <img
               className="hb-mate__img"
-              src={image(known, mascotToneKey(color), box.px)}
+              src={mascotImageUrl(known, mascotToneKey(color), box.px)}
               alt=""
               draggable={false}
             />
           )}
-          <Face shape={known} happy={mood === "happy"} />
+          <Face shape={known} mood={mood} />
         </span>
       </span>
     </span>
