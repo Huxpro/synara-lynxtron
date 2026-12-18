@@ -1,6 +1,6 @@
 # Gap to upstream, 2026-12-17: `upstream/main` 1a3c6de30 (v2.4.1+) against the Lynx renderer
 
-Branch `huxcx/lynxtron-upgrade-0.0.34`, merge base `70e935129` (2026-10-10). Measured, not merged. The previous sync is [upstream-sync-2026-10-09.md](upstream-sync-2026-10-09.md); its port queue is still open from row 5 down.
+Branch `huxcx/lynxtron-upgrade-0.0.34`, merge base `70e935129` (2026-10-10). The measurements below were taken before merging; the branch has since been merged release by release through `upstream/main` `1a3c6de30` (stage log and per-release results further down). Fork footprint after the merge: 97 modified upstream files, 3,168 changed lines (baseline 98 and 3,303). The previous sync is [upstream-sync-2026-10-09.md](upstream-sync-2026-10-09.md); its port queue is still open from row 5 down.
 
 ## Size
 

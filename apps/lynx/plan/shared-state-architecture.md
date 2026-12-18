@@ -166,6 +166,10 @@ PR #34，merge commit `c5672fe7f`。默认分支与 `upstream/main`（`6f54f53c6
 - **Stop 后约 14 秒回合才结束**，两端相同，是上游服务端的缺陷（Huxpro/synara-lynxtron#35），未修。
 - Lynx 上的替代实现：provider 只用默认账号、收藏模型来自本地预设、分组项目不显示、PR 通过 GitHub inbox 列表读取。
 
+### M6：逐版本合入 upstream/main（2026-12-17）
+
+从 v1.0.2 到 v2.4.1 再到 `upstream/main`（`1a3c6de30`），每个版本一次合并、一次完整检查和一次启动验证。完整记录见 [upstream-gap-2026-12-17.md](reports/upstream-gap-2026-12-17.md)。
+
 ### M4 与 M6：请求路径收敛和收尾（2026-10-09）
 
 PR #37（Settings）、#40（Environment、Git、Explorer、dock）、#41（删除 `synaraClient.lynx.ts`）、#42（query-core 与浏览器环境共用一个 `window`）、#43（删除 fork 自加的 `getSidebarShellSnapshot`）；另有 #38、#39 处理 fork 在上游文件里的差异。
