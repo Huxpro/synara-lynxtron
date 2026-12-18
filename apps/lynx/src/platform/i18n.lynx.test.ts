@@ -13,6 +13,8 @@ describe("Lynx UI message runtime", () => {
       "common",
       "computer",
       "git",
+      "mates",
+      "matesEditor",
       "onboarding",
       "settings",
       "workspace",

@@ -620,18 +620,12 @@ export async function startWebComparison(options, configuration, log = console.l
       "import('/src/nativeApi.ts').then(({ ensureNativeApi }) => ensureNativeApi().server.refreshProviders()).then(() => undefined)",
       PROVIDER_SETTLE_TIMEOUT_MS,
     );
-    const installationKey = await web.evaluate(
-      "import('/src/nativeApi.ts').then(({ ensureNativeApi }) => ensureNativeApi().server.getConfig()).then((config) => config.worktreesDir ?? null)",
-      PROVIDER_SETTLE_TIMEOUT_MS,
-    );
     await evaluateThroughReload(
       web,
       comparisonRendererResetExpression(
         comparisonThemeStorageValue(configuration.theme, options.themePack),
-        "acknowledged",
         null,
         threadId,
-        typeof installationKey === "string" ? installationKey : null,
       ),
     );
     const rendererState = await pollPage(

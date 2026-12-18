@@ -70,6 +70,10 @@ export const lynxResourceReplacements: ReadonlyArray<{
   // (v1.5.0). Lynx controls only the local one, through the host-owned transport.
   { webSource: "lib/hosts/activeHost.ts", lynxSource: "src/adapters/activeHost.lynx.ts" },
   {
+    webSource: "chatRecaps/chatRecapsStore.ts",
+    lynxSource: "src/adapters/chatRecapsStore.lynx.ts",
+  },
+  {
     webSource: "lib/hosts/ExecutionFolderPicker.tsx",
     lynxSource: "src/adapters/ExecutionFolderPicker.lynx.ts",
   },
@@ -543,6 +547,10 @@ export default defineConfig({
       ),
       "~/i18n$": path.resolve(rootPath, "./src/platform/i18n.lynx.ts"),
       "~/lib/hosts/activeHost$": path.resolve(rootPath, "./src/adapters/activeHost.lynx.ts"),
+      "~/chatRecaps/chatRecapsStore$": path.resolve(
+        rootPath,
+        "./src/adapters/chatRecapsStore.lynx.ts",
+      ),
       "~/lib/hosts/connectionClients$": path.resolve(
         rootPath,
         "./src/adapters/connectionClients.lynx.ts",

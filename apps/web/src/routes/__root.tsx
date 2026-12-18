@@ -43,16 +43,13 @@ import { QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Throttler } from "@tanstack/react-pacer";
 
 import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
-import { isBetaFeatureOn } from "../betaFeatures";
+import { isBetaFeatureOn, MATES_ON } from "../betaFeatures";
 import { DesktopWindowControls } from "../components/DesktopWindowControls";
 import { RunningChatsQuitCoordinator } from "../components/RunningChatsQuitCoordinator";
 import { AppSnapCoordinator } from "../components/AppSnapCoordinator";
 import { ComposerImageBlobCoordinator } from "../components/ComposerImageBlobCoordinator";
-import { AppSnapWelcomeDialog } from "../components/AppSnapWelcomeDialog";
-import { BetaWelcomeDialog } from "../components/BetaWelcomeDialog";
 import { useOnboarding } from "../onboarding/useOnboarding";
-import { ProjectImportAnnouncementDialog } from "../projectImport/ProjectImportAnnouncementDialog";
-import { ConnectionLaunchAnnouncements } from "../components/hosts/IosBetaAnnouncement";
+import { RemoteAnnouncementDialog } from "../remoteAnnouncements/RemoteAnnouncementDialog";
 import { ProductAnalyticsAnnouncement } from "../components/ProductAnalyticsAnnouncement";
 import { useProjectImportDialogStore } from "../projectImport/projectImportDialogStore";
 import { FeatureTourDialog } from "../components/FeatureTourDialog";
@@ -102,6 +99,7 @@ import {
   serverQueryKeys,
   serverSettingsQueryOptions,
 } from "../lib/serverReactQuery";
+import { productAnalyticsBridge } from "../lib/productAnalytics";
 import { ensureNativeApi, readNativeApi } from "../nativeApi";
 import { registerThreadDetailSyncRetry, retryThreadDetailSync } from "../threadDetailSyncRetry";
 import {
@@ -141,6 +139,7 @@ import {
 import { useProjectRunStore } from "../projectRunStore";
 import { dockTerminalThreadId } from "../lib/dockTerminalScope";
 import { TaskCompletionNotifications } from "../notifications/taskCompletion";
+import { MatesDesktopBridge } from "../components/mates/MatesDesktopBridge";
 import { CanvasEventBridge } from "../components/canvas/useCanvasLibrary";
 import { useWorkspacePathsStore } from "../workspacePathsStore";
 import {
@@ -370,6 +369,26 @@ function RootRouteView() {
   useNativeFontSmoothing();
   useSyncDesktopTopBarTrafficLightGutterZoom();
   useTheme();
+  useEffect(() => {
+    if (readWorkspaceFrame()) return;
+    const bridge = productAnalyticsBridge();
+    if (!bridge) return;
+    let disposed = false;
+    const reportOpening = async () => {
+      if (document.visibilityState !== "visible" || !document.hasFocus()) return;
+      const sharing = await bridge.getState();
+      if (!disposed && sharing.enabled && document.hasFocus()) {
+        await readNativeApi()?.account.recordOpening();
+      }
+    };
+    const onFocus = () => void reportOpening().catch(() => undefined);
+    window.addEventListener("focus", onFocus);
+    onFocus();
+    return () => {
+      disposed = true;
+      window.removeEventListener("focus", onFocus);
+    };
+  }, []);
   const [compatibilityIssue, setCompatibilityIssue] = useState<WsCompatibilityError | null>(() =>
     readLatestWsCompatibilityIssue(),
   );
@@ -448,6 +467,7 @@ function RootRouteView() {
           {!readWorkspaceFrame() && <HostDiscoverabilityPrompt />}
           {!readWorkspaceFrame() && <GlobalWhatsNewSurface />}
           <TaskCompletionNotifications />
+          {MATES_ON && !readWorkspaceFrame() ? <MatesDesktopBridge /> : null}
           {/* Subscribes only while the host serves the canvas (Synara Pro). */}
           <CanvasEventBridge />
           <QueuedComposerDrainCoordinator />
@@ -456,17 +476,14 @@ function RootRouteView() {
             <>
               {/* Mirrors the accent-tinted agent cursor to the desktop host. */}
               <AgentCursorDesktopSync />
-              {/* Beta welcome resolves the first-run gate while Safari is queued. */}
-              <BetaWelcomeDialog />
-              <SafariAccessOnboarding startup>
-                <AppSnapWelcomeDialog>
-                  <FeatureTourDialog />
-                </AppSnapWelcomeDialog>
-              </SafariAccessOnboarding>
+              {/* First launch shows onboarding only. The tour and Safari setup open
+                  on request from Settings; feature launches do not pop sheets.
+                  Remote notices come only from the published announcement feed. */}
+              <SafariAccessOnboarding />
+              <FeatureTourDialog />
               <GlobalOnboardingDialog />
-              <ProjectImportAnnouncementDialog />
               <ProductAnalyticsAnnouncement />
-              <ConnectionLaunchAnnouncements />
+              <RemoteAnnouncementDialog />
             </>
           )}
           <GlobalProjectImportDialog />

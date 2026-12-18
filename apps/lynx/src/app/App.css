@@ -406,60 +406,6 @@
   box-shadow: 0 4px 18px -6px rgba(0, 0, 0, 0.3);
 }
 
-.LxDialogPopup.AppSnapWelcomeDialog {
-  width: 420px;
-  max-width: calc(100vw - 32px);
-  border-radius: 20px;
-  padding: 0;
-}
-
-.AppSnapWelcomeBody {
-  display: flex;
-  flex-direction: column;
-  padding: 20px;
-}
-
-.AppSnapWelcomeHero {
-  display: flex;
-  width: 64px;
-  height: 64px;
-  margin-bottom: 32px;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background-color: var(--muted);
-}
-
-.AppSnapWelcomeHeroIcon {
-  width: 32px;
-  height: 32px;
-}
-
-.AppSnapWelcomeHeader {
-  gap: 8px;
-  padding: 0;
-}
-
-.AppSnapWelcomeTitle {
-  font-size: 19px;
-  line-height: 24px;
-}
-
-.AppSnapWelcomeDescription {
-  font-size: var(--app-font-size-ui-lg, 14px);
-  line-height: 19.5px;
-}
-
-.AppSnapWelcomeFooter {
-  gap: 8px;
-  padding: 12px 0 0;
-}
-
-.AppSnapWelcomeFooter .LxButton {
-  border-radius: 10px;
-}
-
 .SliceRoot--theme-light .ProviderUpdatePrompt {
   border-color: color-mix(in srgb, var(--color-text-accent) 14%, transparent);
   background-color: color-mix(in srgb, var(--color-text-accent) 8%, var(--background));

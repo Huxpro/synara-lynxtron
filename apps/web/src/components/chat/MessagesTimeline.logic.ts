@@ -1252,6 +1252,7 @@ export function isStandaloneWorkEntry(
     | "connectorProposalId"
     | "secretRequest"
     | "synaraWorkerNotice"
+    | "matesNotice"
     | "providerHandoff"
     | "turnFailure"
     | "subagentRun"
@@ -1264,6 +1265,7 @@ export function isStandaloneWorkEntry(
     entry.connectorProposalId ||
     entry.secretRequest ||
     entry.synaraWorkerNotice ||
+    entry.matesNotice ||
     entry.providerHandoff ||
     entry.turnFailure ||
     entry.subagentRun ||

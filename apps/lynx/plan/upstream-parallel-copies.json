@@ -2,17 +2,6 @@
   "description": "Upstream declarations the fork keeps a parallel copy of for Lynx. See apps/lynx/scripts/upstream-parallel-copies.mjs.",
   "entries": [
     {
-      "upstream": "apps/web/src/components/AppSnapWelcomeDialog.tsx",
-      "symbols": [
-        "APP_SNAP_WELCOME_STORAGE_KEY",
-        "AppSnapWelcomeStorageSchema",
-        "AppSnapWelcomeStorage",
-        "INITIAL_STORAGE"
-      ],
-      "copies": ["apps/web/src/components/AppSnapWelcomeDialog.logic.ts"],
-      "sha256": "0ee4107ac3238e0befc9a913fe541f60117729fad953bbeb988a899f9a26767f"
-    },
-    {
       "upstream": "apps/web/src/components/BrowserPanel.tsx",
       "symbols": ["browserLocalServerUrl"],
       "copies": ["packages/shared/src/localServers.ts"],

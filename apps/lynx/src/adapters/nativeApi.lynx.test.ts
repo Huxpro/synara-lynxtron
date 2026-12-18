@@ -99,6 +99,8 @@ describe("Lynx NativeApi facade", () => {
         "git",
         "githubInbox",
         "hosts",
+        "inboxRecaps",
+        "mates",
         "orchestration",
         "projectAgent",
         "projects",

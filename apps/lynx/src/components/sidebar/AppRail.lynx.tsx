@@ -45,6 +45,7 @@ const RAIL_PANEL_ITEM_LABELS = { home: "Home", spaces: "Spaces" } as const;
 const RAIL_ROUTE_ITEM_LABELS = {
   inbox: "Inbox",
   canvas: "Synara Design",
+  mates: "Mates",
   kanban: "Kanban",
   tasks: "Tasks",
   pullRequests: "Code review",
@@ -83,7 +84,7 @@ export function railPanelShownForPathname(pathname: string): boolean {
 }
 
 /**
- * Upstream's `RAIL_HUGEICON_GLYPHS` (components/AppRail.tsx): the `~/lib/icons` name of each
+ * Upstream's `RAIL_SINGLE_GLYPHS` (components/AppRail.tsx): the `~/lib/icons` name of each
  * rail item's glyph at rest and while active. Only Hubs has a solid active twin.
  */
 export const RAIL_HUGEICON_GLYPH_NAMES: Readonly<
@@ -222,6 +223,8 @@ function AppRail(props: { readonly onHome: () => void }) {
     activeItem: slotActive,
     studioAvailable: true,
     inboxAvailable: true,
+    // Mates (upstream v2.0.0) is not ported; the rail does not offer it.
+    matesAvailable: false,
   });
   const navigate = (to: string) => {
     "background only";

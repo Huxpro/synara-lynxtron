@@ -232,7 +232,6 @@ import { resolveResponsiveSidebarOpen } from "./sidebarVisibility.logic";
 import { AppNotificationStack } from "./AppNotificationStack.lynx";
 import { ComponentsLabPageLynx } from "./ComponentsLabPage.lynx";
 import { AppSnapCoordinator } from "./AppSnapCoordinator.lynx";
-import { AppSnapWelcomeDialogLynx } from "./AppSnapWelcomeDialog.lynx";
 import { EditorRailTabs } from "./EditorRailTabs.lynx";
 import { OpenThreadTabStrip } from "./OpenThreadTabStrip.lynx";
 import { SponsorLandingBanner } from "./SponsorLandingBanner.lynx";
@@ -2869,9 +2868,6 @@ export function SliceRouter({
       onOpenThread={(threadId) => history.push(`/thread/${threadId}`)}
     />
   );
-  const appSnapWelcomeDialog = (
-    <AppSnapWelcomeDialogLynx onOpenSettings={() => history.push("/settings/appsnap")} />
-  );
   const [explorerQuery, setExplorerQuery] = useState(initialExplorerQuery);
   const [explorerSelectedPath, setExplorerSelectedPath] = useState<string | null>(
     initialExplorerPath,
@@ -3492,7 +3488,6 @@ export function SliceRouter({
         />
       ) : null}
       {appSnapCoordinator}
-      {appSnapWelcomeDialog}
       {appNotifications}
       <ToastHost
         activeThreadId={

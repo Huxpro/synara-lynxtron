@@ -78,6 +78,7 @@ Stage 1 runs one upstream release at a time, not as one merge. A dry run against
 | v1.5.0 → v1.5.4 |      59 |         2 | Upstream redesigns Settings navigation and moves background tasks out of the transcript. Lynx drops its background-task rows and lists four new settings sections as not ported                                                                                                                                    | certified launch; results below                                 |
 | v1.5.4 → v1.6.8 |     159 |  8 + lock | Upstream adds several accounts per provider, makes "Continue task" resume the failed turn, and moves type-checking to TypeScript 7 with a longer lint rule list. Lynx's handoff menu, Continue card and transport follow; its lint findings are fixed                                                              | certified launch; results below                                 |
 | v1.6.8 → v1.8.1 |     130 | 16 + lock | Upstream adds Synara Design (a canvas pane), HTML file previews and up to 20 attachments, and starts the route thread's stream together with the shell. Lynx's event router gets `document` and `navigator` ports, one module gets an `Intl` for the main thread, and the lease tests follow upstream's new timing | certified launch; results below                                 |
+| v1.8.1 → v2.0.0 |      22 |         2 | Upstream retires Synara Beta, adds Mates (SynMate) and Inbox chat recaps, and removes every first-launch popup. Lynx drops its AppSnap welcome dialog, gets a port of the recaps store's one query, and lists Mates as not ported                                                                                  | certified launch; results below                                 |
 
 Result at v1.0.4 (Native, dark, 1280×820; the other three configurations not run):
 
@@ -284,6 +285,35 @@ Harness and workflow changes at v1.8.1:
 
 - **J5 on Electron taps upstream's `Checkbox`** (`[data-slot="checkbox"]`). The automation dialog used a native checkbox before; the new component keeps its input hidden outside the dialog's box, so the old target's tap closed the dialog and Create was never pressed.
 - **The first launch of a rung is the only check that sees a main-thread load failure.** This is the second rung it caught (v1.1.0 was the first).
+
+Result at v2.0.0 (Native, dark, 1280×820):
+
+| Check                                                          | Result                                                                                                                              |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Root `bun run typecheck`; lint; `i18n:check`                   | pass; 0 errors; 0 errors                                                                                                            |
+| Lynx rstest; Lynx script tests; harness tests                  | 1819 pass, 0 fail; 224 pass; 153 pass                                                                                               |
+| Tests of the hand-resolved file (web `notifications`, 3 files) | 65 pass                                                                                                                             |
+| `compare:desktop` launch                                       | certified on the first build                                                                                                        |
+| Native error console; untranslated keys on Native              | empty; none                                                                                                                         |
+| J3 on Native; J4, J5, J6 on both                               | pass                                                                                                                                |
+| J3 on Electron                                                 | same Retry failure                                                                                                                  |
+| Cells                                                          | landing 35/43, thread 33/45, settings 17/20, kanban 16/19, pr 26/27, automations 17/18: one fewer in each, the same control (below) |
+| Increments                                                     | 1/7, unchanged                                                                                                                      |
+| Bundle                                                         | 9,036,704 bytes (+55,532)                                                                                                           |
+| Not run                                                        | J1, J2, J7; light theme and 1440×900; the browser pair; the full web and server suites; packaging; `migrations:check`               |
+
+What v2.0.0 changed for Lynx:
+
+- **Upstream removed every first-launch popup** ("stop interrupting first launch", #2523): the AppSnap welcome, the Safari intro, the import, Remote Connections, iPhone and Beta sheets, and the automatic tour. Lynx mirrored one of them; `AppSnapWelcomeDialog.lynx.tsx`, its styles, its storage module in `apps/web` and its parallel-copy entry are deleted.
+- **Settings search reached a DOM component.** Upstream's `settingsSearchIndex.ts` asks the new chat-recaps store whether the Inbox chat opens, and that store imports the billing panel for the account plan. `src/adapters/chatRecapsStore.lynx.ts` answers the one question (no: Lynx has no Inbox chat), through `lynxResourceReplacements` and an alias. The type check named it (83 errors in upstream DOM files); nothing reached the bundle.
+- **Mates is not ported.** It is a new settings section (listed as unavailable) and a new rail item. Lynx's rail does not offer it, so on Electron "More" sits one item (42px) lower: that is the control every cell lost. Still in `upstream/main`; a rail item that announces it is unavailable, as Synara Design has, would restore the position.
+- **Pins updated:** the API namespaces `mates` and `inboxRecaps`, the `mates` and `matesEditor` catalogs, and the rail glyph table's new name (`RAIL_SINGLE_GLYPHS`).
+- **Synara Beta is retired upstream.** `AGENTS.md` now describes Stable, Remote, Canary and Cua; the fork's section merged unchanged. `BETA_ONLY_FEATURES` keeps its name and still gates pre-release features.
+
+Harness and workflow changes at v2.0.0:
+
+- **The reset no longer prepares state upstream stopped reading.** Gone: the `--appsnap` option, the installation-key read that marked the import sheet and the tour as seen, the Safari answer, and four of the five acknowledged announcements. `comparisonRendererResetExpression(theme, chatFontSize, threadId)` lost two parameters; the desktop launcher and the browser pair each make one fewer call before the reset.
+- **A test fails if the tour gets a storage key again**, which would mean it opens by itself and the reset must mark it seen.
 
 Rules this produced:
 

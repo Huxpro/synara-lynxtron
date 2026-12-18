@@ -8,7 +8,7 @@ import { type ProviderApprovalDecision } from "@synara/contracts";
 import { type PendingApproval } from "~/session-logic";
 import { type ComposerChoiceTone } from "../components/composer/ComposerChoiceRow.lynx";
 
-type ApprovalAction = {
+export type ApprovalAction = {
   decision: ProviderApprovalDecision;
   labelKey: string;
   descriptionKey: string;

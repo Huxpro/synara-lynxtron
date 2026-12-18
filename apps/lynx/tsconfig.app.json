@@ -97,6 +97,7 @@
       "@tanstack/react-query": ["./node_modules/@tanstack/react-query"],
       "~": ["../web/src"],
       "~/*": ["../web/src/*"],
+      "~/chatRecaps/chatRecapsStore": ["./src/adapters/chatRecapsStore.lynx.ts"],
       "~/components/AppShellFrameElements": ["./src/adapters/AppShellFrameElements.lynx.tsx"],
       "~/components/CenteredEmptyLandingElements": [
         "./src/adapters/CenteredEmptyLandingElements.lynx.tsx"
