@@ -46,19 +46,17 @@ const manifestPath = path.resolve(
   "../../../shots/2026-08-05/settings-continuation-manifest.json",
 );
 
-// The manifest is committed; the per-client `raw.png` captures it describes are
-// local evidence that was never committed. On a checkout without any of them
-// (CI, a fresh clone) there is nothing to validate. A partial set still runs,
-// and fails as incomplete.
-const RETAINED_CAPTURES_ABSENT = JSON.parse(fs.readFileSync(manifestPath, "utf8")).states.every(
-  (state) =>
+// `shots/` is kept only in the private archive; a partial set still runs, and fails as incomplete.
+const RETAINED_CAPTURES_ABSENT =
+  !fs.existsSync(manifestPath) ||
+  JSON.parse(fs.readFileSync(manifestPath, "utf8")).states.every((state) =>
     Object.keys(state.images).every(
       (client) =>
         !fs.existsSync(path.join(path.dirname(manifestPath), state.directory, client, "raw.png")),
     ),
-)
-  ? "retained Settings captures are not in this checkout (local evidence, not committed)"
-  : false;
+  )
+    ? "retained Settings captures are not in this checkout (private archive)"
+    : false;
 
 test("the retained continuation manifest is complete", { skip: RETAINED_CAPTURES_ABSENT }, () => {
   const result = validateSettingsContinuation(manifestPath);

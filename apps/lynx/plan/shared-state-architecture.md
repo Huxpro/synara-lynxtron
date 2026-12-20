@@ -1,6 +1,6 @@
 # Web / Lynx 共享架构：把共享边界下推到状态与会话层
 
-状态：v3.2（2026-10-10），第一轮完成；第二轮 A–E 阶段完成，F 阶段（线程内切换 provider）进行中。M0–M6 全部合入默认分支，包括 M3b（Thread 页读 `store`）和为恢复单元格矩阵做的上游界面移植；最后一次里程碑检查见"第一轮收尾"。没做的事列在文末"尚未完成"和 [第二轮清单](https://github.com/Huxpro/synara-lynxtron/issues/52)。长期有效的原则与不变量见 [architecture-principles.md](../docs/architecture-principles.md)，本文保留过程、里程碑和指标记录。
+状态：v3.2（2026-10-10），第一轮完成；第二轮 A–E 阶段完成，F 阶段（线程内切换 provider）进行中。M0–M6 全部合入默认分支，包括 M3b（Thread 页读 `store`）和为恢复单元格矩阵做的上游界面移植；最后一次里程碑检查见"第一轮收尾"。没做的事列在文末"尚未完成"和 [第二轮清单](https://github.com/Huxpro/synara-lynxtron-archive/issues/52)。长期有效的原则与不变量见 [architecture-principles.md](../docs/architecture-principles.md)，本文保留过程、里程碑和指标记录。
 
 ## 结论
 
@@ -215,7 +215,7 @@ PR #37（Settings）、#40（Environment、Git、Explorer、dock）、#41（删�
 | #51 | diff 的 change markers 和上游的 diff 正文布局                          |
 | #53 | Lynx 专属的 About 对话框（Help 菜单），显示 Lynx 和 Lynxtron 标记      |
 
-背后功能没有移植的控件按占位处理：放在上游的位置、用上游的标签、点击后说明"Native 应用暂不支持"。占位算完成；逐项清单（含重要性和难度）在 [#52](https://github.com/Huxpro/synara-lynxtron/issues/52)。
+背后功能没有移植的控件按占位处理：放在上游的位置、用上游的标签、点击后说明"Native 应用暂不支持"。占位算完成；逐项清单（含重要性和难度）在 [#52](https://github.com/Huxpro/synara-lynxtron-archive/issues/52)。
 
 里程碑检查（默认分支 `4752b56bb`，2026-10-09）：
 
@@ -264,7 +264,7 @@ J2 的排除过程：让 Electron 加载 `upstream/main` 的原始 `apps/web`（
 
 ### 第二轮 A 阶段：查清与验证（2026-10-10）
 
-第二轮按 [#52](https://github.com/Huxpro/synara-lynxtron/issues/52) 推进，顺序是 A 查清与验证 → B 主题系统 → C 小补齐 → D 差异与债务 → E 合上游 → F 一个大功能 → G 收尾。A 阶段不加功能，只让度量可信。
+第二轮按 [#52](https://github.com/Huxpro/synara-lynxtron-archive/issues/52) 推进，顺序是 A 查清与验证 → B 主题系统 → C 小补齐 → D 差异与债务 → E 合上游 → F 一个大功能 → G 收尾。A 阶段不加功能，只让度量可信。
 
 | PR  | 内容                                                                                             |
 | --- | ------------------------------------------------------------------------------------------------ |
