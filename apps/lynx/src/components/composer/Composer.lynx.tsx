@@ -28,9 +28,19 @@ import { PendingUserInputPanel } from "./PendingUserInputPanel.lynx";
 import { serverConfigQueryOptions } from "@synara-web/lib/serverReactQuery";
 import { projectSearchEntriesQueryOptions } from "@synara-web/lib/projectReactQuery";
 import {
+  providerComposerCapabilitiesQueryOptions,
   providerModelsQueryOptions,
   providerSkillsQueryOptions,
+  supportsThreadCompaction,
 } from "@synara-web/lib/providerDiscoveryReactQuery";
+import { parseFastSlashCommandAction } from "@synara-web/composerSlashCommands";
+import { t } from "~/i18n";
+import { useNavigate } from "../../adapters/reactRouter.lynx";
+import {
+  announceLynxFastMode,
+  runLynxCompactSlashCommand,
+  runLynxRenameSlashCommand,
+} from "./composerSlashActions.lynx";
 import { getRectByRef } from "@lynx-js/lynx-ui";
 import type { NodesRef } from "@lynx-js/types";
 import { useQuery } from "@tanstack/react-query";
@@ -163,6 +173,7 @@ import {
   buildComposerTurnStartCommand,
   isConnectingComposerSession,
   isRunningComposerSession,
+  resolveComposerSubmission,
   dispatchComposerTurnAfterStaging,
   runComposerOutgoingSend,
 } from "./composerDispatch.logic";
@@ -879,6 +890,27 @@ export function Composer({
     (activeTraitSelection.fastModeDescriptor !== null ||
       activeTraitSelection.caps.supportsFastMode),
   );
+  const navigate = useNavigate();
+  const composerCapabilitiesQuery = useQuery({
+    ...providerComposerCapabilitiesQueryOptions(
+      activeProvider ?? "codex",
+      activeModelSelection?.instanceId ?? null,
+    ),
+    enabled: composerTrigger?.kind === "slash-command" && Boolean(activeProvider),
+  });
+  const threadStarted = !emptyLanding && activeThread != null;
+  const slashCommandAvailability = useMemo(
+    () => ({
+      compact:
+        threadStarted &&
+        supportsThreadCompaction(composerCapabilitiesQuery.data) &&
+        activeThread?.session != null &&
+        activeThread.session.status !== "closed",
+      fast: supportsFastMode,
+      rename: threadStarted,
+    }),
+    [threadStarted, composerCapabilitiesQuery.data, activeThread?.session, supportsFastMode],
+  );
   const mentionProjects = useMemo(
     () =>
       (mentionSnapshot?.projects ?? []).map((project) => ({
@@ -915,9 +947,9 @@ export function Composer({
   const slashCommandItems = useMemo(
     () =>
       composerTrigger?.kind === "slash-command"
-        ? buildLynxSlashCommandItems(composerTrigger.query)
+        ? buildLynxSlashCommandItems(composerTrigger.query, slashCommandAvailability)
         : [],
-    [composerTrigger],
+    [composerTrigger, slashCommandAvailability],
   );
   const threadMentionItems = useMemo(
     () =>
@@ -1394,6 +1426,65 @@ export function Composer({
     if (transition.interactionMode) {
       void setPlanMode(transition.interactionMode === "plan");
     }
+    runSlashCommandAction(transition.action);
+  }
+
+  /** Whether the typed command was handled; anything else is sent as text, as upstream does. */
+  function runTypedSlashCommand(command: string, args: string): boolean {
+    "background only";
+    if (command === "rename" && slashCommandAvailability.rename) {
+      void runLynxRenameSlashCommand({ threadId, args: args.trim() });
+      return true;
+    }
+    if (command === "fast" && slashCommandAvailability.fast && activeTraitSelection) {
+      const action = parseFastSlashCommandAction(`/fast ${args}`.trim());
+      if (action === null || action === "invalid" || action === "status") {
+        toastManager.add({
+          type: action === "status" ? "info" : "warning",
+          title:
+            action === "status"
+              ? activeTraitSelection.fastModeEnabled
+                ? t("common:fastModeIsOn")
+                : t("common:fastModeIsOff")
+              : t("common:invalidFastCommand"),
+          ...(action === "status"
+            ? {}
+            : { description: t("common:useFastFastOnFastOffOrFastStatus") }),
+        });
+        return true;
+      }
+      const enabled =
+        action === "on" ? true : action === "off" ? false : !activeTraitSelection.fastModeEnabled;
+      if (enabled !== activeTraitSelection.fastModeEnabled) toggleFastMode();
+      announceLynxFastMode(enabled);
+      return true;
+    }
+    if (
+      args.trim().length === 0 &&
+      (command === "clear" || command === "compact" || command === "model") &&
+      (command !== "compact" || !emptyLanding)
+    ) {
+      runSlashCommandAction(command);
+      return true;
+    }
+    return false;
+  }
+
+  function runSlashCommandAction(action: "clear" | "compact" | "fast" | "model" | null) {
+    "background only";
+    if (action === "clear") {
+      // Upstream starts a new thread in the project; Lynx's New thread is the landing.
+      void navigate({ to: "/" });
+    } else if (action === "compact") {
+      runLynxCompactSlashCommand(threadId, slashCommandAvailability.compact);
+    } else if (action === "fast") {
+      if (!activeTraitSelection) return;
+      const enabled = !activeTraitSelection.fastModeEnabled;
+      toggleFastMode();
+      announceLynxFastMode(enabled);
+    } else if (action === "model") {
+      setRecoveryModelOpenRequest((value) => value + 1);
+    }
   }
 
   function selectThreadMention(item: ComposerCommandItem) {
@@ -1853,8 +1944,27 @@ export function Composer({
     ) {
       return;
     }
-    const followUp =
-      isRunningComposerSession(sessionStatus) && !emptyLanding ? readLynxFollowUpBehavior() : null;
+    const followUp = resolveComposerSubmission({
+      text,
+      promptOnly:
+        files.length === 0 &&
+        images.length === 0 &&
+        assistantSelections.length === 0 &&
+        pastedTexts.length === 0 &&
+        fileComments.length === 0 &&
+        projectedEditor.terminalContexts.length === 0 &&
+        projectedEditor.mentions.length === 0,
+      sessionStatus,
+      emptyLanding,
+      runTypedSlashCommand,
+      readFollowUpBehavior: readLynxFollowUpBehavior,
+    });
+    if (followUp === "handled") {
+      useComposerDraftStore.getState().takeDraftContent(brandedThreadId);
+      setNativeValue("");
+      setComposerTrigger(null);
+      return;
+    }
     if (followUp === "queue") {
       const content = useComposerDraftStore.getState().takeDraftContent(brandedThreadId);
       if (!content) return;

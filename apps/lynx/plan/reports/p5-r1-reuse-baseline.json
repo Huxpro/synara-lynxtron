@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-20T07:26:43.420Z",
+  "generatedAt": "2026-12-20T07:27:33.006Z",
   "config": "plan/reuse-audit.config.json",
   "metric": {
     "scope": "apps/web/src TS/TSX reachable from configured route/shell entries",
@@ -12,7 +12,7 @@
   "screenSet": ["threads", "thread", "settings", "projects", "kanban", "pull-requests"],
   "lynxGraph": {
     "entries": ["src/app/index.tsx"],
-    "modules": 1078,
+    "modules": 1081,
     "externalImports": [
       "@base-ui/react/autocomplete",
       "@base-ui/react/checkbox",
@@ -654,11 +654,11 @@
         "loc": 278149
       },
       "currentReuse": {
-        "modules": 440,
-        "loc": 108302,
-        "modulePercent": 35,
-        "locPercent": 38.94,
-        "gatePercent": 35
+        "modules": 442,
+        "loc": 108518,
+        "modulePercent": 35.16,
+        "locPercent": 39.01,
+        "gatePercent": 35.16
       },
       "modules": [
         {
@@ -15196,7 +15196,7 @@
           "loc": 81,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/temporaryThread.ts",
@@ -15296,7 +15296,7 @@
           "loc": 135,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/threadCreatePromotion.ts",
@@ -18030,11 +18030,11 @@
         "loc": 152060
       },
       "currentReuse": {
-        "modules": 365,
-        "loc": 94476,
-        "modulePercent": 59.16,
-        "locPercent": 62.13,
-        "gatePercent": 59.16
+        "modules": 367,
+        "loc": 94692,
+        "modulePercent": 59.48,
+        "locPercent": 62.27,
+        "gatePercent": 59.48
       },
       "modules": [
         {
@@ -24316,7 +24316,7 @@
           "loc": 81,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/temporaryThread.ts",
@@ -24404,7 +24404,7 @@
           "loc": 135,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/threadCreatePromotion.ts",
@@ -25970,11 +25970,11 @@
         "loc": 317457
       },
       "currentReuse": {
-        "modules": 451,
-        "loc": 109608,
-        "modulePercent": 31.85,
-        "locPercent": 34.53,
-        "gatePercent": 31.85
+        "modules": 453,
+        "loc": 109824,
+        "modulePercent": 31.99,
+        "locPercent": 34.59,
+        "gatePercent": 31.99
       },
       "modules": [
         {
@@ -43191,7 +43191,7 @@
           "loc": 81,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/temporaryThread.ts",
@@ -43291,7 +43291,7 @@
           "loc": 135,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/threadCreatePromotion.ts",
@@ -46180,11 +46180,11 @@
         "loc": 302448
       },
       "currentReuse": {
-        "modules": 443,
-        "loc": 108896,
-        "modulePercent": 32.41,
-        "locPercent": 36,
-        "gatePercent": 32.41
+        "modules": 445,
+        "loc": 109112,
+        "modulePercent": 32.55,
+        "locPercent": 36.08,
+        "gatePercent": 32.55
       },
       "modules": [
         {
@@ -62555,7 +62555,7 @@
           "loc": 81,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/temporaryThread.ts",
@@ -62655,7 +62655,7 @@
           "loc": 135,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/threadCreatePromotion.ts",
@@ -65567,11 +65567,11 @@
         "loc": 283464
       },
       "currentReuse": {
-        "modules": 442,
-        "loc": 109191,
-        "modulePercent": 34.37,
-        "locPercent": 38.52,
-        "gatePercent": 34.37
+        "modules": 444,
+        "loc": 109407,
+        "modulePercent": 34.53,
+        "locPercent": 38.6,
+        "gatePercent": 34.53
       },
       "modules": [
         {
@@ -80617,7 +80617,7 @@
           "loc": 81,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/temporaryThread.ts",
@@ -80717,7 +80717,7 @@
           "loc": 135,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/threadCreatePromotion.ts",
@@ -83574,11 +83574,11 @@
         "loc": 283465
       },
       "currentReuse": {
-        "modules": 442,
-        "loc": 109191,
-        "modulePercent": 34.37,
-        "locPercent": 38.52,
-        "gatePercent": 34.37
+        "modules": 444,
+        "loc": 109407,
+        "modulePercent": 34.53,
+        "locPercent": 38.6,
+        "gatePercent": 34.53
       },
       "modules": [
         {
@@ -98624,7 +98624,7 @@
           "loc": 81,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/temporaryThread.ts",
@@ -98724,7 +98724,7 @@
           "loc": 135,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/threadCreatePromotion.ts",
@@ -101585,11 +101585,11 @@
         "loc": 293701
       },
       "currentReuse": {
-        "modules": 452,
-        "loc": 110061,
-        "modulePercent": 33.88,
-        "locPercent": 37.47,
-        "gatePercent": 33.88
+        "modules": 454,
+        "loc": 110277,
+        "modulePercent": 34.03,
+        "locPercent": 37.55,
+        "gatePercent": 34.03
       },
       "modules": [
         {
@@ -117440,7 +117440,7 @@
           "loc": 81,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/temporaryThread.ts",
@@ -117540,7 +117540,7 @@
           "loc": 135,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": [
             "apps/web/src/composerDraftStore.ts",
             "apps/web/src/lib/threadCreatePromotion.ts",

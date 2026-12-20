@@ -1,3 +1,4 @@
+import { parseComposerSlashInvocation } from "@synara-web/composerSlashCommands";
 import type {
   AssistantDeliveryMode,
   ChatAttachment,
@@ -38,6 +39,23 @@ export function buildComposerSendText(input: {
 
 export function isRunningComposerSession(status: string | null): boolean {
   return status === "running";
+}
+
+export function resolveComposerSubmission(input: {
+  readonly text: string;
+  readonly promptOnly: boolean;
+  readonly sessionStatus: string | null;
+  readonly emptyLanding: boolean;
+  readonly runTypedSlashCommand: (command: string, args: string) => boolean;
+  readonly readFollowUpBehavior: () => "queue" | "steer";
+}): "handled" | "queue" | "steer" | null {
+  const invocation = input.promptOnly ? parseComposerSlashInvocation(input.text) : null;
+  if (invocation && input.runTypedSlashCommand(invocation.command, invocation.args)) {
+    return "handled";
+  }
+  return isRunningComposerSession(input.sessionStatus) && !input.emptyLanding
+    ? input.readFollowUpBehavior()
+    : null;
 }
 
 export function isConnectingComposerSession(status: string | null): boolean {

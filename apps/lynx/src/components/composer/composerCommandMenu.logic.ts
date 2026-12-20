@@ -9,15 +9,52 @@ import type { ProviderKind, ProviderSkillReference } from "@synara/contracts";
 import { getAgentMentionAutocompleteAliases } from "@synara/contracts";
 import { rankProviderDiscoveryItems } from "@synara-web/lib/providerDiscovery";
 import {
+  BUILT_IN_COMPOSER_SLASH_COMMANDS,
   buildSubagentsPrompt,
   filterComposerSlashCommands,
+  type ComposerSlashCommand,
 } from "@synara-web/composerSlashCommands";
 import type { ComposerCommandItem } from "@synara-web/components/chat/ComposerCommandMenuComposition";
 
-const LYNX_SUPPORTED_SLASH_COMMANDS = ["plan", "default", "subagents"] as const;
+/** Commands Lynx runs; `compact`, `fast` and `rename` are offered only when the thread can use them. */
+const LYNX_SLASH_COMMANDS = new Set<ComposerSlashCommand>([
+  "clear",
+  "compact",
+  "model",
+  "plan",
+  "default",
+  "subagents",
+  "fast",
+  "rename",
+]);
 
-export function buildLynxSlashCommandItems(query: string): ComposerCommandItem[] {
-  return filterComposerSlashCommands(query, LYNX_SUPPORTED_SLASH_COMMANDS).map((definition) => ({
+export interface LynxSlashCommandAvailability {
+  /** Upstream `canOfferCompactCommand`: a started thread whose provider compacts. */
+  readonly compact: boolean;
+  /** Upstream `supportsFastSlashCommand`: the selected model has fast mode. */
+  readonly fast: boolean;
+  /** A started thread to rename. */
+  readonly rename: boolean;
+}
+
+const ALL_LYNX_SLASH_COMMANDS: LynxSlashCommandAvailability = {
+  compact: true,
+  fast: true,
+  rename: true,
+};
+
+export function buildLynxSlashCommandItems(
+  query: string,
+  availability: LynxSlashCommandAvailability = ALL_LYNX_SLASH_COMMANDS,
+): ComposerCommandItem[] {
+  const commands = BUILT_IN_COMPOSER_SLASH_COMMANDS.filter(
+    (command) =>
+      LYNX_SLASH_COMMANDS.has(command) &&
+      (command === "compact" || command === "fast" || command === "rename"
+        ? availability[command]
+        : true),
+  );
+  return filterComposerSlashCommands(query, commands).map((definition) => ({
     id: `slash:${definition.command}`,
     type: "slash-command" as const,
     command: definition.command,
@@ -30,6 +67,8 @@ export function buildLynxSlashCommandItems(query: string): ComposerCommandItem[]
 export interface LynxSlashCommandTransition {
   readonly prompt: string;
   readonly interactionMode: "plan" | "default" | null;
+  /** Upstream runs these on selection, with the command text removed from the draft. */
+  readonly action: "clear" | "compact" | "fast" | "model" | null;
   readonly selectionEnd: number;
   readonly selectionStart: number;
 }
@@ -140,8 +179,16 @@ export function resolveLynxSlashCommandSelection(input: {
   readonly trigger: ComposerTrigger;
 }): LynxSlashCommandTransition | null {
   if (input.item.type !== "slash-command") return null;
+  const command = input.item.command;
 
-  if (input.item.command === "plan" || input.item.command === "default") {
+  if (
+    command === "plan" ||
+    command === "default" ||
+    command === "clear" ||
+    command === "compact" ||
+    command === "fast" ||
+    command === "model"
+  ) {
     const replacement = replaceTextRange(
       input.prompt,
       input.trigger.rangeStart,
@@ -150,9 +197,28 @@ export function resolveLynxSlashCommandSelection(input: {
     );
     return {
       prompt: replacement.text,
-      interactionMode: input.item.command,
+      interactionMode: command === "plan" || command === "default" ? command : null,
+      action: command === "plan" || command === "default" ? null : command,
       selectionStart: replacement.cursor,
       selectionEnd: replacement.cursor,
+    };
+  }
+
+  // Upstream leaves `/rename ` in the draft for the title, which the send then applies.
+  if (command === "rename") {
+    const replacement = "/rename ";
+    const next = replaceTextRange(
+      input.prompt,
+      input.trigger.rangeStart,
+      extendReplacementRangeForTrailingSpace(input.prompt, input.trigger.rangeEnd, replacement),
+      replacement,
+    );
+    return {
+      prompt: next.text,
+      interactionMode: null,
+      action: null,
+      selectionStart: next.cursor,
+      selectionEnd: next.cursor,
     };
   }
 
@@ -166,6 +232,7 @@ export function resolveLynxSlashCommandSelection(input: {
     return {
       prompt: replacement.text,
       interactionMode: null,
+      action: null,
       selectionStart: replacement.cursor,
       selectionEnd: replacement.cursor,
     };

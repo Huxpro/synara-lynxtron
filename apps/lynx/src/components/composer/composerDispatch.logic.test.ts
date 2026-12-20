@@ -9,6 +9,7 @@ import {
   buildComposerTurnStartCommand,
   isConnectingComposerSession,
   isRunningComposerSession,
+  resolveComposerSubmission,
   runComposerOutgoingSend,
 } from "./composerDispatch.logic";
 import { createPastedTextDraft } from "@synara-web/lib/composerPastedText";
@@ -25,6 +26,24 @@ const deferred = () => {
 };
 
 describe("composer dispatch logic", () => {
+  for (const mode of ["queue", "steer"] as const) {
+    it(`handles a typed slash command before ${mode} during a running turn`, () => {
+      const input = {
+        text: "/rename New title",
+        sessionStatus: "running",
+        emptyLanding: false,
+        promptOnly: true,
+        runTypedSlashCommand: (command: string, args: string) =>
+          command === "rename" && args === "New title",
+        readFollowUpBehavior: () => mode,
+      };
+      expect(resolveComposerSubmission(input)).toBe("handled");
+      expect(resolveComposerSubmission({ ...input, runTypedSlashCommand: () => false })).toBe(mode);
+      expect(resolveComposerSubmission({ ...input, promptOnly: false })).toBe(mode);
+      expect(resolveComposerSubmission({ ...input, text: "continue" })).toBe(mode);
+    });
+  }
+
   it("materializes terminal context placeholders into the canonical send block", () => {
     expect(
       buildComposerSendText({

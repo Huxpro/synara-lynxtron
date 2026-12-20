@@ -46,11 +46,55 @@ describe("Lynx composer command menu bridge", () => {
 
   it("offers only commands backed by real Lynx actions", () => {
     expect(buildLynxSlashCommandItems("").map((item) => item.id)).toEqual([
+      "slash:clear",
+      "slash:compact",
+      "slash:model",
       "slash:plan",
       "slash:default",
       "slash:subagents",
+      "slash:fast",
+      "slash:rename",
     ]);
     expect(buildLynxSlashCommandItems("pl").map((item) => item.id)).toEqual(["slash:plan"]);
+  });
+
+  it("hides compact, fast and rename where the thread cannot use them", () => {
+    expect(
+      buildLynxSlashCommandItems("", { compact: false, fast: false, rename: false }).map(
+        (item) => item.id,
+      ),
+    ).toEqual(["slash:clear", "slash:model", "slash:plan", "slash:default", "slash:subagents"]);
+  });
+
+  it("runs clear, compact, fast and model on selection with the command text removed", () => {
+    for (const command of ["clear", "compact", "fast", "model"] as const) {
+      const item = buildLynxSlashCommandItems(command).find(
+        (entry) => entry.id === `slash:${command}`,
+      );
+      expect(
+        resolveLynxSlashCommandSelection({
+          item: item!,
+          prompt: "hello /pl world",
+          trigger: TRIGGER,
+        }),
+      ).toEqual({
+        prompt: "hello  world",
+        interactionMode: null,
+        action: command,
+        selectionStart: 6,
+        selectionEnd: 6,
+      });
+    }
+  });
+
+  it("leaves /rename in the draft for the title", () => {
+    const [rename] = buildLynxSlashCommandItems("rename");
+    const transition = resolveLynxSlashCommandSelection({
+      item: rename!,
+      prompt: "/ren",
+      trigger: { kind: "slash-command", query: "ren", rangeStart: 0, rangeEnd: 4 },
+    });
+    expect(transition).toMatchObject({ prompt: "/rename ", action: null, selectionStart: 8 });
   });
 
   it("clears the active trigger and requests the real interaction mode", () => {
@@ -64,6 +108,7 @@ describe("Lynx composer command menu bridge", () => {
     ).toEqual({
       prompt: "hello  world",
       interactionMode: "plan",
+      action: null,
       selectionStart: 6,
       selectionEnd: 6,
     });
