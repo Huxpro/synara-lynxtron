@@ -52,7 +52,13 @@ export PATH="$(dirname "$node_bin"):$HOME/.cargo/bin:$PATH"
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$("$node_bin" -p 'require("./packages/shared/src/cuaDriverRelease.json").rustVersion')}"
 export SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
 out_dir="$(mktemp -d "${TMPDIR:-/tmp}/synara-local-apps.XXXXXX")"
-trap 'rm -rf "$out_dir"' EXIT
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+# Staged copies get registered with LaunchServices; unregister them so the bundle IDs resolve to the installed apps.
+cleanup() {
+  find "$out_dir" -maxdepth 4 -name '*.app' -type d -prune -exec "$lsregister" -u {} \; 2>/dev/null || true
+  rm -rf "$out_dir"
+}
+trap cleanup EXIT
 
 # Some Xcode installs do not search the macOS platform's SwiftUI macro plugins, which the AppSnap helper needs.
 printf 'import SwiftUI\nstruct Probe: View { @State var value = 0\n var body: some View { Text("") } }\n' >"$out_dir/probe.swift"
@@ -116,8 +122,7 @@ check_replaceable "$lynx_app" "$lynx_bundle_id"
 rm -rf "${apps_dir:?}/$electron_app" "${apps_dir:?}/$lynx_app"
 ditto "$out_dir/$electron_app" "$apps_dir/$electron_app"
 ditto "$built_lynx" "$apps_dir/$lynx_app"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-  -f "$apps_dir/$electron_app" "$apps_dir/$lynx_app"
+"$lsregister" -f "$apps_dir/$electron_app" "$apps_dir/$lynx_app"
 
 echo "install-local-apps: installed $commit"
 echo "  $apps_dir/$electron_app  data: ~/.synara-canary"
