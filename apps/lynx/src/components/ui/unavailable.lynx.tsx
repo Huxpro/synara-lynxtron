@@ -7,7 +7,7 @@ export const LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE = "Not available in the Native
 /** Marks the control for tests and the harness; the dimming is `LYNX_UNAVAILABLE_STYLE`. */
 export const LYNX_UNAVAILABLE_CLASS_NAME = "ui-unavailable";
 
-// Inline, because a stylesheet rule would lose to each control's own `opacity` (hover, rest).
+// Inline, so a control's own `opacity` rule (rest, hover) cannot outrank it.
 export const LYNX_UNAVAILABLE_STYLE = "opacity: var(--control-disabled-opacity);";
 
 const LynxUnavailableContext = createContext<string | null>(null);
