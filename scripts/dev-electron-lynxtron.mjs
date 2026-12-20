@@ -408,7 +408,10 @@ export function ownedWebPidsFromPs(output, webRoot, webPort) {
 }
 
 function stopExistingOwnedWebRuntime(paths, webPort) {
-  const processes = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+  const processes = spawnSync("ps", ["-axo", "pid=,command="], {
+    encoding: "utf8",
+    maxBuffer: 256 * 2 ** 20,
+  });
   if (processes.status !== 0) {
     throw new Error("Failed to inspect owned Web processes: " + processes.stderr.trim());
   }
@@ -426,7 +429,10 @@ function stopExistingOwnedWebRuntime(paths, webPort) {
 }
 
 export function stopExistingOwnedElectronRuntime(paths, electronExecutable) {
-  const processes = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+  const processes = spawnSync("ps", ["-axo", "pid=,command="], {
+    encoding: "utf8",
+    maxBuffer: 256 * 2 ** 20,
+  });
   if (processes.status !== 0) {
     throw new Error(`Failed to inspect owned Electron processes: ${processes.stderr.trim()}`);
   }
@@ -468,7 +474,10 @@ export function stopExistingOwnedElectronRuntime(paths, electronExecutable) {
 }
 
 export function stopExistingOwnedLynxtronRuntime(paths) {
-  const processes = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+  const processes = spawnSync("ps", ["-axo", "pid=,command="], {
+    encoding: "utf8",
+    maxBuffer: 256 * 2 ** 20,
+  });
   if (processes.status !== 0) {
     throw new Error(`Failed to inspect owned Lynxtron processes: ${processes.stderr.trim()}`);
   }
@@ -1848,7 +1857,10 @@ export function ownedComparisonPidsFromPs(output, paths, electronExecutable, web
 }
 
 function listOwnedComparisonProcesses(paths, electronExecutable, webPort) {
-  const processes = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+  const processes = spawnSync("ps", ["-axo", "pid=,command="], {
+    encoding: "utf8",
+    maxBuffer: 256 * 2 ** 20,
+  });
   if (processes.status !== 0) {
     throw new Error(`Failed to inspect owned processes: ${processes.stderr.trim()}`);
   }
@@ -1864,7 +1876,10 @@ async function verifyNativeBackendConnections(paths, lynx, runtimePort, devtoolP
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() < deadline) {
-    const processes = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+    const processes = spawnSync("ps", ["-axo", "pid=,command="], {
+      encoding: "utf8",
+      maxBuffer: 256 * 2 ** 20,
+    });
     const pids = [
       ...new Set([
         ...(lynx.pid ? [lynx.pid] : []),

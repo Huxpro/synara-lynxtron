@@ -1,9 +1,4 @@
-// Shared helpers for the Electron-vs-Lynx performance runs. Everything launches off-screen.
-// Before a run: build the server and desktop (`bun run compare:desktop` does), build the web
-// app (`bun run --cwd apps/web build`) and serve it with
-// `vite preview --host 127.0.0.1 --port 8895 --strictPort` from apps/web, and build Lynx with
-// SYNARA_TRANSCRIPT_PROFILE=1. Then `node apps/lynx/scripts/perf/coldstart.mjs 6` and
-// `node apps/lynx/scripts/perf/runtime.mjs 100 1`. Results land in .synara-desktop-comparison/perf.
+// Launch and process helpers for the Electron-vs-Lynx benchmark (bench.mjs); see README.md.
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -17,11 +12,24 @@ export const PREVIEW_PORT = 8895;
 
 const launcher = await import(`${WT}/scripts/dev-electron-lynxtron.mjs`);
 export const workflow = await import(`${WT}/scripts/comparison-workflow.mjs`);
+const { loadLynxDevtoolConnector } = await import(`${WT}/scripts/lynx-devtool-connector.mjs`);
 export const basePaths = launcher.resolveDesktopComparisonPaths(WT);
-export const ELECTRON_EXE = join(
-  WT,
-  "apps/desktop/.electron-runtime/Synara (Dev).app/Contents/MacOS/Electron",
+const theme = await import(`${WT}/scripts/comparison-theme.mjs`);
+
+// Both apps get the comparison harness's theme (dark, the default pack) and have its one-time
+// announcements acknowledged; left alone, Electron follows the system (light here) and Lynx does not.
+export const THEME = theme.comparisonThemeStorageValue("dark", theme.DEFAULT_COMPARISON_THEME_PACK);
+const acknowledged = Object.fromEntries(
+  launcher.COMPARISON_ACKNOWLEDGED_ANNOUNCEMENT_KEYS.map((key) => [key, '{"acknowledged":true}']),
 );
+export const electronThemeExpression = `(() => { localStorage.setItem('synara:theme', ${JSON.stringify(THEME)}); for (const [k, v] of Object.entries(${JSON.stringify(acknowledged)})) localStorage.setItem(k, v); location.reload(); })(); undefined`;
+export function seedLynxState(paths) {
+  launcher.writeComparisonRendererState(paths, acknowledged, THEME);
+}
+export const electronThemeApplied = `localStorage.getItem('synara:theme') === ${JSON.stringify(THEME)}`;
+const electronLauncher = await import(`${WT}/apps/desktop/scripts/electron-launcher.mjs`);
+// The background launcher app (LSUIElement) is what the comparison harness runs: no Dock icon, no focus.
+export const ELECTRON_EXE = electronLauncher.resolveElectronPath({ background: true });
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -42,25 +50,44 @@ export function pathsFor(name) {
   };
 }
 
-const options = (cdpPort, threadId = FIXTURE_THREAD) => ({
+const options = (cdpPort, threadId = FIXTURE_THREAD, onscreen = false, webPort = PREVIEW_PORT) => ({
   ...launcher.DEFAULT_DESKTOP_COMPARISON_OPTIONS,
   threadId,
   width: 1280,
   height: 820,
-  webPort: PREVIEW_PORT,
+  webPort,
   electronCdpPort: cdpPort,
-  onscreenWindows: false,
+  onscreenWindows: onscreen,
   regularApp: false,
 });
+
+// On-screen runs place the two windows side by side so neither covers the other.
+export const WINDOW_ORIGIN = { electron: { x: 0, y: 40 }, lynx: { x: 1280, y: 40 } };
+function placeWindows(paths, opts) {
+  launcher.writeComparisonWindowStates(paths, opts);
+  if (!opts.onscreenWindows) return;
+  const electron = JSON.parse(readFileSync(paths.electronWindowState, "utf8"));
+  electron.bounds = { ...electron.bounds, ...WINDOW_ORIGIN.electron };
+  writeFileSync(paths.electronWindowState, JSON.stringify(electron, null, 2) + "\n");
+  const lynx = JSON.parse(readFileSync(paths.lynxWindowState, "utf8"));
+  lynx.bounds = { ...lynx.bounds, ...WINDOW_ORIGIN.lynx };
+  writeFileSync(paths.lynxWindowState, JSON.stringify(lynx));
+}
 
 /** Fresh home cloned from the fixture seed, as the harness does. */
 export function prepareElectronHome(paths) {
   launcher.prepareDesktopComparisonHome(paths);
 }
 
-export function startElectron(paths, cdpPort, threadId = FIXTURE_THREAD) {
-  const opts = options(cdpPort, threadId);
-  launcher.writeComparisonWindowStates(paths, opts);
+export function startElectron(
+  paths,
+  cdpPort,
+  threadId = FIXTURE_THREAD,
+  onscreen = false,
+  webPort = PREVIEW_PORT,
+) {
+  const opts = options(cdpPort, threadId, onscreen, webPort);
+  placeWindows(paths, opts);
   const command = launcher.desktopComparisonCommands(opts, paths, TOKEN, ELECTRON_EXE).electron;
   const spawnedAt = Date.now();
   const child = spawn(command.command, command.args, {
@@ -72,9 +99,9 @@ export function startElectron(paths, cdpPort, threadId = FIXTURE_THREAD) {
   return { child, spawnedAt, cdpPort, paths, url: command.env.VITE_DEV_SERVER_URL };
 }
 
-export function startLynx(paths, wsUrl, threadId = FIXTURE_THREAD) {
-  const opts = options(0, threadId);
-  launcher.writeComparisonWindowStates(paths, opts);
+export function startLynx(paths, wsUrl, threadId = FIXTURE_THREAD, onscreen = false) {
+  const opts = options(0, threadId, onscreen);
+  placeWindows(paths, opts);
   const command = launcher.desktopComparisonCommands(opts, paths, TOKEN, ELECTRON_EXE).lynx;
   const spawnedAt = Date.now();
   const child = spawn(command.command, command.args, {
@@ -201,7 +228,23 @@ export async function nativeDriver(pid, timeoutMs = 60000) {
     const value = result?.value ?? result?.result?.value;
     return typeof value === "string" ? JSON.parse(value) : value;
   };
-  return { ...driver, port, json: evaluate };
+  const { createDefaultConnector, clientIdForPort } = await loadLynxDevtoolConnector();
+  const connector = createDefaultConnector();
+  const clientId = clientIdForPort(port);
+  // A full GC of both VMs (background and main thread), so a footprint reads as live memory rather
+  // than V8's pending garbage.
+  const collectGarbage = async () => {
+    const [session] = (await connector.sendListSessionMessage(clientId)).slice(-1);
+    for (const mainThread of [false, true])
+      await connector.sendCDPMessage(
+        clientId,
+        session.session_id,
+        "HeapProfiler.collectGarbage",
+        {},
+        mainThread,
+      );
+  };
+  return { ...driver, port, json: evaluate, collectGarbage };
 }
 
 export function lynxLogMarks(paths, since) {
@@ -227,13 +270,38 @@ export function footprintMb(pids) {
     /^(.+?) \[(\d+)\]:.*?\n(?:.*\n)*?.*?phys_footprint: ([\d.]+) (KB|MB|GB)/gm,
   )) {
     const scale = match[4] === "GB" ? 1024 : match[4] === "KB" ? 1 / 1024 : 1;
-    per[match[2]] = { name: match[1].trim(), mb: Number(match[3]) * scale };
+    per[match[2]] = { name: match[1].trim(), mb: Number(match[3]) * scale, categories: {} };
+  }
+  // Dirty bytes per region category from each process's own table, e.g. "Malloc Small" or
+  // "App-Specific Tag 16" (V8 tags its pages 255). The TOTAL row, the "Shared with" tables and the
+  // multi-process summary would count regions twice.
+  let pid = null;
+  for (const line of text.split("\n")) {
+    const header = /\[(\d+)\]: .*Footprint/.exec(line);
+    if (header) {
+      pid = header[1];
+      continue;
+    }
+    if (/^(Shared with|Auxiliary data)/.test(line.trim())) {
+      pid = null;
+      continue;
+    }
+    const row =
+      /^\s*([\d.]+) (B|KB|MB|GB)\s+[\d.]+ (?:B|KB|MB|GB)\s+[\d.]+ (?:B|KB|MB|GB)\s+\d+\s+(.+)$/.exec(
+        line,
+      );
+    if (!row || !per[pid] || row[3].trim() === "TOTAL") continue;
+    const mb = Number(row[1]) * { B: 1 / 1048576, KB: 1 / 1024, MB: 1, GB: 1024 }[row[2]];
+    if (mb >= 1) per[pid].categories[row[3].trim()] = Math.round(mb);
   }
   return { per, raw: Object.keys(per).length === 0 ? text.slice(0, 600) : undefined };
 }
 
 export function childPids(rootPid) {
-  const out = execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" });
+  const out = execFileSync("ps", ["-axo", "pid=,ppid=,command="], {
+    encoding: "utf8",
+    maxBuffer: 256 * 2 ** 20,
+  });
   const rows = out
     .split("\n")
     .map((line) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line))
