@@ -2,6 +2,13 @@ import { Button as LynxButton, type ButtonProps as LynxButtonProps } from "@lynx
 import type { ReactNode } from "@lynx-js/react";
 
 import { cx, renderSlot, textContent } from "./shared.lynx";
+import {
+  announceLynxUnavailable,
+  LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE,
+  LYNX_UNAVAILABLE_CLASS_NAME,
+  LYNX_UNAVAILABLE_STYLE,
+  useLynxUnavailableFeature,
+} from "./unavailable.lynx";
 import "./primitives.css";
 
 export type ButtonVariant =
@@ -109,11 +116,18 @@ export function Button({
   tabIndex,
   title,
   onMouseDown: _onMouseDown,
+  style,
   ...props
 }: ButtonProps) {
   const accessibleName = ariaLabel ?? title;
+  const scopeUnavailable = useLynxUnavailableFeature();
+  const unavailable = disabled ? null : scopeUnavailable;
   const handleClick = () => {
     "background only";
+    if (unavailable !== null) {
+      announceLynxUnavailable(unavailable);
+      return;
+    }
     onClick?.(createButtonClickEvent());
   };
   const existingAccessibilityState = buttonProps?.["accessibility-state"];
@@ -134,9 +148,21 @@ export function Button({
       {...props}
       disabled={disabled}
       onClick={handleClick}
-      className={buttonVariants({ className, variant, size, shape })}
+      style={style}
+      className={buttonVariants({
+        className: cx(className, unavailable !== null && LYNX_UNAVAILABLE_CLASS_NAME),
+        variant,
+        size,
+        shape,
+      })}
       buttonProps={{
         ...buttonProps,
+        ...(unavailable !== null
+          ? {
+              "accessibility-value": LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE,
+              style: LYNX_UNAVAILABLE_STYLE,
+            }
+          : {}),
         "accessibility-element": accessibilityElement,
         ...(accessibilityTrait ? { "accessibility-trait": accessibilityTrait } : {}),
         ...(accessibilityState ? { "accessibility-state": accessibilityState } : {}),

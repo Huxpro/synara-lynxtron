@@ -66,16 +66,13 @@ function ViewSegment(props: {
   /** Set for a view the Native app does not have yet. */
   readonly unavailable?: boolean;
 }) {
-  const accessibleLabel = props.unavailable
-    ? `${props.label} is not available in the Native app yet`
-    : props.label;
   const interaction = useLynxInteractiveState({
     baseClassName: `SharedKanbanRouteViewSegment${
       props.selected ? " SharedKanbanRouteViewSegment--selected" : ""
     }`,
-    accessibleLabel,
+    accessibleLabel: props.label,
     accessibilityValue: props.selected ? "Selected" : undefined,
-    disabled: props.unavailable,
+    unavailable: props.unavailable ? `The ${props.label} view` : null,
   });
   return (
     <view className={interaction.className} {...interaction.eventProps}>
@@ -123,13 +120,13 @@ export function KanbanRouteHeaderSpacerElement() {
  * the row keeps the board where upstream puts it and says so.
  */
 export function KanbanOverviewFilterRow() {
+  const interaction = useLynxInteractiveState({
+    baseClassName: "SharedKanbanOverviewFilterRow",
+    accessibleLabel: "Needs review",
+    unavailable: "The Needs review filter",
+  });
   return (
-    <view
-      className="SharedKanbanOverviewFilterRow"
-      accessibility-element={true}
-      accessibility-label="Needs review filter is not available in the Native app yet"
-      accessibility-trait="none"
-    >
+    <view className={interaction.className} {...interaction.eventProps}>
       <view className="SharedKanbanOverviewFilterBox" />
       <text className="SharedKanbanOverviewFilterText">Needs review</text>
     </view>

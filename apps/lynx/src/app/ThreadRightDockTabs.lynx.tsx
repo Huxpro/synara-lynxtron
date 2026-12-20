@@ -8,7 +8,7 @@ import { PlusIcon } from "../lib/icons.lynx";
 import { colorizeLynxSvg } from "../lib/themedSvg.lynx";
 import { useTheme } from "../adapters/useTheme.lynx";
 import { Menu, MenuGroup, MenuItem, MenuPopup, MenuTrigger } from "../components/ui/menu.lynx";
-import { toastManager } from "../components/ui/toast.lynx";
+import { LynxUnavailable } from "../components/ui/unavailable.lynx";
 import { contentTabListStyle, EditorSurfaceTab } from "./EditorSurfaceTab.lynx";
 import { FileEntryIcon } from "../components/FileEntryIcon.lynx";
 import { RIGHT_DOCK_PANE_GLYPHS } from "./rightDockGlyphs.lynx";
@@ -125,17 +125,10 @@ export function ThreadRightDockTabs(props: {
     setMaximized?.(false);
     onCollapse();
   }, [maximized, onCollapse, panes.length, setMaximized]);
-  const addPane = (kind: RightDockPaneKind) => {
-    "background only";
-    if (props.openableKinds && !props.openableKinds.includes(kind)) {
-      toastManager.add({
-        type: "info",
-        title: `${PANE_KIND_LABELS[kind] ?? kind} is not available here in the Native app yet`,
-      });
-      return;
-    }
-    props.onAddPane(kind);
-  };
+  const unavailableFeature = (kind: RightDockPaneKind) =>
+    props.openableKinds && !props.openableKinds.includes(kind)
+      ? (PANE_KIND_LABELS[kind] ?? kind)
+      : null;
   return (
     <view className="ThreadRightDockTabHeader chat-surface-divider">
       {/* Upstream SurfaceContentTabs: `<nav aria-label="Open panels" class="flex min-w-0 flex-1">`. */}
@@ -171,10 +164,12 @@ export function ThreadRightDockTabs(props: {
           <MenuPopup align="end" side="bottom" className="LxPickerMenuPopup ThreadRightDockAddMenu">
             <MenuGroup>
               {addKinds.map((kind) => (
-                <MenuItem key={kind} onClick={() => addPane(kind)}>
-                  <PaneIcon kind={kind} />
-                  <text>{PANE_KIND_LABELS[kind] ?? kind}</text>
-                </MenuItem>
+                <LynxUnavailable key={kind} feature={unavailableFeature(kind)}>
+                  <MenuItem onClick={() => props.onAddPane(kind)}>
+                    <PaneIcon kind={kind} />
+                    <text>{PANE_KIND_LABELS[kind] ?? kind}</text>
+                  </MenuItem>
+                </LynxUnavailable>
               ))}
             </MenuGroup>
           </MenuPopup>

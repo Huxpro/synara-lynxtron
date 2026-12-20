@@ -36,6 +36,7 @@ import {
   SettingsGeneralSelectControlElement,
 } from "../adapters/SettingsGeneralCompositionElements.lynx";
 import { Button } from "../components/ui/button";
+import { LynxUnavailable } from "../components/ui/unavailable.lynx";
 import { toastManager } from "../components/ui/toast.lynx";
 import { setPersistedStorageItem, webStorage } from "../platform/storage";
 import {
@@ -56,8 +57,6 @@ const TIMESTAMP_FORMAT_LABELS = {
   "12-hour": "settings:12Hour",
   "24-hour": "settings:timestamp_24hour",
 } as const;
-
-const NOT_AVAILABLE = "is not available in the Native app yet";
 
 /** Upstream copy that changed since the shared section table was written. */
 function upstreamRowCopy(
@@ -144,11 +143,6 @@ function ArchiveWorktreeRow() {
       />
     </SettingsGeneralRowElement>
   );
-}
-
-function announceUnavailable(feature: string) {
-  "background only";
-  toastManager.add({ type: "info", title: `${feature} ${NOT_AVAILABLE}` });
 }
 
 function GeneralRow(props: {
@@ -310,13 +304,11 @@ function TourRow(props: {
       changed={false}
       onReset={() => {}}
     >
-      <Button
-        variant="outline"
-        className="SettingsGeneralTourButton"
-        onClick={() => announceUnavailable(props.feature)}
-      >
-        {props.action}
-      </Button>
+      <LynxUnavailable feature={props.feature}>
+        <Button variant="outline" className="SettingsGeneralTourButton">
+          {props.action}
+        </Button>
+      </LynxUnavailable>
     </SettingsGeneralRowElement>
   );
 }

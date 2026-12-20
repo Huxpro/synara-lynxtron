@@ -3,7 +3,6 @@ import type { RightDockLauncherEntry } from "@synara-web/components/chat/rightDo
 
 import { useLynxInteractiveState } from "../adapters/useLynxInteractiveState";
 import { useTheme } from "../adapters/useTheme.lynx";
-import { toastManager } from "../components/ui/toast.lynx";
 import { colorizeLynxSvg } from "../lib/themedSvg.lynx";
 import { RIGHT_DOCK_PANE_GLYPHS } from "./rightDockGlyphs.lynx";
 import "./thread-right-dock-launcher.css";
@@ -19,18 +18,8 @@ function LauncherButton(props: {
   const interaction = useLynxInteractiveState({
     baseClassName: "ThreadRightDockLauncherItem",
     accessibleLabel: `Open ${props.entry.label}`,
-    accessibilityValue: props.openable ? undefined : "Not available in the Native app yet",
-    onActivate: () => {
-      "background only";
-      if (props.openable) {
-        props.onOpen(props.entry.kind);
-        return;
-      }
-      toastManager.add({
-        type: "info",
-        title: `${props.entry.label} is not available here in the Native app yet`,
-      });
-    },
+    unavailable: props.openable ? null : props.entry.label,
+    onActivate: () => props.onOpen(props.entry.kind),
   });
   return (
     <view className={interaction.className} {...interaction.eventProps}>
