@@ -100,7 +100,7 @@ describe("Lynx markdown presentation logic", () => {
     expect(source).toContain("resolveLynxInlineCodeFileReference({");
     expect(source).toContain("<MarkdownFileReferenceToken");
     expect(source).toContain("onOpenFileReference={context.onOpenFileReference}");
-    expect(source).toContain('renderUserText(text, "fallback", context)');
+    expect(source).toContain('renderUserText(revealedText, "fallback", context)');
     expect(source).toContain('accessibility-role="checkbox"');
     expect(source).toContain("accessibility-state={{ checked: props.checked, disabled: true }}");
     expect(source).toContain('className="MdTaskCheckboxIcon"');

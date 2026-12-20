@@ -47,34 +47,37 @@ export function firstChange(frames, since, { tolerance = 0.002, threshold = 10 }
 }
 
 /**
- * Frame pacing inside active windows (input or streaming in progress). A presented frame closes an
- * interval; an interval of k vsyncs means k − 1 frames were not presented.
+ * Frame pacing over the periods in which input was moving content (`windows`, from the first to the
+ * last event that carried a delta). Each window is cut into display slots; a slot with no presented
+ * frame is missed. Gaps include the stretch from the window start to its first frame and from its last
+ * frame to the window end, so a renderer that stalls at a window's edge is not excused, and a window
+ * with no frame at all counts every slot as missed.
  */
 export function pacing(frames, windows, vsyncMs) {
   const times = frames.map((f) => f.t).sort((a, b) => a - b);
-  const intervals = [];
-  let expected = 0;
+  const gaps = [];
+  let slots = 0;
+  let presented = 0;
   for (const { start, end } of windows) {
-    expected += (end - start) / vsyncMs;
+    const windowSlots = Math.max(1, Math.round((end - start) / vsyncMs));
     const inside = times.filter((t) => t >= start && t <= end);
-    for (let i = 1; i < inside.length; i += 1) intervals.push(inside[i] - inside[i - 1]);
+    slots += windowSlots;
+    presented += Math.min(windowSlots, inside.length);
+    const edges = [start, ...inside, end];
+    for (let i = 1; i < edges.length; i += 1) gaps.push(edges[i] - edges[i - 1]);
   }
-  if (!intervals.length) return { frames: 0, expectedFrames: Math.round(expected) };
-  const sorted = [...intervals].sort((a, b) => a - b);
+  const sorted = [...gaps].sort((a, b) => a - b);
   const at = (p) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))];
-  const missed = intervals.reduce((a, v) => a + Math.max(0, Math.round(v / vsyncMs) - 1), 0);
   return {
-    frames: intervals.length + windows.length,
-    expectedFrames: Math.round(expected),
-    presentedShare: round((intervals.length + windows.length) / Math.max(1, expected), 3),
-    missedFrames: missed,
-    missedPer1000: round((missed / Math.max(1, missed + intervals.length)) * 1000, 1),
-    p50Ms: round(at(0.5), 1),
-    p95Ms: round(at(0.95), 1),
-    p99Ms: round(at(0.99), 1),
-    maxMs: round(sorted.at(-1), 1),
-    over2Vsync: intervals.filter((v) => v > vsyncMs * 2.5).length,
-    over50Ms: intervals.filter((v) => v > 50).length,
+    slots,
+    presented,
+    presentedShare: presented / Math.max(1, slots),
+    missedSlots: slots - presented,
+    missedPer1000: ((slots - presented) / Math.max(1, slots)) * 1000,
+    p95Ms: at(0.95),
+    p99Ms: at(0.99),
+    maxMs: sorted.at(-1),
+    over50Ms: gaps.filter((v) => v > 50).length,
   };
 }
 
@@ -98,26 +101,64 @@ export function summarize(values) {
   const iqr = quantile(0.75) - quantile(0.25);
   return {
     n: sorted.length,
-    median: round(median, 1),
-    min: round(sorted[0], 1),
-    max: round(sorted.at(-1), 1),
-    p25: round(quantile(0.25), 1),
-    p75: round(quantile(0.75), 1),
-    iqr: round(iqr, 1),
-    noisePct: median ? round((iqr / Math.abs(median)) * 100, 1) : null,
-    samples: list.map((v) => round(v, 1)),
+    median,
+    min: sorted[0],
+    max: sorted.at(-1),
+    p25: quantile(0.25),
+    p75: quantile(0.75),
+    iqr,
+    noisePct: median ? (iqr / Math.abs(median)) * 100 : null,
+    samples: list,
   };
 }
 
 /**
- * Whether two sample sets differ beyond their own noise: Mann–Whitney U with a normal approximation
- * (two-sided), reported with the shift in medians. With five samples per side the smallest
- * attainable p is about 0.008, so p < 0.05 needs nearly separated sets.
+ * Exact tests, so small N is not over-stated. Paired (same run index on both sides, as in one session
+ * or one alternating cold-start round): two-sided sign-flip permutation on the mean difference; with
+ * n pairs the smallest attainable p is 2 / 2^n (0.0625 at n = 5, 0.0078 at n = 8). Unpaired (two
+ * benchmark runs): exact two-sided Mann–Whitney U.
  */
-export function compare(a, b) {
+export function compare(a, b, { paired = false } = {}) {
   const x = (a?.samples ?? []).filter(Number.isFinite);
   const y = (b?.samples ?? []).filter(Number.isFinite);
-  if (x.length < 2 || y.length < 2) return { verdict: "too few samples" };
+  if (x.length < 2 || y.length < 2)
+    return { verdict: "too few samples", n: Math.min(x.length, y.length) };
+  const delta = b.median - a.median;
+  const deltaPct = a.median ? ((b.median - a.median) / Math.abs(a.median)) * 100 : null;
+  let p;
+  let test;
+  if (paired && x.length === y.length) {
+    const d = y.map((v, i) => v - x[i]);
+    const observed = Math.abs(d.reduce((s, v) => s + v, 0));
+    let extreme = 0;
+    const total = 2 ** d.length;
+    for (let mask = 0; mask < total; mask += 1) {
+      let sum = 0;
+      for (let i = 0; i < d.length; i += 1) sum += mask & (1 << i) ? -d[i] : d[i];
+      if (Math.abs(sum) >= observed - 1e-9) extreme += 1;
+    }
+    p = extreme / total;
+    test = "paired sign-flip";
+    const sorted = [...d].sort((m, n) => m - n);
+    return {
+      delta,
+      deltaPct,
+      p,
+      test,
+      n: d.length,
+      diffMin: sorted[0],
+      diffMax: sorted.at(-1),
+      ...verdictOf(p),
+    };
+  }
+  p = exactMannWhitney(x, y);
+  test = "Mann–Whitney (exact)";
+  return { delta, deltaPct, p, test, n: Math.min(x.length, y.length), ...verdictOf(p) };
+}
+
+const verdictOf = (p) => ({ verdict: p < 0.05 ? "different" : "not shown different" });
+
+function exactMannWhitney(x, y) {
   const all = [...x.map((v) => [v, 0]), ...y.map((v) => [v, 1])].sort((p, q) => p[0] - q[0]);
   const ranks = new Array(all.length);
   for (let i = 0; i < all.length; ) {
@@ -126,30 +167,31 @@ export function compare(a, b) {
     for (let k = i; k <= j; k += 1) ranks[k] = (i + j) / 2 + 1;
     i = j + 1;
   }
-  const rankSumX = all.reduce((sum, item, i) => (item[1] === 0 ? sum + ranks[i] : sum), 0);
-  const u = rankSumX - (x.length * (x.length + 1)) / 2;
-  const mean = (x.length * y.length) / 2;
-  const sd = Math.sqrt((x.length * y.length * (x.length + y.length + 1)) / 12);
-  const z = sd ? (Math.abs(u - mean) - 0.5) / sd : 0;
-  const p = Math.min(1, 2 * (1 - normalCdf(Math.max(0, z))));
-  const delta = round(b.median - a.median, 1);
-  const deltaPct = a.median ? round(((b.median - a.median) / Math.abs(a.median)) * 100, 1) : null;
-  return {
-    delta,
-    deltaPct,
-    p: round(p, 3),
-    verdict: p < 0.05 ? "real" : "within noise",
+  const observed = all.reduce((s, item, i) => (item[1] === 0 ? s + ranks[i] : s), 0);
+  const mean = (x.length * (all.length + 1)) / 2;
+  // Enumerate every assignment of the (tied) ranks to the first group.
+  let extreme = 0;
+  let total = 0;
+  const choose = (start, left, sum) => {
+    if (left === 0) {
+      total += 1;
+      if (Math.abs(sum - mean) >= Math.abs(observed - mean) - 1e-9) extreme += 1;
+      return;
+    }
+    for (let i = start; i <= ranks.length - left; i += 1) choose(i + 1, left - 1, sum + ranks[i]);
   };
+  choose(0, x.length, 0);
+  return extreme / total;
 }
 
-function normalCdf(z) {
-  // Abramowitz–Stegun 7.1.26
-  const t = 1 / (1 + 0.3275911 * (z / Math.SQRT2));
-  const erf =
-    1 -
-    t *
-      (0.254829592 +
-        t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) *
-      Math.exp(-(z * z) / 2);
-  return 0.5 * (1 + erf);
+/** Holm–Bonferroni over a family of p-values; returns adjusted p in the input order. */
+export function holm(ps) {
+  const order = ps.map((p, i) => [p, i]).sort((a, b) => a[0] - b[0]);
+  const adjusted = new Array(ps.length);
+  let running = 0;
+  order.forEach(([p, i], rank) => {
+    running = Math.max(running, Math.min(1, p * (ps.length - rank)));
+    adjusted[i] = running;
+  });
+  return adjusted;
 }

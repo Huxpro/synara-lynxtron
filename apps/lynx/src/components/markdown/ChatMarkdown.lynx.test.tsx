@@ -18,7 +18,9 @@ describe("Lynx markdown file reference token", () => {
 
     expect(source).toContain("readonly preparsedTree?: MarkdownNode | null;");
     expect(source).toContain("if (hasPreparsedTree) return;");
-    expect(source).toContain("const tree = hasPreparsedTree ? preparsedTree : parsedTree;");
+    expect(source).toContain(
+      "const tree = revealedTree ?? (hasPreparsedTree ? preparsedTree : parsedTree);",
+    );
     expect(querySource).toContain("markdownWorkEntries.map((entry) => [");
     expect(querySource).toContain("parseMarkdown(text, role)");
     expect(querySource).toContain("markdownTree: markdownTreesByMessageId[row.message.id] ?? null");

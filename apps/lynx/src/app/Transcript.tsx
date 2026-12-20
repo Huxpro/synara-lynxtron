@@ -661,6 +661,7 @@ function TranscriptMessage({
   onOpenFileReference,
   onOpenTurnDiff,
   onForkFromMessage,
+  onStreamReveal,
   selectionHandlers,
   pinned,
   row,
@@ -685,6 +686,7 @@ function TranscriptMessage({
   readonly onOpenFileReference?: (relativePath: string) => void;
   readonly onOpenTurnDiff?: (turnId: string, filePath?: string) => void;
   readonly onForkFromMessage?: (messageId: string) => void;
+  readonly onStreamReveal?: () => void;
   readonly selectionHandlers?: TranscriptSelectionHandlers;
   readonly pinned: boolean;
   row: MessageTranscriptRow;
@@ -985,6 +987,8 @@ function TranscriptMessage({
                 onTextSelection={onTextSelectionChange}
                 preparsedTree={row.markdownTree}
                 selectable
+                streaming={row.message.streaming}
+                onReveal={onStreamReveal}
                 text={assistantText}
               />
             </view>
@@ -1088,6 +1092,7 @@ export const TranscriptRowContent = memo(function TranscriptRowContent({
   onOpenFileReference,
   onOpenTurnDiff,
   onForkFromMessage,
+  onStreamReveal,
   selectionHandlers,
   pinned,
   row,
@@ -1116,6 +1121,7 @@ export const TranscriptRowContent = memo(function TranscriptRowContent({
   readonly onOpenFileReference?: (relativePath: string) => void;
   readonly onOpenTurnDiff?: (turnId: string, filePath?: string) => void;
   readonly onForkFromMessage?: (messageId: string) => void;
+  readonly onStreamReveal?: () => void;
   readonly selectionHandlers?: TranscriptSelectionHandlers;
   readonly pinned: boolean;
   row: ThreadTranscriptRow;
@@ -1149,6 +1155,7 @@ export const TranscriptRowContent = memo(function TranscriptRowContent({
         onOpenFileReference={onOpenFileReference}
         onOpenTurnDiff={onOpenTurnDiff}
         onForkFromMessage={onForkFromMessage}
+        onStreamReveal={onStreamReveal}
         selectionHandlers={selectionHandlers}
         pinned={pinned}
         row={row}
@@ -1567,6 +1574,11 @@ export function Transcript({
     // end, the jump button or entering a thread sets pinnedRef.
     follow.contentChanged({ turnActive: activeTurnId !== null });
   }, [follow, activeTurnId, transcriptFollowVersion(rows)]);
+  // Revealed streaming text is content too: follow it like a store change.
+  const stableStreamReveal = useStableCallback(() => {
+    "background only";
+    follow.contentChanged({ turnActive: activeTurnId !== null });
+  });
 
   useEffect(() => {
     "background only";
@@ -1715,6 +1727,7 @@ export function Transcript({
                   onOpenFileReference={onOpenFileReference ? stableOpenFile : undefined}
                   onOpenTurnDiff={onOpenTurnDiff ? stableOpenDiff : undefined}
                   onForkFromMessage={onForkFromMessage ? stableFork : undefined}
+                  onStreamReveal={stableStreamReveal}
                   selectionHandlers={stableSelectionHandlers}
                   pinned={row.kind === "message" && pinnedMessageIds.has(row.message.id)}
                   row={row}

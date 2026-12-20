@@ -23,7 +23,7 @@ export function setLynxReducedMotion(value: boolean): void {
   for (const listener of reducedMotionListeners) listener(value);
 }
 
-function useLynxReducedMotion(): boolean {
+export function useLynxReducedMotion(): boolean {
   const [value, setValue] = useState(reducedMotion);
   useEffect(() => {
     "background only";

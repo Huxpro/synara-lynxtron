@@ -3,7 +3,7 @@ import type { ParsedTerminalContextEntry } from "@synara-web/lib/terminalContext
 // P2-V5: unified/remark parses on the background thread; this module only
 // turns the serializable mdast subset into Lynx-native view/text elements.
 
-import { useEffect, useRef, useState, type ReactNode } from "@lynx-js/react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "@lynx-js/react";
 import { getRectByRef } from "@lynx-js/lynx-ui";
 import type { NodesRef, SelectionChangeEvent } from "@lynx-js/types";
 import type { ProviderMentionReference } from "@synara/contracts";
@@ -22,6 +22,7 @@ import { clipboard } from "../../platform/clipboard";
 import { sleepOnHost } from "../../platform/timer";
 import { openExternalBestEffort } from "../../platform/window";
 import { parseMarkdown, type MarkdownNode, type MarkdownVariant } from "./markdownAst";
+import { useSmoothStreamedText } from "../../hooks/useSmoothStreamedText.lynx";
 import { resolveAgentChipColor } from "@synara-web/components/composerInlineChip.logic";
 import {
   collapseMarkdownSoftBreaks,
@@ -62,6 +63,8 @@ export interface ChatMarkdownProps {
   readonly onOpenFileReference?: (relativePath: string) => void;
   readonly onTextSelection?: (selection: MarkdownTextSelection | null) => void;
   readonly preparsedTree?: MarkdownNode | null;
+  readonly streaming?: boolean;
+  readonly onReveal?: () => void;
 }
 
 export interface MarkdownTextSelection {
@@ -843,6 +846,12 @@ function renderNode(
   }
 }
 
+// The reveal runs only on the background thread, which is where the parser lives.
+function parseRevealedMarkdown(text: string, variant: MarkdownVariant): MarkdownNode | null {
+  "background only";
+  return parseMarkdown(text, variant);
+}
+
 export function ChatMarkdown({
   text,
   className,
@@ -854,10 +863,22 @@ export function ChatMarkdown({
   onOpenFileReference,
   onTextSelection,
   preparsedTree,
+  streaming = false,
+  onReveal,
 }: ChatMarkdownProps) {
   const [parsedTree, setParsedTree] = useState<MarkdownNode | null>(null);
   const hasPreparsedTree = preparsedTree !== undefined;
-  const tree = hasPreparsedTree ? preparsedTree : parsedTree;
+  const revealedText = useSmoothStreamedText(text, streaming);
+  const revealing = revealedText !== text;
+  const revealedTree = useMemo(
+    () => (revealing ? parseRevealedMarkdown(revealedText, variant) : null),
+    [revealing, revealedText, variant],
+  );
+  const tree = revealedTree ?? (hasPreparsedTree ? preparsedTree : parsedTree);
+  useEffect(() => {
+    "background only";
+    if (revealing) onReveal?.();
+  }, [revealing, revealedText, onReveal]);
 
   useEffect(() => {
     "background only";
@@ -890,7 +911,7 @@ export function ChatMarkdown({
         renderNode(tree, "root", context)
       ) : (
         <SelectableMarkdownText className="MdParagraph" context={context}>
-          {variant === "user" ? renderUserText(text, "fallback", context) : text}
+          {variant === "user" ? renderUserText(revealedText, "fallback", context) : revealedText}
         </SelectableMarkdownText>
       )}
     </view>

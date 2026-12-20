@@ -25,7 +25,6 @@ const UPSTREAM_EXPORTS_WITHOUT_A_LYNX_BRANCH = [
   "projectResolveWorkspaceFileReferenceQueryOptions",
   "projectResolveOutOfRootFileReferenceQueryOptions",
   // hooks: per-frame animation and throttling keyed on `typeof window`.
-  "useSmoothStreamedText",
   "useThrottledStreamingValue",
 ] as const;
 

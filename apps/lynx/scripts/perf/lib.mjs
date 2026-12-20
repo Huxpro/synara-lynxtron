@@ -14,6 +14,19 @@ const launcher = await import(`${WT}/scripts/dev-electron-lynxtron.mjs`);
 export const workflow = await import(`${WT}/scripts/comparison-workflow.mjs`);
 const { loadLynxDevtoolConnector } = await import(`${WT}/scripts/lynx-devtool-connector.mjs`);
 export const basePaths = launcher.resolveDesktopComparisonPaths(WT);
+const theme = await import(`${WT}/scripts/comparison-theme.mjs`);
+
+// Both apps get the comparison harness's theme (dark, the default pack) and have its one-time
+// announcements acknowledged; left alone, Electron follows the system (light here) and Lynx does not.
+export const THEME = theme.comparisonThemeStorageValue("dark", theme.DEFAULT_COMPARISON_THEME_PACK);
+const acknowledged = Object.fromEntries(
+  launcher.COMPARISON_ACKNOWLEDGED_ANNOUNCEMENT_KEYS.map((key) => [key, '{"acknowledged":true}']),
+);
+export const electronThemeExpression = `(() => { localStorage.setItem('synara:theme', ${JSON.stringify(THEME)}); for (const [k, v] of Object.entries(${JSON.stringify(acknowledged)})) localStorage.setItem(k, v); location.reload(); })(); undefined`;
+export function seedLynxState(paths) {
+  launcher.writeComparisonRendererState(paths, acknowledged, THEME);
+}
+export const electronThemeApplied = `localStorage.getItem('synara:theme') === ${JSON.stringify(THEME)}`;
 const electronLauncher = await import(`${WT}/apps/desktop/scripts/electron-launcher.mjs`);
 // The background launcher app (LSUIElement) is what the comparison harness runs: no Dock icon, no focus.
 export const ELECTRON_EXE = electronLauncher.resolveElectronPath({ background: true });
