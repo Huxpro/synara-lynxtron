@@ -31,10 +31,6 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
   let thumbWidth: Int
   let thumbHeight: Int
   var roi: CGRect? = nil
-  var pixelDiff = false
-  var quietPx = 50
-  var lastChange: Double = 0
-  var lastFull: [UInt8]? = nil
   var stream: SCStream?
   var frames: [[String: Any]] = []
   var idle = 0
@@ -58,16 +54,6 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     if let pixels = CMSampleBufferGetImageBuffer(sample) {
       let thumb = downsample(pixels)
       entry["thumb"] = Data(thumb).base64EncodedString()
-      if pixelDiff {
-        let full = grey(pixels)
-        if let last = lastFull, last.count == full.count {
-          var changed = 0
-          for i in 0..<full.count where abs(Int(full[i]) - Int(last[i])) > 24 { changed += 1 }
-          entry["changedPx"] = changed
-          if changed >= quietPx { lock.lock(); lastChange = display; lock.unlock() }
-        }
-        lastFull = full
-      }
       if let last = lastThumb { entry["diff"] = meanDiff(last, thumb) }
       lastThumb = thumb
     }
@@ -77,25 +63,6 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
       entry["dirty"] = area
     }
     lock.lock(); frames.append(entry); lock.unlock()
-  }
-  // Every pixel of the region in grey, for changes too small for the thumbnail (a digit in a line).
-  func grey(_ buffer: CVPixelBuffer) -> [UInt8] {
-    CVPixelBufferLockBaseAddress(buffer, .readOnly); defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-    let fullW = CVPixelBufferGetWidth(buffer), fullH = CVPixelBufferGetHeight(buffer)
-    let stride = CVPixelBufferGetBytesPerRow(buffer)
-    let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
-    let r = roi ?? CGRect(x: 0, y: 0, width: 1, height: 1)
-    let x0 = min(fullW - 1, max(0, Int(r.origin.x * Double(fullW)))), y0 = min(fullH - 1, max(0, Int(r.origin.y * Double(fullH))))
-    let w = max(1, min(fullW - x0, Int(r.width * Double(fullW)))), h = max(1, min(fullH - y0, Int(r.height * Double(fullH))))
-    var out = [UInt8](repeating: 0, count: w * h)
-    for y in 0..<h {
-      let row = base + (y0 + y) * stride + x0 * 4
-      for x in 0..<w {
-        let p = row + x * 4
-        out[y * w + x] = UInt8((Int(p[0]) * 29 + Int(p[1]) * 150 + Int(p[2]) * 77) >> 8)
-      }
-    }
-    return out
   }
   // Grayscale average-pooled thumbnail: enough to tell blank, changed and settled frames apart.
   func downsample(_ buffer: CVPixelBuffer) -> [UInt8] {
@@ -298,8 +265,6 @@ func handle(_ cmd: [String: Any]) async -> [String: Any] {
       config.pixelFormat = kCVPixelFormatType_32BGRA
       let capture = Capture(id: id, thumbWidth: cmd["thumbWidth"] as? Int ?? 64, thumbHeight: cmd["thumbHeight"] as? Int ?? 40)
       // Region of interest as fractions of the window, so it does not depend on the capture scale.
-      capture.pixelDiff = cmd["pixelDiff"] as? Bool ?? false
-      capture.quietPx = cmd["quietPx"] as? Int ?? 50
       if let r = cmd["roi"] as? [String: Double] {
         capture.roi = CGRect(x: r["x"]! / window.frame.width, y: r["y"]! / window.frame.height, width: r["width"]! / window.frame.width, height: r["height"]! / window.frame.height)
       }
@@ -311,8 +276,8 @@ func handle(_ cmd: [String: Any]) async -> [String: Any] {
       return ["started": nowMs(), "window": describe(window)]
     case "captureMark":
       guard let capture = captures[cmd["id"] as? String ?? "default"] else { return ["error": "no capture"] }
-      capture.lock.lock(); let count = capture.frames.count; let lastChange = capture.lastChange; capture.lock.unlock()
-      return ["frames": count, "now": nowMs(), "lastChange": lastChange]
+      capture.lock.lock(); let count = capture.frames.count; capture.lock.unlock()
+      return ["frames": count, "now": nowMs()]
     case "captureStop":
       let id = cmd["id"] as? String ?? "default"
       guard let capture = captures.removeValue(forKey: id) else { return ["error": "no capture"] }
@@ -344,22 +309,15 @@ func handle(_ cmd: [String: Any]) async -> [String: Any] {
       let started = nowMs()
       postScroll(pid: pid, windowId: windowId, x: x, y: y, dy: 0, phase: 1)
       var sent = 0.0
-      var posts: [Double] = []
       for step in 1...steps {
         await sleepMs(started + interval * Double(step) - nowMs())
         let target = (total * Double(step) / Double(steps)).rounded()
-        posts.append(nowMs())
         postScroll(pid: pid, windowId: windowId, x: x, y: y, dy: Int32(target - sent), phase: 2)
         sent = target
       }
-      let lastDelta = nowMs()
       await sleepMs(interval)
       postScroll(pid: pid, windowId: windowId, x: x, y: y, dy: 0, phase: 4)
-      // `firstDelta` / `lastDelta` bracket the events that carry movement; `started` is the dy=0 began.
-      return ["started": started, "firstDelta": posts.first ?? started, "lastDelta": lastDelta, "posts": posts, "ended": nowMs()]
-    case "move":
-      postMove(pid: pids[0], windowId: cmd["windowId"] as? Int ?? 0, x: cmd["x"] as? Double ?? 0, y: cmd["y"] as? Double ?? 0)
-      return ["at": nowMs()]
+      return ["started": started, "ended": nowMs()]
     case "click":
       let at = postClick(pid: pids[0], windowId: cmd["windowId"] as? Int ?? 0, x: cmd["x"] as? Double ?? 0, y: cmd["y"] as? Double ?? 0)
       return ["at": at]

@@ -18,7 +18,7 @@ describe("session sync mount lifetime", () => {
 
   it("is mounted once, behind a gate that only ever opens", () => {
     expect(appSource.match(/<SessionSync\b/g)).toHaveLength(1);
-    expect(appSource).toContain("{storageReady ? <SessionSync /> : null}");
+    expect(appSource).toContain("{!__MAIN_THREAD__ && storageReady ? <SessionSync /> : null}");
     // `storageReady` goes false → true exactly once and is never reset.
     expect(appSource.match(/setStorageReady\(/g)).toHaveLength(1);
     expect(appSource).toContain("setStorageReady(true);");

@@ -40,7 +40,7 @@ import { sliceUiDensityClassName } from "./appDensity.logic";
 import { resolveSliceTypographyVariables, sliceTypographyClassName } from "./appTypography.logic";
 import { readPersistedAppearanceFallback } from "./appHydration.logic";
 import { resolveSliceThemeVariables, sliceThemeClassName } from "./appTheme.logic";
-import { queryClient } from "./queries";
+import { queryClient } from "./queryClient";
 import { SliceRouter } from "./router";
 import { SessionSync } from "./SessionSync.lynx";
 import { KeybindingDispatcher } from "./keybindingDispatcher.lynx";
@@ -303,10 +303,11 @@ export function App() {
         data-viewport-height={viewportLayout.height}
         style={rootVariables}
       >
-        {storageReady ? <SessionSync /> : null}
-        {storageReady ? <KeybindingDispatcher /> : null}
+        {/* Keep the thread checks inline so Rspeedy can prune the post-hydration graph before JSX lowering. */}
+        {!__MAIN_THREAD__ && storageReady ? <SessionSync /> : null}
+        {!__MAIN_THREAD__ && storageReady ? <KeybindingDispatcher /> : null}
         <MenuOverlayProvider>
-          {storageReady ? (
+          {!__MAIN_THREAD__ && storageReady ? (
             <SliceRouter
               transportState={transportState}
               onRetryTransport={() => void retryActiveSynaraQueries(queryClient)}

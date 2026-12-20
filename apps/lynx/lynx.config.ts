@@ -711,6 +711,12 @@ export default defineConfig({
           module: {
             rules: [
               {
+                issuerLayer: "react:main-thread",
+                // The contracts barrel otherwise initializes unused Effect schemas during first-frame rendering.
+                include: path.resolve(__dirname, "../../packages/contracts/src"),
+                sideEffects: false,
+              },
+              {
                 // Lynxtron cannot decode main-thread bytecode that holds a
                 // zero BigInt constant; see the loader for details.
                 test: /\.[cm]?[jt]sx?$/,

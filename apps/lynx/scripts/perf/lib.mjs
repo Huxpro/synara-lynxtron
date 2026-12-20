@@ -14,19 +14,6 @@ const launcher = await import(`${WT}/scripts/dev-electron-lynxtron.mjs`);
 export const workflow = await import(`${WT}/scripts/comparison-workflow.mjs`);
 const { loadLynxDevtoolConnector } = await import(`${WT}/scripts/lynx-devtool-connector.mjs`);
 export const basePaths = launcher.resolveDesktopComparisonPaths(WT);
-const theme = await import(`${WT}/scripts/comparison-theme.mjs`);
-
-// Both apps get the comparison harness's theme (dark, the default pack) and have its one-time
-// announcements acknowledged; left alone, Electron follows the system (light here) and Lynx does not.
-export const THEME = theme.comparisonThemeStorageValue("dark", theme.DEFAULT_COMPARISON_THEME_PACK);
-const acknowledged = Object.fromEntries(
-  launcher.COMPARISON_ACKNOWLEDGED_ANNOUNCEMENT_KEYS.map((key) => [key, '{"acknowledged":true}']),
-);
-export const electronThemeExpression = `(() => { localStorage.setItem('synara:theme', ${JSON.stringify(THEME)}); for (const [k, v] of Object.entries(${JSON.stringify(acknowledged)})) localStorage.setItem(k, v); location.reload(); })(); undefined`;
-export function seedLynxState(paths) {
-  launcher.writeComparisonRendererState(paths, acknowledged, THEME);
-}
-export const electronThemeApplied = `localStorage.getItem('synara:theme') === ${JSON.stringify(THEME)}`;
 const electronLauncher = await import(`${WT}/apps/desktop/scripts/electron-launcher.mjs`);
 // The background launcher app (LSUIElement) is what the comparison harness runs: no Dock icon, no focus.
 export const ELECTRON_EXE = electronLauncher.resolveElectronPath({ background: true });
@@ -99,37 +86,10 @@ export function startElectron(
   return { child, spawnedAt, cdpPort, paths, url: command.env.VITE_DEV_SERVER_URL };
 }
 
-export function startLynx(
-  paths,
-  wsUrl,
-  threadId = FIXTURE_THREAD,
-  onscreen = false,
-  backendWebPort,
-) {
-  const opts = options(0, threadId, onscreen, backendWebPort);
+export function startLynx(paths, wsUrl, threadId = FIXTURE_THREAD, onscreen = false) {
+  const opts = options(0, threadId, onscreen);
   placeWindows(paths, opts);
-  const { lynx: command, electron } = launcher.desktopComparisonCommands(
-    opts,
-    paths,
-    TOKEN,
-    ELECTRON_EXE,
-  );
-  const env = {
-    ...process.env,
-    ...command.env,
-    SYNARA_WS_URL: wsUrl,
-    SYNARA_LYNX_OWN_BACKEND: backendWebPort ? "1" : "0",
-  };
-  if (backendWebPort)
-    Object.assign(env, {
-      SYNARA_LYNX_BACKEND_HOME: paths.electronHome,
-      SYNARA_LYNX_NODE_EXECUTABLE: process.execPath,
-      SYNARA_LYNX_SERVER_ENTRY: join(WT, "apps/server/dist/index.mjs"),
-      SYNARA_DESKTOP_AUTH_TOKEN: TOKEN,
-      SYNARA_DISABLE_THREAD_RETENTION: electron.env.SYNARA_DISABLE_THREAD_RETENTION,
-      SYNARA_SKIP_SHELL_ENVIRONMENT_SYNC: electron.env.SYNARA_SKIP_SHELL_ENVIRONMENT_SYNC,
-      VITE_DEV_SERVER_URL: electron.env.VITE_DEV_SERVER_URL,
-    });
+  const command = launcher.desktopComparisonCommands(opts, paths, TOKEN, ELECTRON_EXE).lynx;
   const spawnedAt = Date.now();
   const child = spawn(command.command, command.args, {
     cwd: command.cwd,
