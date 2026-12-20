@@ -196,14 +196,15 @@
   font-family: var(--font-ui-family);
   font-size: var(--type-composer-editor-size);
   line-height: var(--type-composer-editor-line-height);
+  --lx-text-line-height: var(--type-composer-editor-line-height);
 }
 
 /* Electron's placeholder is `text-muted-foreground/40`: 40% of the muted-foreground alpha. */
-.ComposerTextarea::placeholder {
+.ComposerTextareaNative::placeholder {
   color: rgba(13, 13, 13, 0.239);
 }
 
-.SliceRoot--theme-dark .ComposerTextarea::placeholder {
+.SliceRoot--theme-dark .ComposerTextareaNative::placeholder {
   color: rgba(252, 252, 252, 0.232);
 }
 
@@ -233,6 +234,9 @@
 
 .ComposerTextarea--projected {
   color: transparent;
+}
+
+.ComposerTextarea--projected > .ComposerTextareaNative {
   caret-color: var(--foreground);
 }
 

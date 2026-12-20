@@ -4,7 +4,7 @@ import { fireEvent, render, waitFor } from "@lynx-js/react/testing-library";
 import { TranscriptUserMessageEditForm } from "./TranscriptUserMessageEditForm.lynx";
 
 function editTextarea(): Element {
-  const element = elementTree.root?.querySelector(".TranscriptUserEditTextarea");
+  const element = elementTree.root?.querySelector(".TranscriptUserEditTextarea textarea");
   if (!element) throw new Error("expected user-message edit textarea");
   return element;
 }

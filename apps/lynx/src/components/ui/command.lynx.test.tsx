@@ -101,7 +101,7 @@ describe("Lynx CommandItem interaction contract", () => {
     );
 
     expect(commandSource).toContain('className={cx("LxCommandTextarea", props.className)}');
-    expect(commandSource).toContain("<textarea");
+    expect(commandSource).toContain("<NativeTextField");
     expect(commandSource).toContain('confirm-type="search"');
     expect(commandSource).toContain("global-bindkeydown={handleKeyDown}");
     expect(commandSource).toContain('className={cx("LxCommandList", props.className)}');
@@ -109,7 +109,7 @@ describe("Lynx CommandItem interaction contract", () => {
     expect(commandSource).toContain(
       '<view className="LxCommandInput" catchkeydown={handleKeyDown}>',
     );
-    expect(commandSource).toMatch(/<textarea[\s\S]*?bindkeydown=\{handleKeyDown\}/);
+    expect(commandSource).toMatch(/<NativeTextField[\s\S]*?bindkeydown=\{handleKeyDown\}/);
     expect(commandSource).toContain("bindconfirm={() => {");
     expect(commandSource).not.toContain("<Input");
     expect(primitiveStyles).toContain(".LxCommandTextarea");
@@ -175,7 +175,7 @@ describe("Lynx CommandItem interaction contract", () => {
       </Command>,
     );
 
-    const textarea = elementTree.root?.querySelector(".LxCommandTextarea");
+    const textarea = elementTree.root?.querySelector(".LxCommandTextarea textarea");
     if (!textarea) throw new Error("expected command textarea");
     const inputEvent = new Event("bindEvent:input", { bubbles: true });
     Object.assign(inputEvent, {
@@ -204,7 +204,7 @@ describe("Lynx CommandItem interaction contract", () => {
       </Command>,
     );
 
-    const textarea = elementTree.root?.querySelector(".LxCommandTextarea");
+    const textarea = elementTree.root?.querySelector(".LxCommandTextarea textarea");
     if (!textarea) throw new Error("expected command textarea");
     textarea.dispatchEvent(new Event("bindEvent:confirm", { bubbles: true }));
 

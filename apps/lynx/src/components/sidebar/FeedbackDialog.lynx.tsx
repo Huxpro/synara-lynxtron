@@ -6,6 +6,7 @@ import { Button } from "../ui/button.lynx";
 import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "../ui/dialog.lynx";
 import { useLynxInteractiveState } from "../ui/interactive-state.lynx";
 import "./feedback-dialog.css";
+import { NativeTextField } from "../ui/native-text-field.lynx";
 
 interface NativeFeedbackInputEvent {
   readonly detail: { readonly value: string };
@@ -114,7 +115,7 @@ export function FeedbackDialogLynx(props: {
               />
             ))}
           </view>
-          {createElement("textarea", {
+          {createElement(NativeTextField, {
             className: "FeedbackDetailsInput",
             "accessibility-element": true,
             "accessibility-label": "Feedback details",

@@ -273,7 +273,7 @@ describe("ThemePack boolean interaction contract", () => {
     expect(trigger.getAttribute("accessibility-label")).toBe("Import theme");
     fireEvent.tap(trigger);
     const textarea = await waitFor(() => {
-      const current = elementTree.root?.querySelector(".SharedThemePackImportTextarea");
+      const current = elementTree.root?.querySelector(".SharedThemePackImportTextarea textarea");
       expect(current).not.toBeNull();
       return current!;
     });
@@ -313,7 +313,7 @@ describe("ThemePack boolean interaction contract", () => {
     await waitFor(() =>
       expect(
         elementTree.root
-          ?.querySelector(".SharedThemePackImportTextarea")
+          ?.querySelector(".SharedThemePackImportTextarea textarea")
           ?.getAttribute("default-value"),
       ).toBe("codex-theme-v1:valid"),
     );
@@ -339,7 +339,7 @@ describe("ThemePack boolean interaction contract", () => {
 
     fireEvent.tap(elementTree.root!.querySelector(".SharedThemePackImportTriggerHost")!);
     const textarea = await waitFor(() =>
-      elementTree.root?.querySelector(".SharedThemePackImportTextarea"),
+      elementTree.root?.querySelector(".SharedThemePackImportTextarea textarea"),
     );
     textarea!.dispatchEvent(
       new CustomEvent("bindEvent:input", {
@@ -350,7 +350,7 @@ describe("ThemePack boolean interaction contract", () => {
     await waitFor(() =>
       expect(
         elementTree.root
-          ?.querySelector(".SharedThemePackImportTextarea")
+          ?.querySelector(".SharedThemePackImportTextarea textarea")
           ?.getAttribute("default-value"),
       ).toBe("codex-theme-v1:wrong"),
     );
@@ -364,7 +364,7 @@ describe("ThemePack boolean interaction contract", () => {
       );
       expect(
         elementTree.root
-          ?.querySelector(".SharedThemePackImportTextarea")
+          ?.querySelector(".SharedThemePackImportTextarea textarea")
           ?.getAttribute("aria-invalid"),
       ).toBe("true");
       expect(
@@ -373,7 +373,7 @@ describe("ThemePack boolean interaction contract", () => {
           ?.getAttribute("accessibility-role"),
       ).toBe("alert");
     });
-    elementTree.root?.querySelector(".SharedThemePackImportTextarea")?.dispatchEvent(
+    elementTree.root?.querySelector(".SharedThemePackImportTextarea textarea")?.dispatchEvent(
       new CustomEvent("bindEvent:input", {
         bubbles: true,
         detail: { value: "codex-theme-v1:retry" },
@@ -383,7 +383,7 @@ describe("ThemePack boolean interaction contract", () => {
       expect(elementTree.root?.querySelector(".SharedThemePackImportError")).toBeNull();
       expect(
         elementTree.root
-          ?.querySelector(".SharedThemePackImportTextarea")
+          ?.querySelector(".SharedThemePackImportTextarea textarea")
           ?.getAttribute("aria-invalid"),
       ).toBe("false");
     });

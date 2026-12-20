@@ -2066,3 +2066,27 @@ sheet/strict style audit 共同锁定。
 
 证据：
 `shots/2026-07-31/port/p7-i5/composer-contrast/notes.md`。
+
+### P-127 Native 文本框一律走 NativeTextField：padding 和 line-height 写在外层，native 元素只占它画的那一行 ✅（input-valign）
+
+Lynxtron 0.0.34 的 native `<textarea>` 画字时不用 CSS 的 `padding` 和 `line-height`：
+文字从元素 border box 左上角画起（左边多 ~2px），行距是字体本身的 ~1.2em。这两个属性只改
+Lynx 布局出来的盒子尺寸。所以 Electron 靠 padding + half-leading 居中的文字，在 Lynx 里贴在
+盒子顶部：真 app 里各个输入框比 Electron 高 1.5–9px，value 和 placeholder 一样。草稿见
+`issues/0008-desktop-textarea-text-ignores-padding-line-height.md`。
+
+1. 只用 `components/ui/native-text-field.lynx.tsx`。consumer 的 class 和 style 落在外层
+   view 上，高度、padding、line-height、字号、颜色都照 Electron 写。字号和颜色靠 CSS
+   继承传给 native 元素；
+2. native 元素是 `.LxTextField__native`：`line-height: 1.2`（布局盒子 = 它画的那一行），
+   `margin-left: -2px`。单行时外层 flex 居中；多行时用
+   `margin-top: calc((var(--lx-text-line-height, 1.5em) - 1.2em) / 2)` 补首行的
+   half-leading。行高不是 1.5em 的多行框要设 `--lx-text-line-height`（比如 Composer）；
+3. 只有 native 元素能接的规则（`::placeholder`、`caret-color`）写在 `nativeClassName` 上；
+4. 不要再给某个输入框单独调 padding、margin 来"对齐"文字：以前那种补偿（比如 model
+   picker 搜索框的 `margin-top: 4px` 配 `padding: 0`）是在抵消这个 runtime 行为；
+5. `<input>` 会居中，但单行 `<input>` 打字会 crash（compat 表），所以不用；
+6. `NativeTextFieldAudit.lynx.test.ts` 会失败的情况：`src` 里直接写 `<textarea>` 或
+   `<input>`，或者有规则给 `.LxTextField__native` 加 padding 或 line-height。
+
+多行的行距补不了（native 永远按 ~1.2em），等上游修。

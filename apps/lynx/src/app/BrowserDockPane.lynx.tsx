@@ -44,6 +44,7 @@ import { platformWindow } from "../platform/window";
 import { readBrowserTabsState, storeBrowserTabsState } from "./browserTabsPersistence.lynx";
 import { resolveBrowserViewBounds } from "./browserViewBounds.lynx";
 import "./browser-dock-pane.css";
+import { NativeTextField } from "../components/ui/native-text-field.lynx";
 
 const INITIAL_BROWSER_URL = BROWSER_BLANK_URL;
 const INACTIVE_TAB_SUSPEND_DELAY_MS = 1_500;
@@ -500,7 +501,7 @@ export function BrowserDockPane(props: {
             size={14}
           />
         </Button>
-        <textarea
+        <NativeTextField
           ref={addressRef}
           className="BrowserDockAddress"
           aria-label="Browser address"

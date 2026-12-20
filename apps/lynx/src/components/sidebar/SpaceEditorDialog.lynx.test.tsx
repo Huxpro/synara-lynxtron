@@ -48,7 +48,9 @@ describe("Native Space editor dialog", () => {
       expect(elementTree.root?.querySelector(".AppSidebarSpaceEditorDialog")).toBeTruthy(),
     );
     expect(elementTree.root?.querySelectorAll(".AppSidebarSpaceIconOption")).toHaveLength(20);
-    expect(elementTree.root?.querySelector(".LxInput")?.getAttribute("value")).toBe("Focus");
+    expect(elementTree.root?.querySelector(".LxInput textarea")?.getAttribute("value")).toBe(
+      "Focus",
+    );
     const rocket = elementTree.root?.querySelector('[accessibility-label="Rocket"]');
     if (!rocket) throw new Error("expected Rocket icon option");
     fireEvent.tap(rocket);
@@ -74,7 +76,7 @@ describe("Native Space editor dialog", () => {
     await waitFor(() =>
       expect(elementTree.root?.querySelector(".LxDialogTitle")?.textContent).toBe("New space"),
     );
-    expect(elementTree.root?.querySelector(".LxInput")?.getAttribute("value")).toBe("");
+    expect(elementTree.root?.querySelector(".LxInput textarea")?.getAttribute("value")).toBe("");
     expect(elementTree.root?.querySelectorAll(".AppSidebarSpaceIconOption")).toHaveLength(20);
   });
 });

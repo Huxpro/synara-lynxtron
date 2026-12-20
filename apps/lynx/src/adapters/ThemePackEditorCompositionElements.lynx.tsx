@@ -19,6 +19,7 @@ import { SettingsResetIcon } from "./SettingsResetIcon.lynx";
 import { useLynxInteractiveState } from "./useLynxInteractiveState";
 import type { ChromeTheme, ThemeVariant } from "@synara-web/theme/theme.logic";
 import "./theme-pack-editor-composition-elements.css";
+import { NativeTextField } from "../components/ui/native-text-field.lynx";
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -169,7 +170,7 @@ export function ThemePackImportActionElement(props: {
                 focused ? " SharedThemePackImportTextareaControl--focused" : ""
               }`}
             >
-              <textarea
+              <NativeTextField
                 className="SharedThemePackImportTextarea"
                 aria-label="Theme share string"
                 aria-invalid={Boolean(error)}

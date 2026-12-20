@@ -16,6 +16,7 @@ import type { NodesRef } from "@lynx-js/types";
 
 import { resolveControlledInputValue } from "./controlledInputEcho.logic";
 import { useLynxInteractionDisabled } from "./interaction-scope.lynx";
+import { NativeTextField } from "./native-text-field.lynx";
 import { useTheme } from "../../adapters/useTheme.lynx";
 import { cx } from "./shared.lynx";
 import "./primitives.css";
@@ -248,7 +249,7 @@ const KeyboardInput = forwardRef<InputRef, KeyboardInputProps>(
     // Lynxtron 0.0.21 still aborts when ordinary text reaches a focused single-line
     // <input>. A one-line textarea retains real Native editing, IME, selection,
     // filtering, and confirmation behavior without that host text-model crash.
-    return <textarea {...sharedProps} maxlines={props.maxLines ?? 1} />;
+    return <NativeTextField {...sharedProps} maxlines={props.maxLines ?? 1} />;
   },
 );
 
