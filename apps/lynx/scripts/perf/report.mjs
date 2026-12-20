@@ -250,8 +250,8 @@ export const METRICS = {
   "typing.keyToFrameP50Ms": {
     title: "Typing: key to frame, median (ms)",
     lower: true,
-    how: "35 letters as pid-targeted key events (SkyLight, with the authentication message Chromium requires) at 150 ms; per key, the first frame in which the composer region (160×24 grey thumbnail) changes. A run requires the full composer text and a detected change in every key window (harness 1–2 allowed up to 10% timeouts).",
-    bias: "A late frame can fall in the next key window. A caret blink inside the composer can land in a key's window (~3% of keys) and read as a fast response.",
+    how: "35 letters as pid-targeted key events (SkyLight, with the authentication message Chromium requires) at 150 ms; per key, the first frame in which the composer region (160×24 grey thumbnail) changes. A run counts only if the composer itself holds the text afterwards and ≤10% of keys timed out.",
+    bias: "A caret blink inside the composer can land in a key's window (~3% of keys) and read as a fast response.",
   },
   "typing.keyToFrameMaxMs": {
     title: "Typing: key to frame, worst key (ms)",
@@ -307,7 +307,7 @@ const fmt = (s) =>
     : `${s.n ? (s.n === 1 ? num(s.median) : `${num(s.median)} (${num(s.min)}–${num(s.max)}, n=${s.n})`) : "—"}${s.invalid ? ` ⚠ ${s.invalid} invalid` : ""}`;
 
 /** Bumped when a metric's definition changes; results record the version they were taken with. */
-export const HARNESS = 3;
+export const HARNESS = 2;
 
 // Harness 1 rows whose names claimed more than they measured.
 const LEGACY_KEYS = {
@@ -574,8 +574,6 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
   lines.push("");
 
   if (previous?.samples) {
-    const earlier = Math.min(previous.harness ?? 1, result.harness ?? 1);
-    const later = Math.max(previous.harness ?? 1, result.harness ?? 1);
     const sameHarness = (previous.harness ?? 1) === (result.harness ?? 1);
     lines.push(
       `## Against ${previous.runId} (commit \`${previous.environment?.commit}\`)`,
@@ -593,9 +591,7 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
         const before = summarize(previous.samples[key]?.[renderer] ?? []);
         const after = summary[key][renderer];
         if (!before.n || !after?.n) continue;
-        const untestable =
-          (earlier < 2 && later >= 2 && CHANGED_IN_HARNESS_2.test(key)) ||
-          (earlier < 3 && later >= 3 && key.startsWith("typing.keyToFrame"));
+        const untestable = !sameHarness && CHANGED_IN_HARNESS_2.test(key);
         const c = untestable ? null : compare(before, after);
         if (c) c.primary = PRIMARY.includes(key);
         rows.push({ key, renderer, meta, before, after, c });

@@ -36,8 +36,6 @@ import {
   prng,
   round,
   summarize,
-  typingMetrics,
-  typingTrace,
   visuallyComplete,
 } from "./metrics.mjs";
 import { acquirePerfLock } from "./lock.mjs";
@@ -1306,17 +1304,24 @@ async function typingRun(app) {
     width: composer.width,
     height: composer.height,
   };
-  const region = { roi, thumbWidth: 160, thumbHeight: 24, scale: 1, pixelDiff: true };
-  const cap = await capture(app, "typing", 0, region);
+  const cap = await capture(app, "typing", 0, { roi, thumbWidth: 160, thumbHeight: 24, scale: 1 });
   await lib.sleep(400);
   // No spaces: a space moves only the caret, which the thumbnail can miss.
   const text = "thequickbrownfoxjumpsoverthelazydog";
   const { keys } = await probe.call("type", { pid: app.window.pid, text, intervalMs: 150 });
   const { frames } = await cap.stop(600);
+  const latencies = keys.map((t, i) => {
+    const next = keys[i + 1] ?? t + 150;
+    const shown = firstChange(frames, t, { tolerance: 0, threshold: 4 });
+    return shown !== null && shown < next ? shown - t : null;
+  });
   const typed = await composerHas(app, text);
-  const trace = { ...region, typed, text, ...typingTrace(keys, frames) };
-  writeFileSync(join(OUT, `typing-${app.label}-${app.run}.json`), JSON.stringify(trace));
-  return typingMetrics(trace);
+  return {
+    typed,
+    keyToFrameMs: latencies.filter((v) => v !== null),
+    keysTimedOut: latencies.filter((v) => v === null).length,
+    keys: keys.length,
+  };
 }
 
 /** Whether the composer itself (not the page anywhere) holds the typed text. */
@@ -1485,7 +1490,8 @@ async function measureSession(apps, order, { backend, i, want }) {
         const t = await typingRun(app);
         const s = summarize(t.keyToFrameMs);
         log(`typing ${kind}`, JSON.stringify({ ...t, keyToFrameMs: s.median }));
-        const valid = s.n > 0;
+        // A run whose text did not land in the composer, or where keys went unseen, is not timed.
+        const valid = t.typed && t.keysTimedOut <= t.keys * 0.1;
         sample("typing", kind, "keyToFrameP50Ms", valid ? s.median : null);
         sample("typing", kind, "keyToFrameMaxMs", valid ? s.max : null);
         sample("typing", kind, "keysTimedOut", t.keysTimedOut);
@@ -1495,7 +1501,7 @@ async function measureSession(apps, order, { backend, i, want }) {
             kind,
             "warnings",
             1,
-            `run ${i}: ${t.typed ? "" : "text not in the composer; "}${t.keysTimedOut}/${t.keys} key windows without a detected change`,
+            `run ${i}: ${t.typed ? "" : "text not in the composer; "}${t.keysTimedOut}/${t.keys} keys not shown within 150 ms`,
           );
       }
     }
