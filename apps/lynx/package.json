@@ -10,6 +10,7 @@
     "dev": "cross-env NODE_ENV=development concurrently -k --prefix none \"rspeedy dev --environment lynx\" \"dev-ready-rspeedy && rsbuild dev --environment desktop\"",
     "build": "node scripts/verify-lynxtron-runtime.mjs && rspeedy build --environment lynx && rsbuild build --environment desktop && node scripts/build-search-key-monitor.mjs && node scripts/stage-sharp-runtime.mjs && node scripts/stage-appsnap-helper.mjs",
     "start": "bun run build && lynxtron dist/desktop",
+    "start:standalone": "bun run --cwd ../server build && bun run build && cross-env SYNARA_LYNX_OWN_BACKEND=1 lynxtron dist/desktop",
     "dev:web": "cross-env NODE_ENV=development concurrently -k --prefix node \"rspeedy dev --environment web\" \"dev-ready-rspeedy && rsbuild dev --environment web\"",
     "generate:icons": "node scripts/generate-lynx-icons.mjs",
     "generate:event-router": "node scripts/generate-event-router.mjs",

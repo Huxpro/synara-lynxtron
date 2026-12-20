@@ -7,3 +7,18 @@ export function resolveSynaraWsUrl(configuredUrl: unknown): string {
   }
   return `${parsed.origin}${parsed.search}`;
 }
+
+let owned: { url: string; ready: Promise<void> } | undefined;
+
+export function bindOwnedBackend(backend: NonNullable<typeof owned>) {
+  owned = backend;
+}
+
+export function runtimeWsUrl() {
+  return owned?.url ?? resolveSynaraWsUrl(process.env.SYNARA_WS_URL);
+}
+
+export async function readyWsUrl() {
+  if (owned) await owned.ready;
+  return runtimeWsUrl();
+}

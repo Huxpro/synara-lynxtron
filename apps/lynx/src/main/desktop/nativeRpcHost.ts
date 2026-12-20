@@ -14,7 +14,7 @@ import {
 } from "../nativeEventStreams.logic";
 import { readRpcFailureDetails, type RpcFailureDetails } from "../rpcFailure.logic";
 import { createScopedStreamRegistry } from "../scopedStreamRegistry.logic";
-import { resolveSynaraWsUrl } from "./runtimeEndpoint.logic";
+import { readyWsUrl } from "./runtimeEndpoint.logic";
 import { normalizeLynxRpcPayload } from "../rpcPayload.logic";
 
 const CLIENT_BUILD = "0.5.5-lynx-slice";
@@ -109,7 +109,7 @@ async function negotiate(baseUrl: string): Promise<NativeRpcCompatibility> {
 }
 
 async function openFeatureSocket(): Promise<WebSocket> {
-  const socketUrl = new URL(resolveSynaraWsUrl(process.env.SYNARA_WS_URL));
+  const socketUrl = new URL(await readyWsUrl());
   const compatibility = await negotiate(socketUrl.toString());
   adoptCompatibility(compatibility);
   socketUrl.pathname = "/ws";

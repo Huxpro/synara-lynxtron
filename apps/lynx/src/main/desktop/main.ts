@@ -14,7 +14,7 @@ import {
   ensureWsEcho,
   registerAppSnapPickedImage,
 } from "./hostServices";
-import { resolveSynaraWsUrl } from "./runtimeEndpoint.logic";
+import { bindOwnedBackend, runtimeWsUrl } from "./runtimeEndpoint.logic";
 import { fetchEditorIconDataUrl } from "./editorIcon";
 import path from "node:path";
 import {
@@ -357,7 +357,7 @@ function loadLynxBundle(w: LynxWindow, initialSystemDark: boolean): void {
       // The live backend for this window. The renderer bundle carries no
       // endpoint of its own (see lynx.config.ts), so every reload rebinds to
       // exactly the server this host process is connected to.
-      runtimeWsUrl: resolveSynaraWsUrl(process.env.SYNARA_WS_URL),
+      runtimeWsUrl: runtimeWsUrl(),
     },
   };
   if (rendererUiReadyTimer) clearTimeout(rendererUiReadyTimer);
@@ -761,6 +761,32 @@ app.whenReady().then(async () => {
     process.env.SYNARA_LYNX_USER_DATA_DIR,
   );
   const shellPaths = resolveShellPaths(userDataDir);
+  const useLocalBackend =
+    process.env.SYNARA_LYNX_OWN_BACKEND === "1" && !process.env.SYNARA_WS_URL?.trim();
+  const backend = useLocalBackend
+    ? import("./ownedBackend")
+        .then(({ startOwnedBackend }) =>
+          startOwnedBackend({
+            home: process.env.SYNARA_LYNX_BACKEND_HOME || path.join(shellPaths.stateDir, "backend"),
+            version: app.getVersion(),
+            entry:
+              process.env.SYNARA_LYNX_SERVER_ENTRY ||
+              path.resolve(__dirname, "../../../server/dist/index.mjs"),
+            node: process.env.SYNARA_LYNX_NODE_EXECUTABLE || "node",
+            env: process.env,
+            onFailure(error) {
+              appendShellLog(shellPaths.logFile, error.message);
+              console.error(error.message);
+              app.quit();
+            },
+          }),
+        )
+        .catch((error: unknown) => {
+          console.error("Unable to launch Synara backend", error);
+          app.quit();
+          return null;
+        })
+    : undefined;
   const migrated = migrateLegacyShellFiles(userDataDir, shellPaths);
   appendShellLog(
     shellPaths.logFile,
@@ -941,7 +967,7 @@ app.whenReady().then(async () => {
       } else if (name === "runtimeGetSynaraWsUrl") {
         callback.sendReply(
           JSON.stringify({
-            wsUrl: resolveSynaraWsUrl(process.env.SYNARA_WS_URL),
+            wsUrl: runtimeWsUrl(),
           }),
         );
       } else if (name === "runtimeGetSystemAppearance") {
@@ -955,7 +981,7 @@ app.whenReady().then(async () => {
           JSON.stringify({
             dataUrl: await fetchEditorIconDataUrl({
               editorId: typeof data?.editorId === "string" ? data.editorId : "",
-              wsUrl: process.env.SYNARA_WS_URL,
+              wsUrl: runtimeWsUrl(),
             }),
           }),
         );
@@ -1391,6 +1417,12 @@ app.whenReady().then(async () => {
     }).state;
   }
   rendererRoute = startupRoute;
+  if (backend) {
+    const owned = await backend;
+    if (!owned) return;
+    bindOwnedBackend(owned);
+    w.on("close", owned.stop);
+  }
   loadLynxBundle(w, initialSystemDark);
   if (!hostInputProbeReportPath) {
     // The renderer generation handshake replays compatibility and connection state.

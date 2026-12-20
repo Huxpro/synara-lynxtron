@@ -31,7 +31,7 @@ import {
 } from "@synara/shared/binaryTransfer";
 import { WebSocketServer } from "ws";
 import { resolveShellPaths, resolveShellUserDataDir, SHELL_CAPABILITIES } from "./shellRuntime";
-import { resolveSynaraWsUrl } from "./runtimeEndpoint.logic";
+import { runtimeWsUrl } from "./runtimeEndpoint.logic";
 import {
   attachmentTypeForMimeType,
   resolveAttachmentUploadPayload,
@@ -125,7 +125,7 @@ function deletePickedFile(token: string): PickedFileRecord | null {
 }
 
 function attachmentHttpUrl(route: string, query: Readonly<Record<string, string>> = {}): URL {
-  const socketUrl = new URL(resolveSynaraWsUrl(process.env.SYNARA_WS_URL));
+  const socketUrl = new URL(runtimeWsUrl());
   const legacyToken = socketUrl.searchParams.get("token");
   socketUrl.protocol = socketUrl.protocol === "wss:" ? "https:" : "http:";
   socketUrl.pathname = route;

@@ -65,7 +65,7 @@ describe("Lynxtron application menu", () => {
     );
     expect(lynxSource).toContain("w.loadFile(LYNX_BUNDLE_PATH, loadOptions)");
     // Every bundle load rebinds the renderer to this host's live backend.
-    expect(lynxSource).toContain("runtimeWsUrl: resolveSynaraWsUrl(process.env.SYNARA_WS_URL)");
+    expect(lynxSource).toContain("runtimeWsUrl: runtimeWsUrl()");
     expect(lynxSource).toContain('name === "shellReload"');
     expect(lynxSource).toContain("setTimeout(relaunchApp, 0)");
     expect(lynxSource).toContain('name === "shellRouteChanged"');

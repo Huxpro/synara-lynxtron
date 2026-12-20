@@ -41,6 +41,14 @@ bun run pack
 
 Never use `bun test`; it bypasses the configured Rstest command.
 
+### Local backend from source
+
+Run `bun run start:standalone` in `apps/lynx` with the repository's Node version on PATH. This builds the server and desktop client. When `SYNARA_WS_URL` is unset, the Lynxtron main process starts the same `apps/server/dist/index.mjs` that Electron runs, using a separate Node executable. The child listens on loopback with a per-launch token. The first native RPC waits for the child's startup-ready IPC message. Startup failure or unexpected backend exit closes the host. Closing the host releases the server's parent-stdin lease.
+
+The default backend data directory is `synara-lynx-slice/backend` under the Lynx user data directory. Use a dedicated `SYNARA_LYNX_BACKEND_HOME` for isolated runs. Never point it at an installed flavor's data. An explicit `SYNARA_WS_URL` selects an external backend and takes precedence over local ownership. Existing `bun run start` and `bun run dev` keep their external endpoint behavior.
+
+This path targets source builds. It requires Node and the server workspace dependencies. It does not package a Node runtime, implement Electron's browser automation pipe or CUA host, or restart a crashed server.
+
 ## Product boundaries
 
 - Web composition, copy, ordering, tokens, and state semantics remain the
