@@ -82,7 +82,7 @@ describe("hidden region interaction", () => {
   it("mounts only the focused trail preview and keeps it passive", () => {
     const transcript = source("./Transcript.tsx");
     expect(transcript).toMatch(
-      /<view className="TranscriptMessageTrailTick" \/>\s*\{props\.focusDistance === 0 \? \(\s*<view className="TranscriptMessageTrailTooltip" user-interaction-enabled=\{false\}>/,
+      /<view className="TranscriptMessageTrailTick"[^>]*\/>\s*\{props\.focused \? \(\s*<view className="TranscriptMessageTrailTooltip" user-interaction-enabled=\{false\}>/,
     );
   });
 

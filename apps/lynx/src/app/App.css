@@ -1895,27 +1895,6 @@
     opacity 90ms ease-out;
 }
 
-.TranscriptMessageTrailTick--visible .TranscriptMessageTrailTick {
-  opacity: 0.52;
-}
-
-.TranscriptMessageTrailTick--active .TranscriptMessageTrailTick {
-  opacity: 0.9;
-}
-
-.TranscriptMessageTrailItem--focused .TranscriptMessageTrailTick {
-  width: 30px;
-  opacity: 1;
-}
-
-.TranscriptMessageTrailItem--near .TranscriptMessageTrailTick {
-  width: 20px;
-}
-
-.TranscriptMessageTrailItem--far .TranscriptMessageTrailTick {
-  width: 12px;
-}
-
 .TranscriptMessageTrailTooltip {
   position: absolute;
   left: 50px;

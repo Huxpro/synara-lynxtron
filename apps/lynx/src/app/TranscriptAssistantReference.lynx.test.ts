@@ -81,15 +81,11 @@ describe("Lynx assistant message actions", () => {
     expect(styles).toMatch(
       /\.TranscriptMessageTrail\s*\{[^}]*position:\s*absolute;[^}]*left:\s*0;/s,
     );
-    expect(source).toContain("focusDistance={");
-    expect(source).toContain("onHoverChange={setHoveredIndex}");
     expect(source).toContain('accessibility-label="Message navigation"');
-    expect(source).toContain("onActivate={() => props.onSelect(item.id)}");
     expect(source).toContain("onSelect={scrollToMessage}");
     expect(source).toContain('className="TranscriptListItem"');
     expect(source).toContain('<ComposerColumnFrameSurface className="TranscriptRowFrame">');
     expect(source).toContain("useState(createActiveTrailStore)");
-    expect(source).toContain("useSyncExternalStore(");
     expect(source).toContain("resolveVisibleRowRangeFromAttachedCells({");
     expect(source).toContain("resolveActiveTrailSnapshot(");
     expect(styles).toMatch(
@@ -97,15 +93,6 @@ describe("Lynx assistant message actions", () => {
     );
     expect(styles).toMatch(
       /\.TranscriptMessageTrailTooltip\s*\{[^}]*width:\s*256px;[^}]*min-height:\s*56px;/s,
-    );
-    expect(styles).toMatch(
-      /\.TranscriptMessageTrailItem--focused \.TranscriptMessageTrailTick\s*\{[^}]*width:\s*30px;[^}]*opacity:\s*1;/s,
-    );
-    expect(styles).toMatch(
-      /\.TranscriptMessageTrailItem--near \.TranscriptMessageTrailTick\s*\{[^}]*width:\s*20px;/s,
-    );
-    expect(styles).toMatch(
-      /\.TranscriptMessageTrailItem--far \.TranscriptMessageTrailTick\s*\{[^}]*width:\s*12px;/s,
     );
     expect(styles).toMatch(/\.TranscriptMessageTrailItem\s*\{[^}]*overflow:\s*visible;/s);
     const routerSource = readFileSync(new URL("./router.tsx", import.meta.url), "utf8");
@@ -124,12 +111,6 @@ describe("Lynx assistant message actions", () => {
     );
     expect(styles).toMatch(/\.TranscriptListItem\s*\{[^}]*width:\s*100%;/s);
     expect(styles).toMatch(/\.TranscriptRowFrame\s*\{[^}]*width:\s*calc\(100% - 24px\);/s);
-    expect(styles).toMatch(
-      /\.TranscriptMessageTrailTick--visible \.TranscriptMessageTrailTick\s*\{[^}]*opacity:\s*0\.52;/s,
-    );
-    expect(styles).toMatch(
-      /\.TranscriptMessageTrailTick--active \.TranscriptMessageTrailTick\s*\{[^}]*opacity:\s*0\.9;/s,
-    );
   });
 
   it("keeps expanded Thinking tool details structured and typographically aligned", () => {

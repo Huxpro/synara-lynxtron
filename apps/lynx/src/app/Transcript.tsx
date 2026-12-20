@@ -7,7 +7,18 @@ import {
   useTranscriptCardActions,
   type ComposerRecoveryActions,
 } from "./TranscriptCardActions.lynx";
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "@lynx-js/react";
+import {
+  memo,
+  runOnBackground,
+  runOnMainThread,
+  useEffect,
+  useMainThreadRef,
+  useMemo,
+  useRef,
+  useState,
+  type MainThreadRef,
+} from "@lynx-js/react";
+import type { MainThread } from "@lynx-js/types";
 import { ensureNativeApi } from "~/nativeApi";
 import arrowDownSvg from "@tabler/icons/outline/arrow-down.svg?raw";
 
@@ -74,7 +85,11 @@ import {
 } from "@synara-web/components/chat/agentActivity.logic";
 
 import { useTranscriptScrollerOverhangPx } from "./ThreadComposerDock.lynx";
-import { useLynxInteractiveState } from "../adapters/useLynxInteractiveState";
+import {
+  handleLynxActivationKey,
+  useLynxInteractiveState,
+} from "../adapters/useLynxInteractiveState";
+import { useLynxInteractionDisabled } from "../components/ui/interaction-scope.lynx";
 import { useTheme } from "../adapters/useTheme.lynx";
 import { useComposerDraftStore } from "../adapters/composerDraftStore.lynx";
 import { ChevronRightIcon, MessageCircleIcon, NewThreadIcon, Undo2Icon } from "../lib/icons.lynx";
@@ -138,46 +153,60 @@ const IS_WEB_RELAY_MODE = process.env.SYNARA_LYNX_WEB_RELAY === "1";
 const DEFERRED_ROW = IS_WEB_RELAY_MODE ? undefined : { unmountRecycled: true };
 const TRANSCRIPT_LIST_NAME = IS_WEB_RELAY_MODE ? undefined : "list-container";
 
-function TranscriptMessageTrailItem(props: {
-  readonly active: boolean;
-  readonly focusDistance: number | null;
+const TRAIL_TICK_MAX_HEIGHT_PX = 10;
+
+interface TrailPaintState {
+  activeIndex: number;
+  firstVisibleIndex: number;
+  lastVisibleIndex: number;
+  focusedIndex: number;
+  top: number;
+  height: number;
+  painted: string[];
+}
+
+function paintTrail(
+  trackRef: MainThreadRef<MainThread.Element | null>,
+  stateRef: MainThreadRef<TrailPaintState>,
+) {
+  "main thread";
+  const state = stateRef.current;
+  const ticks = trackRef.current?.querySelectorAll(".TranscriptMessageTrailTick") ?? [];
+  for (let index = 0; index < ticks.length; index += 1) {
+    const distance = state.focusedIndex < 0 ? -1 : Math.abs(index - state.focusedIndex);
+    const width = distance === 0 ? 30 : distance === 1 ? 20 : distance === 2 ? 12 : 6;
+    const visible = index >= state.firstVisibleIndex && index <= state.lastVisibleIndex;
+    const opacity = distance === 0 ? 1 : index === state.activeIndex ? 0.9 : visible ? 0.52 : 0.2;
+    const style = `${width}/${opacity}`;
+    if (state.painted[index] === style) continue;
+    state.painted[index] = style;
+    ticks[index]!.setStyleProperties({ width: `${width}px`, opacity: String(opacity) });
+  }
+}
+
+const TranscriptMessageTrailItem = memo(function TranscriptMessageTrailItem(props: {
+  readonly disabled: boolean;
+  readonly focused: boolean;
   readonly index: number;
   readonly item: ReturnType<typeof deriveMessageTrailItems>[number];
-  readonly onActivate: () => void;
-  readonly onHoverChange: (index: number | null) => void;
-  readonly visible: boolean;
+  readonly onFocusChange: (index: number | null) => void;
 }) {
-  const tick = useLynxInteractiveState({
-    baseClassName: `TranscriptMessageTrailItem${
-      props.active ? " TranscriptMessageTrailTick--active" : ""
-    }${props.visible ? " TranscriptMessageTrailTick--visible" : ""}${
-      props.focusDistance === 0
-        ? " TranscriptMessageTrailItem--focused"
-        : props.focusDistance === 1
-          ? " TranscriptMessageTrailItem--near"
-          : props.focusDistance === 2
-            ? " TranscriptMessageTrailItem--far"
-            : ""
-    }`,
-    accessibleLabel: `Message ${props.item.ordinal}: ${props.item.preview.slice(0, 60)}`,
-    onIntent: () => props.onHoverChange(props.index),
-    onActivate: props.onActivate,
-  });
   return (
     <view
-      className={tick.className}
-      {...tick.eventProps}
-      bindmouseleave={() => {
-        tick.eventProps.bindmouseleave?.();
-        props.onHoverChange(null);
-      }}
-      bindblur={() => {
-        tick.eventProps.bindblur?.();
-        props.onHoverChange(null);
-      }}
+      className={`TranscriptMessageTrailItem${
+        props.focused ? " TranscriptMessageTrailItem--focused" : ""
+      }`}
+      data-index={props.index}
+      accessibility-element
+      accessibility-label={`Message ${props.item.ordinal}: ${props.item.preview.slice(0, 60)}`}
+      accessibility-trait="button"
+      focusable={!props.disabled}
+      aria-disabled={props.disabled}
+      bindfocus={props.disabled ? undefined : () => props.onFocusChange(props.index)}
+      bindblur={props.disabled ? undefined : () => props.onFocusChange(null)}
     >
-      <view className="TranscriptMessageTrailTick" />
-      {props.focusDistance === 0 ? (
+      <view className="TranscriptMessageTrailTick" data-index={props.index} />
+      {props.focused ? (
         <view className="TranscriptMessageTrailTooltip" user-interaction-enabled={false}>
           <text className="TranscriptMessageTrailPreview">{props.item.preview}</text>
           {props.item.responsePreview ? (
@@ -187,36 +216,122 @@ function TranscriptMessageTrailItem(props: {
       ) : null}
     </view>
   );
-}
+});
 
-function TranscriptMessageTrail(props: {
+export function TranscriptMessageTrail(props: {
   readonly activeStore: ActiveTrailStore;
   readonly onSelect: (messageId: string) => void;
   readonly rows: readonly ThreadTranscriptRow[];
   readonly viewportWidth: number;
 }) {
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const scrollerOverhangPx = useTranscriptScrollerOverhangPx();
-  const items = deriveMessageTrailItems(
-    props.rows.filter(
-      (row): row is Extract<ThreadTranscriptRow, { readonly kind: "message" }> =>
-        row.kind === "message",
-    ),
+  const disabled = useLynxInteractionDisabled();
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const keyboardIndexRef = useRef<number | null>(null);
+  const items = useMemo(
+    () =>
+      deriveMessageTrailItems(
+        props.rows.filter(
+          (row): row is Extract<ThreadTranscriptRow, { readonly kind: "message" }> =>
+            row.kind === "message",
+        ),
+      ),
+    [props.rows],
   );
-  const activeSnapshot = useSyncExternalStore(
-    props.activeStore.subscribe,
-    props.activeStore.get,
-    props.activeStore.get,
+  const count = items.length;
+  const itemIds = items.map((item) => item.id).join("\n");
+  const eligible = isMessageTrailEligible({ itemCount: count, paneWidth: props.viewportWidth });
+
+  const trackRef = useMainThreadRef<MainThread.Element | null>(null);
+  const stateRef = useMainThreadRef<TrailPaintState>({
+    activeIndex: -1,
+    firstVisibleIndex: -1,
+    lastVisibleIndex: -1,
+    focusedIndex: -1,
+    top: 0,
+    height: 0,
+    painted: [],
+  });
+
+  const selectIndex = useStableCallback((index: number) => {
+    const item = items[index];
+    if (item) props.onSelect(item.id);
+  });
+  const showPreview = useStableCallback((index: number) =>
+    setFocusedIndex(index < 0 ? null : index),
   );
-  const visibleIds = new Set(activeSnapshot.visibleIds);
-  if (
-    !isMessageTrailEligible({
-      itemCount: items.length,
-      paneWidth: props.viewportWidth,
-    })
-  ) {
-    return null;
-  }
+
+  const paintActive = (active: number, first: number, last: number, repaint: boolean) => {
+    "main thread";
+    const state = stateRef.current;
+    if (repaint) state.painted = [];
+    state.activeIndex = active;
+    state.firstVisibleIndex = first;
+    state.lastVisibleIndex = last;
+    paintTrail(trackRef, stateRef);
+  };
+  const focusIndex = (index: number) => {
+    "main thread";
+    const state = stateRef.current;
+    if (state.focusedIndex === index) return;
+    state.focusedIndex = index;
+    paintTrail(trackRef, stateRef);
+    runOnBackground(showPreview)(index);
+  };
+  const indexAt = (clientY: number): number => {
+    "main thread";
+    const { top, height } = stateRef.current;
+    const tickHeight = Math.min(TRAIL_TICK_MAX_HEIGHT_PX, height / count);
+    // The host truncates `clientY` to whole pixels; aim at the middle of that pixel.
+    const index = Math.floor(
+      (clientY + 0.5 - top - (height - tickHeight * count) / 2) / tickHeight,
+    );
+    return index >= 0 && index < count ? index : -1;
+  };
+  const handleLayout = (event: MainThread.LayoutChangeEvent) => {
+    "main thread";
+    stateRef.current.height = event.detail.height;
+  };
+  const handleMouseEnter = (event: MainThread.MouseEvent) => {
+    "main thread";
+    // `y` is relative to the track here, which is the only place the track's own top is known.
+    stateRef.current.top = event.clientY - event.y;
+    focusIndex(indexAt(event.clientY));
+  };
+  const handleMouseMove = (event: MainThread.MouseEvent) => {
+    "main thread";
+    focusIndex(indexAt(event.clientY));
+  };
+  const handleMouseLeave = () => {
+    "main thread";
+    focusIndex(-1);
+  };
+
+  const handleFocusChange = useStableCallback((index: number | null) => {
+    "background only";
+    keyboardIndexRef.current = index;
+    void runOnMainThread(focusIndex)(index ?? -1);
+  });
+
+  useEffect(() => {
+    "background only";
+    if (!eligible) return;
+    const indexById = new Map(items.map((item, index) => [item.id, index]));
+    const paint = (repaint: boolean) => {
+      const { currentId, visibleIds } = props.activeStore.get();
+      const indexOf = (id: typeof currentId | undefined) => (id && indexById.get(id)) ?? -1;
+      void runOnMainThread(paintActive)(
+        indexOf(currentId),
+        indexOf(visibleIds[0]),
+        indexOf(visibleIds.at(-1)),
+        repaint,
+      );
+    };
+    paint(true);
+    return props.activeStore.subscribe(() => paint(false));
+  }, [props.activeStore, eligible, itemIds]);
+
+  if (!eligible) return null;
   return (
     <view
       className="TranscriptMessageTrail"
@@ -225,17 +340,38 @@ function TranscriptMessageTrail(props: {
       accessibility-label="Message navigation"
       accessibility-trait="summary"
     >
-      <view className="TranscriptMessageTrailTrack">
+      <view
+        className="TranscriptMessageTrailTrack"
+        main-thread:ref={trackRef}
+        main-thread:bindlayoutchange={handleLayout}
+        main-thread:bindmouseenter={disabled ? undefined : handleMouseEnter}
+        main-thread:bindmousemove={disabled ? undefined : handleMouseMove}
+        main-thread:bindmouseleave={disabled ? undefined : handleMouseLeave}
+        bindtap={
+          disabled
+            ? undefined
+            : (event) => {
+                const index = (event.target.dataset as { index?: number }).index;
+                if (index !== undefined) selectIndex(Number(index));
+              }
+        }
+        bindkeydown={
+          disabled
+            ? undefined
+            : (event: { key: string; preventDefault?: () => void }) => {
+                const index = keyboardIndexRef.current;
+                if (index !== null) handleLynxActivationKey(event, () => selectIndex(index));
+              }
+        }
+      >
         {items.map((item, index) => (
           <TranscriptMessageTrailItem
             key={item.id}
-            active={activeSnapshot.currentId === item.id}
-            focusDistance={hoveredIndex === null ? null : Math.abs(index - hoveredIndex)}
+            disabled={disabled}
+            focused={focusedIndex === index}
             index={index}
             item={item}
-            onActivate={() => props.onSelect(item.id)}
-            onHoverChange={setHoveredIndex}
-            visible={visibleIds.has(item.id)}
+            onFocusChange={handleFocusChange}
           />
         ))}
       </view>
