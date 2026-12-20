@@ -65,7 +65,7 @@ describe("comparison navigation", () => {
     }
   });
 
-  it("opens Settings from Electron's account menu and from Native's rail", async () => {
+  it("opens Settings from the account menu on both renderers", async () => {
     const electron = fakeDriver("electron", new Set());
     await openSettings(electron);
     expect(electron.taps).toEqual([
@@ -75,7 +75,10 @@ describe("comparison navigation", () => {
 
     const native = fakeDriver("native", new Set());
     await openSettings(native);
-    expect(native.taps).toEqual([{ label: "Settings" }]);
+    expect(native.taps).toEqual([
+      { label: "Sign in" },
+      { text: "Settings", within: ".AppRailAccountMenu" },
+    ]);
   });
 
   it("returns both renderers to the app sidebar through the rail's Home", async () => {
