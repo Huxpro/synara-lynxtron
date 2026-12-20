@@ -116,6 +116,9 @@ export function buildComposerTurnStartCommand(input: {
   readonly runtimeMode: RuntimeMode;
   readonly text: string;
   readonly threadId: string;
+  /** Upstream's follow-up dispatch: `steer` redirects the running turn named by `expectedActiveTurnId`. */
+  readonly dispatchMode?: "queue" | "steer";
+  readonly expectedActiveTurnId?: string | null;
 }): ClientOrchestrationCommand {
   return {
     type: "thread.turn.start",
@@ -133,6 +136,10 @@ export function buildComposerTurnStartCommand(input: {
     runtimeMode: input.runtimeMode,
     interactionMode: input.interactionMode,
     assistantDeliveryMode: input.assistantDeliveryMode,
+    ...(input.dispatchMode ? { dispatchMode: input.dispatchMode } : {}),
+    ...(input.dispatchMode === "steer" && input.expectedActiveTurnId
+      ? { expectedActiveTurnId: input.expectedActiveTurnId as never }
+      : {}),
     createdAt: input.createdAt as never,
   };
 }

@@ -96,6 +96,16 @@
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
+      "upstream": "apps/web/src/components/chat/ComposerQueuedHeader.tsx",
+      "symbols": [
+        "PAUSE_DETAIL_BY_REASON",
+        "firstNonEmptyLine",
+        "compactQueuedComposerPreviewMarkdown"
+      ],
+      "copies": ["apps/lynx/src/components/composer/ComposerQueuedHeader.lynx.tsx"],
+      "sha256": "7f1998b070ce4505293031112317a0e3851c030bcf87efd75a55646f898d2870"
+    },
+    {
       "upstream": "apps/web/src/components/chat/FileAttachmentChip.tsx",
       "symbols": ["MIME_TYPE_LABEL_BY_TYPE", "fileAttachmentTypeLabel"],
       "copies": ["apps/lynx/src/logic/fileAttachmentPresentation.ts"],

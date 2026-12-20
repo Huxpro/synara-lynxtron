@@ -1,0 +1,104 @@
+/* Upstream `ComposerStackedPanel` on the tray: `mx-auto -mb-px w-14/15`, top corners at the
+   surface radius, tray tone and border with no bottom edge. */
+.ComposerQueuedHeaderLynx {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  align-self: center;
+  width: 93.333%;
+  min-width: 0;
+  margin-bottom: -1px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--foreground) 3.5%, transparent);
+  border-bottom-width: 0px;
+  border-top-left-radius: 19.2px;
+  border-top-right-radius: 19.2px;
+  background-color: color-mix(in oklab, var(--foreground) 2%, var(--background));
+}
+
+.SliceRoot--theme-dark .ComposerQueuedHeaderLynx {
+  border-color: color-mix(in srgb, var(--foreground) 7%, transparent);
+  background-color: color-mix(in oklab, var(--foreground) 4%, var(--background));
+}
+
+/* `COMPOSER_STACKED_PANEL_ROW_CLASS_NAME` / `_COMPACT_`: `flex items-center gap-2 px-2.5 py-1.5|py-1`. */
+.ComposerQueuedRowLynx {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+.ComposerQueuedRowLynx--compact {
+  padding: 4px 10px;
+}
+
+.ComposerQueuedRowLynx--divided {
+  border-top: 1px solid color-mix(in srgb, var(--foreground) 3.5%, transparent);
+}
+
+.SliceRoot--theme-dark .ComposerQueuedRowLynx--divided {
+  border-top-color: color-mix(in srgb, var(--foreground) 7%, transparent);
+}
+
+.ComposerQueuedRowMainLynx {
+  display: flex;
+  flex-direction: row;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.ComposerQueuedIconLynx {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+}
+
+.ComposerQueuedPreviewLynx {
+  flex: 1;
+  min-width: 0;
+  color: var(--foreground);
+  font-size: var(--app-font-size-ui, 13px);
+  line-height: 20px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.ComposerQueuedPauseTextLynx {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted-foreground);
+  font-size: var(--app-font-size-ui-sm, 12px);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.ComposerQueuedPauseTitleLynx {
+  color: var(--foreground);
+  font-size: var(--app-font-size-ui-sm, 12px);
+  font-weight: 500;
+}
+
+.ComposerQueuedActionsLynx {
+  display: flex;
+  flex-direction: row;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0px;
+}
+
+.ComposerQueuedRowLynx:not(.ComposerQueuedRowLynx--compact) .ComposerQueuedActionsLynx {
+  gap: 6px;
+}
+
+.ComposerQueuedChipIconLynx {
+  width: 14px;
+  height: 14px;
+  margin-right: 4px;
+}

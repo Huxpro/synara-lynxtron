@@ -1,5 +1,6 @@
 import { useComposerDraftStore } from "../../adapters/composerDraftStore.lynx";
 import { composerAttachmentSendOwns } from "./composerAttachmentOwnership.lynx";
+import { lynxComposerQueueOwnsToken } from "./composerQueue.lynx";
 import "background-only";
 
 import type { ChatFileAttachment, ChatImageAttachment } from "@synara/contracts";
@@ -140,6 +141,7 @@ export async function releasePickedComposerFile(
 ): Promise<void> {
   if (
     composerAttachmentSendOwns(token) ||
+    lynxComposerQueueOwnsToken(token) ||
     Object.values(useComposerDraftStore.getState().draftsByThreadId).some((draft) =>
       [...draft.files, ...draft.images].some((file) => file.token === token),
     )

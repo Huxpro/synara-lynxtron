@@ -34,7 +34,7 @@ describe("Lynx composer send attempt", () => {
     expect(handOff).toBeGreaterThan(stage);
     expect(createdAt).toBeGreaterThan(handOff);
     expect(sendBody).toContain("await dispatchComposerTurnAfterStaging({");
-    expect(sendBody).toContain("modelSelection: activeModelSelection as never,");
+    expect(sendBody).toContain("modelSelection: outgoingModelSelection as never,");
   });
 
   it("upstream's ownership runs one attempt per thread and frees it when it settles", async () => {

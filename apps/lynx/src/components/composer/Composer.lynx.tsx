@@ -61,6 +61,15 @@ import {
 } from "../../adapters/composerDraftStore.lynx";
 import { toastManager } from "../ui/toast.lynx";
 import { useComposerProviderHandoff } from "./useComposerProviderHandoff.lynx";
+import { deriveQueuedComposerPause } from "@synara-web/lib/queuedComposerPause";
+import { ComposerQueuedHeader } from "./ComposerQueuedHeader.lynx";
+import {
+  buildLynxQueuedPreviewText,
+  readLynxFollowUpBehavior,
+  useLynxComposerQueue,
+  useLynxComposerQueueStore,
+  type LynxQueuedComposerTurn,
+} from "./composerQueue.lynx";
 import { resolveNativeComposerMaxLines } from "./composerNativeLines.logic";
 import { useTheme } from "../../adapters/useTheme.lynx";
 import { ClockIcon, ExternalLinkIcon } from "../../lib/icons.lynx";
@@ -425,6 +434,8 @@ const COMPOSER_FOOTER_CLUSTER_GAP_PX = 6;
 const COMPOSER_FOOTER_LAST_PORTED_TIER = COMPOSER_FOOTER_MAX_TIER - 1;
 /** Upstream hides the access-mode label by container query: `@max-[480px]:sr-only`. */
 const COMPOSER_RUNTIME_LABEL_MIN_FOOTER_WIDTH_PX = 480;
+/** How long a queued turn waits for the previous one to show up as a new turn. */
+const QUEUED_TURN_START_HOLD_MS = 15_000;
 
 /** Tailwind `leading-relaxed`, the composer editor's line box in upstream. */
 const COMPOSER_EDITOR_LINE_HEIGHT_RATIO = 1.625;
@@ -671,6 +682,36 @@ export function Composer({
   const [isStopping, setIsStopping] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const planProviderHandoffForSend = useComposerProviderHandoff({ threadId });
+  const queue = useLynxComposerQueue(threadId);
+  const [failedQueuedTurnId, setFailedQueuedTurnId] = useState<string | null>(null);
+  const [queueTick, setQueueTick] = useState(0);
+  // Upstream's `isQueuedComposerAwaitingTurnStart`: after a queued turn is accepted, the next
+  // one waits until the thread reports a newer turn, so two never start back to back.
+  const queuedDispatchHoldRef = useRef<{ latestTurnId: string | null; until: number } | null>(null);
+  const queuePause = useMemo(() => {
+    if (emptyLanding) return null;
+    const turnPause = deriveQueuedComposerPause({
+      latestTurn: activeThread?.latestTurn,
+      activities: activeThread?.activities ?? [],
+      threadError: activeThread?.error,
+      queuedTurnCount: queue.turns.length,
+      stoppedTurnId: queue.stoppedTurnId,
+      resumedTurnId: queue.resumedTurnId,
+      usageLimitRecovery: activeThread?.usageLimitRecovery,
+    });
+    if (turnPause) return turnPause;
+    return failedQueuedTurnId !== null && queue.turns[0]?.id === failedQueuedTurnId
+      ? { reason: "error" as const, turnId: failedQueuedTurnId }
+      : null;
+  }, [
+    emptyLanding,
+    activeThread?.latestTurn,
+    activeThread?.activities,
+    activeThread?.error,
+    activeThread?.usageLimitRecovery,
+    queue,
+    failedQueuedTurnId,
+  ]);
   const [expandedImage, setExpandedImage] = useState<NativeExpandedImagePreview | null>(null);
   const [modelCatalogProvider, setModelCatalogProvider] = useState<ProviderKind | null>(
     initialModelMenuProvider,
@@ -1741,8 +1782,16 @@ export function Composer({
       pending.onAdvanceActivePendingUserInput();
       return;
     }
-    if (isRunningComposerSession(sessionStatus)) {
+    const nativeEditor = await readNativeEditorSnapshot(draft);
+    // Upstream's footer shows Send instead of Stop while a running thread's composer has content.
+    const composerHasContent =
+      (nativeEditor?.value.trim().length ?? 0) > 0 ||
+      pastedTexts.length > 0 ||
+      files.length > 0 ||
+      images.length > 0;
+    if (isRunningComposerSession(sessionStatus) && (emptyLanding || !composerHasContent)) {
       setSendError(null);
+      if (activeTurnId) useLynxComposerQueueStore.getState().pauseAfterStop(threadId, activeTurnId);
       setIsStopping(true);
       try {
         await ensureNativeApi().orchestration.dispatchCommand(
@@ -1762,7 +1811,6 @@ export function Composer({
       return;
     }
 
-    const nativeEditor = await readNativeEditorSnapshot(draft);
     if (!nativeEditor) {
       setSendError("Unable to read the current draft. Try again.");
       return;
@@ -1805,38 +1853,93 @@ export function Composer({
     ) {
       return;
     }
+    const followUp =
+      isRunningComposerSession(sessionStatus) && !emptyLanding ? readLynxFollowUpBehavior() : null;
+    if (followUp === "queue") {
+      const content = useComposerDraftStore.getState().takeDraftContent(brandedThreadId);
+      if (!content) return;
+      setNativeValue("");
+      setComposerTrigger(null);
+      setSendError(null);
+      useLynxComposerQueueStore.getState().enqueue(threadId, {
+        id: createComposerDispatchId("message"),
+        createdAt: new Date().toISOString(),
+        previewText: buildLynxQueuedPreviewText(content),
+        content,
+        modelSelection: activeModelSelection,
+        runtimeMode,
+        interactionMode,
+      });
+      return;
+    }
+    const draftStore = useComposerDraftStore.getState();
+    await dispatchOutgoingTurn({
+      // The outgoing draft leaves the composer before anything asynchronous, as
+      // upstream's does: what the user types while a handoff waits is a new draft.
+      take: () => {
+        const outgoing = draftStore.takeDraftContent(brandedThreadId);
+        if (outgoing) {
+          setNativeValue("");
+          setComposerTrigger(null);
+        }
+        return outgoing;
+      },
+      // By thread id in the draft store, so it also reaches a composer that was
+      // remounted while the attempt ran; the editor follows the store.
+      restore: (outgoing) => draftStore.restoreDraftContent(brandedThreadId, outgoing),
+      modelSelection: activeModelSelection,
+      runtimeMode,
+      interactionMode,
+      ...(followUp === "steer"
+        ? { dispatchMode: "steer", expectedActiveTurnId: activeTurnId }
+        : {}),
+    });
+  }
+
+  /**
+   * One turn start from the composer or from the queue (upstream's `onSend` with a
+   * `queuedTurn`). Resolves whether the server accepted it.
+   */
+  async function dispatchOutgoingTurn(source: {
+    readonly take: () => LynxComposerDraftContent | null;
+    readonly restore: (outgoing: LynxComposerDraftContent) => boolean;
+    readonly modelSelection: ModelSelection;
+    readonly runtimeMode: RuntimeMode;
+    readonly interactionMode: "default" | "plan";
+    readonly dispatchMode?: "queue" | "steer";
+    readonly expectedActiveTurnId?: string | null;
+  }): Promise<boolean> {
+    "background only";
+    const { modelSelection: outgoingModelSelection, runtimeMode: outgoingRuntimeMode } = source;
+    const outgoingInteractionMode = source.interactionMode;
     // Upstream's in-thread handoff on send: refused up front while the thread is busy.
-    const providerHandoff = planProviderHandoffForSend(activeModelSelection);
+    const providerHandoff = planProviderHandoffForSend(outgoingModelSelection);
     if (providerHandoff.refusal) {
       toastManager.add({ type: "error", ...providerHandoff.refusal });
       setSendError(`${providerHandoff.refusal.title}. ${providerHandoff.refusal.description}`);
-      return;
+      return false;
     }
 
     sendInFlightRef.current = true;
     setIsSending(true);
     setSendError(null);
+    let sent = false;
     let providerHandoffError: string | null = null;
     let draftRestored = false;
     let outgoingPickedTokens: string[] = [];
     let releaseOutgoingLease: (() => void) | undefined;
-    const draftStore = useComposerDraftStore.getState();
     try {
       // Upstream's send ownership (lib/composerSendOwnership): the sidebar reads it to show
       // "Preparing worktree" on a worktree thread whose first send is still in flight.
       await runComposerSendOnce(threadId as never, async () => {
         await runComposerOutgoingSend<LynxComposerDraftContent>({
-          // The outgoing draft leaves the composer before anything asynchronous, as
-          // upstream's does: what the user types while a handoff waits is a new draft.
           take: () => {
-            const outgoing = draftStore.takeDraftContent(brandedThreadId);
+            const outgoing = source.take();
             if (outgoing) {
               outgoingPickedTokens = [...outgoing.images, ...outgoing.files].map(
                 (file) => file.token,
               );
               releaseOutgoingLease = retainComposerAttachmentSend(outgoingPickedTokens);
-              setNativeValue("");
-              setComposerTrigger(null);
             }
             return outgoing;
           },
@@ -1850,9 +1953,9 @@ export function Composer({
               }) || "Review the attachment.";
             const outgoingFiles = [...outgoing.images, ...outgoing.files];
             await onBeforeSend?.({
-              interactionMode,
-              modelSelection: activeModelSelection,
-              runtimeMode,
+              interactionMode: outgoingInteractionMode,
+              modelSelection: outgoingModelSelection,
+              runtimeMode: outgoingRuntimeMode,
               text: outgoingText,
             });
             const assistantDeliveryMode = await resolveNativeAssistantDeliveryMode();
@@ -1875,23 +1978,25 @@ export function Composer({
                     commandId: createComposerDispatchId("command"),
                     // After the handoff row when there was one.
                     createdAt: providerHandoff.resolveCreatedAt(),
-                    interactionMode,
+                    interactionMode: outgoingInteractionMode,
                     messageId: createComposerDispatchId("message"),
-                    modelSelection: activeModelSelection as never,
-                    runtimeMode,
+                    modelSelection: outgoingModelSelection as never,
+                    runtimeMode: outgoingRuntimeMode,
                     text: outgoingText,
                     threadId,
                     mentions: outgoing.mentions,
                     skills: outgoing.skills,
+                    ...(source.dispatchMode ? { dispatchMode: source.dispatchMode } : {}),
+                    ...(source.expectedActiveTurnId
+                      ? { expectedActiveTurnId: source.expectedActiveTurnId }
+                      : {}),
                   }),
                 ),
             });
             await Promise.all(outgoingFiles.map((file) => releasePickedComposerFile(file.token)));
           },
-          // By thread id in the draft store, so it also reaches a composer that was
-          // remounted while the attempt ran; the editor follows the store.
           restore: (outgoing) => {
-            draftRestored = draftStore.restoreDraftContent(brandedThreadId, outgoing);
+            draftRestored = source.restore(outgoing);
             return draftRestored;
           },
           // The user started a newer draft: the failed one's picked files have no owner left.
@@ -1903,6 +2008,7 @@ export function Composer({
             ).then(() => undefined),
           onSucceeded: onSendSucceeded,
         });
+        sent = true;
         return true;
       });
     } catch (error) {
@@ -1920,6 +2026,69 @@ export function Composer({
       sendInFlightRef.current = false;
       setIsSending(false);
     }
+    return sent;
+  }
+
+  async function dispatchQueuedTurn(
+    turn: LynxQueuedComposerTurn,
+    dispatchMode: "queue" | "steer",
+  ): Promise<void> {
+    "background only";
+    if (sendInFlightRef.current || hasActiveComposerSend(threadId as never)) return;
+    const queueStore = useLynxComposerQueueStore.getState();
+    queuedDispatchHoldRef.current = {
+      latestTurnId: activeThread?.latestTurn?.turnId ?? null,
+      until: Date.now() + QUEUED_TURN_START_HOLD_MS,
+    };
+    const sent = await dispatchOutgoingTurn({
+      take: () => queueStore.remove(threadId, turn.id)?.content ?? null,
+      restore: (content) => {
+        queueStore.insert(threadId, { ...turn, content }, 0);
+        return true;
+      },
+      modelSelection: turn.modelSelection,
+      runtimeMode: turn.runtimeMode,
+      interactionMode: turn.interactionMode,
+      dispatchMode,
+      ...(dispatchMode === "steer" && isRunningComposerSession(sessionStatus)
+        ? { expectedActiveTurnId: activeTurnId }
+        : {}),
+    });
+    if (!sent) {
+      queuedDispatchHoldRef.current = null;
+      setFailedQueuedTurnId(turn.id);
+    }
+    setQueueTick((tick) => tick + 1);
+  }
+
+  function removeQueuedTurn(turn: LynxQueuedComposerTurn) {
+    "background only";
+    const removed = useLynxComposerQueueStore.getState().remove(threadId, turn.id);
+    if (!removed) return;
+    void Promise.all(
+      [...removed.content.images, ...removed.content.files].map((file) =>
+        releasePickedComposerFile(file.token),
+      ),
+    );
+  }
+
+  // Upstream's `onEditQueuedComposerTurn`: the queued turn replaces the composer's draft.
+  function editQueuedTurn(turn: LynxQueuedComposerTurn) {
+    "background only";
+    const removed = useLynxComposerQueueStore.getState().remove(threadId, turn.id);
+    if (!removed) return;
+    const draftStore = useComposerDraftStore.getState();
+    draftStore.takeDraftContent(brandedThreadId);
+    draftStore.restoreDraftContent(brandedThreadId, removed.content);
+    draftStore.setModelSelection(brandedThreadId, removed.modelSelection);
+    setNativeValue(removed.content.prompt);
+    restoreNativeFocus();
+  }
+
+  function resumeQueuedTurns() {
+    "background only";
+    setFailedQueuedTurnId(null);
+    if (queuePause) useLynxComposerQueueStore.getState().resume(threadId, queuePause.turnId);
   }
 
   async function setPlanMode(enabled: boolean) {
@@ -2010,6 +2179,50 @@ export function Composer({
   const cancelVoiceRecording = voice.cancel;
   const submitVoiceRecording = voice.submit;
 
+  // Upstream's queued auto-dispatch (`useChatQueuedTurns`): the next queued turn starts once
+  // the thread is idle with nothing waiting on the user.
+  const nextQueuedTurn = queue.turns[0];
+  const latestTurnId = activeThread?.latestTurn?.turnId ?? null;
+  const latestTurnRunning = activeThread?.latestTurn?.state === "running";
+  const queueBlockedByThread =
+    activeThread?.usageLimitRecovery != null || activeThread?.claudeCacheReview != null;
+  useEffect(() => {
+    "background only";
+    if (
+      emptyLanding ||
+      !nextQueuedTurn ||
+      queuePause ||
+      approvalPending ||
+      pendingProgress ||
+      isSending ||
+      queueBlockedByThread ||
+      latestTurnRunning ||
+      isRunningComposerSession(sessionStatus) ||
+      isConnectingComposerSession(sessionStatus)
+    ) {
+      return;
+    }
+    const hold = queuedDispatchHoldRef.current;
+    if (hold && hold.latestTurnId === latestTurnId && Date.now() < hold.until) {
+      const timer = setTimeout(() => setQueueTick((tick) => tick + 1), hold.until - Date.now());
+      return () => clearTimeout(timer);
+    }
+    queuedDispatchHoldRef.current = null;
+    void dispatchQueuedTurn(nextQueuedTurn, "queue");
+  }, [
+    emptyLanding,
+    nextQueuedTurn,
+    queuePause,
+    approvalPending,
+    pendingProgress,
+    isSending,
+    queueBlockedByThread,
+    latestTurnRunning,
+    latestTurnId,
+    sessionStatus,
+    queueTick,
+  ]);
+
   const isRunning = isRunningComposerSession(sessionStatus);
   const isConnecting = isConnectingComposerSession(sessionStatus);
   const sendDisabled =
@@ -2022,6 +2235,10 @@ export function Composer({
     !activeModelSelection ||
     !runtimeMode ||
     !interactionMode;
+  const composerHasDraftContent =
+    draft.trim().length > 0 || pastedTexts.length > 0 || files.length > 0 || images.length > 0;
+  // Upstream `showStop`: a running thread with a draft shows Send, which queues it.
+  const showStop = isRunning && (emptyLanding || !composerHasDraftContent);
 
   // Upstream `composerStatusBelow`: a thread's access, model and context controls sit in the
   // tray under the surface; the empty landing keeps them in the surface's footer.
@@ -2192,9 +2409,9 @@ export function Composer({
     </Button>
   ) : !isVoiceRecording && !isVoiceTranscribing ? (
     <ComposerPrimaryActionComposition
-      mode={isRunning ? "stop" : isSending || isConnecting ? "sending" : "send"}
+      mode={showStop ? "stop" : isSending || isConnecting ? "sending" : "send"}
       accessibleLabel={isConnecting ? "Connecting" : undefined}
-      disabled={!isRunning && sendDisabled}
+      disabled={!showStop && sendDisabled}
       onActivate={() => {
         "background only";
         void activatePrimaryAction();
@@ -2246,6 +2463,20 @@ export function Composer({
           onAdvance={pending.onAdvanceActivePendingUserInput}
           onPrevious={pending.onPreviousActivePendingUserInputQuestion}
           onCancel={pending.onCancelActivePendingUserInput}
+        />
+      ) : null}
+      {!emptyLanding && !pending.activePendingApproval && !pending.activePendingUserInput ? (
+        <ComposerQueuedHeader
+          queuedTurns={queue.turns}
+          pause={queuePause}
+          steerDisabled={isSending}
+          onSteer={(turn) => {
+            "background only";
+            void dispatchQueuedTurn(turn, "steer");
+          }}
+          onRemove={removeQueuedTurn}
+          onEdit={editQueuedTurn}
+          onResume={resumeQueuedTurns}
         />
       ) : null}
       <ComposerInputSurfaceComposition
