@@ -46,6 +46,33 @@ export function firstChange(frames, since, { tolerance = 0.002, threshold = 10 }
   return null;
 }
 
+export function typingTrace(posts, frames) {
+  const keys = posts.map((post, i) => {
+    const until = posts[i + 1] ?? post + 150;
+    const change = firstChange(frames, post, { tolerance: 0, threshold: 4 });
+    const shown = change !== null && change < until ? change : null;
+    const pixelChange =
+      frames.find((f) => f.t >= post && f.t < until && f.changedPx > 0)?.t ?? null;
+    return { post, until, shown, pixelChange };
+  });
+  return {
+    keys,
+    frames: frames.map(({ t, arrived, changedPx, thumb }) => ({ t, arrived, changedPx, thumb })),
+  };
+}
+
+export function typingMetrics({ text, typed, keys }) {
+  const keysTimedOut = keys.filter(({ shown }) => shown === null).length;
+  // After a timeout the next change can still be the previous glyph.
+  const valid = typed && keys.length === text.length && keysTimedOut === 0;
+  return {
+    typed,
+    keys: keys.length,
+    keysTimedOut,
+    keyToFrameMs: valid ? keys.map(({ post, shown }) => shown - post) : [],
+  };
+}
+
 /**
  * Frame pacing over the periods in which input was moving content (`windows`, from the first to the
  * last event that carried a delta). Each window is cut into display slots; a slot with no presented

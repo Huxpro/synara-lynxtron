@@ -66,3 +66,11 @@ Same-commit A/A, harness 2 (commit `9143c7606`, same bundle, web build and seed)
 | Typing key to frame                        | Lynx     | 35.5 ms | 31.8 ms | 0.041                 |
 
 Lynx's memory step is malloc (open 232 → 289 MB, idle +19.5 MB), tight within each batch; the machine had 43–52% memory free in both, and the cause is not known. Electron's cold start tracks machine load (median CPU busy 49.5% in A, 25.1% in B), a correlation only. The within-batch Lynx-vs-Electron direction agreed on every primary both batches decided. A drift of this size is not a fixed noise threshold either; interleave base and change instead.
+
+## Inspect a typing run
+
+Each typing run writes `typing-<side>-<zero-based run>.json` alongside the report. For each letter of the fixed workload, `keys` records the post timestamp, exclusive deadline (`until`), first thumbnail change (`shown`) and first full-resolution change (`pixelChange`). Times are epoch milliseconds. A missing change is null. Match these times to `frames[].t` for the display timestamp, `arrived` for delivery and `thumb` for base64 row-major grayscale bytes at the recorded dimensions. The frame sequence includes the baseline and the tail after typing stops.
+
+Harness 3 keeps the same detector. It uses any thumbnail pixel moving by more than four gray levels relative to the last pre-key frame. The diagnostic pixel count compares adjacent frames inside the same composer ROI at a threshold of 24. Neither detector identifies a specific glyph. Check the final composer match (`typed`) separately. Keep the traces local like other capture artifacts.
+
+Harness 3 requires a detected change in every key window and a complete final composer string before reporting latency. Earlier versions tolerated up to 10% unseen keys. A late glyph can appear in the next window and be counted against the wrong key. Runs with missing changes keep their timeout counts and traces but supply no latency sample. Read those counts alongside latency because excluding slow runs can bias it downward. Cross-version comparisons skip the affected latency tests.
