@@ -99,14 +99,41 @@ export function startElectron(
   return { child, spawnedAt, cdpPort, paths, url: command.env.VITE_DEV_SERVER_URL };
 }
 
-export function startLynx(paths, wsUrl, threadId = FIXTURE_THREAD, onscreen = false) {
-  const opts = options(0, threadId, onscreen);
+export function startLynx(
+  paths,
+  wsUrl,
+  threadId = FIXTURE_THREAD,
+  onscreen = false,
+  backendWebPort,
+) {
+  const opts = options(0, threadId, onscreen, backendWebPort);
   placeWindows(paths, opts);
-  const command = launcher.desktopComparisonCommands(opts, paths, TOKEN, ELECTRON_EXE).lynx;
+  const { lynx: command, electron } = launcher.desktopComparisonCommands(
+    opts,
+    paths,
+    TOKEN,
+    ELECTRON_EXE,
+  );
+  const env = {
+    ...process.env,
+    ...command.env,
+    SYNARA_WS_URL: wsUrl,
+    SYNARA_LYNX_OWN_BACKEND: backendWebPort ? "1" : "0",
+  };
+  if (backendWebPort)
+    Object.assign(env, {
+      SYNARA_LYNX_BACKEND_HOME: paths.electronHome,
+      SYNARA_LYNX_NODE_EXECUTABLE: process.execPath,
+      SYNARA_LYNX_SERVER_ENTRY: join(WT, "apps/server/dist/index.mjs"),
+      SYNARA_DESKTOP_AUTH_TOKEN: TOKEN,
+      SYNARA_DISABLE_THREAD_RETENTION: electron.env.SYNARA_DISABLE_THREAD_RETENTION,
+      SYNARA_SKIP_SHELL_ENVIRONMENT_SYNC: electron.env.SYNARA_SKIP_SHELL_ENVIRONMENT_SYNC,
+      VITE_DEV_SERVER_URL: electron.env.VITE_DEV_SERVER_URL,
+    });
   const spawnedAt = Date.now();
   const child = spawn(command.command, command.args, {
     cwd: command.cwd,
-    env: { ...process.env, ...command.env, SYNARA_WS_URL: wsUrl },
+    env,
     stdio: "ignore",
   });
   return { child, spawnedAt, paths };

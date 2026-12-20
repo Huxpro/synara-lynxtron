@@ -60,6 +60,7 @@ const { values: argv } = parseArgs({
     "build-labels": { type: "string", default: "a,b" },
     "order-seed": { type: "string" },
     aa: { type: "boolean", default: false },
+    "own-backend": { type: "boolean" },
     "lynx-build": { type: "string" },
   },
 });
@@ -67,6 +68,11 @@ const scenarios = argv.scenarios.split(",").filter(Boolean);
 for (const s of scenarios) if (!SCENARIOS.includes(s)) throw new Error(`unknown scenario ${s}`);
 const renderers = argv.renderers.split(",").filter(Boolean);
 const buildSources = argv["compare-build"]?.split(",").filter(Boolean);
+const ownBackend = argv["own-backend"];
+if (ownBackend && (buildSources || scenarios.join(",") !== "coldstart" || argv["compare-to"]))
+  throw new Error(
+    "--own-backend requires --scenarios coldstart without --compare-build or --compare-to",
+  );
 const buildLabels = argv["build-labels"].split(",").filter(Boolean);
 if (buildSources) {
   if (buildSources.length !== 2 || buildLabels.length !== 2 || buildLabels[0] === buildLabels[1])
@@ -257,6 +263,7 @@ function environment(probeInfo) {
     commit: git("rev-parse", "--short", "HEAD"),
     branch: git("rev-parse", "--abbrev-ref", "HEAD"),
     dirty: git("status", "--porcelain", "--untracked-files=no").length > 0,
+    ...(ownBackend ? { serverEntry: fileDigest(join(lib.WT, "apps/server/dist/index.mjs")) } : {}),
     lynxtron: lynxPkg.version,
     electron: electronPkg.version,
     lynxBundle: fileDigest(join(lib.WT, "apps/lynx/dist/desktop/main.lynx.bundle")),
@@ -543,13 +550,20 @@ function assertLoads(app, dir) {
 }
 
 let lynxBuild;
-async function launchLynx(name, wsUrl, { fresh = true, app = lynxBuild?.path } = {}) {
+async function launchLynx(name, wsUrl, { fresh = true, app = lynxBuild?.path, backendSeed } = {}) {
   const paths = { ...lib.pathsFor(name), ...(app ? { lynxApp: app } : {}) };
+  if (backendSeed && fresh) lib.prepareElectronHome({ ...paths, seedHome: backendSeed });
   if (fresh) {
     rmSync(paths.lynxUserDataDir, { recursive: true, force: true });
     lib.seedLynxState(paths);
   }
-  const instance = lib.startLynx(paths, wsUrl, undefined, true);
+  const instance = lib.startLynx(
+    paths,
+    wsUrl,
+    undefined,
+    true,
+    backendSeed ? previewPort : undefined,
+  );
   owned.add(instance.child.pid);
   const lynx = { kind: "lynx", label: name, instance, paths };
   if (app) assertLoads(lynx, app);
@@ -664,6 +678,7 @@ const park = (app) =>
 // Scenarios.
 const results = {
   harness: HARNESS,
+  ...(ownBackend ? { ownBackend: true, nodeVersion: process.version } : {}),
   runId,
   scenarios,
   renderers: buildSources ? buildLabels : renderers,
@@ -737,7 +752,27 @@ function sizeScenario(builds) {
       sample("size", kind, metric, mib, files === undefined ? undefined : { files });
 }
 
-async function coldstartOnce(app, wsUrl) {
+function fixtureMarker(seedHome) {
+  const result = spawnSync(
+    "sqlite3",
+    [
+      "-readonly",
+      join(seedHome, "dev", "state.sqlite"),
+      `SELECT text FROM projection_thread_messages WHERE thread_id='${lib.FIXTURE_THREAD}' AND role='assistant' ORDER BY created_at DESC LIMIT 1`,
+    ],
+    { encoding: "utf8" },
+  );
+  const marker = result.stdout
+    ?.trim()
+    .split("\n")
+    .at(-1)
+    ?.replace(/^\d+\.\s*/, "")
+    .trim();
+  if (result.status !== 0 || !marker) throw new Error("Cannot read cold start fixture marker");
+  return marker;
+}
+
+async function coldstartOnce(app, marker) {
   const t0 = app.instance.spawnedAt;
   const shown = await windowOf(app);
   const cap = await capture(app, "coldstart", 6000);
@@ -791,6 +826,30 @@ async function coldstartOnce(app, wsUrl) {
     if (marks.uiReady) out.internalUiReadyMs = marks.uiReady - t0;
     if (marks.mainStarted) out.mainStartedMs = marks.mainStarted - t0;
   }
+  if (ownBackend) {
+    const runtime = JSON.parse(readFileSync(app.paths.runtimeState, "utf8"));
+    const ready = Date.parse(runtime.startedAt);
+    if (
+      !(ready >= t0 && ready <= Date.now()) ||
+      runtime.pid === app.instance.child.pid ||
+      !treeOf(app.instance.child.pid).some(
+        (row) =>
+          row.pid === runtime.pid &&
+          row.ppid === app.instance.child.pid &&
+          row.command.includes(join(lib.WT, "apps/server/dist/index.mjs")),
+      )
+    )
+      throw new Error("No fresh backend belonging to this host");
+    app.backendPid = runtime.pid;
+    out.backendReadyMs = ready - t0;
+    if (!complete || !frames.length) throw new Error("Missing cold-start frames");
+    if (app.run > 0) {
+      if (app.kind === "electron" && (!out.themeApplied || out.dialogsDismissed))
+        throw new Error("Unexpected Electron profile state");
+      if (!app.driver) await attachDrivers(app);
+      if (!(await verifyTranscript(app, marker))) throw new Error("Fixture transcript missing");
+    }
+  }
   return { ...out, frames: frames.length };
 }
 
@@ -802,16 +861,22 @@ async function coldstartScenario(
     launch = (label, fresh, wsUrl) =>
       label === "electron"
         ? launchElectron("coldstart-electron", seedHome, { fresh })
-        : launchLynx("coldstart-lynx", wsUrl, { fresh }),
+        : launchLynx("coldstart-lynx", wsUrl, {
+            fresh,
+            backendSeed: ownBackend ? seedHome : undefined,
+          }),
   } = {},
 ) {
-  // Lynx has no backend of its own; a host Electron keeps one up for every launch, Electron's too.
-  // Off screen, so it never shares the measured Electron's spot or composites over it.
-  const host = await launchElectron("coldstart-host", seedHome, { onscreen: false });
-  cleanups.push(() => lib.stop(host.instance, "electron"));
-  const runtime = await lib.waitForRuntime(host.paths, host.instance.spawnedAt);
-  const wsUrl = `ws://127.0.0.1:${runtime.port}/?token=${lib.TOKEN}`;
-  await lib.sleep(4000);
+  const marker = ownBackend ? fixtureMarker(seedHome) : undefined;
+  let host;
+  let wsUrl;
+  if (!ownBackend) {
+    host = await launchElectron("coldstart-host", seedHome, { onscreen: false });
+    cleanups.push(() => lib.stop(host.instance, "electron"));
+    const runtime = await lib.waitForRuntime(host.paths, host.instance.spawnedAt);
+    wsUrl = `ws://127.0.0.1:${runtime.port}/?token=${lib.TOKEN}`;
+    await lib.sleep(4000);
+  }
   // Same seed for every subject; each profile is created once and then reused.
   for (let i = 0; i <= RUNS; i += 1) {
     await quietMachine(`coldstart ${i}`);
@@ -823,19 +888,33 @@ async function coldstartScenario(
       app.run = i;
       let out;
       try {
-        out = await coldstartOnce(app, wsUrl);
+        out = await coldstartOnce(app, marker);
       } catch (error) {
         out = { error: String(error.message ?? error) };
       }
-      await lib.stop(app.instance, kind);
+      try {
+        await app.driver?.close?.();
+      } finally {
+        await lib.stop(app.instance, kind);
+      }
+      if (ownBackend) {
+        if (out.error) throw new Error(`${label} #${i}: ${out.error}`);
+        const deadline = Date.now() + 10000;
+        while (
+          Date.now() < deadline &&
+          lib.childPids(app.backendPid).some((row) => row.pid === app.backendPid)
+        )
+          await lib.sleep(100);
+        if (lib.childPids(app.backendPid).some((row) => row.pid === app.backendPid))
+          throw new Error("Backend survived host shutdown");
+      }
       const { timeline, ...shown } = out;
       log(`coldstart ${label} #${i}${i === 0 ? " (fresh profile)" : ""}`, JSON.stringify(shown));
       (results.notes.coldstartTimelines ??= []).push({ label, run: i, timeline });
       const scenario = i === 0 ? "coldstartFresh" : "coldstart";
-      // Same definition both sides: from the moment a backend is ready and the app is running (Lynx's
-      // backend is up before it spawns; Electron's comes up after spawn) to the same complete frame.
+      // A shared backend is already listening when Lynx spawns.
       if (out.visuallyCompleteMs !== undefined && out.visuallyCompleteMs !== null) {
-        const from = kind === "electron" ? out.backendReadyMs : 0;
+        const from = ownBackend || kind === "electron" ? out.backendReadyMs : 0;
         if (from !== undefined)
           out.fromBackendReadyMs = round(out.visuallyCompleteMs - Math.max(0, from));
       }
@@ -864,7 +943,7 @@ async function coldstartScenario(
       await lib.sleep(1500);
     }
   }
-  await lib.stop(host.instance, "electron");
+  if (host) await lib.stop(host.instance, "electron");
 }
 
 async function idleSample(app, excludePid) {
@@ -934,8 +1013,7 @@ async function focusComposer(app) {
   await park(app);
 }
 
-async function verifyLongThread(app) {
-  const marker = `Row ${TURNS - 1} of the history`;
+async function verifyTranscript(app, marker) {
   if (app.kind === "electron")
     return app.driver.evaluate(`document.body.innerText.includes(${JSON.stringify(marker)})`);
   const tree = JSON.stringify(await app.driver.documentRoot());
@@ -1302,7 +1380,7 @@ async function measureSession(apps, order, { backend, i, want }) {
     for (const kind of order) {
       const app = apps[kind];
       const open = await openThread(app, LONG_THREAD);
-      const ok = await verifyLongThread(app);
+      const ok = await verifyTranscript(app, `Row ${TURNS - 1} of the history`);
       await shot(app, "open");
       await focusComposer(app);
       await settled(app, "open.thread");

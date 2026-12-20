@@ -14,6 +14,14 @@ Scenarios: `size`, `coldstart`, `idle`, `open`, `scroll`, `stream`, `typing`. `o
 
 Cold start has two Lynx-vs-Electron rows. `visuallyCompleteMs` is end to end from spawn, so Electron's figure includes starting its own backend. `fromBackendReadyMs` uses one definition for both: from max(spawn, backend ready) to the same complete frame. Lynx's backend is already up when it spawns; Electron's becomes ready during its launch. Electron overlaps renderer start with backend start, so the second row favours Electron, and the first row favours Lynx. The first launch on a fresh profile is reported but not compared: Electron's first launch shows a one-time announcement that Lynx does not have. The host Electron that serves Lynx's backend runs off screen.
 
+## Independent cold start
+
+Use `bun run perf:compare --scenarios coldstart --own-backend --runs 10` with a Lynx build that supports standalone startup. Add `--lynx-build <checkout>` to test a snapshot from another checkout. The harness checkout supplies the production server, Electron and web build. Use the repository Node version and record any difference from Electron's embedded Node.
+
+Each timed host launches its own copy of the same server entry with a separate profile cloned from the same seed. There is no background Electron serving Lynx. Round zero creates the profiles. Later rounds alternate launch order and include backend startup in the primary spawn-to-completion measure. The secondary backend timestamp comes from each child's HTTP listen marker. Work can overlap on both sides.
+
+After capture, the harness checks the fresh runtime file against the host's child process, checks the last fixture reply in each measured transcript and checks child exit before proceeding. A failed check aborts the run. The flag is restricted to cold start. Keep these samples separate from the default shared-backend mode and build comparisons.
+
 ## What it needs
 
 - macOS with Screen Recording and Accessibility granted to the process that runs it. The run stops at the start if either is missing. On an Owl machine, grant them with Owl's computer use.

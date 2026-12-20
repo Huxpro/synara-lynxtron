@@ -456,6 +456,30 @@ const verdict = (c, lower, subject = "Lynx") => {
 export function renderReport(input, inputPrevious, { renderedAt } = {}) {
   const result = normalize(input);
   const previous = normalize(inputPrevious);
+  if (previous && !!result.ownBackend !== !!previous.ownBackend)
+    throw new Error("Cannot compare shared and independent backend launches");
+  function reportMeta(key) {
+    const meta = metaFor(key);
+    if (!result.ownBackend || !meta) return meta;
+    if (key === "coldstart.backendReadyMs")
+      return {
+        ...meta,
+        title: "Own backend listening (ms)",
+        bias: "HTTP listen can precede command readiness.",
+      };
+    if (key === "coldstart.fromBackendReadyMs")
+      return {
+        ...meta,
+        how: "Each backend's HTTP listen timestamp to that app's visually complete frame.",
+        bias: "Both hosts can overlap startup with their backend.",
+      };
+    if (key === "coldstart.windowShownMs" || key === "coldstart.visuallyCompleteMs")
+      return {
+        ...meta,
+        bias: "Both launch their own server. Capture begins after the window appears.",
+      };
+    return meta;
+  }
   const PRIMARY = primaryFor(result);
   const sides = sidesOf(result);
   const [A, B] = sides.map(nameOf);
@@ -476,6 +500,11 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
       : `Commit \`${env.commit}\`${env.dirty ? " (uncommitted changes)" : ""} on \`${env.branch}\` · Electron ${env.electron} (production web build via \`vite preview\`) · Lynxtron ${env.lynxtron} (bundle \`${env.lynxBundle}\`) · ${env.cpuModel}, ${env.cpus} cores, ${env.memoryGb} GB · display ${env.displays?.map((d) => `${d.width}×${d.height}@${d.hz}Hz`).join(", ")} · ${result.runs} runs per metric.`,
     "",
   );
+  if (result.ownBackend)
+    lines.push(
+      `**Independent backends** · Each host starts the same server entry (digest ${env.serverEntry}) in its own profile. Electron uses its embedded Node and Lynxtron uses Node ${result.nodeVersion}. No warm host. Each measured round verifies server ownership, the fixture transcript and child exit.`,
+      "",
+    );
   if (result.lynxBuild)
     lines.push(
       `Lynx build: \`${result.lynxBuild.source}\`${result.lynxBuild.commit ? ` at \`${result.lynxBuild.commit}\`` : ""}, digest \`${result.lynxBuild.digest.slice(0, 16)}\`, run from the snapshot \`${result.lynxBuild.path}\`.`,
@@ -514,7 +543,7 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
     const row = summary[key];
     if (!row) continue;
     lines.push(
-      `| ${metaFor(key).title} | ${cells(row)} | ${verdict(testOf(row), metaFor(key).lower, B)} |`,
+      `| ${reportMeta(key).title} | ${cells(row)} | ${verdict(testOf(row), reportMeta(key).lower, B)} |`,
     );
   }
   lines.push(
@@ -527,7 +556,7 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
   lines.push(`| Metric | ${A} | ${B} | ${B} vs ${A} |`, "| --- | --- | --- | --- |");
   const keys = Object.keys(summary);
   for (const key of keys) {
-    const meta = metaFor(key);
+    const meta = reportMeta(key);
     if (!meta || meta.derived) continue;
     const row = summary[key];
     lines.push(`| ${meta.title} | ${cells(row)} | ${verdict(testOf(row), meta.lower, B)} |`);
@@ -536,7 +565,7 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
       .filter((k) => k.startsWith(`${key}AfterGc`) || k.startsWith(`${key}.`))
       .sort()) {
       const d = summary[derived];
-      const dm = metaFor(derived);
+      const dm = reportMeta(derived);
       lines.push(
         `| ↳ ${dm.title.replace(meta.title.replace(/ \(MB\)$/, "") + ", ", "")} | ${cells(d)} | ${verdict(testOf(d), true, B)} |`,
       );
@@ -556,7 +585,7 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
     );
     const rows = [];
     for (const key of Object.keys(summary)) {
-      const meta = metaFor(key);
+      const meta = reportMeta(key);
       if (!meta || /\.(warnings|errors|details)$/.test(key)) continue;
       for (const renderer of sides) {
         const before = summarize(previous.samples[key]?.[renderer] ?? []);
@@ -623,12 +652,19 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
     "| --- | --- | --- |",
   );
   for (const key of Object.keys(result.summary ?? {})) {
-    const meta = metaFor(key);
+    const meta = reportMeta(key);
     if (meta && !meta.derived) lines.push(`| ${meta.title} | ${meta.how} | ${meta.bias || "—"} |`);
   }
+  if (result.ownBackend) {
+    lines.push(
+      "",
+      "ScreenCaptureKit captures each inactive 1280×820 window on the same display. Each app reuses its own seeded profile after round zero.",
+    );
+    return lines.join("\n");
+  }
   lines.push(
-    `| Memory rows marked ↳ after full GC | ${metaFor("idle.memoryMbAfterGc").how} | Forcing GC is an intervention; it runs only after the plain footprint is taken, so it never changes that number. |`,
-    `| Memory rows marked ↳ by category | ${metaFor("idle.memoryMb.jsHeap").how} | Only regions of 1 MB or more are counted, so categories do not add up to the total. |`,
+    `| Memory rows marked ↳ after full GC | ${reportMeta("idle.memoryMbAfterGc").how} | Forcing GC is an intervention; it runs only after the plain footprint is taken, so it never changes that number. |`,
+    `| Memory rows marked ↳ by category | ${reportMeta("idle.memoryMb.jsHeap").how} | Only regions of 1 MB or more are counted, so categories do not add up to the total. |`,
   );
   lines.push(
     "",
