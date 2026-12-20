@@ -34,6 +34,7 @@ import {
 import { getRectByRef } from "@lynx-js/lynx-ui";
 import type { NodesRef } from "@lynx-js/types";
 import { useQuery } from "@tanstack/react-query";
+import { PROVIDER_DISPLAY_NAMES } from "@synara/contracts";
 import type {
   ChatAssistantSelectionAttachment,
   ModelSelection,
@@ -93,7 +94,14 @@ import {
   rankProviderDiscoveryItems,
 } from "@synara-web/lib/providerDiscovery";
 import { resolveRuntimeModelDescriptor } from "@synara-web/components/chat/runtimeModelCapabilities";
-import { ComposerRuntimeModeControlComposition } from "@synara-web/components/chat/ComposerRuntimeModeControlComposition";
+import {
+  accessModeModelSelectionToPersist,
+  autoWaitsForProviderHandoff,
+  persistModelSelectionBeforeRuntimeMode,
+} from "@synara-web/components/ChatView.logic";
+import { providerSupportsAutoRuntimeMode } from "@synara-web/lib/runtimeMode";
+import { findProviderStatus } from "@synara-web/lib/providerAvailability";
+import { ComposerRuntimeModeControl } from "./ComposerRuntimeModeControl.lynx";
 import {
   COMPOSER_FOOTER_MAX_TIER,
   composerFooterPlanForTier,
@@ -789,6 +797,29 @@ export function Composer({
         : undefined,
     [activeModelSelection, discoveryProvider, runtimeModelCatalog?.models],
   );
+  const activeProviderStatus = useMemo(
+    () =>
+      activeProvider
+        ? findProviderStatus(
+            providerStatuses ?? serverConfig?.providers ?? [],
+            activeProvider,
+            activeModelSelection?.instanceId,
+          )
+        : null,
+    [activeModelSelection?.instanceId, activeProvider, providerStatuses, serverConfig?.providers],
+  );
+  // Upstream's useChatRuntimeModes: only known lack of Auto support falls back, not missing discovery data.
+  useEffect(() => {
+    if (
+      runtimeMode === "auto" &&
+      activeProvider &&
+      (!providerSupportsAutoRuntimeMode(activeProvider) ||
+        activeProviderStatus?.supportsAutoRuntimeMode === false ||
+        (activeProvider === "claudeAgent" && activeRuntimeModel?.supportsAutoMode === false))
+    ) {
+      void setRuntimeMode("approval-required");
+    }
+  }, [activeProvider, activeProviderStatus, activeRuntimeModel, runtimeMode]);
   const activeTraitSelection = useMemo(
     () =>
       activeModelSelection
@@ -1922,14 +1953,53 @@ export function Composer({
         await onSetRuntimeMode(nextRuntimeMode);
         return;
       }
-      await ensureNativeApi().orchestration.dispatchCommand(
-        buildComposerRuntimeModeSetCommand({
-          commandId: createComposerDispatchId("command"),
-          createdAt: new Date().toISOString(),
-          runtimeMode: nextRuntimeMode,
-          threadId,
-        }),
-      );
+      const api = ensureNativeApi();
+      const persistRuntimeMode = (mode: RuntimeMode) =>
+        api.orchestration.dispatchCommand(
+          buildComposerRuntimeModeSetCommand({
+            commandId: createComposerDispatchId("command"),
+            createdAt: new Date().toISOString(),
+            runtimeMode: mode,
+            threadId,
+          }),
+        );
+      const serverThread = getThreadFromState(useStore.getState(), threadId as never);
+      if (!serverThread || !activeModelSelection) {
+        await persistRuntimeMode(nextRuntimeMode);
+        return;
+      }
+      // Upstream's useChatRuntimeModes: Auto is checked against the thread's provider, so it may
+      // need the composer's model persisted first, or the provider handoff that happens on Send.
+      const selectedModelSelection = activeModelSelection;
+      if (
+        nextRuntimeMode === "auto" &&
+        autoWaitsForProviderHandoff({ thread: serverThread, selectedModelSelection })
+      ) {
+        setSendError(
+          `Send a message to switch to ${
+            PROVIDER_DISPLAY_NAMES[selectedModelSelection.provider]
+          } first, then choose this access mode.`,
+        );
+        return;
+      }
+      const accessModeModelSelection =
+        nextRuntimeMode === "auto"
+          ? accessModeModelSelectionToPersist({ thread: serverThread, selectedModelSelection })
+          : undefined;
+      await persistModelSelectionBeforeRuntimeMode({
+        currentModelSelection: serverThread.modelSelection,
+        ...(accessModeModelSelection ? { nextModelSelection: accessModeModelSelection } : {}),
+        currentRuntimeMode: serverThread.runtimeMode,
+        nextRuntimeMode,
+        persistModelSelection: (nextModelSelection: ModelSelection) =>
+          api.orchestration.dispatchCommand({
+            type: "thread.meta.update",
+            commandId: createComposerDispatchId("command") as never,
+            threadId: threadId as never,
+            modelSelection: nextModelSelection,
+          }),
+        persistRuntimeMode,
+      });
     } catch (error) {
       console.error("[slice] failed to update composer runtime mode", error);
       setSendError("Unable to update permissions.");
@@ -2000,13 +2070,16 @@ export function Composer({
   );
   const runtimeControl =
     !isVoiceRecording && !isVoiceTranscribing ? (
-      <ComposerRuntimeModeControlComposition
+      <ComposerRuntimeModeControl
         hideLabel={
           footerRowWidth > 0
             ? footerRowWidth <= COMPOSER_RUNTIME_LABEL_MIN_FOOTER_WIDTH_PX
             : compactFooter
         }
         runtimeMode={runtimeMode}
+        provider={activeProvider}
+        runtimeModel={activeRuntimeModel}
+        providerStatus={activeProviderStatus}
         onRuntimeModeChange={(nextRuntimeMode) => {
           "background only";
           void setRuntimeMode(nextRuntimeMode);

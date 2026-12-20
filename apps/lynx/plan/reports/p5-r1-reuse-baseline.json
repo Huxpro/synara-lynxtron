@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T15:04:25.401Z",
+  "generatedAt": "2026-12-20T07:26:09.814Z",
   "config": "plan/reuse-audit.config.json",
   "metric": {
     "scope": "apps/web/src TS/TSX reachable from configured route/shell entries",
@@ -12,7 +12,7 @@
   "screenSet": ["threads", "thread", "settings", "projects", "kanban", "pull-requests"],
   "lynxGraph": {
     "entries": ["src/app/index.tsx"],
-    "modules": 1071,
+    "modules": 1074,
     "externalImports": [
       "@base-ui/react/autocomplete",
       "@base-ui/react/checkbox",
@@ -141,6 +141,8 @@
       "@synara-central-icons/settings-gear-1.svg?raw",
       "@synara-central-icons/settings-gear-4.svg?raw",
       "@synara-central-icons/share-os.svg?raw",
+      "@synara-central-icons/shield-access.svg?raw",
+      "@synara-central-icons/shield-code.svg?raw",
       "@synara-central-icons/sidebar-hidden-left-wide.svg?raw",
       "@synara-central-icons/sidebar-hidden-right-wide.svg?raw",
       "@synara-central-icons/sidebar-simple-left-wide.svg?raw",
@@ -651,11 +653,11 @@
         "loc": 278149
       },
       "currentReuse": {
-        "modules": 437,
-        "loc": 108075,
-        "modulePercent": 34.77,
-        "locPercent": 38.86,
-        "gatePercent": 34.77
+        "modules": 438,
+        "loc": 108142,
+        "modulePercent": 34.84,
+        "locPercent": 38.88,
+        "gatePercent": 34.84
       },
       "modules": [
         {
@@ -14856,7 +14858,7 @@
           "loc": 67,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": ["apps/web/src/i18n/index.ts"]
         },
         {
@@ -18027,11 +18029,11 @@
         "loc": 152060
       },
       "currentReuse": {
-        "modules": 364,
-        "loc": 94409,
-        "modulePercent": 59,
-        "locPercent": 62.09,
-        "gatePercent": 59
+        "modules": 365,
+        "loc": 94476,
+        "modulePercent": 59.16,
+        "locPercent": 62.13,
+        "gatePercent": 59.16
       },
       "modules": [
         {
@@ -24049,7 +24051,7 @@
           "loc": 67,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": ["apps/web/src/i18n/index.ts"]
         },
         {
@@ -25967,11 +25969,11 @@
         "loc": 317457
       },
       "currentReuse": {
-        "modules": 448,
-        "loc": 109381,
-        "modulePercent": 31.64,
-        "locPercent": 34.46,
-        "gatePercent": 31.64
+        "modules": 449,
+        "loc": 109448,
+        "modulePercent": 31.71,
+        "locPercent": 34.48,
+        "gatePercent": 31.71
       },
       "modules": [
         {
@@ -42851,7 +42853,7 @@
           "loc": 67,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": ["apps/web/src/i18n/index.ts"]
         },
         {
@@ -46177,11 +46179,11 @@
         "loc": 302448
       },
       "currentReuse": {
-        "modules": 440,
-        "loc": 108669,
-        "modulePercent": 32.19,
-        "locPercent": 35.93,
-        "gatePercent": 32.19
+        "modules": 441,
+        "loc": 108736,
+        "modulePercent": 32.26,
+        "locPercent": 35.95,
+        "gatePercent": 32.26
       },
       "modules": [
         {
@@ -62215,7 +62217,7 @@
           "loc": 67,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": ["apps/web/src/i18n/index.ts"]
         },
         {
@@ -65564,11 +65566,11 @@
         "loc": 283464
       },
       "currentReuse": {
-        "modules": 439,
-        "loc": 108964,
-        "modulePercent": 34.14,
-        "locPercent": 38.44,
-        "gatePercent": 34.14
+        "modules": 440,
+        "loc": 109031,
+        "modulePercent": 34.21,
+        "locPercent": 38.46,
+        "gatePercent": 34.21
       },
       "modules": [
         {
@@ -80277,7 +80279,7 @@
           "loc": 67,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": ["apps/web/src/i18n/index.ts"]
         },
         {
@@ -83571,11 +83573,11 @@
         "loc": 283465
       },
       "currentReuse": {
-        "modules": 439,
-        "loc": 108964,
-        "modulePercent": 34.14,
-        "locPercent": 38.44,
-        "gatePercent": 34.14
+        "modules": 440,
+        "loc": 109031,
+        "modulePercent": 34.21,
+        "locPercent": 38.46,
+        "gatePercent": 34.21
       },
       "modules": [
         {
@@ -98284,7 +98286,7 @@
           "loc": 67,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": ["apps/web/src/i18n/index.ts"]
         },
         {
@@ -101582,11 +101584,11 @@
         "loc": 293701
       },
       "currentReuse": {
-        "modules": 449,
-        "loc": 109834,
-        "modulePercent": 33.66,
-        "locPercent": 37.4,
-        "gatePercent": 33.66
+        "modules": 450,
+        "loc": 109901,
+        "modulePercent": 33.73,
+        "locPercent": 37.42,
+        "gatePercent": 33.73
       },
       "modules": [
         {
@@ -117100,7 +117102,7 @@
           "loc": 67,
           "classification": "SHARED",
           "reason": "ordinary feature composition/logic; adapter differences belong below this module",
-          "currentReuse": "UNMAPPED",
+          "currentReuse": "SHARED",
           "dependencies": ["apps/web/src/i18n/index.ts"]
         },
         {

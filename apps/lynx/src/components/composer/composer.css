@@ -2046,3 +2046,53 @@
   width: 20px;
   height: 20px;
 }
+
+/* Upstream's `runtime-mode-menu`: w-[26rem], rows with an icon column, label and description. */
+.ComposerRuntimePopupLynx--described.LxMenuPopup {
+  width: 416px;
+  min-width: 416px;
+  padding: 4px;
+}
+
+.ComposerRuntimePopupLynx--described .LxMenuItem {
+  min-height: 0;
+  padding: 6px 8px;
+  margin-bottom: 4px;
+}
+
+.ComposerRuntimeModeOptionLynx {
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.ComposerRuntimeModeOptionLynx .ComposerRuntimeOptionIconLynx {
+  margin-top: 2px;
+}
+
+.ComposerRuntimeModeOptionBodyLynx {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ComposerRuntimeModeOptionLabelLynx {
+  color: var(--foreground);
+  font-size: var(--app-font-size-ui, 13px);
+  line-height: var(--app-line-height-ui-19p5, 19.5px);
+}
+
+.ComposerRuntimeModeOptionDescriptionLynx {
+  color: var(--muted-foreground);
+  font-size: var(--app-font-size-ui, 13px);
+  line-height: var(--app-line-height-ui-17p875, 17.875px);
+}
+
+.ComposerRuntimeModeOptionLynx--full-access .ComposerRuntimeModeOptionLabelLynx,
+.ComposerRuntimeModeOptionLynx--full-access .ComposerRuntimeModeOptionDescriptionLynx {
+  color: var(--runtime-full-access-accent);
+}
