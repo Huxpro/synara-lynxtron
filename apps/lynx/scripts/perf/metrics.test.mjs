@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { compare, firstChange, holm, pacing, summarize, visuallyComplete } from "./metrics.mjs";
+import {
+  balancedOrders,
+  compare,
+  firstChange,
+  holm,
+  pacing,
+  prng,
+  summarize,
+  visuallyComplete,
+} from "./metrics.mjs";
 
 const frame = (t, value, size = 64 * 40) => ({
   t,
@@ -58,4 +67,15 @@ test("paired comparison cannot reach p < 0.05 with five pairs", () => {
 
 test("Holm adjusts the smallest p by the family size", () => {
   assert.deepEqual(holm([0.01, 0.04, 0.03]), [0.03, 0.06, 0.06]);
+});
+
+test("block orders are balanced, shuffled and reproducible from the seed", () => {
+  const orders = balancedOrders(10, ["a", "b"], prng(7));
+  assert.equal(orders.filter(([first]) => first === "a").length, 5);
+  assert.deepEqual(orders, balancedOrders(10, ["a", "b"], prng(7)));
+  assert.notDeepEqual(
+    orders.map((o) => o.join("")),
+    ["ab", "ab", "ab", "ab", "ab", "ba", "ba", "ba", "ba", "ba"],
+  );
+  assert.equal(balancedOrders(11, ["a", "b"], prng(7)).length, 11);
 });

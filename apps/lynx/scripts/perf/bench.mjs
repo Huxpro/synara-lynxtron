@@ -2,6 +2,8 @@
 //
 //   bun run perf:compare [--scenarios coldstart,scroll] [--renderers lynx] [--runs 5] [--label x]
 //                        [--compare-to <earlier result.json>] [--out <dir>]
+//   bun run perf:compare --compare-build <lynx build A>,<lynx build B> [--build-labels base,change]
+//                        [--order-seed n]   (Lynx build against Lynx build; see README.md)
 //
 // Frames come from ScreenCaptureKit (what WindowServer composited for each window), input is
 // OS-level (pid-targeted wheel, click and key events), memory is `footprint`, CPU is `ps` time.
@@ -14,21 +16,24 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
 import { cpus, loadavg, totalmem } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import * as lib from "./lib.mjs";
 import {
+  balancedOrders,
   changedShare,
   firstChange,
   pacing,
+  prng,
   round,
   summarize,
   visuallyComplete,
@@ -51,11 +56,25 @@ const { values: argv } = parseArgs({
     "keep-state": { type: "boolean", default: false },
     "lock-timeout": { type: "string", default: "1800" },
     "max-busy": { type: "string", default: "60" },
+    "compare-build": { type: "string" },
+    "build-labels": { type: "string", default: "a,b" },
+    "order-seed": { type: "string" },
+    aa: { type: "boolean", default: false },
+    "lynx-build": { type: "string" },
   },
 });
 const scenarios = argv.scenarios.split(",").filter(Boolean);
 for (const s of scenarios) if (!SCENARIOS.includes(s)) throw new Error(`unknown scenario ${s}`);
 const renderers = argv.renderers.split(",").filter(Boolean);
+const buildSources = argv["compare-build"]?.split(",").filter(Boolean);
+const buildLabels = argv["build-labels"].split(",").filter(Boolean);
+if (buildSources) {
+  if (buildSources.length !== 2 || buildLabels.length !== 2 || buildLabels[0] === buildLabels[1])
+    throw new Error("--compare-build takes two build dirs and --build-labels two distinct labels");
+  if (buildLabels.some((l) => ["electron", "lynx", "both"].includes(l) || !/^[\w.-]+$/.test(l)))
+    throw new Error(`--build-labels must be plain names other than electron/lynx: ${buildLabels}`);
+}
+const ORDER_SEED = Number(argv["order-seed"] ?? Math.floor(Math.random() * 2 ** 31));
 const RUNS = Number(argv.runs);
 const TURNS = Number(argv.turns);
 const runId = new Date().toISOString().replace(/[:.]/g, "-") + (argv.label ? `-${argv.label}` : "");
@@ -164,6 +183,60 @@ function fileDigest(path) {
   return existsSync(path)
     ? createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 12)
     : null;
+}
+
+/** sha256 over every file's relative path and bytes, in sorted order: the identity of a build. */
+function treeDigest(dir) {
+  const hash = createHash("sha256");
+  const files = [];
+  const walk = (d) => {
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, entry.name);
+      if (entry.isDirectory()) walk(p);
+      else files.push(p);
+    }
+  };
+  walk(dir);
+  for (const p of files.map((f) => relative(dir, f)).sort()) {
+    hash.update(`${p}\0`);
+    hash.update(readFileSync(join(dir, p)));
+    hash.update("\0");
+  }
+  return { digest: hash.digest("hex"), files: files.length };
+}
+
+/**
+ * Copies a Lynx build (`apps/lynx/dist/desktop`, or a checkout holding one) into its own directory,
+ * named by label and digest, so a rebuild of the source during the run cannot change what is measured.
+ */
+function snapshotBuild(source, label) {
+  const abs = resolve(source);
+  const dir = existsSync(join(abs, "main.lynx.bundle")) ? abs : join(abs, "apps/lynx/dist/desktop");
+  if (!existsSync(join(dir, "main.lynx.bundle")))
+    throw new Error(`no Lynx build (main.lynx.bundle) in ${source}`);
+  const { digest, files } = treeDigest(dir);
+  const target = join(lib.PERF, "builds", `${label}-${digest.slice(0, 12)}`);
+  if (!existsSync(target)) {
+    const partial = `${target}.partial-${process.pid}`;
+    rmSync(partial, { recursive: true, force: true });
+    cpSync(dir, partial, { recursive: true, verbatimSymlinks: true });
+    renameSync(partial, target);
+  }
+  if (treeDigest(target).digest !== digest)
+    throw new Error(`snapshot ${target} does not match ${dir}; delete it and rerun`);
+  const git = (...a) =>
+    spawnSync("git", ["-C", dir, ...a], { encoding: "utf8" }).stdout?.trim() || null;
+  return {
+    label,
+    source: dir,
+    path: target,
+    digest,
+    files,
+    mainBundle: fileDigest(join(dir, "main.lynx.bundle")),
+    commit: git("rev-parse", "--short=9", "HEAD"),
+    branch: git("rev-parse", "--abbrev-ref", "HEAD"),
+    sourceDirty: git("status", "--porcelain", "--untracked-files=no")?.length > 0,
+  };
 }
 
 function dirSize(path) {
@@ -312,23 +385,23 @@ async function recordMemory(scenario, metric, app, exclude) {
   const rows = () => treeOf(app.instance.child.pid, exclude);
   const record = (name, reading) => {
     if (reading.totalMb === null) {
-      sample(scenario, app.kind, name, null);
-      sample(scenario, app.kind, "warnings", 1, `${name}: no footprint for ${reading.missing}`);
+      sample(scenario, app.label, name, null);
+      sample(scenario, app.label, "warnings", 1, `${name}: no footprint for ${reading.missing}`);
       return;
     }
-    sample(scenario, app.kind, name, reading.totalMb, {
+    sample(scenario, app.label, name, reading.totalMb, {
       byKind: reading.byKind,
       spreadMb: reading.spreadMb,
     });
     for (const [group, mb] of Object.entries(reading.byCategory))
-      sample(scenario, app.kind, `${name}.${group}`, mb);
+      sample(scenario, app.label, `${name}.${group}`, mb);
   };
   record(metric, await steadyMemory(rows));
   try {
     await collectGarbage(app);
     record(`${metric}AfterGc`, await steadyMemory(rows));
   } catch (error) {
-    sample(scenario, app.kind, "warnings", 1, `GC before ${metric} failed: ${error.message}`);
+    sample(scenario, app.label, "warnings", 1, `GC before ${metric} failed: ${error.message}`);
   }
 }
 
@@ -457,18 +530,31 @@ async function launchElectron(name, seedHome, { fresh = true, onscreen = true } 
   const cdpPort = await freePort();
   const instance = lib.startElectron(paths, cdpPort, undefined, onscreen, previewPort);
   owned.add(instance.child.pid);
-  return { kind: "electron", instance, paths, cdpPort };
+  return { kind: "electron", label: "electron", instance, paths, cdpPort };
 }
 
-async function launchLynx(name, wsUrl, { fresh = true } = {}) {
-  const paths = lib.pathsFor(name);
+/** The Lynx process must be running the snapshot it was given, not some other build dir. */
+function assertLoads(app, dir) {
+  const args = spawnSync("ps", ["-o", "args=", "-p", String(app.instance.child.pid)], {
+    encoding: "utf8",
+  }).stdout;
+  if (!args.includes(dir))
+    throw new Error(`Lynx ${app.label} is not running ${dir}: ${args.trim()}`);
+}
+
+let lynxBuild;
+async function launchLynx(name, wsUrl, { fresh = true, app = lynxBuild?.path } = {}) {
+  const paths = { ...lib.pathsFor(name), ...(app ? { lynxApp: app } : {}) };
   if (fresh) {
     rmSync(paths.lynxUserDataDir, { recursive: true, force: true });
     lib.seedLynxState(paths);
   }
   const instance = lib.startLynx(paths, wsUrl, undefined, true);
   owned.add(instance.child.pid);
-  return { kind: "lynx", instance, paths };
+  const lynx = { kind: "lynx", label: name, instance, paths };
+  if (app) assertLoads(lynx, app);
+  lynx.label = "lynx";
+  return lynx;
 }
 
 async function windowOf(app, timeoutMs = 30000) {
@@ -580,7 +666,8 @@ const results = {
   harness: HARNESS,
   runId,
   scenarios,
-  renderers,
+  renderers: buildSources ? buildLabels : renderers,
+  ...(buildSources ? { sides: buildLabels } : {}),
   runs: RUNS,
   samples: {},
   sampleRuns: {},
@@ -602,10 +689,9 @@ const sample = (scenario, renderer, metric, value, extra) => {
   }
 };
 
-function sizeScenario() {
+function sizeScenario(builds) {
   const electronApp = lib.ELECTRON_EXE.replace(/\/Contents\/MacOS\/.*$/, "");
   const lynxApp = lib.basePaths.ownedLynxtronApp;
-  const lynxDist = join(lib.WT, "apps/lynx/dist/desktop");
   // Bytes of the files a build ships, skipping source maps and the precompressed copies vite emits.
   const bytes = (dir, keep = () => true) => {
     let total = 0;
@@ -623,24 +709,29 @@ function sizeScenario() {
     if (existsSync(dir)) walk(dir);
     return { mib: total / 2 ** 20, files };
   };
-  const lynxRenderer = (p) =>
-    p.endsWith(".lynx.bundle") ||
-    p.startsWith(join(lynxDist, "lazy-bundle")) ||
-    p.startsWith(join(lynxDist, "static"));
-  const rows = {
-    electron: {
-      runtimeAppMb: { mib: dirSize(electronApp) / 2 ** 20 },
-      rendererAssetsMb: bytes(join(lib.WT, "apps/web/dist")),
-      rendererCodeMb: bytes(join(lib.WT, "apps/web/dist"), (p) => /\.(m?js|css)$/.test(p)),
-      mainProcessCodeMb: bytes(join(lib.WT, "apps/desktop/dist-electron")),
-    },
-    lynx: {
+  const lynxRows = (lynxDist) => {
+    const lynxRenderer = (p) =>
+      p.endsWith(".lynx.bundle") ||
+      p.startsWith(join(lynxDist, "lazy-bundle")) ||
+      p.startsWith(join(lynxDist, "static"));
+    return {
       runtimeAppMb: { mib: dirSize(lynxApp) / 2 ** 20 },
       rendererAssetsMb: bytes(lynxDist, lynxRenderer),
       rendererCodeMb: bytes(lynxDist, (p) => p.endsWith(".bundle")),
       mainProcessCodeMb: bytes(lynxDist, (p) => !lynxRenderer(p)),
-    },
+    };
   };
+  const rows = builds
+    ? Object.fromEntries(Object.values(builds).map((b) => [b.label, lynxRows(b.path)]))
+    : {
+        electron: {
+          runtimeAppMb: { mib: dirSize(electronApp) / 2 ** 20 },
+          rendererAssetsMb: bytes(join(lib.WT, "apps/web/dist")),
+          rendererCodeMb: bytes(join(lib.WT, "apps/web/dist"), (p) => /\.(m?js|css)$/.test(p)),
+          mainProcessCodeMb: bytes(join(lib.WT, "apps/desktop/dist-electron")),
+        },
+        lynx: lynxRows(lynxBuild?.path ?? join(lib.WT, "apps/lynx/dist/desktop")),
+      };
   for (const [kind, metrics] of Object.entries(rows))
     for (const [metric, { mib, files }] of Object.entries(metrics))
       sample("size", kind, metric, mib, files === undefined ? undefined : { files });
@@ -658,7 +749,7 @@ async function coldstartOnce(app, wsUrl) {
   const complete = visuallyComplete(frames);
   await probe.call("snapshot", {
     windowId: app.window.id,
-    path: join(OUT, `coldstart-${app.kind}-${app.run}.png`),
+    path: join(OUT, `coldstart-${app.label ?? app.kind}-${app.run}.png`),
     scale: 0.5,
   });
   const final = frames.at(-1);
@@ -703,7 +794,17 @@ async function coldstartOnce(app, wsUrl) {
   return { ...out, frames: frames.length };
 }
 
-async function coldstartScenario(seedHome) {
+async function coldstartScenario(
+  seedHome,
+  {
+    labels = renderers,
+    orderFor = (i) => (i % 2 ? [...labels].reverse() : labels),
+    launch = (label, fresh, wsUrl) =>
+      label === "electron"
+        ? launchElectron("coldstart-electron", seedHome, { fresh })
+        : launchLynx("coldstart-lynx", wsUrl, { fresh }),
+  } = {},
+) {
   // Lynx has no backend of its own; a host Electron keeps one up for every launch, Electron's too.
   // Off screen, so it never shares the measured Electron's spot or composites over it.
   const host = await launchElectron("coldstart-host", seedHome, { onscreen: false });
@@ -711,16 +812,14 @@ async function coldstartScenario(seedHome) {
   const runtime = await lib.waitForRuntime(host.paths, host.instance.spawnedAt);
   const wsUrl = `ws://127.0.0.1:${runtime.port}/?token=${lib.TOKEN}`;
   await lib.sleep(4000);
-  // Same seed for both; the Electron profile is created once and then reused, like Lynx's.
-  const order = (i) => (i % 2 ? [...renderers].reverse() : renderers);
+  // Same seed for every subject; each profile is created once and then reused.
   for (let i = 0; i <= RUNS; i += 1) {
     await quietMachine(`coldstart ${i}`);
     currentRun = i;
-    for (const kind of order(i)) {
-      const app =
-        kind === "electron"
-          ? await launchElectron("coldstart-electron", seedHome, { fresh: i === 0 })
-          : await launchLynx("coldstart-lynx", wsUrl, { fresh: i === 0 });
+    for (const label of orderFor(i)) {
+      const app = await launch(label, i === 0, wsUrl);
+      app.label = label;
+      const kind = app.kind;
       app.run = i;
       let out;
       try {
@@ -730,8 +829,8 @@ async function coldstartScenario(seedHome) {
       }
       await lib.stop(app.instance, kind);
       const { timeline, ...shown } = out;
-      log(`coldstart ${kind} #${i}${i === 0 ? " (fresh profile)" : ""}`, JSON.stringify(shown));
-      (results.notes.coldstartTimelines ??= []).push({ kind, run: i, timeline });
+      log(`coldstart ${label} #${i}${i === 0 ? " (fresh profile)" : ""}`, JSON.stringify(shown));
+      (results.notes.coldstartTimelines ??= []).push({ label, run: i, timeline });
       const scenario = i === 0 ? "coldstartFresh" : "coldstart";
       // Same definition both sides: from the moment a backend is ready and the app is running (Lynx's
       // backend is up before it spawns; Electron's comes up after spawn) to the same complete frame.
@@ -741,7 +840,7 @@ async function coldstartScenario(seedHome) {
           out.fromBackendReadyMs = round(out.visuallyCompleteMs - Math.max(0, from));
       }
       for (const metric of ["windowShownMs", "visuallyCompleteMs", "fromBackendReadyMs"]) {
-        if (out[metric] !== undefined) sample(scenario, kind, metric, out[metric]);
+        if (out[metric] !== undefined) sample(scenario, label, metric, out[metric]);
       }
       for (const metric of [
         "internalFirstContentfulPaintMs",
@@ -749,13 +848,19 @@ async function coldstartScenario(seedHome) {
         "internalUiReadyMs",
         "mainStartedMs",
       ]) {
-        if (out[metric] !== undefined) sample(scenario, kind, metric, out[metric]);
+        if (out[metric] !== undefined) sample(scenario, label, metric, out[metric]);
       }
-      if (out.error) sample(scenario, kind, "errors", 1, out);
+      if (out.error) sample(scenario, label, "errors", 1, out);
       if (i > 0 && out.themeApplied === false)
-        sample(scenario, kind, "warnings", 1, `run ${i}: Electron was not in the comparison theme`);
+        sample(
+          scenario,
+          label,
+          "warnings",
+          1,
+          `run ${i}: Electron was not in the comparison theme`,
+        );
       if (i > 0 && out.dialogsDismissed)
-        sample(scenario, kind, "warnings", 1, `a dialog was on screen in run ${i}`);
+        sample(scenario, label, "warnings", 1, `a dialog was on screen in run ${i}`);
       await lib.sleep(1500);
     }
   }
@@ -914,7 +1019,7 @@ async function scrollRun(app) {
               windowId: app.window.id,
               path: join(
                 OUT,
-                `scroll-tail-${app.kind}-${app.run ?? 0}-${direction}-${after}ms.png`,
+                `scroll-tail-${app.label}-${app.run ?? 0}-${direction}-${after}ms.png`,
               ),
               scale: 1,
             })
@@ -928,7 +1033,7 @@ async function scrollRun(app) {
   await probe
     .call("snapshot", {
       windowId: app.window.id,
-      path: join(OUT, `scroll-end-${app.kind}-${app.run ?? 0}.png`),
+      path: join(OUT, `scroll-end-${app.label}-${app.run ?? 0}.png`),
       scale: 0.5,
     })
     .catch(() => {});
@@ -1009,7 +1114,7 @@ async function streamRun(app, backend, threadId) {
   if (!(await settle(app, { quietMs: 1000 })))
     sample(
       "stream",
-      app.kind,
+      app.label,
       "warnings",
       1,
       `run ${app.run}: window never settled before the stream`,
@@ -1039,7 +1144,7 @@ async function streamRun(app, backend, threadId) {
       await probe
         .call("snapshot", {
           windowId: app.window.id,
-          path: join(OUT, `stream-${app.kind}-${app.run ?? 0}-${second}s.png`),
+          path: join(OUT, `stream-${app.label}-${app.run ?? 0}-${second}s.png`),
           scale: 0.5,
         })
         .catch(() => {});
@@ -1073,7 +1178,7 @@ async function streamRun(app, backend, threadId) {
   const updates = changed.filter((f) => f.t <= done).map((f) => f.t);
   if (process.env.PERF_STREAM_SHOTS)
     writeFileSync(
-      join(OUT, `stream-${app.kind}-${app.run ?? 0}-debug.json`),
+      join(OUT, `stream-${app.label}-${app.run ?? 0}-debug.json`),
       JSON.stringify({
         transcript,
         composer,
@@ -1164,6 +1269,167 @@ async function composerHas(app, text) {
   return false;
 }
 
+/**
+ * Every session scenario for the apps of one run, in `order` (labels). Samples go under each app's
+ * label: the renderer kind in a Lynx-vs-Electron run, the build label in --compare-build.
+ */
+async function measureSession(apps, order, { backend, i, want }) {
+  const exclude = (label) => (apps[label].excludePid ? [apps[label].excludePid] : []);
+  const shot = (app, name) =>
+    probe
+      .call("snapshot", {
+        windowId: app.window.id,
+        path: join(OUT, `${name}-${app.label}-${i}.png`),
+        scale: 0.5,
+      })
+      .catch(() => {});
+  const settled = async (app, what) => {
+    if (!(await settle(app, { quietMs: 1000 })))
+      sample(what.split(".")[0], app.label, "warnings", 1, `run ${i}: ${what} never settled`);
+  };
+  if (want("idle")) {
+    await lib.sleep(10000);
+    // Both idle at once: neither is doing anything, so they cannot disturb each other's reading.
+    const idle = await Promise.all(
+      order.map((label) => idleSample(apps[label], ...exclude(label))),
+    );
+    for (const [index, label] of order.entries())
+      sample("idle", label, "cpuPct", idle[index].cpuPct);
+    for (const label of order) await recordMemory("idle", "memoryMb", apps[label], exclude(label));
+  }
+
+  if (want("open") || want("scroll")) {
+    for (const kind of order) {
+      const app = apps[kind];
+      const open = await openThread(app, LONG_THREAD);
+      const ok = await verifyLongThread(app);
+      await shot(app, "open");
+      await focusComposer(app);
+      await settled(app, "open.thread");
+      log(`open ${kind}`, JSON.stringify(open), ok ? "" : "(long thread NOT shown)");
+      if (!ok) throw new Error(`${kind} did not show the long thread`);
+      if (want("open")) {
+        sample("open", kind, "firstResponseMs", open.firstResponseMs);
+        sample("open", kind, "visuallyCompleteMs", open.visuallyCompleteMs);
+        sample("open", kind, "transcriptCompleteMs", open.transcriptCompleteMs);
+        sample("open", kind, "transcriptFirstResponseMs", open.transcriptFirstResponseMs);
+        // Same delay after each app's own open, whichever went first.
+        await lib.sleep(8000);
+        await recordMemory("open", "memoryMb", app, exclude(kind));
+      }
+    }
+  }
+  if (want("scroll")) {
+    for (const kind of order) {
+      const app = apps[kind];
+      const s = await scrollRun(app);
+      log(`scroll ${kind}`, JSON.stringify({ ...s, captureDelayMs: s.captureDelayMs.median }));
+      sample("scroll", kind, "details", 1, { ...s, captureDelayMs: undefined });
+      // Moved up away from the start, then down away from the top again. Not landing exactly where
+      // it started is reported (returnMismatchPct), not treated as a failed run.
+      const valid =
+        s.swipesThatMoved >= s.swipes * 0.9 &&
+        s.swipesNotIsolated <= s.swipes * 0.1 &&
+        s.direction.awayFromStart > 0.05 &&
+        s.direction.awayFromTop > 0.05;
+      sample("scroll", kind, "returnMismatchPct", s.direction.backAtStart * 100);
+      if (!valid)
+        sample("scroll", kind, "warnings", 1, {
+          run: i,
+          moved: `${s.swipesThatMoved}/${s.swipes}`,
+          notIsolated: s.swipesNotIsolated,
+          direction: s.direction,
+        });
+      for (const metric of [
+        "presentedShare",
+        "missedPer1000",
+        "p95Ms",
+        "p99Ms",
+        "maxMs",
+        "over50Ms",
+        "tailMs",
+      ])
+        sample("scroll", kind, metric, valid ? s[metric] : null);
+      const latencyValid = s.latencySwipesShown >= s.latencySwipes * 0.75;
+      sample("scroll", kind, "inputToFirstFrameMs", latencyValid ? s.inputToFirstFrameMs : null);
+      if (!latencyValid)
+        sample(
+          "scroll",
+          kind,
+          "warnings",
+          1,
+          `run ${i}: only ${s.latencySwipesShown}/${s.latencySwipes} isolated swipes showed a change`,
+        );
+      if (s.captureDelayMs.n && (s.captureDelayMs.min < -1 || s.captureDelayMs.max > 100))
+        sample(
+          "scroll",
+          kind,
+          "warnings",
+          1,
+          `run ${i}: frame arrival minus display time ${round(s.captureDelayMs.min)}…${round(s.captureDelayMs.max)} ms`,
+        );
+      await lib.sleep(6000);
+      await recordMemory("scroll", "memoryAfterMb", app, exclude(kind));
+    }
+  }
+  if (want("stream") || want("typing")) {
+    await backend.request("server.updateSettings", {
+      providers: {
+        codex: {
+          binaryPath: fileURLToPath(
+            new URL(`file://${lib.WT}/apps/lynx/scripts/transcript-card-provider.mjs`),
+          ),
+        },
+      },
+    });
+    for (const kind of order) {
+      const threadId = `perf-stream-${kind}-${i}-${Date.now()}`;
+      await createThread(backend, threadId, `Perf stream ${kind}`);
+      await dispatchTurns(backend, threadId, ["CHAT-88 SEED stream target"]);
+      await lib.sleep(1000);
+      const app = apps[kind];
+      if (want("stream")) {
+        const s = await streamRun(app, backend, threadId);
+        log(`stream ${kind}`, JSON.stringify(s));
+        const { transcriptTrailTruncated, ...metrics } = s;
+        if (transcriptTrailTruncated) {
+          metrics.transcriptTrailMs = null;
+          sample(
+            "stream",
+            kind,
+            "warnings",
+            1,
+            `run ${i}: transcript still changing 3 s after completion`,
+          );
+        }
+        for (const [metric, value] of Object.entries(metrics))
+          sample("stream", kind, metric, value);
+      } else {
+        await openThread(app, threadId, 2000);
+        await focusComposer(app);
+      }
+      if (want("typing")) {
+        const t = await typingRun(app);
+        const s = summarize(t.keyToFrameMs);
+        log(`typing ${kind}`, JSON.stringify({ ...t, keyToFrameMs: s.median }));
+        // A run whose text did not land in the composer, or where keys went unseen, is not timed.
+        const valid = t.typed && t.keysTimedOut <= t.keys * 0.1;
+        sample("typing", kind, "keyToFrameP50Ms", valid ? s.median : null);
+        sample("typing", kind, "keyToFrameMaxMs", valid ? s.max : null);
+        sample("typing", kind, "keysTimedOut", t.keysTimedOut);
+        if (!valid)
+          sample(
+            "typing",
+            kind,
+            "warnings",
+            1,
+            `run ${i}: ${t.typed ? "" : "text not in the composer; "}${t.keysTimedOut}/${t.keys} keys not shown within 150 ms`,
+          );
+      }
+    }
+  }
+}
+
 async function sessionScenarios(seedHome) {
   const want = (s) => scenarios.includes(s);
   for (let i = 0; i < RUNS; i += 1) {
@@ -1179,21 +1445,11 @@ async function sessionScenarios(seedHome) {
     const lynx = await launchLynx("session-lynx", wsUrl);
     cleanups.push(() => lib.stop(lynx.instance, "lynx"));
     const apps = { electron, lynx };
-    for (const app of Object.values(apps)) app.run = i;
-    const exclude = (kind) => (kind === "electron" ? [runtime.pid] : []);
+    for (const app of Object.values(apps)) {
+      app.run = i;
+      app.label = app.kind;
+    }
     const backend = await lib.workflow.openBackend({ backend: { port: runtime.port } });
-    const shot = (app, name) =>
-      probe
-        .call("snapshot", {
-          windowId: app.window.id,
-          path: join(OUT, `${name}-${app.kind}-${i}.png`),
-          scale: 0.5,
-        })
-        .catch(() => {});
-    const settled = async (app, what) => {
-      if (!(await settle(app, { quietMs: 1000 })))
-        sample(what.split(".")[0], app.kind, "warnings", 1, `run ${i}: ${what} never settled`);
-    };
     try {
       for (const app of Object.values(apps)) {
         await windowOf(app);
@@ -1213,153 +1469,7 @@ async function sessionScenarios(seedHome) {
       await Promise.all(Object.values(apps).map((app) => park(app)));
       await Promise.all(Object.values(apps).map((app) => settle(app, { quietMs: 2000 })));
       await quietMachine(`session ${i + 1}`);
-
-      if (want("idle")) {
-        await lib.sleep(10000);
-        // Both idle at once: neither is doing anything, so they cannot disturb each other's reading.
-        const idle = await Promise.all(
-          order.map((kind) => idleSample(apps[kind], ...exclude(kind))),
-        );
-        for (const [index, kind] of order.entries())
-          sample("idle", kind, "cpuPct", idle[index].cpuPct);
-        for (const kind of order) await recordMemory("idle", "memoryMb", apps[kind], exclude(kind));
-      }
-
-      if (want("open") || want("scroll")) {
-        for (const kind of order) {
-          const app = apps[kind];
-          const open = await openThread(app, LONG_THREAD);
-          const ok = await verifyLongThread(app);
-          await shot(app, "open");
-          await focusComposer(app);
-          await settled(app, "open.thread");
-          log(`open ${kind}`, JSON.stringify(open), ok ? "" : "(long thread NOT shown)");
-          if (!ok) throw new Error(`${kind} did not show the long thread`);
-          if (want("open")) {
-            sample("open", kind, "firstResponseMs", open.firstResponseMs);
-            sample("open", kind, "visuallyCompleteMs", open.visuallyCompleteMs);
-            sample("open", kind, "transcriptCompleteMs", open.transcriptCompleteMs);
-            sample("open", kind, "transcriptFirstResponseMs", open.transcriptFirstResponseMs);
-            // Same delay after each app's own open, whichever went first.
-            await lib.sleep(8000);
-            await recordMemory("open", "memoryMb", app, exclude(kind));
-          }
-        }
-      }
-      if (want("scroll")) {
-        for (const kind of order) {
-          const app = apps[kind];
-          const s = await scrollRun(app);
-          log(`scroll ${kind}`, JSON.stringify({ ...s, captureDelayMs: s.captureDelayMs.median }));
-          sample("scroll", kind, "details", 1, { ...s, captureDelayMs: undefined });
-          // Moved up away from the start, then down away from the top again. Not landing exactly where
-          // it started is reported (returnMismatchPct), not treated as a failed run.
-          const valid =
-            s.swipesThatMoved >= s.swipes * 0.9 &&
-            s.swipesNotIsolated <= s.swipes * 0.1 &&
-            s.direction.awayFromStart > 0.05 &&
-            s.direction.awayFromTop > 0.05;
-          sample("scroll", kind, "returnMismatchPct", s.direction.backAtStart * 100);
-          if (!valid)
-            sample("scroll", kind, "warnings", 1, {
-              run: i,
-              moved: `${s.swipesThatMoved}/${s.swipes}`,
-              notIsolated: s.swipesNotIsolated,
-              direction: s.direction,
-            });
-          for (const metric of [
-            "presentedShare",
-            "missedPer1000",
-            "p95Ms",
-            "p99Ms",
-            "maxMs",
-            "over50Ms",
-            "tailMs",
-          ])
-            sample("scroll", kind, metric, valid ? s[metric] : null);
-          const latencyValid = s.latencySwipesShown >= s.latencySwipes * 0.75;
-          sample(
-            "scroll",
-            kind,
-            "inputToFirstFrameMs",
-            latencyValid ? s.inputToFirstFrameMs : null,
-          );
-          if (!latencyValid)
-            sample(
-              "scroll",
-              kind,
-              "warnings",
-              1,
-              `run ${i}: only ${s.latencySwipesShown}/${s.latencySwipes} isolated swipes showed a change`,
-            );
-          if (s.captureDelayMs.n && (s.captureDelayMs.min < -1 || s.captureDelayMs.max > 100))
-            sample(
-              "scroll",
-              kind,
-              "warnings",
-              1,
-              `run ${i}: frame arrival minus display time ${round(s.captureDelayMs.min)}…${round(s.captureDelayMs.max)} ms`,
-            );
-          await lib.sleep(6000);
-          await recordMemory("scroll", "memoryAfterMb", app, exclude(kind));
-        }
-      }
-      if (want("stream") || want("typing")) {
-        await backend.request("server.updateSettings", {
-          providers: {
-            codex: {
-              binaryPath: fileURLToPath(
-                new URL(`file://${lib.WT}/apps/lynx/scripts/transcript-card-provider.mjs`),
-              ),
-            },
-          },
-        });
-        for (const kind of order) {
-          const threadId = `perf-stream-${kind}-${i}-${Date.now()}`;
-          await createThread(backend, threadId, `Perf stream ${kind}`);
-          await dispatchTurns(backend, threadId, ["CHAT-88 SEED stream target"]);
-          await lib.sleep(1000);
-          const app = apps[kind];
-          if (want("stream")) {
-            const s = await streamRun(app, backend, threadId);
-            log(`stream ${kind}`, JSON.stringify(s));
-            const { transcriptTrailTruncated, ...metrics } = s;
-            if (transcriptTrailTruncated) {
-              metrics.transcriptTrailMs = null;
-              sample(
-                "stream",
-                kind,
-                "warnings",
-                1,
-                `run ${i}: transcript still changing 3 s after completion`,
-              );
-            }
-            for (const [metric, value] of Object.entries(metrics))
-              sample("stream", kind, metric, value);
-          } else {
-            await openThread(app, threadId, 2000);
-            await focusComposer(app);
-          }
-          if (want("typing")) {
-            const t = await typingRun(app);
-            const s = summarize(t.keyToFrameMs);
-            log(`typing ${kind}`, JSON.stringify({ ...t, keyToFrameMs: s.median }));
-            // A run whose text did not land in the composer, or where keys went unseen, is not timed.
-            const valid = t.typed && t.keysTimedOut <= t.keys * 0.1;
-            sample("typing", kind, "keyToFrameP50Ms", valid ? s.median : null);
-            sample("typing", kind, "keyToFrameMaxMs", valid ? s.max : null);
-            sample("typing", kind, "keysTimedOut", t.keysTimedOut);
-            if (!valid)
-              sample(
-                "typing",
-                kind,
-                "warnings",
-                1,
-                `run ${i}: ${t.typed ? "" : "text not in the composer; "}${t.keysTimedOut}/${t.keys} keys not shown within 150 ms`,
-              );
-          }
-        }
-      }
+      await measureSession(apps, order, { backend, i, want });
     } catch (error) {
       log("session failed:", error.stack ?? error);
       sample("session", "both", "errors", 1, `run ${i}: ${String(error.message ?? error)}`);
@@ -1372,6 +1482,52 @@ async function sessionScenarios(seedHome) {
       }
       await lib.stop(lynx.instance, "lynx");
       await lib.stop(electron.instance, "electron");
+    }
+  }
+}
+
+/**
+ * --compare-build: each block runs both builds, in that block's recorded order, one after the other.
+ * Each build-run gets its own backend (a fresh off-screen Electron cloned from the seed) and a fresh
+ * Lynx profile, launched and warmed up the same way; only the Lynx window is measured.
+ */
+async function compareBuildSessions(seedHome, builds, orders) {
+  const want = (s) => scenarios.includes(s);
+  for (let i = 0; i < RUNS; i += 1) {
+    currentRun = i;
+    const order = orders[i];
+    log(`block ${i + 1}/${RUNS} (${order.join(" → ")})`);
+    for (const label of order) {
+      const host = await launchElectron(`session-host-${label}`, seedHome, { onscreen: false });
+      cleanups.push(() => lib.stop(host.instance, "electron"));
+      let lynx;
+      let backend;
+      try {
+        const runtime = await lib.waitForRuntime(host.paths, host.instance.spawnedAt);
+        const wsUrl = `ws://127.0.0.1:${runtime.port}/?token=${lib.TOKEN}`;
+        await lib.sleep(4000);
+        lynx = await launchLynx(`session-${label}`, wsUrl, { app: builds[label].path });
+        cleanups.push(() => lib.stop(lynx.instance, "lynx"));
+        Object.assign(lynx, { label, run: i });
+        backend = await lib.workflow.openBackend({ backend: { port: runtime.port } });
+        await windowOf(lynx);
+        await checkPlacement(lynx);
+        await attachDrivers(lynx);
+        await park(lynx);
+        await settle(lynx, { quietMs: 2000 });
+        await quietMachine(`block ${i + 1} ${label}`);
+        await measureSession({ [label]: lynx }, [label], { backend, i, want });
+      } catch (error) {
+        log(`block ${i + 1} ${label} failed:`, error.stack ?? error);
+        sample("session", label, "errors", 1, `run ${i}: ${String(error.message ?? error)}`);
+      } finally {
+        backend?.close?.();
+        try {
+          lynx?.driver?.close?.();
+        } catch {}
+        if (lynx) await lib.stop(lynx.instance, "lynx");
+        await lib.stop(host.instance, "electron");
+      }
     }
   }
 }
@@ -1399,10 +1555,14 @@ async function calibration(binaries, label) {
 function checkBuilds() {
   const needed = {
     "web production build (bun run --cwd apps/web build)": join(lib.WT, "apps/web/dist/index.html"),
-    "Lynx build (cd apps/lynx && SYNARA_WS_URL= bun run build)": join(
-      lib.WT,
-      "apps/lynx/dist/desktop/main.lynx.bundle",
-    ),
+    ...(buildSources || argv["lynx-build"]
+      ? {}
+      : {
+          "Lynx build (cd apps/lynx && SYNARA_WS_URL= bun run build)": join(
+            lib.WT,
+            "apps/lynx/dist/desktop/main.lynx.bundle",
+          ),
+        }),
     "server and desktop builds (bun run compare:desktop --exit-after-certify)":
       lib.basePaths.electronEntry,
     "comparison fixture (node scripts/comparison-fixture.mjs)": join(
@@ -1424,6 +1584,37 @@ await acquireLock();
 let exitCode = 0;
 try {
   checkBuilds();
+  if (argv["lynx-build"] && !buildSources) {
+    lynxBuild = snapshotBuild(argv["lynx-build"], "lynx");
+    results.lynxBuild = lynxBuild;
+    log("lynx build", JSON.stringify(lynxBuild));
+  }
+  let builds;
+  let orders;
+  if (buildSources) {
+    builds = Object.fromEntries(
+      buildSources.map((source, i) => [buildLabels[i], snapshotBuild(source, buildLabels[i])]),
+    );
+    const random = prng(ORDER_SEED);
+    orders = {
+      // Round 0 (fresh profile) is not compared, so only rounds 1..RUNS are balanced.
+      coldstart: [
+        ...balancedOrders(1, buildLabels, random),
+        ...balancedOrders(RUNS, buildLabels, random),
+      ],
+      session: balancedOrders(RUNS, buildLabels, random),
+    };
+    // A rebuilt output dir the harness does not load, or the same dir twice, would compare a build with itself.
+    const same = builds[buildLabels[0]].digest === builds[buildLabels[1]].digest;
+    if (same !== argv.aa)
+      throw new Error(
+        same
+          ? `both builds have digest ${builds[buildLabels[0]].digest.slice(0, 12)}: pass --aa for an A/A, or point at two different builds`
+          : "--aa was given but the two builds differ",
+      );
+    results.compareBuild = { builds: Object.values(builds), orderSeed: ORDER_SEED, orders };
+    log("builds", JSON.stringify(results.compareBuild));
+  }
   const binaries = buildProbe(join(lib.PERF, "bin"));
   probe = startProbe(binaries.probe);
   owned.add(probe.child.pid);
@@ -1440,21 +1631,38 @@ try {
   const main = probeInfo.displays.find((d) => d.main) ?? probeInfo.displays[0];
   VSYNC.ms = 1000 / (main.hz || 60);
   results.environment = environment(probeInfo);
+  if (lynxBuild) results.environment.lynxBundle = lynxBuild.mainBundle;
   results.load.push({ phase: "start", ...machineLoad() });
   log("environment", JSON.stringify(results.environment));
   results.calibration = [await calibration(binaries, "start")];
 
-  if (scenarios.includes("size")) sizeScenario();
+  if (scenarios.includes("size")) sizeScenario(builds);
   const needsApps = scenarios.some((s) => s !== "size");
   if (needsApps) {
     const preview = await startPreview();
     previewPort = preview.port;
     const { seedHome, manifest } = await ensureSeed();
     results.seed = manifest;
-    if (scenarios.includes("coldstart")) {
-      await coldstartScenario(seedHome);
+    if (scenarios.includes("coldstart"))
+      await coldstartScenario(
+        seedHome,
+        builds && {
+          labels: buildLabels,
+          orderFor: (i) => orders.coldstart[i],
+          launch: async (label, fresh, wsUrl) => {
+            const app = await launchLynx(`coldstart-${label}`, wsUrl, {
+              fresh,
+              app: builds[label].path,
+            });
+            app.label = label;
+            return app;
+          },
+        },
+      );
+    if (scenarios.some((s) => SESSION_SCENARIOS.includes(s))) {
+      if (builds) await compareBuildSessions(seedHome, builds, orders.session);
+      else await sessionScenarios(seedHome);
     }
-    if (scenarios.some((s) => SESSION_SCENARIOS.includes(s))) await sessionScenarios(seedHome);
   }
   results.load.push({ phase: "end", ...machineLoad() });
   results.calibration.push(await calibration(binaries, "end"));
