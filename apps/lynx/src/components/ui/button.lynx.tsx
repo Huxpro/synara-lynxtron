@@ -6,6 +6,7 @@ import {
   announceLynxUnavailable,
   LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE,
   LYNX_UNAVAILABLE_CLASS_NAME,
+  LYNX_UNAVAILABLE_STYLE,
   useLynxUnavailableFeature,
 } from "./unavailable.lynx";
 import "./primitives.css";
@@ -115,6 +116,7 @@ export function Button({
   tabIndex,
   title,
   onMouseDown: _onMouseDown,
+  style,
   ...props
 }: ButtonProps) {
   const accessibleName = ariaLabel ?? title;
@@ -146,6 +148,7 @@ export function Button({
       {...props}
       disabled={disabled}
       onClick={handleClick}
+      style={style}
       className={buttonVariants({
         className: cx(className, unavailable !== null && LYNX_UNAVAILABLE_CLASS_NAME),
         variant,
@@ -155,7 +158,10 @@ export function Button({
       buttonProps={{
         ...buttonProps,
         ...(unavailable !== null
-          ? { "accessibility-value": LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE }
+          ? {
+              "accessibility-value": LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE,
+              style: LYNX_UNAVAILABLE_STYLE,
+            }
           : {}),
         "accessibility-element": accessibilityElement,
         ...(accessibilityTrait ? { "accessibility-trait": accessibilityTrait } : {}),

@@ -5,6 +5,7 @@ import {
   announceLynxUnavailable,
   LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE,
   LYNX_UNAVAILABLE_CLASS_NAME,
+  LYNX_UNAVAILABLE_STYLE,
   useLynxUnavailableFeature,
 } from "./unavailable.lynx";
 
@@ -134,6 +135,7 @@ export function useLynxInteractiveState(
         accessibilityValue:
           unavailable !== null ? LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE : options.accessibilityValue,
       }),
+      ...(unavailable !== null ? { style: LYNX_UNAVAILABLE_STYLE } : {}),
       focusable: !inert && (options.focusable ?? onActivate !== undefined),
       "aria-disabled": inert,
       bindmouseenter: inert

@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, rs } from "@rstest/core";
 import { fireEvent, render } from "@lynx-js/react/testing-library";
-import { readFileSync } from "node:fs";
 
 import { Button } from "./button.lynx";
 import { useLynxInteractiveState } from "./interactive-state.lynx";
@@ -74,10 +73,18 @@ describe("LynxUnavailable", () => {
     ]);
   });
 
-  it("uses the shared disabled opacity token", () => {
-    const styles = readFileSync(new URL("./primitives.css", import.meta.url), "utf8");
-    expect(styles).toMatch(
-      /\.ui-unavailable\s*\{[^}]*opacity:\s*var\(--control-disabled-opacity\);/s,
+  it("dims through the shared disabled opacity token, inline so no control rule outranks it", () => {
+    render(
+      <LynxUnavailable feature="Layout">
+        <Pressable onTap={() => {}} />
+        <Button>Open</Button>
+      </LynxUnavailable>,
     );
+
+    for (const selector of [".Pressable", ".LxButton"]) {
+      expect(query(selector).getAttribute("style")).toContain(
+        "opacity: var(--control-disabled-opacity)",
+      );
+    }
   });
 });

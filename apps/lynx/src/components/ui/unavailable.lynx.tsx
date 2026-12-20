@@ -4,8 +4,11 @@ import { toastManager } from "./toast.lynx";
 
 export const LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE = "Not available in the Native app yet";
 
-/** The class every control of an unported feature carries; primitives.css dims it. */
+/** Marks the control for tests and the harness; the dimming is `LYNX_UNAVAILABLE_STYLE`. */
 export const LYNX_UNAVAILABLE_CLASS_NAME = "ui-unavailable";
+
+// Inline, because a stylesheet rule would lose to each control's own `opacity` (hover, rest).
+export const LYNX_UNAVAILABLE_STYLE = "opacity: var(--control-disabled-opacity);";
 
 const LynxUnavailableContext = createContext<string | null>(null);
 

@@ -20,6 +20,7 @@ import {
   announceLynxUnavailable,
   LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE,
   LYNX_UNAVAILABLE_CLASS_NAME,
+  LYNX_UNAVAILABLE_STYLE,
   useLynxUnavailableFeature,
 } from "./unavailable.lynx";
 import { focusLynxNode, type LynxFocusableRef } from "./focus.lynx";
@@ -667,6 +668,7 @@ export function MenuItem(props: {
     <view
       className={interaction.className}
       {...interaction.eventProps}
+      style={unavailable !== null ? LYNX_UNAVAILABLE_STYLE : undefined}
       aria-disabled={props.disabled}
       aria-checked={props.selected}
       role={
