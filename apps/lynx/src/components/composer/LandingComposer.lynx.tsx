@@ -1,5 +1,7 @@
+import { accountSettings, readGeneral } from "../../app/settingsAccounts.lynx";
+import { resolveNewChatDefault, newChatDefaultInstanceIdFor } from "@synara-web/appSettings";
 import { useEffect, useMemo, useRef, useState } from "@lynx-js/react";
-import { serverQueryKeys } from "@synara-web/lib/serverReactQuery";
+import { serverQueryKeys, serverSettingsQueryOptions } from "@synara-web/lib/serverReactQuery";
 import { useQuery } from "@tanstack/react-query";
 import {
   CommandId,
@@ -188,9 +190,11 @@ export function LandingComposer(props: {
   readonly onThreadCreated: (threadId: string, options: { readonly temporary: boolean }) => void;
   readonly temporary?: boolean;
 }) {
-  const generalSettings = readSettingsGeneralProjection(
-    webStorage.getItem(APP_SETTINGS_STORAGE_KEY),
-  );
+  const generalSettings = readGeneral(webStorage.getItem(APP_SETTINGS_STORAGE_KEY));
+  const { data: accountServer } = useQuery(serverSettingsQueryOptions());
+  const newChatDefault = accountServer
+    ? resolveNewChatDefault(accountSettings(accountServer, generalSettings))
+    : null;
   const draftId = landingDraftId(props.containerKind);
   const initialModelProvider = props.initialModelProvider ?? generalSettings.defaultProvider;
   const threadIdRef = useRef(landingId("thread"));
@@ -244,10 +248,18 @@ export function LandingComposer(props: {
     const projectDefault =
       data?.projects.find((project) => project.id === selectedProjectId)?.defaultModelSelection ??
       data?.homeProject.defaultModelSelection;
-    if (!projectDefault) return defaultModelSelectionForProvider(initialModelProvider);
+    if (!projectDefault) {
+      const selection = defaultModelSelectionForProvider(initialModelProvider);
+      const instanceId = newChatDefaultInstanceIdFor(
+        newChatDefault,
+        initialModelProvider,
+        undefined,
+      );
+      return instanceId ? { ...selection, instanceId } : selection;
+    }
     const { options: _options, ...selection } = projectDefault;
     return selection as ModelSelection;
-  }, [data, initialModelProvider, selectedProjectId]);
+  }, [data, initialModelProvider, selectedProjectId, newChatDefault]);
   const selectedProject = data?.projects.find((project) => project.id === selectedProjectId);
   const targetProject = selectedProject ?? data?.homeProject;
   const workspaceContext = targetProject

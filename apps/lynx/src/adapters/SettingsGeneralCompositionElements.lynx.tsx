@@ -123,10 +123,13 @@ export function SettingsGeneralSelectControlElement(props: {
   readonly settingKey: SettingsGeneralKey | "timestampFormat";
   readonly value: string;
   readonly ariaLabel: string;
-  readonly options: readonly SettingsGeneralOption[];
+  readonly options: readonly (SettingsGeneralOption & { provider?: string })[];
+  readonly placeholder?: string;
   readonly onChange: (value: string) => void;
 }) {
-  const selected = props.options.find((option) => option.value === props.value) ?? props.options[0];
+  const selected =
+    props.options.find((option) => option.value === props.value) ??
+    (props.placeholder ? undefined : props.options[0]);
   const provider = props.settingKey === "defaultProvider";
 
   return (
@@ -139,10 +142,13 @@ export function SettingsGeneralSelectControlElement(props: {
         >
           <view className="SharedSettingsGeneralSelectContent">
             {provider && selected ? (
-              <SettingsGeneralProviderOption provider={selected.value} label={selected.label} />
+              <SettingsGeneralProviderOption
+                provider={selected.provider ?? selected.value}
+                label={selected.label}
+              />
             ) : (
               <text className="SharedSettingsGeneralSelectLabel">
-                {selected?.label ?? props.value}
+                {selected?.label ?? props.placeholder ?? props.value}
               </text>
             )}
             <ChevronDownIcon
@@ -158,7 +164,10 @@ export function SettingsGeneralSelectControlElement(props: {
           {props.options.map((option) => (
             <MenuRadioItem key={option.value} value={option.value}>
               {provider ? (
-                <SettingsGeneralProviderOption provider={option.value} label={option.label} />
+                <SettingsGeneralProviderOption
+                  provider={option.provider ?? option.value}
+                  label={option.label}
+                />
               ) : (
                 option.label
               )}

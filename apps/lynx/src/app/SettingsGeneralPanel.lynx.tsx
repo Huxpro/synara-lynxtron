@@ -6,6 +6,10 @@
 // Not rendered: upstream's "Stay awake for remote access", which exists only where the
 //   Electron desktop bridge reports it supported.
 
+import { useQuery } from "@tanstack/react-query";
+import { serverSettingsQueryOptions } from "@synara-web/lib/serverReactQuery";
+import { resolveNewChatDefault } from "@synara-web/appSettings";
+import { accountOptions, accountSettings } from "./settingsAccounts.lynx";
 import { useEffect, useState } from "@lynx-js/react";
 import {
   DEFAULT_KEEP_AWAKE_MODE,
@@ -59,16 +63,11 @@ const NOT_AVAILABLE = "is not available in the Native app yet";
 function upstreamRowCopy(
   key: SettingsGeneralKey,
 ): { readonly title: string; readonly description: string } | undefined {
+  if (key !== "defaultThreadEnvMode") return undefined;
   return {
-    defaultProvider: {
-      title: t("settings:general_newChatAccount"),
-      description: t("settings:general_newChatAccountDescription"),
-    },
-    defaultThreadEnvMode: {
-      title: t("settings:general_newThreads"),
-      description: t("settings:pickTheDefaultWorkspaceModeForNewlyCreatedDraft"),
-    },
-  }[key as "defaultProvider" | "defaultThreadEnvMode"];
+    title: t("settings:general_newThreads"),
+    description: t("settings:pickTheDefaultWorkspaceModeForNewlyCreatedDraft"),
+  };
 }
 
 /** Upstream's row (`renderBooleanSettingRow` in routes/_chat.settings.tsx). */
@@ -323,7 +322,11 @@ function TourRow(props: {
 }
 
 export function SettingsGeneralPanel(props: {
-  readonly values: SettingsGeneralValues;
+  readonly onAccountChange: (
+    provider: SettingsGeneralValues["defaultProvider"],
+    id: string,
+  ) => void;
+  readonly values: SettingsGeneralValues & { defaultProviderInstanceId: string };
   readonly defaults: SettingsGeneralValues;
   readonly onChange: <Key extends SettingsGeneralKey>(
     key: Key,
@@ -335,18 +338,50 @@ export function SettingsGeneralPanel(props: {
   /** Bumped by "Restore defaults", which also rewrites the rows this panel stores itself. */
   readonly resetRevision?: number;
 }) {
+  const { data } = useQuery(serverSettingsQueryOptions());
+  const settings = data ? accountSettings(data, props.values) : null;
+  const options = settings ? accountOptions(settings) : [];
+  const selected = settings ? resolveNewChatDefault(settings).defaultProviderInstanceId : null;
+  const value =
+    selected ?? (props.values.defaultProviderInstanceId ? "" : props.values.defaultProvider);
   const [coreDefaults, ...otherSections] = SETTINGS_GENERAL_SECTIONS;
   const renderRows = (rows: readonly SettingsGeneralRowDefinition[], lastTerminal: boolean) =>
-    rows.map((row, rowIndex) => (
-      <GeneralRow
-        key={row.key}
-        row={row}
-        terminal={lastTerminal && rowIndex === rows.length - 1}
-        values={props.values}
-        defaults={props.defaults}
-        onChange={props.onChange}
-      />
-    ));
+    rows.map((row, rowIndex) =>
+      row.key === "defaultProvider" ? (
+        <SettingsGeneralRowElement
+          key={row.key}
+          title={t("settings:general_newChatAccount")}
+          description={t("settings:general_newChatAccountDescription")}
+          resetLabel={row.resetLabel}
+          changed={
+            !!props.values.defaultProviderInstanceId ||
+            props.values.defaultProvider !== props.defaults.defaultProvider
+          }
+          onReset={() => props.onAccountChange(props.defaults.defaultProvider, "")}
+        >
+          <SettingsGeneralSelectControlElement
+            settingKey="defaultProvider"
+            value={value}
+            ariaLabel={t("settings:general_newChatAccount")}
+            options={options}
+            placeholder={t("settings:general_newChatAccountChoose")}
+            onChange={(id) => {
+              const option = options.find((o) => o.value === id);
+              if (option) props.onAccountChange(option.provider, id);
+            }}
+          />
+        </SettingsGeneralRowElement>
+      ) : (
+        <GeneralRow
+          key={row.key}
+          row={row}
+          terminal={lastTerminal && rowIndex === rows.length - 1}
+          values={props.values}
+          defaults={props.defaults}
+          onChange={props.onChange}
+        />
+      ),
+    );
   return (
     <SettingsGeneralRootElement>
       <SettingsGeneralSectionElement title={t("settings:general_newChats")}>

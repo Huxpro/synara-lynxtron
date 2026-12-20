@@ -1,0 +1,59 @@
+.AccountActions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.AccountGrow {
+  flex: 1;
+}
+.AccountFields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.AccountNote {
+  color: var(--muted-foreground);
+  font-size: var(--app-font-size-ui-sm);
+}
+.AccountSwatch {
+  width: 20px;
+  height: 20px;
+  border-radius: 10px;
+  border-width: 2px;
+  border-style: solid;
+}
+.AccountDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 4px;
+}
+.AccountAvatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background-color: var(--muted);
+}
+.AccountAvatar .OpenAIProviderIcon {
+  width: 18px;
+  height: 18px;
+}
+.AccountScope {
+  color: var(--muted-foreground);
+  font-size: var(--app-font-size-ui-xs);
+  height: 42px;
+}
+.SettingsContentInner--accounts .SharedSettingsPanelHeaderCopy {
+  flex: 1;
+  padding-right: 16px;
+}
+.SettingsContentInner--accounts .SharedSettingsPanelHeaderRestoreButton {
+  width: 122px;
+  min-width: 122px;
+}
+.SettingsContentInner--accounts .SharedSettingsGeneralRowCopy {
+  gap: 4px;
+}

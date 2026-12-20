@@ -62,7 +62,6 @@ import {
   THEME_STORAGE_KEY,
   readSettingsAppearanceProjection,
   readSettingsBehaviorProjection,
-  readSettingsGeneralProjection,
   readSettingsNotificationsProjection,
   readSettingsProviderPickerProjection,
   writeSettingsAppearanceProjection,
@@ -108,6 +107,8 @@ import { SettingsAppSnapPanel } from "./SettingsAppSnapPanel.lynx";
 import { sleepOnHost } from "../platform/timer";
 import { SettingsSearchResults } from "./SettingsSearchResults.lynx";
 import { AppRailShell } from "../components/sidebar/AppRail.lynx";
+import { readGeneral } from "./settingsAccounts.lynx";
+import { SettingsAccountsPanel } from "./SettingsAccountsPanel.lynx";
 import { SettingsGeneralPanel } from "./SettingsGeneralPanel.lynx";
 import { DEFAULT_CHAT_WIDTH } from "@synara-web/lib/chatWidth";
 import { setChatWidthSetting } from "./chatWidthSetting.lynx";
@@ -144,7 +145,7 @@ function renderSettingsResetAction(args: {
 }
 
 async function readSettings(retry: boolean): Promise<{
-  readonly general: SettingsGeneralValues;
+  readonly general: ReturnType<typeof readGeneral>;
   readonly appearance: SettingsAppearanceValues;
   readonly behavior: BehaviorSettingsValues;
   readonly notifications: NotificationSettingsValues;
@@ -192,7 +193,7 @@ function readServerBackedSettings(
   serverSettings: ServerSettingsView | null,
 ) {
   return {
-    general: readSettingsGeneralProjection(appSettingsRaw, serverSettings?.defaultThreadEnvMode),
+    general: readGeneral(appSettingsRaw, serverSettings),
     behavior: readSettingsBehaviorProjection(
       appSettingsRaw,
       serverSettings?.enableAssistantStreaming,
@@ -385,7 +386,10 @@ export function SettingsPage({
   readonly onAppearanceChange: (appearance: SettingsAppearanceValues) => void;
   readonly onThemeStateChange: (state: ThemeState) => void;
 }) {
-  const [settings, setSettings] = useState(DEFAULT_SETTINGS_GENERAL_VALUES);
+  const [settings, setSettings] = useState({
+    ...DEFAULT_SETTINGS_GENERAL_VALUES,
+    defaultProviderInstanceId: "",
+  });
   const [generalResetRevision, setGeneralResetRevision] = useState(0);
   const [appearance, setAppearance] = useState(DEFAULT_SETTINGS_APPEARANCE_VALUES);
   const [behavior, setBehavior] = useState(DEFAULT_BEHAVIOR_SETTINGS_VALUES);
@@ -556,9 +560,10 @@ export function SettingsPage({
   function restoreDefaults() {
     "background only";
     if (section === "general") {
-      setSettings(DEFAULT_SETTINGS_GENERAL_VALUES);
+      const reset = { ...DEFAULT_SETTINGS_GENERAL_VALUES, defaultProviderInstanceId: "" };
+      setSettings(reset);
       runSave(async () => {
-        const outcome = await persistSettings(DEFAULT_SETTINGS_GENERAL_VALUES, true);
+        const outcome = await persistSettings(reset, true);
         // The General panel stores "Delete worktree on archive" itself; reset it with the rest.
         const { setPersistedStorageItem, webStorage } = await import(
           /* webpackMode: "eager" */ "../platform/storage"
@@ -752,6 +757,7 @@ export function SettingsPage({
                   activeSection={section}
                   availableSections={[
                     "general",
+                    "accounts",
                     "profile",
                     "appearance",
                     "notifications",
@@ -791,15 +797,23 @@ export function SettingsPage({
         >
           <view
             className={`SettingsContentInner${
-              section === "profile" ? " SettingsContentInner--profile" : ""
+              section === "profile"
+                ? " SettingsContentInner--profile"
+                : section === "accounts"
+                  ? " SettingsContentInner--accounts"
+                  : ""
             }`}
           >
+            {section === "accounts" ? (
+              <text className="AccountScope">Settings for This computer</text>
+            ) : null}
             {section !== "profile" ? (
               <SettingsPanelHeaderComposition
                 section={section}
                 restoreDisabled={
                   !ready ||
                   section === "shortcuts" ||
+                  section === "accounts" ||
                   section === "usage" ||
                   section === "appsnap" ||
                   section === "worktrees" ||
@@ -808,7 +822,8 @@ export function SettingsPage({
                   section === "advanced" ||
                   section === "archived" ||
                   (section === "general"
-                    ? settingsGeneralValuesEqual(settings, DEFAULT_SETTINGS_GENERAL_VALUES)
+                    ? !settings.defaultProviderInstanceId &&
+                      settingsGeneralValuesEqual(settings, DEFAULT_SETTINGS_GENERAL_VALUES)
                     : section === "appearance"
                       ? settingsAppearanceValuesEqual(
                           appearance,
@@ -843,6 +858,11 @@ export function SettingsPage({
               <>
                 {section === "general" ? (
                   <SettingsGeneralPanel
+                    onAccountChange={(defaultProvider, defaultProviderInstanceId) => {
+                      const next = { ...settings, defaultProvider, defaultProviderInstanceId };
+                      setSettings(next);
+                      runSave(() => persistSettings(next, false));
+                    }}
                     values={settings}
                     defaults={DEFAULT_SETTINGS_GENERAL_VALUES}
                     onChange={update}
@@ -851,6 +871,8 @@ export function SettingsPage({
                     onTimestampFormatChange={(value) => updateAppearance("timestampFormat", value)}
                     resetRevision={generalResetRevision}
                   />
+                ) : section === "accounts" ? (
+                  <SettingsAccountsPanel />
                 ) : section === "profile" ? (
                   <SettingsProfilePanel />
                 ) : section === "appearance" ? (

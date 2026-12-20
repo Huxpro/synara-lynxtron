@@ -53,7 +53,6 @@ const UNPORTED_SECTIONS = [
   "computer",
   "connectors",
   "connections",
-  "accounts",
   "layout",
   "privacy",
   "about",
@@ -88,12 +87,13 @@ describe("shared settings navigation projection", () => {
     // Not ported, listed as unavailable: Computer use (Electron drives the desktop through
     // its own native driver), Connectors (MCP connectors, Beta-only upstream since v1.0.9),
     // Connections (remote access, v1.5.0), and the sections upstream's settings redesign
-    // added in v1.5.4: Accounts, Layout, Privacy and About; and Mates (v2.0.0).
+    // added in v1.5.4: Layout, Privacy and About; and Mates (v2.0.0).
     const ownerMarkers: Record<
       Exclude<(typeof SETTINGS_SECTION_IDS)[number], (typeof UNPORTED_SECTIONS)[number]>,
       string
     > = {
       general: "<SettingsGeneralPanel",
+      accounts: "<SettingsAccountsPanel",
       profile: "<SettingsProfilePanel />",
       appearance: "<SettingsAppearancePanel",
       notifications: "<SettingsNotificationsPanel",
