@@ -182,6 +182,12 @@
       "sha256": "4e5e62592310a9f036e3f15053ed645224a11669e412243850472531efd9e1ce"
     },
     {
+      "upstream": "apps/web/src/components/settings/views/GeneralSettingsView.tsx",
+      "symbols": ["TIMESTAMP_FORMAT_LABELS"],
+      "copies": ["apps/lynx/src/app/SettingsGeneralPanel.lynx.tsx"],
+      "sha256": "28b4c21a4578b5322df4d15423c14ceb98d57ff4c732b85188ddc7b13358cd38"
+    },
+    {
       "upstream": "apps/web/src/components/terminal/terminalRuntimeAppearance.ts",
       "symbols": ["TERMINAL_FONT_WEIGHT", "TERMINAL_BOLD_FONT_WEIGHT"],
       "copies": ["packages/shared/src/terminalThreads.ts"],

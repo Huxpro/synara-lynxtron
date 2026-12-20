@@ -1,13 +1,17 @@
 // FILE: SettingsGeneralPanel.lynx.tsx
-// Purpose: The General settings panel in upstream's current order and copy
-//   (`renderGeneralPanel` in routes/_chat.settings.tsx), on the Lynx settings elements.
-// Why not the shared SettingsGeneralComposition: it lists the rows of the previous
-//   upstream General panel, and upstream writes this panel as inline JSX. The rows both
-//   have (keys, options, labels) still come from that composition's section table.
-// Not rendered: upstream's Safari import button and Synara Beta card, which exist only
-//   where the Electron desktop bridge reports them supported.
+// Purpose: The General settings panel in upstream's sections and copy
+//   (`GeneralSettingsView.tsx`: New chats, Power, Time, Getting started), on the Lynx
+//   settings elements. The rows upstream moved to its Layout, Chats, and Worktrees pages
+//   follow under those titles, because Native has no such pages yet.
+// Not rendered: upstream's "Stay awake for remote access", which exists only where the
+//   Electron desktop bridge reports it supported.
 
-import { useState } from "@lynx-js/react";
+import { useEffect, useState } from "@lynx-js/react";
+import {
+  DEFAULT_KEEP_AWAKE_MODE,
+  type KeepAwakeMode,
+  type ServerKeepAwakeState,
+} from "@synara/contracts";
 import {
   SETTINGS_GENERAL_SECTIONS,
   isSettingsGeneralOption,
@@ -15,7 +19,11 @@ import {
   type SettingsGeneralRowDefinition,
   type SettingsGeneralValues,
 } from "@synara-web/components/settings/SettingsGeneralComposition.logic";
+import type { SettingsAppearanceValues } from "@synara-web/components/settings/SettingsAppearanceComposition.logic";
 import { APP_SETTINGS_STORAGE_KEY } from "@synara-web/appSettingsStorageProjection.logic";
+import { keepAwakeStatusLabel, localizedKeepAwakeModeOptions } from "@synara-web/lib/keepAwake";
+import { t } from "~/i18n";
+import { SettingsAppearanceSegmentedControlElement } from "../adapters/SettingsAppearanceCompositionElements.lynx";
 import {
   SettingsGeneralBooleanControlElement,
   SettingsGeneralRootElement,
@@ -31,14 +39,37 @@ import {
   readArchiveDeletesOrphanedWorktree,
   writeArchiveDeletesOrphanedWorktree,
 } from "./archiveWorktreeSetting.logic";
+import { queryClient } from "./queries";
+import { writeServerSettings } from "./settingsServerData.lynx";
+
+type TimestampFormat = SettingsAppearanceValues["timestampFormat"];
+
+const TIMESTAMP_FORMATS = ["locale", "12-hour", "24-hour"] as const;
+
+/** Upstream's `TIMESTAMP_FORMAT_LABELS` (GeneralSettingsView.tsx). */
+const TIMESTAMP_FORMAT_LABELS = {
+  locale: "common:theme_systemDefault",
+  "12-hour": "settings:12Hour",
+  "24-hour": "settings:timestamp_24hour",
+} as const;
 
 const NOT_AVAILABLE = "is not available in the Native app yet";
 
 /** Upstream copy that changed since the shared section table was written. */
-const UPSTREAM_ROW_DESCRIPTIONS: Partial<Record<SettingsGeneralKey, string>> = {
-  defaultProvider:
-    "Provider used for new chats until you pick a model. New chats then reuse your most recent model and options.",
-};
+function upstreamRowCopy(
+  key: SettingsGeneralKey,
+): { readonly title: string; readonly description: string } | undefined {
+  return {
+    defaultProvider: {
+      title: t("settings:general_newChatAccount"),
+      description: t("settings:general_newChatAccountDescription"),
+    },
+    defaultThreadEnvMode: {
+      title: t("settings:general_newThreads"),
+      description: t("settings:pickTheDefaultWorkspaceModeForNewlyCreatedDraft"),
+    },
+  }[key as "defaultProvider" | "defaultThreadEnvMode"];
+}
 
 /** Upstream's row (`renderBooleanSettingRow` in routes/_chat.settings.tsx). */
 const ARCHIVE_WORKTREE_ROW = {
@@ -134,11 +165,12 @@ function GeneralRow(props: {
   const { row } = props;
   const value = props.values[row.key];
   const defaultValue = props.defaults[row.key];
+  const copy = upstreamRowCopy(row.key);
   return (
     <SettingsGeneralRowElement
       terminal={props.terminal}
-      title={row.title}
-      description={UPSTREAM_ROW_DESCRIPTIONS[row.key] ?? row.description}
+      title={copy?.title ?? row.title}
+      description={copy?.description ?? row.description}
       resetLabel={row.resetLabel}
       changed={value !== defaultValue}
       onReset={() => props.onChange(row.key, defaultValue)}
@@ -167,6 +199,129 @@ function GeneralRow(props: {
   );
 }
 
+function TimeFormatRow(props: {
+  readonly value: TimestampFormat;
+  readonly defaultValue: TimestampFormat;
+  readonly onChange: (value: TimestampFormat) => void;
+}) {
+  return (
+    <SettingsGeneralRowElement
+      terminal
+      title={t("settings:changed_timeFormat")}
+      description={t("settings:systemDefaultFollowsYourBrowserOrOSClockPreference")}
+      resetLabel={t("settings:timeFormat")}
+      changed={props.value !== props.defaultValue}
+      onReset={() => props.onChange(props.defaultValue)}
+    >
+      <SettingsGeneralSelectControlElement
+        settingKey="timestampFormat"
+        value={props.value}
+        ariaLabel={t("settings:timestampFormat")}
+        options={TIMESTAMP_FORMATS.map((value) => ({
+          value,
+          label: t(TIMESTAMP_FORMAT_LABELS[value]),
+        }))}
+        onChange={(next) => {
+          const format = TIMESTAMP_FORMATS.find((value) => value === next);
+          if (format) props.onChange(format);
+        }}
+      />
+    </SettingsGeneralRowElement>
+  );
+}
+
+/**
+ * Upstream's `KeepAwakeSettingsSection`: the server's keep-awake push gives the status and the
+ * selected mode; a choice is written to the server setting `keepAwakeMode`. Hidden, as upstream
+ * hides it, until the server reports keep-awake available on this machine.
+ */
+function KeepAwakeSection() {
+  const [state, setState] = useState<ServerKeepAwakeState | null>(null);
+  const [pendingMode, setPendingMode] = useState<KeepAwakeMode | null>(null);
+  useEffect(() => {
+    "background only";
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+    void import(/* webpackMode: "eager" */ "@synara-web/wsNativeApi").then(
+      ({ onServerKeepAwakeUpdated }) => {
+        if (!active) return;
+        unsubscribe = onServerKeepAwakeUpdated((payload) => {
+          setState(payload.keepAwake);
+          setPendingMode(null);
+        });
+      },
+    );
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, []);
+  if (!state?.available) return null;
+  const mode = pendingMode ?? state.mode;
+  const select = (next: KeepAwakeMode) => {
+    "background only";
+    setPendingMode(next);
+    void writeServerSettings(queryClient, { keepAwakeMode: next }).catch(() => {
+      setPendingMode(null);
+      toastManager.add({
+        type: "error",
+        title: "Changes could not be saved. Your current values are still shown.",
+      });
+    });
+  };
+  const title = t("settings:keepAwakeTitle");
+  return (
+    <SettingsGeneralSectionElement title={t("settings:general_power")}>
+      <SettingsGeneralRowElement
+        terminal
+        title={title}
+        description={t("settings:keepAwakeDescription")}
+        status={state.error ?? keepAwakeStatusLabel(state, t)}
+        resetLabel={t("common:keepComputerAwake2")}
+        changed={mode !== DEFAULT_KEEP_AWAKE_MODE}
+        onReset={() => select(DEFAULT_KEEP_AWAKE_MODE)}
+      >
+        <SettingsAppearanceSegmentedControlElement
+          value={mode}
+          ariaLabel={title}
+          options={localizedKeepAwakeModeOptions(t)}
+          onChange={(next) => {
+            const option = localizedKeepAwakeModeOptions(t).find((item) => item.value === next);
+            if (option) select(option.value);
+          }}
+        />
+      </SettingsGeneralRowElement>
+    </SettingsGeneralSectionElement>
+  );
+}
+
+function TourRow(props: {
+  readonly terminal?: boolean;
+  readonly title: string;
+  readonly description: string;
+  readonly action: string;
+  readonly feature: string;
+}) {
+  return (
+    <SettingsGeneralRowElement
+      terminal={props.terminal}
+      title={props.title}
+      description={props.description}
+      resetLabel={props.title.toLowerCase()}
+      changed={false}
+      onReset={() => {}}
+    >
+      <Button
+        variant="outline"
+        className="SettingsGeneralTourButton"
+        onClick={() => announceUnavailable(props.feature)}
+      >
+        {props.action}
+      </Button>
+    </SettingsGeneralRowElement>
+  );
+}
+
 export function SettingsGeneralPanel(props: {
   readonly values: SettingsGeneralValues;
   readonly defaults: SettingsGeneralValues;
@@ -174,71 +329,84 @@ export function SettingsGeneralPanel(props: {
     key: Key,
     value: SettingsGeneralValues[Key],
   ) => void;
+  readonly timestampFormat: TimestampFormat;
+  readonly defaultTimestampFormat: TimestampFormat;
+  readonly onTimestampFormatChange: (value: TimestampFormat) => void;
   /** Bumped by "Restore defaults", which also rewrites the rows this panel stores itself. */
   readonly resetRevision?: number;
 }) {
+  const [coreDefaults, ...otherSections] = SETTINGS_GENERAL_SECTIONS;
+  const renderRows = (rows: readonly SettingsGeneralRowDefinition[], lastTerminal: boolean) =>
+    rows.map((row, rowIndex) => (
+      <GeneralRow
+        key={row.key}
+        row={row}
+        terminal={lastTerminal && rowIndex === rows.length - 1}
+        values={props.values}
+        defaults={props.defaults}
+        onChange={props.onChange}
+      />
+    ));
   return (
     <SettingsGeneralRootElement>
-      {SETTINGS_GENERAL_SECTIONS.map((section, sectionIndex) => {
-        // Upstream's "Core defaults" continues with three rows after the shared ones.
-        const coreDefaults = sectionIndex === 0;
-        return (
-          <SettingsGeneralSectionElement
-            key={section.title}
-            title={section.title}
-            targetId={section.targetId}
+      <SettingsGeneralSectionElement title={t("settings:general_newChats")}>
+        {renderRows(coreDefaults?.rows ?? [], true)}
+      </SettingsGeneralSectionElement>
+      <KeepAwakeSection />
+      <SettingsGeneralSectionElement title={t("settings:general_time")}>
+        <TimeFormatRow
+          value={props.timestampFormat}
+          defaultValue={props.defaultTimestampFormat}
+          onChange={props.onTimestampFormatChange}
+        />
+      </SettingsGeneralSectionElement>
+      <SettingsGeneralSectionElement title={t("settings:general_gettingStarted")}>
+        <TourRow
+          title={t("settings:welcomeTour")}
+          description={t("settings:replayTheFirstRunSetupFeatureTourProviderSelection")}
+          action={t("settings:openWelcomeTour")}
+          feature="The welcome tour"
+        />
+        <TourRow
+          terminal
+          title={t("settings:appTour")}
+          description={t("settings:appTourDescription")}
+          action={t("settings:replayAppTour")}
+          feature="The app tour"
+        />
+      </SettingsGeneralSectionElement>
+      {otherSections.map((section) => (
+        <SettingsGeneralSectionElement
+          key={section.title}
+          title={section.title}
+          targetId={section.targetId}
+        >
+          {renderRows(section.rows, true)}
+        </SettingsGeneralSectionElement>
+      ))}
+      <SettingsGeneralSectionElement title={t("settings:nav_chats")}>
+        {UNPORTED_BOOLEAN_ROWS.map((row, rowIndex) => (
+          <SettingsGeneralRowElement
+            key={row.settingKey}
+            terminal={rowIndex === UNPORTED_BOOLEAN_ROWS.length - 1}
+            title={row.title}
+            description={row.description}
+            resetLabel={row.title.toLowerCase()}
+            changed={false}
+            onReset={() => {}}
           >
-            {section.rows.map((row, rowIndex) => (
-              <GeneralRow
-                key={row.key}
-                row={row}
-                terminal={!coreDefaults && rowIndex === section.rows.length - 1}
-                values={props.values}
-                defaults={props.defaults}
-                onChange={props.onChange}
-              />
-            ))}
-            {coreDefaults ? (
-              <>
-                <ArchiveWorktreeRow key={props.resetRevision ?? 0} />
-                {UNPORTED_BOOLEAN_ROWS.map((row) => (
-                  <SettingsGeneralRowElement
-                    key={row.settingKey}
-                    title={row.title}
-                    description={row.description}
-                    resetLabel={row.title.toLowerCase()}
-                    changed={false}
-                    onReset={() => {}}
-                  >
-                    <SettingsGeneralBooleanControlElement
-                      checked={readStoredBoolean(row.settingKey, row.defaultValue)}
-                      disabled
-                      ariaLabel={row.title}
-                      onChange={() => {}}
-                    />
-                  </SettingsGeneralRowElement>
-                ))}
-                <SettingsGeneralRowElement
-                  terminal
-                  title="Welcome tour"
-                  description="Replay the first-run setup: feature tour, provider selection, appearance, and first project."
-                  resetLabel="welcome tour"
-                  changed={false}
-                  onReset={() => {}}
-                >
-                  <Button
-                    variant="outline"
-                    className="SettingsGeneralTourButton"
-                    onClick={() => announceUnavailable("The welcome tour")}
-                  >
-                    Open welcome tour
-                  </Button>
-                </SettingsGeneralRowElement>
-              </>
-            ) : null}
-          </SettingsGeneralSectionElement>
-        );
-      })}
+            <SettingsGeneralBooleanControlElement
+              checked={readStoredBoolean(row.settingKey, row.defaultValue)}
+              disabled
+              ariaLabel={row.title}
+              onChange={() => {}}
+            />
+          </SettingsGeneralRowElement>
+        ))}
+      </SettingsGeneralSectionElement>
+      <SettingsGeneralSectionElement title={t("settings:nav_worktrees")}>
+        <ArchiveWorktreeRow key={props.resetRevision ?? 0} />
+      </SettingsGeneralSectionElement>
     </SettingsGeneralRootElement>
   );
 }

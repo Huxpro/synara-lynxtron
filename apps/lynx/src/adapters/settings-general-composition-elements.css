@@ -72,6 +72,13 @@
   line-height: var(--type-settings-row-title-line-height);
 }
 
+/* Upstream `pt-1 text-ui-sm text-muted-foreground`. */
+.SharedSettingsGeneralRowStatus {
+  padding-top: 4px;
+  color: var(--muted-foreground);
+  font-size: var(--app-font-size-ui-sm);
+}
+
 .SharedSettingsGeneralRowDescription {
   /* Upstream `space-y-0.5` (2px). Lynx rounds a text box up to whole pixels, so a two-line
      39px description measures 40px; 1px here keeps the row at upstream's height. */

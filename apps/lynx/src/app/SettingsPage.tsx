@@ -846,6 +846,9 @@ export function SettingsPage({
                     values={settings}
                     defaults={DEFAULT_SETTINGS_GENERAL_VALUES}
                     onChange={update}
+                    timestampFormat={appearance.timestampFormat}
+                    defaultTimestampFormat={DEFAULT_SETTINGS_APPEARANCE_VALUES.timestampFormat}
+                    onTimestampFormatChange={(value) => updateAppearance("timestampFormat", value)}
                     resetRevision={generalResetRevision}
                   />
                 ) : section === "profile" ? (

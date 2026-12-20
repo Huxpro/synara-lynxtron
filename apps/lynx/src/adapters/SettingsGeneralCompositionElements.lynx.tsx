@@ -37,6 +37,8 @@ export function SettingsGeneralRowElement(props: {
   readonly terminal?: boolean;
   readonly title: string;
   readonly description: string;
+  /** Upstream `SettingsRow`'s `status` line under the description. */
+  readonly status?: string;
   readonly resetLabel: string;
   readonly changed: boolean;
   readonly onReset: () => void;
@@ -70,6 +72,9 @@ export function SettingsGeneralRowElement(props: {
           ) : null}
         </view>
         <text className="SharedSettingsGeneralRowDescription">{props.description}</text>
+        {props.status ? (
+          <text className="SharedSettingsGeneralRowStatus">{props.status}</text>
+        ) : null}
       </view>
       <view className="SharedSettingsGeneralRowControl">{props.children}</view>
     </view>
@@ -115,7 +120,7 @@ function SettingsGeneralProviderOption(props: {
 }
 
 export function SettingsGeneralSelectControlElement(props: {
-  readonly settingKey: SettingsGeneralKey;
+  readonly settingKey: SettingsGeneralKey | "timestampFormat";
   readonly value: string;
   readonly ariaLabel: string;
   readonly options: readonly SettingsGeneralOption[];
