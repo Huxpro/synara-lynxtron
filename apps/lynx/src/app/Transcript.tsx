@@ -133,6 +133,10 @@ const SCROLL_EVENT_SOURCE = 2;
 // explicit list chrome so the final message-to-composer geometry matches.
 const TRANSCRIPT_BOTTOM_CONTENT_INSET_PX = 80;
 const IS_WEB_RELAY_MODE = process.env.SYNARA_LYNX_WEB_RELAY === "1";
+// Native mounts a row's components only while its list item is attached, as upstream's LegendList does;
+// web-core's x-list inserts only items whose componentAtIndex returns synchronously, so Web keeps eager rows.
+const DEFERRED_ROW = IS_WEB_RELAY_MODE ? undefined : { unmountRecycled: true };
+const TRANSCRIPT_LIST_NAME = IS_WEB_RELAY_MODE ? undefined : "list-container";
 
 function TranscriptMessageTrailItem(props: {
   readonly active: boolean;
@@ -1676,6 +1680,7 @@ export function Transcript({
           ref={listRef}
           className="TranscriptList"
           {...TRANSCRIPT_KEYBOARD_LANDMARK_PROPS}
+          custom-list-name={TRANSCRIPT_LIST_NAME}
           scroll-orientation="vertical"
           need-visible-item-info={true}
           scroll-event-throttle={24}
@@ -1688,6 +1693,7 @@ export function Transcript({
               item-key={row.id}
               key={row.id}
               className="TranscriptListItem"
+              defer={DEFERRED_ROW}
               estimated-main-axis-size-px={estimateTranscriptRowMainAxisSize(row, chatFontSizePx)}
             >
               <ComposerColumnFrameSurface className="TranscriptRowFrame">
