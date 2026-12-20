@@ -2072,8 +2072,8 @@ sheet/strict style audit 共同锁定。
 Lynxtron 0.0.34 的 native `<textarea>` 画字时不用 CSS 的 `padding` 和 `line-height`：
 文字从元素 border box 左上角画起（左边多 ~2px），行距是字体本身的 ~1.2em。这两个属性只改
 Lynx 布局出来的盒子尺寸。所以 Electron 靠 padding + half-leading 居中的文字，在 Lynx 里贴在
-盒子顶部：真 app 里各个输入框比 Electron 高 1.5–9px，value 和 placeholder 一样。草稿见
-`issues/0008-desktop-textarea-text-ignores-padding-line-height.md`。
+盒子顶部：真 app 里各个输入框比 Electron 高 1.5–9px，value 和 placeholder 一样。已提到上游 [lynxtron#500](https://github.com/lynx-family/lynxtron/issues/500)（草稿
+`issues/0008-desktop-textarea-text-ignores-padding-line-height.md`）。
 
 1. 只用 `components/ui/native-text-field.lynx.tsx`。consumer 的 class 和 style 落在外层
    view 上，高度、padding、line-height、字号、颜色都照 Electron 写。字号和颜色靠 CSS

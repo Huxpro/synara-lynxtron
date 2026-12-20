@@ -1,6 +1,6 @@
 # Draft issue 0008 — target: Lynxtron (desktop runtime), cc lynx-family/lynx
 
-Not filed. Huxpro decides whether and where to file it.
+Filed as [lynxtron#500](https://github.com/lynx-family/lynxtron/issues/500) on 2026-12-20 (personal paths removed, the 0.0.21 input-crash note dropped).
 
 **Suggested title:** [Desktop] `<textarea>` draws its text at the element's top-left and
 ignores CSS `padding` and `line-height`
