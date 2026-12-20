@@ -540,7 +540,7 @@ The backdrop is the one piece that is not the same code. Upstream dithers `empty
 - Upstream's "quiet zone" is larger than its code suggests. The box of the composer's control row includes a hidden 1px child at the window origin, so the zone runs from the pane's top-left to the row's right and bottom edges, and most of the pane is drawn at 60% density. The generator bakes that box.
 - The light theme's sky fade is an opacity mask on finished dots, not a density term.
 
-Not ported in the backdrop: click ripples, the "gradient" style (animated; nothing is shown when it is selected), accent colours other than the default (the dots are baked in `#0169cc`), and the Appearance settings rows for it.
+Not ported in the backdrop: click ripples, the "gradient" style (animated; nothing is shown when it is selected), and accent colours other than the default (the dots are baked in `#0169cc`). The Appearance settings rows were added on 2026-12-18 as an Effects section: Temple or Off, and intensity as a number field where upstream has a slider.
 
 ### What still differs on the first screens
 
