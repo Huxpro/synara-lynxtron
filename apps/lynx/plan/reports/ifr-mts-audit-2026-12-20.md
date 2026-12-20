@@ -83,13 +83,16 @@ hover、pressed、trail 高亮、jump-to-latest 和 end-follow 都走 background
 | #127 | tooltip 只在 focused 的 tick 里挂载   | 接口没变，但结构和 upstream 不同：upstream 整条 trail 共用一个 tooltip                              |
 | #118 | `useSmoothStreamedText`               | hook 签名与 upstream 相同，步进算法从 upstream 生成。`onReveal` 是 Lynx 为 end-follow 加的可选 prop |
 
-## 接下来
+## 接下来与结果
 
-1. **trail 移到 MTS。** upstream 的 `MessageTrail` 本来就在容器上委托 pointer 和 click 事件，通过 ref 直接写 `width` 和 `opacity`。Lynx 用 `main-thread:` 事件和 `main-thread:ref` 做同样的事，结构反而更接近 upstream。看 open 和 scroll。
-2. **jump-to-latest 与 pin 状态。** 先量 scroll onset，有收益再做。
+每项都用 `--compare-build` 跑 10 个 block，不显著的不开 PR。
+
+1. **trail 移到 MTS：#132，已合。**
+   - **open**：transcript 渲染完成快 37–62 ms（两轮，Holm p=0.016 / 0.012）。scroll 的 primary 没测出差别。
+   - **open 的收益在 React 侧**：只留 React 侧的 item 改法、拿掉所有 MTS 的版本单独就快 43 ms（Holm p=0.039）。第一个 patch 少了 1,100 个事件绑定。
+   - **memory**：full GC 后的 malloc 是两档，约 127 和约 213 MB，base 自己也会落到高档。几轮合起来，base 有 22/50 次落到高档，改动的几个版本合计 35/48，Fisher 双侧 p≈0.01（事后合并，没做校正）。5 次配对里只有 1 次把 memory 判成更差。只关掉 painter 或拿掉全部 MTS，都没有让这个比例下降，所以原因不在 MTS。A/A（base 对 base）是干净的。
+2. **jump-to-latest 与 pin 状态：不做。** scroll 时除 trail 外的 patch 每个只有 0–1 ms，每次 swipe 合计 1–3 ms。#132 已经去掉了比它大的 trail patch（3–7 ms），scroll 的 primary 仍然没测出差别。
 3. **composer 输入不做 MTS。** 字形由 native textarea 自己画。没有任何 handler 的裸 textarea 也是 32.1 对 19.7 ms，差距不在 JS。
-
-每项都用 `--compare-build` 跑 10 个 block。不显著的不开 PR，数字补进本文。
 
 ## 工具
 
