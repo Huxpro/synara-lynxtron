@@ -55,8 +55,10 @@ describe("Native project rename dialog", () => {
     expect(elementTree.root?.querySelector(".LxDialogDescription")?.textContent).toBe(
       "Keep it short and recognizable.",
     );
-    expect(elementTree.root?.querySelector(".LxInput")?.getAttribute("value")).toBe("Local alias");
-    expect(elementTree.root?.querySelector(".LxInput")?.getAttribute("placeholder")).toBe(
+    expect(elementTree.root?.querySelector(".LxInput textarea")?.getAttribute("value")).toBe(
+      "Local alias",
+    );
+    expect(elementTree.root?.querySelector(".LxInput textarea")?.getAttribute("placeholder")).toBe(
       "repo-folder",
     );
   });

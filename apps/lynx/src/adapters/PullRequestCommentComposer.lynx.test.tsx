@@ -63,7 +63,7 @@ function result(): PullRequestActionResult {
 }
 
 function textarea(): Element {
-  const element = elementTree.root?.querySelector(".SharedPrCommentComposerInput");
+  const element = elementTree.root?.querySelector(".SharedPrCommentComposerInput textarea");
   if (!element) throw new Error("expected PR comment textarea");
   return element;
 }

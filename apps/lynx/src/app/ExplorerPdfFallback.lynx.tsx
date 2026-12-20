@@ -33,6 +33,7 @@ import { resolveExplorerPdfOpenTarget } from "./explorerPdf.logic";
 import { clampExplorerPdfPage } from "./explorerPdfPage.logic";
 import { buildPdfPagePreviewUrl } from "./localPreview.logic";
 import { ExplorerPdfPageImage } from "./ExplorerPdfPageImage.lynx";
+import { NativeTextField } from "../components/ui/native-text-field.lynx";
 
 function fileName(path: string): string {
   return path.replace(/\\/g, "/").split("/").pop() || path;
@@ -155,7 +156,7 @@ export function ExplorerPdfFallback(props: {
           </Button>
           <view className="ExplorerDockPdfPage">
             <view className="ExplorerDockPdfPageInputSlot">
-              <textarea
+              <NativeTextField
                 key={page}
                 className="ExplorerDockPdfPageInput"
                 aria-label="Current PDF page"

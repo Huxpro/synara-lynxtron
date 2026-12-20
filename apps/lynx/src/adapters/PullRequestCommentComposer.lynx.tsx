@@ -8,6 +8,7 @@ import { queryClient } from "../app/queries";
 import { Button } from "../components/ui/button";
 import { colorizeLynxSvg } from "../lib/themedSvg.lynx";
 import { useTheme } from "./useTheme.lynx";
+import { NativeTextField } from "../components/ui/native-text-field.lynx";
 
 const MAX_COMMENT_LENGTH = 65_536;
 
@@ -32,7 +33,7 @@ function NativeCommentTextarea(props: {
   readonly onInput: (event: NativeCommentInputEvent) => void;
   readonly onKeyDown: (event: CommentKeyEvent) => void;
 }) {
-  return createElement("textarea", {
+  return createElement(NativeTextField, {
     key: props.revision,
     className: "SharedPrCommentComposerInput",
     "accessibility-element": true,

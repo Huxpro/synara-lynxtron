@@ -53,8 +53,10 @@ describe("Native project run dialog", () => {
       expect(elementTree.root?.querySelector(".LxDialogTitle")?.textContent).toContain("Start dev"),
     );
     expect(elementTree.root?.querySelector(".LxDialogDescription")?.textContent).toBe("Synara");
-    expect(elementTree.root?.querySelector(".LxInput")?.getAttribute("value")).toBe("bun run dev");
-    expect(elementTree.root?.querySelector(".LxInput")?.getAttribute("placeholder")).toBe(
+    expect(elementTree.root?.querySelector(".LxInput textarea")?.getAttribute("value")).toBe(
+      "bun run dev",
+    );
+    expect(elementTree.root?.querySelector(".LxInput textarea")?.getAttribute("placeholder")).toBe(
       "e.g. npm run dev",
     );
   });

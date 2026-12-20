@@ -15,6 +15,7 @@ import { useLynxInteractiveState } from "./interactive-state.lynx";
 import { parseHostCommandKeyboardEvent } from "./commandHostNavigation.logic";
 import { cx, textContent } from "./shared.lynx";
 import "./primitives.css";
+import { NativeTextField } from "./native-text-field.lynx";
 
 type ChildrenProps = {
   children?: ReactNode;
@@ -236,7 +237,7 @@ export function CommandInput(props: {
   return (
     <view className="LxCommandInput" catchkeydown={handleKeyDown}>
       {props.startAddon}
-      <textarea
+      <NativeTextField
         ref={inputRef}
         className={cx("LxCommandTextarea", props.className)}
         aria-label={props.placeholder ?? "Command search"}

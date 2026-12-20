@@ -85,7 +85,7 @@ describe("Lynx Input accessibility contract", () => {
     expect(source).toContain(
       "{nativeInput || onKeyDown || autoFocus || props.placeholder !== undefined ? (",
     );
-    expect(source).toContain("<textarea {...sharedProps} maxlines={props.maxLines ?? 1} />");
+    expect(source).toContain("<NativeTextField {...sharedProps} maxlines={props.maxLines ?? 1} />");
     expect(source).toContain("maxLines={multiline ? (maxLines ?? 5) : 1}");
     expect(source).toContain('props.type === "number" ? "[0-9.]*" : undefined');
     expect(source).toContain(

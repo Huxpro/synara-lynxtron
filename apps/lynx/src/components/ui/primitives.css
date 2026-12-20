@@ -317,6 +317,31 @@
   min-width: 40px;
 }
 
+.LxTextField.LxTextField--single,
+.LxTextField.LxTextField--multi {
+  display: flex;
+  flex-direction: column;
+}
+
+.LxTextField.LxTextField--single {
+  justify-content: center;
+}
+
+/* Lynxtron draws native text from the element's top-left at ~1.2em per line and ignores
+   padding and line-height, so the element is sized to the line it draws (P-127). */
+.LxTextField__native {
+  width: calc(100% + 2px);
+  margin-left: -2px;
+  flex-shrink: 0;
+  padding: 0;
+  line-height: 1.2;
+  background-color: transparent;
+}
+
+.LxTextField--multi > .LxTextField__native {
+  margin-top: calc((var(--lx-text-line-height, 1.5em) - 1.2em) / 2);
+}
+
 .LxInputControl {
   display: flex;
   min-height: 32px;

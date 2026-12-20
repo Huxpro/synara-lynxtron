@@ -84,7 +84,9 @@ describe("Native Feedback dialog parity", () => {
     );
     expect(elementTree.root?.querySelectorAll(".FeedbackCategoryChip")).toHaveLength(6);
     expect(
-      elementTree.root?.querySelector(".FeedbackDetailsInput")?.getAttribute("placeholder"),
+      elementTree.root
+        ?.querySelector(".FeedbackDetailsInput textarea")
+        ?.getAttribute("placeholder"),
     ).toBe("Share details (required)");
     const submit = elementTree.root?.querySelector(".FeedbackSubmitButton");
     expect(submit?.getAttribute("accessibility-state")).toBe('{"disabled":true}');

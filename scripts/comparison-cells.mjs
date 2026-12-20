@@ -419,9 +419,17 @@ export async function labeledControls(driver) {
     const box = await nativeBox(driver, candidate.nodeId);
     if (box && box.width > 0 && box.height > 0) modal = candidate;
   }
-  const queue = [[modal ?? root, null]];
+  const hasClass = (value, name) => value.split(/\s+/).includes(name);
+  const classOf = (node) => {
+    const attributes = node?.attributes ?? [];
+    for (let index = 0; index + 1 < attributes.length; index += 2) {
+      if (attributes[index] === "class") return String(attributes[index + 1]);
+    }
+    return "";
+  };
+  const queue = [[modal ?? root, null, null]];
   while (queue.length > 0) {
-    const [node, parent] = queue.shift();
+    const [node, parent, grandparent] = queue.shift();
     const attributes = node?.attributes ?? [];
     let label = null;
     let className = "";
@@ -436,9 +444,11 @@ export async function labeledControls(driver) {
     }
     if (hidden) continue;
     if (label) {
-      // Native Input names the inner .LxInput field; the control the web names
-      // (a padded <input>/<textarea>) is its wrapper.
-      const measured = /(^|\s)LxInput(\s|$)/.test(className) && parent ? parent : node;
+      // NativeTextField labels its native element; the control the web names (a padded
+      // <input>/<textarea>) is the field box around it, and for shared Input the control.
+      const field = hasClass(className, "LxTextField__native") && parent ? parent : node;
+      const control = field === node ? parent : grandparent;
+      const measured = hasClass(classOf(field), "LxInput") && control ? control : field;
       const box = await nativeBox(driver, measured.nodeId);
       const visible =
         box &&
@@ -451,7 +461,7 @@ export async function labeledControls(driver) {
             box.y < windowBox.y + windowBox.height));
       if (visible) entries.push([label, box]);
     }
-    queue.push(...(node?.children ?? []).map((child) => [child, node]));
+    queue.push(...(node?.children ?? []).map((child) => [child, node, parent]));
   }
   return groupByLabel(entries);
 }

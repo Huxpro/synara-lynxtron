@@ -238,6 +238,7 @@ import {
 
 import "./composer.css";
 import "./composer-tray.css";
+import { NativeTextField } from "../ui/native-text-field.lynx";
 
 type ComposerTokenSegment = Exclude<ComposerPromptSegment, { readonly type: "text" }>;
 const EMPTY_ASSISTANT_SELECTIONS: ReadonlyArray<ChatAssistantSelectionAttachment> = [];
@@ -2730,9 +2731,10 @@ export function Composer({
                 projection={draftProjection}
               />
             ) : null}
-            <textarea
+            <NativeTextField
               key={nativeEditorFocusEpoch}
               ref={textareaRef}
+              nativeClassName="ComposerTextareaNative"
               className={`ComposerTextarea${
                 draftProjection.displayTokens.length > 0 ? " ComposerTextarea--projected" : ""
               }${draftProjection.displayText.length === 0 ? " ComposerTextarea--empty" : ""}`}

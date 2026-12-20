@@ -61,7 +61,7 @@ function renderWithQueryClient(children: ReactNode) {
 }
 
 function textarea(): Element {
-  const element = elementTree.root?.querySelector(".KanbanNewTaskInput");
+  const element = elementTree.root?.querySelector(".KanbanNewTaskInput textarea");
   if (!element) throw new Error("expected Kanban task textarea");
   return element;
 }

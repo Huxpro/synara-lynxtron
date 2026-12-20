@@ -76,6 +76,7 @@ import {
 import { defaultModelSelectionForProvider } from "../lib/defaultModelSelection";
 
 import "./kanban-new-task-dialog.css";
+import { NativeTextField } from "../components/ui/native-text-field.lynx";
 
 type NativeTaskInputEvent = {
   readonly detail: {
@@ -110,7 +111,7 @@ function NativeTaskTextarea(props: {
   readonly onInput: (event: NativeTaskInputEvent) => void;
   readonly value: string;
 }) {
-  return createElement("textarea", {
+  return createElement(NativeTextField, {
     className: "KanbanNewTaskInput",
     "accessibility-element": true,
     "accessibility-label": "Task prompt",

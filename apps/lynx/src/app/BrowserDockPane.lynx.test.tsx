@@ -11,7 +11,7 @@ describe("Native Browser right-dock pane", () => {
     expect(source).toContain("if (!bounds) return");
     expect(source).toContain(".attach(bounds, activeTabId, address)");
     expect(source).toContain("attachPromiseRef.current ??= browserView");
-    expect(source).toContain("<textarea");
+    expect(source).toContain("<NativeTextField");
     expect(source).toContain("maxlines={1}");
     expect(source).toContain("default-value={displayedAddress}");
     expect(source).toContain('method: "setValue"');

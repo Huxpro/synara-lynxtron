@@ -1,6 +1,7 @@
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@synara/contracts";
 
 import { Button } from "../components/ui/button.lynx";
+import { NativeTextField } from "../components/ui/native-text-field.lynx";
 
 interface NativeTextInputEvent {
   readonly detail: { readonly value: string };
@@ -18,7 +19,7 @@ export function TranscriptUserMessageEditForm(props: {
   const canSubmit = props.draft.trim().length > 0 && !props.disabled;
   return (
     <view className="TranscriptUserEditForm">
-      <textarea
+      <NativeTextField
         accessibility-element
         accessibility-label="Edit message"
         className="TranscriptUserEditTextarea"

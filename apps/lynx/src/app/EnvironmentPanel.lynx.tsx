@@ -147,6 +147,7 @@ import {
 import type { EnvironmentBootstrapData } from "./environmentBootstrap.lynx";
 
 import "./environment-panel.css";
+import { NativeTextField } from "../components/ui/native-text-field.lynx";
 
 function EnvironmentDisclosureHeader(props: {
   readonly label: string;
@@ -938,7 +939,7 @@ export function EnvironmentGitAction(props: {
                 </EnvironmentInteractiveRow>
               ))}
             </scroll-view>
-            <textarea
+            <NativeTextField
               className="EnvironmentGitActionMessage"
               default-value={commitMessage}
               readonly={running}
@@ -1688,7 +1689,7 @@ function EnvironmentProjectInstructions(props: {
         onOpenChange={setOpen}
       />
       <EnvironmentDisclosureContent className="EnvironmentInstructions" open={open}>
-        <textarea
+        <NativeTextField
           ref={textareaRef}
           className="EnvironmentInstructionsInput"
           aria-label="Project instructions"
@@ -1801,7 +1802,7 @@ function EnvironmentPinnedRow(props: {
         <CheckboxIndicator checked={done} size="sm" />
       </view>
       {editing ? (
-        <input
+        <NativeTextField
           ref={editInputRef}
           className="EnvironmentPinnedEdit"
           aria-label="Pinned message label"
@@ -1810,6 +1811,7 @@ function EnvironmentPinnedRow(props: {
           focusable
           default-value={draftLabel}
           maxlength={80}
+          maxlines={1}
           bindinput={(event) => setDraftLabel(event.detail.value)}
           bindblur={commitRename}
           bindconfirm={commitRename}
@@ -2056,7 +2058,7 @@ function EnvironmentNotepad(props: {
     <view className="EnvironmentSection">
       <EnvironmentDisclosureHeader label="Notepad" open={open} onOpenChange={setOpen} />
       <EnvironmentDisclosureContent className="EnvironmentNotepad" open={open}>
-        <textarea
+        <NativeTextField
           ref={textareaRef}
           className="EnvironmentNotepadInput"
           aria-label="Thread notepad"

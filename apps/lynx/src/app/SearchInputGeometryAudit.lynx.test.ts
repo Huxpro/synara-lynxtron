@@ -35,7 +35,7 @@ describe("Native search input geometry", () => {
       expect(readFileSync(new URL(file, import.meta.url), "utf8"), file).toContain(marker);
     }
     const browser = readFileSync(new URL("./BrowserDockPane.lynx.tsx", import.meta.url), "utf8");
-    expect(browser).toContain("<textarea");
+    expect(browser).toContain("<NativeTextField");
     expect(browser).toContain('className="BrowserDockAddress"');
     expect(browser).toContain("maxlines={1}");
   });

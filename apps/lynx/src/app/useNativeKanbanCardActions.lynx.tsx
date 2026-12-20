@@ -32,6 +32,7 @@ import {
   resolveNativeKanbanMutationError,
 } from "./kanbanMutation.logic";
 import { scheduleArchiveWorktreeCleanup } from "./archiveWorktreeCleanup.lynx";
+import { NativeTextField } from "../components/ui/native-text-field.lynx";
 
 interface KanbanMutationTarget {
   readonly action: KanbanMutationActionId;
@@ -295,7 +296,7 @@ export function useNativeKanbanCardActions(input: {
             </text>
           </view>
           {mutationTarget.action === "start" || mutationTarget.action === "rename" ? (
-            <textarea
+            <NativeTextField
               ref={mutationTextareaRef}
               key={`${mutationTarget.action}:${mutationTarget.card.threadId}`}
               className={`KanbanMutationTextarea${mutationTarget.error ? " KanbanMutationTextarea--invalid" : ""}`}
