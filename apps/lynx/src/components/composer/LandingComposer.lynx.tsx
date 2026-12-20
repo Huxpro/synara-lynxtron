@@ -21,6 +21,8 @@ import {
 import { queryClient } from "../../app/queries";
 import { projectShellSnapshot } from "../../app/sessionShell.lynx";
 import { EmptyThreadContextTray } from "../../app/EmptyThreadContextTray.lynx";
+import { NewChatComputerPicker } from "../../app/NewChatComputerPicker.lynx";
+import { toastManager } from "../ui/toast.lynx";
 import { useComposerDraftStore } from "../../adapters/composerDraftStore.lynx";
 import { ensureNativeApi } from "~/nativeApi";
 import { dialogs } from "../../platform/dialogs";
@@ -482,6 +484,17 @@ export function LandingComposer(props: {
           <EmptyThreadContextTray
             branch={props.branch ?? props.currentBranch ?? null}
             className="LandingComposerTray"
+            computerControl={
+              <NewChatComputerPicker
+                onConnect={() => {
+                  "background only";
+                  toastManager.add({
+                    type: "info",
+                    title: "Connecting a computer is not available in the Native app yet",
+                  });
+                }}
+              />
+            }
             envMode={envMode}
             onEnvModeChange={props.onEnvModeChange ?? setInternalEnvMode}
             onTemporaryChange={

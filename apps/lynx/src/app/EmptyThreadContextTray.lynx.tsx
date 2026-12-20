@@ -59,6 +59,8 @@ function WorktreeToggle(props: {
 export function EmptyThreadContextTray(props: {
   readonly branch: string | null;
   readonly className?: string;
+  /** Upstream's "Run on" chip, the tray's first control. */
+  readonly computerControl?: ReactNode;
   readonly envMode: "local" | "worktree";
   readonly onEnvModeChange?: (envMode: "local" | "worktree") => void;
   /** Upstream's "Don't work in a project": shown over the project glyph on hover. */
@@ -73,6 +75,7 @@ export function EmptyThreadContextTray(props: {
 
   return (
     <view className={`EmptyThreadContextTray${props.className ? ` ${props.className}` : ""}`}>
+      {props.computerControl}
       {props.projectControl ? (
         <view className="EmptyThreadProjectPicker">
           {props.projectControl}
