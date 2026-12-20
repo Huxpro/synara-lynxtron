@@ -241,6 +241,7 @@ export function createRpcSocketManager(input: {
         publishState("connected");
         return socket;
       } catch (error) {
+        if (disposed) throw error;
         lastError = error instanceof Error ? error : new RpcTransportError(String(error));
         if (attempt >= input.maxReconnectAttempts) break;
         const delay = Math.min(
@@ -424,6 +425,9 @@ export function createRpcSocketManager(input: {
   };
 
   return {
+    async connect(): Promise<void> {
+      await getSocket();
+    },
     async request<A>(
       tag: string,
       payload: unknown,

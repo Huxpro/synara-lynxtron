@@ -30,7 +30,6 @@ import {
   ATTACHMENT_UPLOAD_ROUTE_PATH,
 } from "@synara/shared/binaryTransfer";
 import { WebSocketServer } from "ws";
-import { buildFeedbackReport, submitFeedbackPayload } from "../../logic/feedbackDelivery";
 import { resolveShellPaths, resolveShellUserDataDir, SHELL_CAPABILITIES } from "./shellRuntime";
 import { resolveSynaraWsUrl } from "./runtimeEndpoint.logic";
 import {
@@ -672,6 +671,8 @@ export async function handleShell(w: LynxWindow, method: string, data: any): Pro
       if (!submission || typeof submission.details !== "string") {
         return JSON.stringify({ error: "Feedback submission is required." });
       }
+      const { buildFeedbackReport, submitFeedbackPayload } =
+        await import("../../logic/feedbackDelivery");
       await submitFeedbackPayload(
         buildFeedbackReport({ category: submission.category, details: submission.details }),
       );

@@ -60,6 +60,7 @@ import { resolveShellWindowChrome } from "./shellWindowChrome";
 import { NATIVE_SYNTAX_HIGHLIGHT_RPC_TAG } from "../syntaxHighlightingContract.logic";
 import {
   cancelNativeRpcStream,
+  connectNativeRpcHost,
   disposeNativeRpcHost,
   handleNativeRpc,
   resetNativeRpcStreams,
@@ -146,7 +147,7 @@ const systemAppearanceProbeIntervalMs = Math.max(
 let systemAppearanceProbeIndex = 0;
 const systemAppearanceProbeTimers: Array<ReturnType<typeof setTimeout>> = [];
 
-function readCurrentSystemDark(): boolean {
+async function readCurrentSystemDark(): Promise<boolean> {
   return systemAppearanceProbeSequence[systemAppearanceProbeIndex] ?? readMacSystemDark();
 }
 
@@ -315,7 +316,7 @@ function initDataFromArguments(argv: readonly string[]) {
   return null;
 }
 
-function loadLynxBundle(w: LynxWindow): void {
+function loadLynxBundle(w: LynxWindow, initialSystemDark: boolean): void {
   if (
     searchNavigationEnabled ||
     recentViewNavigationEnabled ||
@@ -352,7 +353,7 @@ function loadLynxBundle(w: LynxWindow): void {
     data: {
       ...startupInitData,
       initialRoute: route,
-      initialSystemDark: readCurrentSystemDark(),
+      initialSystemDark,
       // The live backend for this window. The renderer bundle carries no
       // endpoint of its own (see lynx.config.ts), so every reload rebinds to
       // exactly the server this host process is connected to.
@@ -751,8 +752,9 @@ if (!hasSingleInstanceLock) {
   });
 }
 
-app.whenReady().then(() => {
-  if (!hasSingleInstanceLock) return;
+const appearance = hasSingleInstanceLock && readCurrentSystemDark();
+app.whenReady().then(async () => {
+  if (!appearance) return;
   devtool.setDevToolEnabled(isDevtoolEnabled);
   const userDataDir = resolveShellUserDataDir(
     app.getPath("userData"),
@@ -773,6 +775,7 @@ app.whenReady().then(() => {
     : screen.getPrimaryDisplay();
   const bounds = resolveRestoredBounds(savedState?.bounds ?? null, display.workArea);
   const windowPresentation = resolveShellWindowPresentation(isBackgroundLaunch);
+  const initialSystemDark = await appearance;
   const w = new LynxWindow({
     ...bounds,
     minWidth: SHELL_WINDOW_MIN_WIDTH,
@@ -826,7 +829,6 @@ app.whenReady().then(() => {
   });
   voiceRecorder?.dispose();
   voiceRecorder = createNativeVoiceRecorder();
-  const initialSystemDark = readCurrentSystemDark();
   systemAppearanceWatcher?.dispose();
   systemAppearanceWatcher = createSystemAppearanceWatcher({
     initialDark: initialSystemDark,
@@ -863,8 +865,8 @@ app.whenReady().then(() => {
   // @ts-expect-error -- "-lynx-invoke" is not in Lynxtron's window event typings
   w.on("-lynx-invoke", async (callback: EventCallback, name: string, data: any) => {
     // In our architecture, UI calls NativeModules.bridge.request({ method, params })
-    if (name !== "timerSleep") {
-      console.log(`[PC_Host] NativeModule Call: bridge.${name}`, data, callback, name);
+    if (isDev && name !== "timerSleep") {
+      console.log(`[PC_Host] NativeModule Call: bridge.${name}`);
     }
 
     try {
@@ -945,7 +947,7 @@ app.whenReady().then(() => {
       } else if (name === "runtimeGetSystemAppearance") {
         callback.sendReply(
           JSON.stringify({
-            dark: readCurrentSystemDark(),
+            dark: await readCurrentSystemDark(),
           }),
         );
       } else if (name === "runtimeGetEditorIcon") {
@@ -1389,7 +1391,13 @@ app.whenReady().then(() => {
     }).state;
   }
   rendererRoute = startupRoute;
-  loadLynxBundle(w);
+  loadLynxBundle(w, initialSystemDark);
+  if (!hostInputProbeReportPath) {
+    // The renderer generation handshake replays compatibility and connection state.
+    void connectNativeRpcHost().catch(() => {
+      // The socket manager publishes failures and owns reconnects.
+    });
+  }
   w.on("close", () => {
     unsubscribeTransportState();
     unsubscribeCompatibility();

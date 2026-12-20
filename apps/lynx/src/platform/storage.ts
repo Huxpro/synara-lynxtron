@@ -10,9 +10,7 @@
 // shared Web graph reaches the storage port through ordinary static imports, so
 // a module-level `background-only` marker fails the main-thread compile of any
 // screen that pulls it in. The host bridge itself is still background-only, so
-// it is reached exclusively from `'background only'` functions with an eager
-// dynamic import; the main thread keeps the synchronous mirror as a read cache
-// and simply drops persistence (it never owns app state).
+// the BTS entry passes it directly for startup. Other callers import it inside a background-only function.
 
 export interface KeyValueStorage {
   getItem: (key: string) => string | null;
@@ -22,6 +20,9 @@ export interface KeyValueStorage {
 }
 
 const mirror = new Map<string, string>();
+// Writes may precede the first storageDump or arrive while its reply is in flight.
+const changedBeforeHydration = new Set<string>();
+let clearedBeforeHydration = false;
 let hydrated = false;
 let hydratePromise: Promise<void> | null = null;
 let hydrationError: unknown = null;
@@ -44,6 +45,10 @@ function enqueuePersist(method: string, params: Record<string, unknown> = {}): P
   // writes. Serialization preserves set/remove/clear order even if bridge
   // callbacks complete out of order.
   if (!isBackgroundThread()) return Promise.resolve();
+  if (!hydrated) {
+    if (method === "storageClear") clearedBeforeHydration = true;
+    else if (typeof params.key === "string") changedBeforeHydration.add(params.key);
+  }
   const operation = persistQueue.then(() => callBridge(method, params));
   persistQueue = operation.then(
     () => undefined,
@@ -62,21 +67,23 @@ function persist(method: string, params: Record<string, unknown> = {}): void {
 }
 
 /** Load the on-disk KV into the mirror. Await before first render. */
-export async function hydrateStorage(): Promise<void> {
+export async function hydrateStorage(request: typeof callBridge = callBridge): Promise<void> {
   if (hydrated) return;
   if (!isBackgroundThread()) return;
   hydratePromise ??= (async () => {
     try {
-      const res = (await callBridge("storageDump", {})) as {
+      const res = (await request("storageDump", {})) as {
         entries?: Record<string, string>;
       };
       for (const [k, v] of Object.entries(res.entries ?? {})) {
-        mirror.set(k, v);
+        if (!clearedBeforeHydration && !changedBeforeHydration.has(k)) mirror.set(k, v);
       }
     } catch (e) {
       hydrationError = e;
       console.warn("[storage] hydrate failed (starting empty)", String(e));
     }
+    changedBeforeHydration.clear();
+    clearedBeforeHydration = false;
     hydrated = true;
   })();
   await hydratePromise;

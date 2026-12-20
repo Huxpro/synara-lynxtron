@@ -140,6 +140,39 @@ async function flushUntil(predicate: () => boolean): Promise<void> {
 }
 
 describe("rpc transport manager", () => {
+  it("shares a pending connection with the first RPC without sending a warmup request", async () => {
+    const socket = new FakeSocket();
+    let attempts = 0;
+    const { manager } = managerFor({
+      connect: async () => {
+        attempts += 1;
+        return socket;
+      },
+      closeWhenIdle: false,
+    });
+    const connecting = manager.connect();
+    const pending = manager.request("orchestration.getSnapshot", {});
+    await connecting;
+    await flushUntil(() => socket.sent.length === 1);
+    expect(attempts).toBe(1);
+    expect(manager.getState()).toBe("connected");
+    socket.succeedLast({ ok: true });
+    await expect(pending).resolves.toEqual({ ok: true });
+    manager.dispose();
+    expect(socket.closed).toBe(true);
+  });
+
+  it("retires a socket that finishes connecting after shutdown", async () => {
+    const socket = new FakeSocket();
+    const { manager } = managerFor({ connect: async () => socket, maxReconnectAttempts: 0 });
+    const pending = manager.connect();
+    manager.dispose();
+    await expect(pending).rejects.toThrow("client disposed");
+    expect(socket.sent).toHaveLength(0);
+    expect(socket.closed).toBe(true);
+    expect(manager.getState()).toBe("idle");
+  });
+
   it("closes and rejects a socket that never opens", async () => {
     const socket = new FakeSocket();
     const timeouts = controlledTimeouts();

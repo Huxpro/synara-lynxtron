@@ -5,6 +5,7 @@
 // oxlint-disable-next-line typescript/triple-slash-reference
 /// <reference path="./tsconfig.tools.json" />
 
+import path from "node:path";
 import { defineConfig } from "@rsbuild/core";
 import { pluginLynxtron } from "@lynx-js/lynxtron-dev-plugins/rsbuild";
 import { isRspeedyDevAsset } from "./src/main/web/rspeedyDevProxy.logic";
@@ -28,6 +29,18 @@ export default defineConfig({
   },
   environments: {
     desktop: {
+      tools: {
+        rspack: {
+          module: {
+            rules: [
+              {
+                include: path.resolve(import.meta.dirname, "../../packages/contracts/src"),
+                sideEffects: false,
+              },
+            ],
+          },
+        },
+      },
       source: {
         entry: {
           main: "./src/main/desktop/main.ts",

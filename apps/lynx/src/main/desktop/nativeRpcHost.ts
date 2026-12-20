@@ -16,12 +16,6 @@ import { readRpcFailureDetails, type RpcFailureDetails } from "../rpcFailure.log
 import { createScopedStreamRegistry } from "../scopedStreamRegistry.logic";
 import { resolveSynaraWsUrl } from "./runtimeEndpoint.logic";
 import { normalizeLynxRpcPayload } from "../rpcPayload.logic";
-import {
-  WS_CLIENT_REQUIRED_CAPABILITIES,
-  WS_PROTOCOL_EPOCH,
-  WS_PROTOCOL_MAX_REVISION,
-  WS_PROTOCOL_MIN_REVISION,
-} from "@synara/contracts";
 
 const CLIENT_BUILD = "0.5.5-lynx-slice";
 const SOCKET_OPEN_TIMEOUT_MS = 8_000;
@@ -30,16 +24,6 @@ const MAX_RECONNECT_ATTEMPTS = 6;
 const INITIAL_RECONNECT_DELAY_MS = 250;
 const MAX_RECONNECT_DELAY_MS = 2_000;
 const OFFLINE_RETRY_DELAY_MS = 5_000;
-// Negotiated with the same constants the Electron renderer uses, so a server
-// protocol bump can never strand Lynx on a revision the server rejects. The
-// required capabilities are the upstream client's too: the shared transport
-// compat runs the same streams (thread detail snapshots, worktree setup).
-const PROTOCOL = {
-  epoch: WS_PROTOCOL_EPOCH,
-  minRevision: WS_PROTOCOL_MIN_REVISION,
-  maxRevision: WS_PROTOCOL_MAX_REVISION,
-  capabilities: WS_CLIENT_REQUIRED_CAPABILITIES,
-} as const;
 
 const startTimeout: StartRpcTimeout = (milliseconds, onTimeout) => {
   const timer = setTimeout(onTimeout, milliseconds);
@@ -95,6 +79,12 @@ function createManager(
 }
 
 async function negotiate(baseUrl: string): Promise<NativeRpcCompatibility> {
+  const {
+    WS_CLIENT_REQUIRED_CAPABILITIES,
+    WS_PROTOCOL_EPOCH,
+    WS_PROTOCOL_MAX_REVISION,
+    WS_PROTOCOL_MIN_REVISION,
+  } = await import("@synara/contracts");
   const bootstrapUrl = new URL(baseUrl);
   bootstrapUrl.pathname = "/ws/bootstrap";
   bootstrapUrl.hash = "";
@@ -104,11 +94,11 @@ async function negotiate(baseUrl: string): Promise<NativeRpcCompatibility> {
   try {
     const result = parseNativeRpcCompatibility(
       await manager.request("bootstrap.negotiate", {
-        protocolEpoch: PROTOCOL.epoch,
-        minRevision: PROTOCOL.minRevision,
-        maxRevision: PROTOCOL.maxRevision,
+        protocolEpoch: WS_PROTOCOL_EPOCH,
+        minRevision: WS_PROTOCOL_MIN_REVISION,
+        maxRevision: WS_PROTOCOL_MAX_REVISION,
         clientBuild: CLIENT_BUILD,
-        requiredCapabilities: [...PROTOCOL.capabilities],
+        requiredCapabilities: [...WS_CLIENT_REQUIRED_CAPABILITIES],
       }),
     );
     if (!result) throw new Error("Synara bootstrap negotiation returned an unreadable result");
@@ -137,6 +127,11 @@ async function openFeatureSocket(): Promise<WebSocket> {
 const featureManager = createManager(openFeatureSocket, {
   closeWhenIdle: false,
 });
+
+export function connectNativeRpcHost(): Promise<void> {
+  return featureManager.connect();
+}
+
 export function subscribeNativeRpcTransportState(
   listener: (state: RpcTransportState) => void,
 ): () => void {

@@ -5,8 +5,11 @@
 import "@lynx-js/preact-devtools";
 import { root } from "@lynx-js/react";
 
+import { hydrateStorage } from "../platform/storage";
+import { bridgeCall } from "../platform/bridge";
 import { App } from "./App";
 
+if (!__MAIN_THREAD__) void hydrateStorage(bridgeCall);
 root.render(<App />);
 
 if (import.meta.webpackHot) {
