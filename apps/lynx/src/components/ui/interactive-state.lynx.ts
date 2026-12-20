@@ -1,6 +1,12 @@
 import { useState } from "@lynx-js/react";
 import { useLynxInteractionDisabled } from "./interaction-scope.lynx";
 import { consumeProgrammaticLynxFocus } from "./focus.lynx";
+import {
+  announceLynxUnavailable,
+  LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE,
+  LYNX_UNAVAILABLE_CLASS_NAME,
+  useLynxUnavailableFeature,
+} from "./unavailable.lynx";
 
 export interface LynxInteractiveState {
   readonly focused: boolean;
@@ -100,40 +106,54 @@ export function useLynxInteractiveState(
     readonly disabled?: boolean;
     readonly focusable?: boolean;
     readonly programmaticFocusId?: string;
+    /** A feature the Native app does not have yet; overrides an enclosing `LynxUnavailable`. */
+    readonly unavailable?: string | null;
   } & LynxInteractiveAccessibilityOptions,
 ) {
   const scopeDisabled = useLynxInteractionDisabled();
+  const scopeUnavailable = useLynxUnavailableFeature();
   const disabled = scopeDisabled || (options.disabled ?? false);
+  const unavailable = disabled ? null : (options.unavailable ?? scopeUnavailable);
+  const inert = disabled || unavailable !== null;
+  const onActivate =
+    unavailable !== null ? () => announceLynxUnavailable(unavailable) : options.onActivate;
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const [pressed, setPressed] = useState(false);
   const state = { hovered, focused, pressed };
   const clearPressed = () => setPressed(false);
+  const className = lynxInteractiveClassName(options.baseClassName, state);
   return {
     disabled,
-    className: lynxInteractiveClassName(options.baseClassName, state),
+    unavailable,
+    className: unavailable !== null ? `${className} ${LYNX_UNAVAILABLE_CLASS_NAME}` : className,
     eventProps: {
-      ...lynxInteractiveAccessibilityProps(options),
-      focusable: !disabled && (options.focusable ?? options.onActivate !== undefined),
-      "aria-disabled": disabled,
-      bindmouseenter: disabled
+      ...lynxInteractiveAccessibilityProps({
+        ...options,
+        onActivate,
+        accessibilityValue:
+          unavailable !== null ? LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE : options.accessibilityValue,
+      }),
+      focusable: !inert && (options.focusable ?? onActivate !== undefined),
+      "aria-disabled": inert,
+      bindmouseenter: inert
         ? undefined
         : () => {
             setHovered(true);
             options.onIntent?.();
           },
-      bindmouseleave: disabled
+      bindmouseleave: inert
         ? undefined
         : () => {
             setHovered(false);
             clearPressed();
           },
-      bindmousedown: disabled ? undefined : () => setPressed(true),
-      bindmouseup: disabled ? undefined : clearPressed,
-      bindtouchstart: disabled ? undefined : () => setPressed(true),
-      bindtouchend: disabled ? undefined : clearPressed,
-      bindtouchcancel: disabled ? undefined : clearPressed,
-      bindfocus: disabled
+      bindmousedown: inert ? undefined : () => setPressed(true),
+      bindmouseup: inert ? undefined : clearPressed,
+      bindtouchstart: inert ? undefined : () => setPressed(true),
+      bindtouchend: inert ? undefined : clearPressed,
+      bindtouchcancel: inert ? undefined : clearPressed,
+      bindfocus: inert
         ? undefined
         : () => {
             setFocused(
@@ -143,19 +163,19 @@ export function useLynxInteractiveState(
             );
             options.onIntent?.();
           },
-      bindblur: disabled
+      bindblur: inert
         ? undefined
         : () => {
             setFocused(false);
             clearPressed();
           },
       bindkeydown:
-        disabled || !options.onActivate
+        inert || !onActivate
           ? undefined
           : (event: { key: string; preventDefault?: () => void }) => {
-              handleLynxActivationKey(event, options.onActivate!);
+              handleLynxActivationKey(event, onActivate);
             },
-      bindtap: disabled || !options.onActivate ? undefined : options.onActivate,
+      bindtap: disabled || !onActivate ? undefined : onActivate,
     },
   };
 }

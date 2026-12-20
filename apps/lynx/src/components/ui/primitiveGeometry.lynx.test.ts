@@ -83,7 +83,7 @@ describe("shared primitive geometry", () => {
     expect(app).not.toContain("--control-input-focus-border:");
     expect(colorMix).toContain("--control-input-focus-border: rgba(13, 13, 13, 0.3);");
     expect(colorMix).toContain("--control-input-focus-border: rgba(252, 252, 252, 0.3);");
-    expect(css.match(/opacity:\s*var\(--control-disabled-opacity\);/g)).toHaveLength(6);
+    expect(css.match(/opacity:\s*var\(--control-disabled-opacity\);/g)).toHaveLength(7);
     expect(css).toMatch(
       /\.LxButton\.ui-focus\s*\{[^}]*box-shadow:[^;]*var\(--control-focus-ring-color\);/s,
     );

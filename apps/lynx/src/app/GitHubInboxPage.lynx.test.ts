@@ -58,9 +58,8 @@ describe("Code review page (upstream GitHub inbox)", () => {
     const unavailable = read("./GitHubItemAgentUnavailable.lynx.tsx");
 
     expect(unavailable).toContain("Send to agent and Ask are not available in the Native app yet.");
-    expect(unavailable).toMatch(
-      /<Button size="sm" variant="outline" disabled aria-label="Send to agent">/,
-    );
+    expect(unavailable).toContain('<LynxUnavailable feature="Send to agent">');
+    expect(unavailable).toContain('<LynxUnavailable feature="Ask">');
     expect(read("./PullRequestDetailPane.lynx.tsx")).toContain(
       '<GitHubItemAgentUnavailable noun="pull request" />',
     );

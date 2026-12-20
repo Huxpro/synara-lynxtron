@@ -47,10 +47,6 @@
   box-shadow: inset 0 0 0 1px var(--ring);
 }
 
-.SharedSettingsNavigationButton--disabled {
-  opacity: 0.45;
-}
-
 .SharedSettingsNavigationIcon {
   width: 16px;
   height: 16px;

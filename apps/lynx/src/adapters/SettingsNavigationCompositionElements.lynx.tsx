@@ -51,13 +51,14 @@ export function SettingsNavigationItemButtonElement(
     readonly onSelect: () => void;
   },
 ) {
+  // Upstream disables only the sections a renderer does not offer: Native's unported ones.
   const interaction = useLynxInteractiveState({
     baseClassName: `SharedSettingsNavigationButton${
       props.active ? " SharedSettingsNavigationButton--active" : ""
-    }${props.disabled ? " SharedSettingsNavigationButton--disabled" : ""}`,
+    }`,
     accessibleLabel: props.accessibleLabel,
     accessibilityValue: props.active ? "Current section" : undefined,
-    disabled: props.disabled,
+    unavailable: props.disabled ? props.accessibleLabel : null,
     onActivate: props.onSelect,
   });
   return (

@@ -42,7 +42,6 @@ import {
   MenuPopup,
   MenuTrigger,
 } from "../ui/menu.lynx";
-import { toastManager } from "../ui/toast.lynx";
 import { AppRailHelp } from "./AppRailHelp.lynx";
 import { AppRailUsage } from "./AppRailUsage.lynx";
 import { useHiddenRailItems } from "./railItemVisibility.lynx";
@@ -74,11 +73,13 @@ const RAIL_ROUTE_ITEM_PATHS: Partial<Record<RailOrderableItemId, string>> = {
   studio: "/studio",
 };
 
-const NOT_AVAILABLE_SUFFIX = "is not available in the Native app yet";
-
-function announceUnavailable(feature: string) {
-  "background only";
-  toastManager.add({ type: "info", title: `${feature} ${NOT_AVAILABLE_SUFFIX}` });
+/** The unported feature behind a rail item, or null when the Native app opens it. */
+function railItemUnavailableFeature(id: RailOrderableItemId): string | null {
+  // Upstream swaps the panel for the Spaces drill-in; Native keeps its Space switcher at
+  // the top of the Home panel.
+  if (id === "spaces") return "The Spaces panel";
+  if (id === "home" || RAIL_ROUTE_ITEM_PATHS[id]) return null;
+  return RAIL_ROUTE_ITEM_LABELS[id];
 }
 
 /** Lynx pathname → the upstream pathname appRail.logic expects. */
@@ -150,6 +151,7 @@ function AppRailButton(props: {
   readonly active: boolean;
   /** Upstream SidebarActionBadge: a corner dot, with the count in the accessible name. */
   readonly badge?: { readonly accessibleLabel: string } | null;
+  readonly unavailable?: string | null;
   readonly onSelect: () => void;
 }) {
   const label = props.badge ? `${props.label} · ${props.badge.accessibleLabel}` : props.label;
@@ -157,6 +159,7 @@ function AppRailButton(props: {
     baseClassName: appRailButtonClassName(props.active),
     accessibleLabel: label,
     accessibilityValue: props.active ? "Current page" : undefined,
+    unavailable: props.unavailable,
     onActivate: props.onSelect,
   });
   return (
@@ -283,17 +286,8 @@ function AppRail(props: { readonly onHome: () => void }) {
       if (routeItem !== null) props.onHome();
       return;
     }
-    if (id === "spaces") {
-      // Upstream swaps the panel for the Spaces drill-in; Native keeps its Space switcher
-      // at the top of the Home panel.
-      announceUnavailable("The Spaces panel");
-      return;
-    }
     const path = RAIL_ROUTE_ITEM_PATHS[id];
-    if (!path) {
-      announceUnavailable(RAIL_ROUTE_ITEM_LABELS[id]);
-      return;
-    }
+    if (id === "spaces" || !path) return;
     selectRouteItem(id);
     navigate(path);
   };
@@ -313,6 +307,7 @@ function AppRail(props: { readonly onHome: () => void }) {
               label={itemLabel(id)}
               active={slotActive === id}
               badge={id === "pullRequests" ? pullRequestsReviewBadge : null}
+              unavailable={railItemUnavailableFeature(id)}
               onSelect={() => selectItem(id)}
             />
           ))}

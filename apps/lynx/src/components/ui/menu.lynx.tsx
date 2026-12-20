@@ -16,6 +16,12 @@ import { resolveCommandNavigation } from "../../logic/commandNavigation";
 import { CheckIcon, ChevronRightIcon } from "../../lib/icons.lynx";
 import { useTheme } from "../../adapters/useTheme.lynx";
 import { useLynxInteractiveState } from "./interactive-state.lynx";
+import {
+  announceLynxUnavailable,
+  LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE,
+  LYNX_UNAVAILABLE_CLASS_NAME,
+  useLynxUnavailableFeature,
+} from "./unavailable.lynx";
 import { focusLynxNode, type LynxFocusableRef } from "./focus.lynx";
 import { cx, renderSlot, textContent } from "./shared.lynx";
 import { sleepOnHost } from "../../platform/timer";
@@ -608,10 +614,13 @@ export function MenuItem(props: {
   if (valueRef.current === null) {
     valueRef.current = `menu-item-${++nextMenuItemId}`;
   }
+  const scopeUnavailable = useLynxUnavailableFeature();
+  const unavailable = props.disabled ? null : scopeUnavailable;
   const handleClick = () => {
     "background only";
     if (props.disabled) return;
-    props.onClick?.();
+    if (unavailable !== null) announceLynxUnavailable(unavailable);
+    else props.onClick?.();
     if (props.closeOnClick ?? true) menu.close();
   };
   const interaction = useLynxInteractiveState({
@@ -625,10 +634,19 @@ export function MenuItem(props: {
       props.className,
       menu.highlightedValue === valueRef.current && "LxMenuItem--highlighted",
       props.disabled && "LxMenuItem--disabled",
+      unavailable !== null && LYNX_UNAVAILABLE_CLASS_NAME,
     ),
     disabled: props.disabled,
+    // The item announces and closes the menu itself (keyboard activation goes through it too).
+    unavailable: null,
     accessibilityValue:
-      props.selected === undefined ? undefined : props.selected ? "Selected" : "Not selected",
+      unavailable !== null
+        ? LYNX_UNAVAILABLE_ACCESSIBILITY_VALUE
+        : props.selected === undefined
+          ? undefined
+          : props.selected
+            ? "Selected"
+            : "Not selected",
     onActivate: handleClick,
   });
   const activateRef = useRef(handleClick);
