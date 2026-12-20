@@ -14,15 +14,17 @@ const MANIFEST_PATH = path.resolve(
   "../../../shots/2026-08-06/providers-evidence-manifest.json",
 );
 
-// The manifest, notes and geometry are committed; the screenshots it points at
-// are local evidence that was never committed. On a checkout without any of
-// them (CI, a fresh clone) the two retained-evidence checks have nothing to
-// validate. A partial set still runs, and fails as incomplete.
-const RETAINED_IMAGES_ABSENT = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8"))
-  .states.filter((state) => typeof state.image === "string")
-  .every((state) => !fs.existsSync(path.resolve(path.dirname(MANIFEST_PATH), state.image)))
-  ? "retained Providers screenshots are not in this checkout (local evidence, not committed)"
-  : false;
+// `shots/` is kept only in the private archive; a partial set still runs, and fails as incomplete.
+const MANIFEST_ABSENT = fs.existsSync(MANIFEST_PATH)
+  ? false
+  : "the retained Providers manifest is not in this checkout (private archive)";
+const RETAINED_IMAGES_ABSENT =
+  MANIFEST_ABSENT ||
+  (JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8"))
+    .states.filter((state) => typeof state.image === "string")
+    .every((state) => !fs.existsSync(path.resolve(path.dirname(MANIFEST_PATH), state.image)))
+    ? "retained Providers screenshots are not in this checkout (private archive)"
+    : false);
 
 test("reads retained Providers PNG dimensions", { skip: RETAINED_IMAGES_ABSENT }, () => {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8"));
@@ -39,7 +41,7 @@ test("the retained Providers manifest is complete", { skip: RETAINED_IMAGES_ABSE
   assert.equal(result.stateCount, 19);
 });
 
-test("rejects Native build and interaction paint drift", () => {
+test("rejects Native build and interaction paint drift", { skip: MANIFEST_ABSENT }, () => {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8"));
   const mutated = structuredClone(manifest);
   mutated.states.find((state) => state.id === "providers-native-light-open").expect[
