@@ -7,11 +7,20 @@ bun run perf:compare                                    # everything, 10 runs pe
 bun run perf:compare --scenarios scroll --renderers lynx --runs 3   # one scenario, one side
 bun run perf:compare --scenarios coldstart --label after-fix --compare-to .synara-desktop-comparison/perf/results/<earlier>/result.json   # describes what moved; not a verdict
 node apps/lynx/scripts/perf/report.mjs <result.json> --compare-to <earlier result.json>   # re-render
+bun run perf:compare --compare-build <base dist or checkout>,<change dist or checkout> --build-labels base,change   # Lynx build vs Lynx build
 ```
 
-Scenarios: `size`, `coldstart`, `idle`, `open`, `scroll`, `stream`, `typing`. `open` and `scroll` use a 100-turn thread (`--turns`), `stream` the deterministic provider's 200-line stream (transcript region changes per second and how long the region keeps changing after completion: a reveal animation and content updates are told apart by those two rows together, not by either alone), `typing` 35 key presses into the composer. `--renderers lynx` still starts an Electron for the backend but measures and reports only Lynx. `--compare-to` puts an earlier result next to this one to describe what moved; it does not judge an optimisation, because the two batches differ in time and machine state and may differ in build (see Reproducibility below: a same-commit A/A moved several primaries). To attribute a change to a build, run base and change interleaved in the same time window; a `--compare-build` mode for that is planned separately. Keep the default 10 runs for the Lynx-vs-Electron verdicts: the paired test's smallest p is 2/2ⁿ (0.0625 at n = 5, 0.0078 at n = 8, 0.0039 at n = 9, 0.002 at n = 10), and Holm over the 8 primary metrics multiplies the smallest p by 8, so when all 8 primaries are in the family with the same n, fewer than 9 valid pairs cannot call any of them different (a run of fewer scenarios has a smaller family). Fewer runs are for quick iteration only.
+Scenarios: `size`, `coldstart`, `idle`, `open`, `scroll`, `stream`, `typing`. `open` and `scroll` use a 100-turn thread (`--turns`), `stream` the deterministic provider's 200-line stream (transcript region changes per second and how long the region keeps changing after completion: a reveal animation and content updates are told apart by those two rows together, not by either alone), `typing` 35 key presses into the composer. `--lynx-build <dist or checkout>` runs Lynx from a snapshot of another build (its digest goes in the report) instead of this checkout's `apps/lynx/dist/desktop`. `--renderers lynx` still starts an Electron for the backend but measures and reports only Lynx. `--compare-to` puts an earlier result next to this one to describe what moved; it does not judge an optimisation, because the two batches differ in time and machine state and may differ in build (see Reproducibility below: a same-commit A/A moved several primaries). To attribute a change to a build, use `--compare-build` (below). Keep the default 10 runs for the Lynx-vs-Electron verdicts: the paired test's smallest p is 2/2ⁿ (0.0625 at n = 5, 0.0078 at n = 8, 0.0039 at n = 9, 0.002 at n = 10), and Holm over the 8 primary metrics multiplies the smallest p by 8, so when all 8 primaries are in the family with the same n, fewer than 9 valid pairs cannot call any of them different (a run of fewer scenarios has a smaller family). Fewer runs are for quick iteration only.
 
 Cold start has two Lynx-vs-Electron rows. `visuallyCompleteMs` is end to end from spawn, so Electron's figure includes starting its own backend. `fromBackendReadyMs` uses one definition for both: from max(spawn, backend ready) to the same complete frame. Lynx's backend is already up when it spawns; Electron's becomes ready during its launch. Electron overlaps renderer start with backend start, so the second row favours Electron, and the first row favours Lynx. The first launch on a fresh profile is reported but not compared: Electron's first launch shows a one-time announcement that Lynx does not have. The host Electron that serves Lynx's backend runs off screen.
+
+## Independent cold start
+
+Use `bun run perf:compare --scenarios coldstart --own-backend --runs 10` with a Lynx build that supports standalone startup. Add `--lynx-build <checkout>` to test a snapshot from another checkout. The harness checkout supplies the production server, Electron and web build. Use the repository Node version and record any difference from Electron's embedded Node.
+
+Each timed host launches its own copy of the same server entry with a separate profile cloned from the same seed. There is no background Electron serving Lynx. Round zero creates the profiles. Later rounds alternate launch order and include backend startup in the primary spawn-to-completion measure. The secondary backend timestamp comes from each child's HTTP listen marker. Work can overlap on both sides.
+
+After capture, the harness checks the fresh runtime file against the host's child process, checks the last fixture reply in each measured transcript and checks child exit before proceeding. A failed check aborts the run. The flag is restricted to cold start. Keep these samples separate from the default shared-backend mode and build comparisons.
 
 ## What it needs
 
@@ -33,6 +42,17 @@ The Lynx DevTool and Electron's CDP are used only to find element positions befo
 
 For _why_ a Lynx number is what it is, record a Lynx trace around the same interaction with agent-lynx (`apps/lynx/node_modules/.bin/agent-lynx trace start|end|read-data`, then the `lynx-trace-analysis` skill). The benchmark stays renderer-neutral; the trace is the attribution tool.
 
+## Comparing two Lynx builds (`--compare-build`)
+
+`--compare-build A,B` takes two Lynx builds (an `apps/lynx/dist/desktop`, or a checkout that has one) and measures only Lynx, build against build, with everything else fixed:
+
+- **Same artifact for the whole run.** Each build is copied to `.synara-desktop-comparison/perf/builds/<label>-<digest>` before anything starts; the digest is sha256 over every file's relative path and bytes. The report lists source, commit, digest and snapshot of both, and says when both are the same artifact (an A/A).
+- **Same everything else.** One Lynxtron runtime (this checkout's staged app), one seed, the same scenarios, warm-up and placement. Each build-run gets its own backend (a fresh off-screen Electron from this checkout, cloned from the seed, 4 s warm-up) and a fresh Lynx profile. A change in the runtime or backend is therefore not measured.
+- **Blocks.** A block runs both builds back to back. Its order is drawn per block: half the blocks AB, half BA, shuffled by a seeded PRNG (`--order-seed`, random when omitted; the seed and every order are in the result and the report). Cold start draws its own orders: the measured rounds 1..n are balanced the same way, and round 0 (fresh profile, not compared) gets a coin flip. Samples pair by block, and the test is the same exact paired sign-flip with Holm over the same 8 primaries, reading `<B> better/worse` against `<A>`.
+- **Not simultaneous.** The two builds never run at once, so idle CPU and memory are read a minute or so apart instead of together; the balanced order spreads that drift over both.
+
+Two builds with the same digest are refused unless `--aa` is given (and `--aa` with different digests is refused), and every Lynx launch is checked to be running its own snapshot, so rebuilding into a directory the harness does not load cannot silently compare a build with itself. Validate on the machine first: give the same build twice (`--compare-build D,D --build-labels a1,a2 --aa`). A primary called different there is noise, and the comparison is not to be trusted until such an A/A comes out clean.
+
 ## Reproducibility
 
 Same-commit A/A, harness 2 (commit `9143c7606`, same bundle, web build and seed), two 10-run batches about an hour apart on 2026-12-18, compared with `--compare-to`. Holm over the 8 primaries per renderer flagged 5 of 16 rows; corrected over all 16, 3 remain.
@@ -46,3 +66,11 @@ Same-commit A/A, harness 2 (commit `9143c7606`, same bundle, web build and seed)
 | Typing key to frame                        | Lynx     | 35.5 ms | 31.8 ms | 0.041                 |
 
 Lynx's memory step is malloc (open 232 → 289 MB, idle +19.5 MB), tight within each batch; the machine had 43–52% memory free in both, and the cause is not known. Electron's cold start tracks machine load (median CPU busy 49.5% in A, 25.1% in B), a correlation only. The within-batch Lynx-vs-Electron direction agreed on every primary both batches decided. A drift of this size is not a fixed noise threshold either; interleave base and change instead.
+
+## Inspect a typing run
+
+Each typing run writes `typing-<side>-<zero-based run>.json` alongside the report. For each letter of the fixed workload, `keys` records the post timestamp, exclusive deadline (`until`), first thumbnail change (`shown`) and first full-resolution change (`pixelChange`). Times are epoch milliseconds. A missing change is null. Match these times to `frames[].t` for the display timestamp, `arrived` for delivery and `thumb` for base64 row-major grayscale bytes at the recorded dimensions. The frame sequence includes the baseline and the tail after typing stops.
+
+Harness 3 keeps the same detector. It uses any thumbnail pixel moving by more than four gray levels relative to the last pre-key frame. The diagnostic pixel count compares adjacent frames inside the same composer ROI at a threshold of 24. Neither detector identifies a specific glyph. Check the final composer match (`typed`) separately. Keep the traces local like other capture artifacts.
+
+Harness 3 requires a detected change in every key window and a complete final composer string before reporting latency. Earlier versions tolerated up to 10% unseen keys. A late glyph can appear in the next window and be counted against the wrong key. Runs with missing changes keep their timeout counts and traces but supply no latency sample. Read those counts alongside latency because excluding slow runs can bias it downward. Cross-version comparisons skip the affected latency tests.

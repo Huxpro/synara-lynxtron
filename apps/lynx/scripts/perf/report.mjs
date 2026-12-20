@@ -250,8 +250,8 @@ export const METRICS = {
   "typing.keyToFrameP50Ms": {
     title: "Typing: key to frame, median (ms)",
     lower: true,
-    how: "35 letters as pid-targeted key events (SkyLight, with the authentication message Chromium requires) at 150 ms; per key, the first frame in which the composer region (160×24 grey thumbnail) changes. A run counts only if the composer itself holds the text afterwards and ≤10% of keys timed out.",
-    bias: "A caret blink inside the composer can land in a key's window (~3% of keys) and read as a fast response.",
+    how: "35 letters as pid-targeted key events (SkyLight, with the authentication message Chromium requires) at 150 ms; per key, the first frame in which the composer region (160×24 grey thumbnail) changes. A run requires the full composer text and a detected change in every key window (harness 1–2 allowed up to 10% timeouts).",
+    bias: "A late frame can fall in the next key window. A caret blink inside the composer can land in a key's window (~3% of keys) and read as a fast response.",
   },
   "typing.keyToFrameMaxMs": {
     title: "Typing: key to frame, worst key (ms)",
@@ -307,7 +307,7 @@ const fmt = (s) =>
     : `${s.n ? (s.n === 1 ? num(s.median) : `${num(s.median)} (${num(s.min)}–${num(s.max)}, n=${s.n})`) : "—"}${s.invalid ? ` ⚠ ${s.invalid} invalid` : ""}`;
 
 /** Bumped when a metric's definition changes; results record the version they were taken with. */
-export const HARNESS = 2;
+export const HARNESS = 3;
 
 // Harness 1 rows whose names claimed more than they measured.
 const LEGACY_KEYS = {
@@ -358,11 +358,18 @@ export function primaryFor(result) {
   ];
 }
 
-/** Pairs Electron and Lynx samples taken in the same run (session or cold-start round). */
+/** The two sides a result compares, baseline first: Electron and Lynx, or two Lynx builds. */
+export const sidesOf = (result) => result?.sides ?? ["electron", "lynx"];
+const nameOf = (side) => ({ electron: "Electron", lynx: "Lynx" })[side] ?? side;
+/** The test of the second side against the first (named lynxVsElectron before builds could be compared). */
+const testOf = (row) => row?.vs ?? row?.lynxVsElectron;
+
+/** Pairs the two sides' samples taken in the same run (session, cold-start round, or block). */
 function pairs(result, key) {
+  const [first, second] = sidesOf(result);
   const values = result.samples[key];
   const runs = result.sampleRuns?.[key];
-  if (!runs?.electron || !runs?.lynx) return null;
+  if (!runs?.[first] || !runs?.[second]) return null;
   const byRun = (renderer) => {
     const map = new Map();
     values[renderer].forEach((v, i) => {
@@ -370,10 +377,10 @@ function pairs(result, key) {
     });
     return map;
   };
-  const electron = byRun("electron");
-  const lynx = byRun("lynx");
-  const shared = [...electron.keys()].filter((run) => lynx.has(run));
-  return { x: shared.map((r) => electron.get(r)), y: shared.map((r) => lynx.get(r)) };
+  const a = byRun(first);
+  const b = byRun(second);
+  const shared = [...a.keys()].filter((run) => b.has(run));
+  return { x: shared.map((r) => a.get(r)), y: shared.map((r) => b.get(r)) };
 }
 
 const withHolm = (rows) => {
@@ -385,7 +392,7 @@ const withHolm = (rows) => {
   });
 };
 
-/** Per-renderer summaries plus the Lynx-vs-Electron test for every metric of a result. */
+/** Per-side summaries plus the test of the second side against the first for every metric. */
 export function analyze(input, { primary = primaryFor(normalize(input)) } = {}) {
   const result = normalize(input);
   const summary = {};
@@ -396,21 +403,21 @@ export function analyze(input, { primary = primaryFor(normalize(input)) } = {}) 
       s.invalid = values.filter((v) => !(typeof v === "number" && Number.isFinite(v))).length;
       summary[key][renderer] = s;
     }
-    const { electron, lynx } = summary[key];
-    if (!electron || !lynx || /\.(warnings|errors|details)$/.test(key)) continue;
+    const [first, second] = sidesOf(result).map((side) => summary[key][side]);
+    if (!first || !second || /\.(warnings|errors|details)$/.test(key)) continue;
     const paired = pairs(result, key);
     const c = paired
       ? compare(summarize(paired.x), summarize(paired.y), { paired: true })
-      : compare(electron, lynx);
+      : compare(first, second);
     if (paired && paired.x.length) {
       const d = paired.y.map((v, i) => v - paired.x[i]);
       c.diffMedian = summarize(d).median;
       c.diffMean = d.reduce((a, v) => a + v, 0) / d.length;
     }
     c.primary = primary.includes(key);
-    summary[key].lynxVsElectron = c;
+    summary[key].vs = c;
   }
-  withHolm(primary.map((key) => ({ c: summary[key]?.lynxVsElectron })));
+  withHolm(primary.map((key) => ({ c: summary[key]?.vs })));
   return summary;
 }
 
@@ -421,13 +428,13 @@ function openPrimaryNote(result, renderedAt) {
   const family = primaryFor(result).map((k) =>
     k === "open.transcriptCompleteMs" ? "open.visuallyCompleteMs" : k,
   );
-  const whole = analyze(result, { primary: family })["open.visuallyCompleteMs"]?.lynxVsElectron;
-  const region = result.summary?.["open.transcriptCompleteMs"]?.lynxVsElectron;
+  const whole = testOf(analyze(result, { primary: family })["open.visuallyCompleteMs"]);
+  const region = testOf(result.summary?.["open.transcriptCompleteMs"]);
   return ` **Provenance of the open row:** the data were collected at \`${commit}\`, whose code listed open's whole-window row as the primary, and the JSON summary written by that run uses it; this report was re-rendered${renderedAt ? ` at \`${renderedAt}\`` : ""} with the transcript-region row as the primary instead (the change was announced to the optimisation sessions before the first harness-2 run but had not landed in code). Sensitivity: with the whole-window row in the family, open reads ${whole ? `${whole.verdict}, Holm p=${num(whole.holmP)}, mean Δ ${signed(whole.diffMean)}` : "—"}; with the transcript row, ${region ? `${region.verdict}, Holm p=${num(region.holmP)}, mean Δ ${signed(region.diffMean)}` : "—"}.`;
 }
 
 const signed = (v) => (v > 0 ? `+${num(v)}` : num(v));
-const verdict = (c, lower) => {
+const verdict = (c, lower, subject = "Lynx") => {
   if (!c) return "";
   if (c.verdict === "too few samples")
     return c.n === 1 ? "one measurement (no test)" : `too few valid pairs (n=${c.n})`;
@@ -443,21 +450,80 @@ const verdict = (c, lower) => {
   if (c.diffMedian !== undefined && Math.sign(c.diffMedian) !== Math.sign(direction))
     return `${tag}**different, direction unclear** (mean Δ ${signed(direction)}, median Δ ${signed(c.diffMedian)}); ${p}`;
   const better = lower ? direction < 0 : direction > 0;
-  return `${tag}**${better ? "Lynx better" : "Lynx worse"}**; ${shift}; ${p}`;
+  return `${tag}**${subject} ${better ? "better" : "worse"}**; ${shift}; ${p}`;
 };
 
 export function renderReport(input, inputPrevious, { renderedAt } = {}) {
   const result = normalize(input);
   const previous = normalize(inputPrevious);
+  if (previous && !!result.ownBackend !== !!previous.ownBackend)
+    throw new Error("Cannot compare shared and independent backend launches");
+  function reportMeta(key) {
+    const meta = metaFor(key);
+    if (!result.ownBackend || !meta) return meta;
+    if (key === "coldstart.backendReadyMs")
+      return {
+        ...meta,
+        title: "Own backend listening (ms)",
+        bias: "HTTP listen can precede command readiness.",
+      };
+    if (key === "coldstart.fromBackendReadyMs")
+      return {
+        ...meta,
+        how: "Each backend's HTTP listen timestamp to that app's visually complete frame.",
+        bias: "Both hosts can overlap startup with their backend.",
+      };
+    if (key === "coldstart.windowShownMs" || key === "coldstart.visuallyCompleteMs")
+      return {
+        ...meta,
+        bias: "Both launch their own server. Capture begins after the window appears.",
+      };
+    return meta;
+  }
   const PRIMARY = primaryFor(result);
+  const sides = sidesOf(result);
+  const [A, B] = sides.map(nameOf);
+  const builds = result.compareBuild;
+  const cells = (row) => `${fmt(row[sides[0]])} | ${fmt(row[sides[1]])}`;
   const lines = [];
   const env = result.environment ?? {};
-  lines.push(`# Electron vs Lynx performance — ${result.runId}`, "");
-  if (result.error) lines.push(`> **Run failed:** \`${result.error.split("\n")[0]}\``, "");
   lines.push(
-    `Commit \`${env.commit}\`${env.dirty ? " (uncommitted changes)" : ""} on \`${env.branch}\` · Electron ${env.electron} (production web build via \`vite preview\`) · Lynxtron ${env.lynxtron} (bundle \`${env.lynxBundle}\`) · ${env.cpuModel}, ${env.cpus} cores, ${env.memoryGb} GB · display ${env.displays?.map((d) => `${d.width}×${d.height}@${d.hz}Hz`).join(", ")} · ${result.runs} runs per metric.`,
+    builds
+      ? `# Lynx build ${A} vs ${B} performance — ${result.runId}`
+      : `# Electron vs Lynx performance — ${result.runId}`,
     "",
   );
+  if (result.error) lines.push(`> **Run failed:** \`${result.error.split("\n")[0]}\``, "");
+  lines.push(
+    builds
+      ? `Harness commit \`${env.commit}\`${env.dirty ? " (uncommitted changes)" : ""} on \`${env.branch}\` · Lynxtron ${env.lynxtron} for both builds · backend: the harness checkout's Electron (${env.electron}), one fresh instance per build-run · ${env.cpuModel}, ${env.cpus} cores, ${env.memoryGb} GB · display ${env.displays?.map((d) => `${d.width}×${d.height}@${d.hz}Hz`).join(", ")} · ${result.runs} blocks.`
+      : `Commit \`${env.commit}\`${env.dirty ? " (uncommitted changes)" : ""} on \`${env.branch}\` · Electron ${env.electron} (production web build via \`vite preview\`) · Lynxtron ${env.lynxtron} (bundle \`${env.lynxBundle}\`) · ${env.cpuModel}, ${env.cpus} cores, ${env.memoryGb} GB · display ${env.displays?.map((d) => `${d.width}×${d.height}@${d.hz}Hz`).join(", ")} · ${result.runs} runs per metric.`,
+    "",
+  );
+  if (result.ownBackend)
+    lines.push(
+      `**Independent backends** · Each host starts the same server entry (digest ${env.serverEntry}) in its own profile. Electron uses its embedded Node and Lynxtron uses Node ${result.nodeVersion}. No warm host. Each measured round verifies server ownership, the fixture transcript and child exit.`,
+      "",
+    );
+  if (result.lynxBuild)
+    lines.push(
+      `Lynx build: \`${result.lynxBuild.source}\`${result.lynxBuild.commit ? ` at \`${result.lynxBuild.commit}\`` : ""}, digest \`${result.lynxBuild.digest.slice(0, 16)}\`, run from the snapshot \`${result.lynxBuild.path}\`.`,
+      "",
+    );
+  if (builds) {
+    const same = builds.builds[0]?.digest === builds.builds[1]?.digest;
+    lines.push(
+      "| Build | Source | Commit | Digest (sha256 of the tree) | Files | Snapshot |",
+      "| --- | --- | --- | --- | --- | --- |",
+      ...builds.builds.map(
+        (b) =>
+          `| ${b.label} | \`${b.source}\` | ${b.commit ? `\`${b.commit}\`${b.sourceDirty ? " (uncommitted changes)" : ""}` : "—"} | \`${b.digest.slice(0, 16)}\` | ${b.files} | \`${b.path}\` |`,
+      ),
+      "",
+      `Order seed ${builds.orderSeed}. Session blocks: ${builds.orders.session.map((o) => o.join("→")).join(", ")}. Cold-start rounds (round 0 is the fresh profile): ${builds.orders.coldstart.map((o) => o.join("→")).join(", ")}.${same ? " **Both sides are the same artifact: this is an A/A run, and any primary called different is noise.**" : ""}`,
+      "",
+    );
+  }
   if ((result.harness ?? 1) < 2)
     lines.push(
       "> **Harness 1 result, read with these limits (review S50522):** open's whole-window time includes Lynx's hover card over the transcript (posted mouse moves give Lynx no mouseleave, so the clicked row stays hovered); streaming's first row is the first transcript region change and can be the prompt, not the reply; the streaming trail was cut at completion, so only a lower bound; scroll pacing counted whole-window frames at a fixed 150 ms cadence, so a swipe's slots could hold the previous swipe's late frames (Lynx's tails, ≈208 ms, end at the next swipe) or other animations. Scroll pacing is therefore a frame-count proxy, not a smoothness or dropped-frame verdict.",
@@ -466,18 +532,18 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
   const summary = result.summary ?? {};
   const errors = Object.values(result.notes?.["session.errors"] ?? {}).flat();
   lines.push(
-    "Each cell is **median (min–max, n = valid samples)**; ⚠ counts samples dropped as invalid (see Warnings). Electron and Lynx run in the same session (or the same cold-start round) and alternate which goes first, so each run gives one pair. The last column is an exact two-sided paired sign-flip test on the per-run differences (Lynx − Electron); with n pairs no p can be below 2/2ⁿ. Δ is the median per-run difference, with the smallest and largest; the test, and the better/worse call, use the mean difference, and a row says so when mean and median disagree in sign. *Not shown different* means these runs cannot tell the two apart; it does not mean they are equal.",
+    `Each cell is **median (min–max, n = valid samples)**; ⚠ counts samples dropped as invalid (see Warnings). ${builds ? `Each block runs ${A} and ${B} one after the other, in an order drawn per block (half AB, half BA, shuffled with the recorded seed), so each block gives one pair` : "Electron and Lynx run in the same session (or the same cold-start round) and alternate which goes first, so each run gives one pair"}. The last column is an exact two-sided paired sign-flip test on the per-run differences (${B} − ${A}); with n pairs no p can be below 2/2ⁿ. Δ is the median per-run difference, with the smallest and largest; the test, and the better/worse call, use the mean difference, and a row says so when mean and median disagree in sign. *Not shown different* means these runs cannot tell the two apart; it does not mean they are equal.`,
     "",
     `**Primary comparisons** are the ${PRIMARY.length} rows below; their p-values are Holm-corrected across those ${PRIMARY.length}, and only they support a conclusion. Every other row is exploratory (uncorrected p, for leads only).${openPrimaryNote(result, renderedAt)}`,
     "",
-    "| Primary metric | Electron | Lynx | Lynx vs Electron |",
+    `| Primary metric | ${A} | ${B} | ${B} vs ${A} |`,
     "| --- | --- | --- | --- |",
   );
   for (const key of PRIMARY) {
     const row = summary[key];
     if (!row) continue;
     lines.push(
-      `| ${metaFor(key).title} | ${fmt(row.electron)} | ${fmt(row.lynx)} | ${verdict(row.lynxVsElectron, metaFor(key).lower)} |`,
+      `| ${reportMeta(key).title} | ${cells(row)} | ${verdict(testOf(row), reportMeta(key).lower, B)} |`,
     );
   }
   lines.push(
@@ -487,29 +553,29 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
     "## All metrics",
     "",
   );
-  lines.push("| Metric | Electron | Lynx | Lynx vs Electron |", "| --- | --- | --- | --- |");
+  lines.push(`| Metric | ${A} | ${B} | ${B} vs ${A} |`, "| --- | --- | --- | --- |");
   const keys = Object.keys(summary);
   for (const key of keys) {
-    const meta = metaFor(key);
+    const meta = reportMeta(key);
     if (!meta || meta.derived) continue;
     const row = summary[key];
-    lines.push(
-      `| ${meta.title} | ${fmt(row.electron)} | ${fmt(row.lynx)} | ${verdict(row.lynxVsElectron, meta.lower)} |`,
-    );
+    lines.push(`| ${meta.title} | ${cells(row)} | ${verdict(testOf(row), meta.lower, B)} |`);
     // Memory rows carry their after-GC and per-category breakdown right below them.
     for (const derived of keys
       .filter((k) => k.startsWith(`${key}AfterGc`) || k.startsWith(`${key}.`))
       .sort()) {
       const d = summary[derived];
-      const dm = metaFor(derived);
+      const dm = reportMeta(derived);
       lines.push(
-        `| ↳ ${dm.title.replace(meta.title.replace(/ \(MB\)$/, "") + ", ", "")} | ${fmt(d.electron)} | ${fmt(d.lynx)} | ${verdict(d.lynxVsElectron, true)} |`,
+        `| ↳ ${dm.title.replace(meta.title.replace(/ \(MB\)$/, "") + ", ", "")} | ${cells(d)} | ${verdict(testOf(d), true, B)} |`,
       );
     }
   }
   lines.push("");
 
   if (previous?.samples) {
+    const earlier = Math.min(previous.harness ?? 1, result.harness ?? 1);
+    const later = Math.max(previous.harness ?? 1, result.harness ?? 1);
     const sameHarness = (previous.harness ?? 1) === (result.harness ?? 1);
     lines.push(
       `## Against ${previous.runId} (commit \`${previous.environment?.commit}\`)`,
@@ -521,19 +587,21 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
     );
     const rows = [];
     for (const key of Object.keys(summary)) {
-      const meta = metaFor(key);
+      const meta = reportMeta(key);
       if (!meta || /\.(warnings|errors|details)$/.test(key)) continue;
-      for (const renderer of ["electron", "lynx"]) {
+      for (const renderer of sides) {
         const before = summarize(previous.samples[key]?.[renderer] ?? []);
         const after = summary[key][renderer];
         if (!before.n || !after?.n) continue;
-        const untestable = !sameHarness && CHANGED_IN_HARNESS_2.test(key);
+        const untestable =
+          (earlier < 2 && later >= 2 && CHANGED_IN_HARNESS_2.test(key)) ||
+          (earlier < 3 && later >= 3 && key.startsWith("typing.keyToFrame"));
         const c = untestable ? null : compare(before, after);
         if (c) c.primary = PRIMARY.includes(key);
         rows.push({ key, renderer, meta, before, after, c });
       }
     }
-    for (const renderer of ["electron", "lynx"])
+    for (const renderer of sides)
       withHolm(rows.filter((r) => r.c?.primary && r.renderer === renderer));
     for (const { meta, renderer, before, after, c } of rows) {
       const shift = `Δ ${signed(after.median - before.median)}`;
@@ -588,16 +656,26 @@ export function renderReport(input, inputPrevious, { renderedAt } = {}) {
     "| --- | --- | --- |",
   );
   for (const key of Object.keys(result.summary ?? {})) {
-    const meta = metaFor(key);
+    const meta = reportMeta(key);
     if (meta && !meta.derived) lines.push(`| ${meta.title} | ${meta.how} | ${meta.bias || "—"} |`);
   }
+  if (result.ownBackend) {
+    lines.push(
+      "",
+      "ScreenCaptureKit captures each inactive 1280×820 window on the same display. Each app reuses its own seeded profile after round zero.",
+    );
+    return lines.join("\n");
+  }
   lines.push(
-    `| Memory rows marked ↳ after full GC | ${metaFor("idle.memoryMbAfterGc").how} | Forcing GC is an intervention; it runs only after the plain footprint is taken, so it never changes that number. |`,
-    `| Memory rows marked ↳ by category | ${metaFor("idle.memoryMb.jsHeap").how} | Only regions of 1 MB or more are counted, so categories do not add up to the total. |`,
+    `| Memory rows marked ↳ after full GC | ${reportMeta("idle.memoryMbAfterGc").how} | Forcing GC is an intervention; it runs only after the plain footprint is taken, so it never changes that number. |`,
+    `| Memory rows marked ↳ by category | ${reportMeta("idle.memoryMb.jsHeap").how} | Only regions of 1 MB or more are counted, so categories do not add up to the total. |`,
   );
   lines.push(
     "",
-    "Common to every scenario: both apps run side by side on screen (1280×820 each, never activated), on one backend started by the Electron instance, with data cloned from one seed (the comparison fixture plus a " +
+    (builds
+      ? `Compare-build: only Lynx is measured; Electron-specific notes above do not apply. Each build-run launches a fresh off-screen Electron from the harness checkout as its backend (cloned from the seed, 4 s warm-up), then a fresh-profile Lynx on the snapshot of that build, at the Lynx spot (1280×820), parked and settled the same way. The two builds of a block run back to back, never at once, so idle and memory readings are not simultaneous. Both builds use the same Lynxtron runtime and backend; a change to either is not measured. Data come from one seed (${result.seed?.turns ?? "?"}-turn thread, ${result.seed?.messages ?? "?"} messages). `
+      : "") +
+      "Common to every scenario: both apps run side by side on screen (1280×820 each, never activated), on one backend started by the Electron instance, with data cloned from one seed (the comparison fixture plus a " +
       `${result.seed?.turns ?? "?"}-turn thread, ${result.seed?.messages ?? "?"} messages, ${result.seed?.characters ?? "?"} characters).` +
       " Frames are ScreenCaptureKit window captures (`probe/main.swift`): a frame exists when WindowServer composited new content for the window, stamped with its display time. Input is posted to each app's pid through SkyLight with the window-local point, the way Owl's computer use reaches background windows; both apps get identical events. The Lynx DevTool and Electron's CDP never time anything. They find element positions before an interaction, verify the result after it, set Electron's theme and acknowledged announcements once per launch (Lynx gets the same through its seeded state file), and run the GC for the after-GC memory rows, which is an intervention made only after the plain footprint is read.",
     "",

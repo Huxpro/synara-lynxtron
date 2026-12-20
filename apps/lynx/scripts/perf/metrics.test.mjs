@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { compare, firstChange, holm, pacing, summarize, visuallyComplete } from "./metrics.mjs";
+import {
+  balancedOrders,
+  compare,
+  firstChange,
+  holm,
+  pacing,
+  prng,
+  summarize,
+  typingMetrics,
+  typingTrace,
+  visuallyComplete,
+} from "./metrics.mjs";
 
 const frame = (t, value, size = 64 * 40) => ({
   t,
@@ -58,4 +69,39 @@ test("paired comparison cannot reach p < 0.05 with five pairs", () => {
 
 test("Holm adjusts the smallest p by the family size", () => {
   assert.deepEqual(holm([0.01, 0.04, 0.03]), [0.03, 0.06, 0.06]);
+});
+
+test("block orders are balanced, shuffled and reproducible from the seed", () => {
+  const orders = balancedOrders(10, ["a", "b"], prng(7));
+  assert.equal(orders.filter(([first]) => first === "a").length, 5);
+  assert.deepEqual(orders, balancedOrders(10, ["a", "b"], prng(7)));
+  assert.notDeepEqual(
+    orders.map((o) => o.join("")),
+    ["ab", "ab", "ab", "ab", "ab", "ba", "ba", "ba", "ba", "ba"],
+  );
+  assert.equal(balancedOrders(11, ["a", "b"], prng(7)).length, 11);
+});
+
+test("typing trace separates full-resolution changes from thumbnail hits and preserves deadlines", () => {
+  const frames = [frame(0, 10), { ...frame(30, 12), changedPx: 3 }, frame(160, 20), frame(460, 50)];
+  const trace = typingTrace([10, 160, 310], frames);
+  assert.deepEqual(trace.keys, [
+    { post: 10, until: 160, shown: null, pixelChange: 30 },
+    { post: 160, until: 310, shown: 160, pixelChange: null },
+    { post: 310, until: 460, shown: null, pixelChange: null },
+  ]);
+  assert.equal(trace.frames[1].thumb, frames[1].thumb);
+  assert.equal("pixels" in trace.frames[1], false);
+});
+
+test("a late frame in the next post window invalidates timing without hiding the miss", () => {
+  const input = { text: "th", typed: true };
+  const late = typingTrace([10, 158], [frame(0, 10), frame(231, 30), frame(247, 50)]);
+  assert.equal(late.keys[1].shown, 231);
+  const metrics = typingMetrics({ ...input, ...late });
+  assert.equal(metrics.keysTimedOut, 1);
+  assert.deepEqual(metrics.keyToFrameMs, []);
+  const timely = typingTrace([10, 158], [frame(0, 10), frame(45, 30), frame(199, 50)]);
+  assert.deepEqual(typingMetrics({ ...input, ...timely }).keyToFrameMs, [35, 41]);
+  assert.deepEqual(typingMetrics({ ...input, ...timely, typed: false }).keyToFrameMs, []);
 });
