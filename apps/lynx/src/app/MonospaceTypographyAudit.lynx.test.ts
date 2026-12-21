@@ -11,7 +11,7 @@ function productStylesheets(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const path = join(directory, entry.name);
     if (entry.isDirectory()) {
-      return ["dist", "generated", "node_modules", "output"].includes(entry.name)
+      return ["dist", "generated", "node_modules", "output", "spikes"].includes(entry.name)
         ? []
         : productStylesheets(path);
     }
