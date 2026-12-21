@@ -1,0 +1,22 @@
+.root { width: 100%; height: 100%; background-color: #1e1e1e; }
+.list { display: flex; flex-direction: column; padding: 12px; }
+.row { display: flex; flex-direction: column; margin-bottom: 16px; }
+.p { margin-bottom: 8px; }
+.t { color: #d4d4d4; font-size: 13px; line-height: 21px; }
+.small { font-size: 11px; }
+.code { font-family: Menlo; color: #e5c07b; }
+.b { font-weight: 700; }
+.mono { font-family: Menlo; font-size: 12px; line-height: 19px; }
+.ul { display: flex; flex-direction: column; margin-bottom: 8px; }
+.li { display: flex; flex-direction: row; }
+.marker { width: 16px; }
+.libody { flex: 1; }
+.codeshell { border-radius: 8px; background-color: #252526; margin-bottom: 8px; }
+.codehdr { display: flex; flex-direction: row; justify-content: space-between; padding: 4px 8px; }
+.codeactions { display: flex; flex-direction: row; }
+.btn { width: 16px; height: 16px; margin-left: 4px; border-radius: 4px; background-color: #333; }
+.codescroll { width: 100%; }
+.codeblock { padding: 8px; }
+.footer { display: flex; flex-direction: row; }
+.md { width: 100%; }
+.inp { width: 400px; height: 28px; color: #fff; background-color: #333; font-size: 13px; }
