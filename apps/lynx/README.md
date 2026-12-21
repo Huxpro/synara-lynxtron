@@ -49,6 +49,17 @@ The default backend data directory is `synara-lynx-slice/backend` under the Lynx
 
 This path targets source builds. It requires Node and the server workspace dependencies. It does not package a Node runtime, implement Electron's browser automation pipe or CUA host, or restart a crashed server.
 
+### Installing both apps side by side
+
+`apps/lynx/scripts/install-local-apps.sh [git-ref]` (default `origin/main`) builds both renderers from one commit and installs them into `/Applications`:
+
+| App                   | Built from                                                                       | Data home                                     |
+| --------------------- | -------------------------------------------------------------------------------- | --------------------------------------------- |
+| `Synara Canary.app`   | `dist:desktop:artifact --flavor canary`, unsigned; the production updater is off | `~/.synara-canary`                            |
+| `Synara Lynxtron.app` | `lynxtron-builder --mac dir`, ad-hoc signed, owned backend                       | `~/.synara-lynxtron` (`SYNARA_LYNXTRON_HOME`) |
+
+The build runs in a dedicated clone, `~/.cache/synara-lynxtron/source` (`SYNARA_LOCAL_APPS_SOURCE`). The Lynxtron app is not self-contained: its `Info.plist` `LSEnvironment` points the owned backend at that clone's `apps/server/dist/index.mjs` and at the Node binary from `SYNARA_LOCAL_APPS_NODE` (default `node` on `PATH`), so keep the clone in place and rerun the script to update. The script refuses to replace an app with another bundle identifier or one that is running. `bun run canary:*` uses the same `~/.synara-canary` data home; do not run both at once.
+
 ## Product boundaries
 
 - Web composition, copy, ordering, tokens, and state semantics remain the

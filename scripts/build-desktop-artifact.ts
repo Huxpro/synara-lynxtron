@@ -763,6 +763,10 @@ const verifyStagedPatchedDependencies = Effect.fn("verifyStagedPatchedDependenci
     rootPackageJson.patchedDependencies ?? {},
   )) {
     const packageName = dependency.slice(0, dependency.indexOf("@", 1));
+    // Patches for dev-only packages (the Lynx renderer's toolchain) have nothing to verify in a production stage.
+    if (!(yield* fs.exists(path.join(stageAppDir, "node_modules", packageName, "package.json")))) {
+      continue;
+    }
     const patchContents = yield* fs.readFileString(path.join(repoRoot, patchRelativePath));
     for (const expectation of parsePatchAddedLines(patchContents)) {
       const stagedFilePath = path.join(stageAppDir, "node_modules", packageName, expectation.file);
