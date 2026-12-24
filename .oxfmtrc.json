@@ -2,6 +2,7 @@
   "$schema": "./node_modules/oxfmt/configuration_schema.json",
   "ignorePatterns": [
     "apps/lynx/spikes",
+    "shots",
     ".plans",
     ".p10-view",
     ".p10-view-native",
